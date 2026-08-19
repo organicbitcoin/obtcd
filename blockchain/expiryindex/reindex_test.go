@@ -296,6 +296,54 @@ func TestBatchedClearInterruptInvalidatesTipBeforeDeleting(t *testing.T) {
 	}
 }
 
+func TestInterruptedBatchedClearResumesBeforeStatsMigration(t *testing.T) {
+	db, idx, teardown := newStatsTestIndex(t)
+	defer teardown()
+
+	op := statsTestOutPoint("interrupted-clear", 0)
+	if err := db.Update(func(tx database.Tx) error {
+		return putTxOutMapping(tx, &op, 100, 500)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	interrupt := make(chan struct{})
+	updates := 0
+	wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
+		updates++
+		if updates == 2 {
+			// The first deletion batch will commit before the next interrupt check.
+			close(interrupt)
+		}
+		return meta
+	}}
+	err := clearExpiryIndexBucketsBatchedWithSize(wrapped, interrupt, 1)
+	if !errors.Is(err, errRebuildInterrupted) {
+		t.Fatalf("clear returned %v, want interrupt", err)
+	}
+	if _, err := idx.GetStats(); !errors.Is(err, errIndexClearing) {
+		t.Fatalf("partial clear returned %v, want unavailable stats", err)
+	}
+
+	restarted, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(restarted.Create); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Init(); err != nil {
+		t.Fatalf("resume clear: %v", err)
+	}
+	stats, err := restarted.AuditStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TipHeight != -1 || stats.TotalUTXOs != 0 || stats.TotalExpiryKeys != 0 {
+		t.Fatalf("unexpected stats after resumed clear: %+v", stats)
+	}
+}
+
 func TestBatchedClearRejectsInvalidBatchSize(t *testing.T) {
 	if err := clearExpiryIndexBucketsBatchedWithSize(nil, nil, 1); err == nil {
 		t.Fatal("expected nil database error")

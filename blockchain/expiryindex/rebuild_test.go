@@ -164,8 +164,11 @@ func TestFastRebuildInterruptResetsPartialIndex(t *testing.T) {
 	if stats.TipHeight != -1 {
 		t.Fatalf("interrupted rebuild tip was not invalidated: %+v", stats)
 	}
-	if stats.TotalUTXOs == 0 {
-		t.Fatal("test did not persist a partial batch before interruption")
+	if stats.TotalUTXOs != DefaultBatchSize || stats.TotalExpiryKeys != 1 {
+		t.Fatalf("unexpected stats for the committed batch: %+v", stats)
+	}
+	if _, err := idx.AuditStats(); err != nil {
+		t.Fatalf("audit interrupted rebuild: %v", err)
 	}
 	if len(mock.blockRequests) != 0 {
 		t.Fatalf("interrupted fast rebuild fell back to blocks: %v", mock.blockRequests)
