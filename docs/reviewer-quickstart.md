@@ -84,6 +84,11 @@ Documentation reviewers:
 
 ## 4. What to run
 
+For the smallest no-peer, no-wallet check, use the
+[contributor quickstart](contributing/QUICKSTART.md). The testnet startup below
+is optional and needs a verified peer; see the
+[canonical self-test guide](limited-public-testnet-user-test.md) for that path.
+
 Build from the repository root:
 
 ```bash
@@ -95,7 +100,7 @@ go build -o ./obtc-status ./cmd/obtc-status
 Run focused checks that do not require a full external network:
 
 ```bash
-go test ./chaincfg ./wire -run OBTC -count=1
+go test ./chaincfg ./wire -count=1
 go test ./mempool -run 'REAP|RejectREAPSystemTxFromMempool' -count=1
 go test ./mining -run 'REAP|Accounting|Witness' -count=1
 ```

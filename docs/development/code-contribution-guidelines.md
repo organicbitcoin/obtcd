@@ -43,7 +43,7 @@ the following basic qualifications you will likely find it quite difficult to
 contribute.
 
 - A reasonable understanding of bitcoin at a high level (see the
-  [Required Reading](#ReqReading) section for the original white paper)
+  [Required Reading](#required-reading) section for the original white paper)
 - Experience in some type of C-like language
 - An understanding of data structures and their performance implications
 - Familiarity with unit testing
@@ -276,13 +276,13 @@ manageable, commits.
 
 Keeping the above in mind, most small changes will be reviewed within a few
 days, while large or far reaching changes may take weeks.  This is a good reason
-to stick with the [Share Early, Share Often](#ShareOften) development practice
+to stick with the [Share Early, Share Often](#share-early-share-often) development practice
 outlined above.
 
 ## What is the review looking for?
 
-The review is mainly ensuring the code follows the [Development Practices](#DevelopmentPractices)
-and [Code Contribution Standards](#Standards).  However, there are a few other
+The review is mainly ensuring the code follows the [Development Practices](#development-practices)
+and [Code Contribution Standards](#contribution-standards).  However, there are a few other
 checks which are generally performed as follows:
 
 - The code is stable and has no stability or security concerns
@@ -318,7 +318,7 @@ Rejoice as you will now be listed as a [contributor](https://github.com/organicb
 
 - [&nbsp;&nbsp;] All changes are Go version 1.24.0 compliant for `obtcd`
 - [&nbsp;&nbsp;] The code being submitted is commented according to the
-  [Code Documentation and Commenting](#CodeDocumentation) section
+  [Code Documentation and Commenting](#code-documentation-and-commenting) section
 - [&nbsp;&nbsp;] For new code: Code is accompanied by tests which exercise both
   the positive and negative (error paths) conditions (if applicable)
 - [&nbsp;&nbsp;] For bug fixes: Code is accompanied by new tests which trigger
@@ -333,5 +333,5 @@ Rejoice as you will now be listed as a [contributor](https://github.com/organicb
 ## Licensing of Contributions
 
 All contributions must be licensed with the
-[ISC license](../LICENSE).  This is
+[ISC license](../../LICENSE).  This is
 the same license as all of the code in the btcd suite.
