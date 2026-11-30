@@ -1,17 +1,18 @@
 # OBTC Mainnet DNS Seed Design
 
 This document records the DNS layout intended for the mainnet-candidate seed
-infrastructure. The `obtcd` code uses the aggregate seed name only; individual
-node names are for operations, release notes, and explicit peer bootstrapping.
+infrastructure. `obtcd` uses the aggregate name for DNS discovery. The numbered
+names below are reserved for the proposed deployment. Operators can use the
+[mainnet join runbook](mainnet-join.md) once a verified peer list is published.
 
 ## Names
 
 | Name | Purpose |
 |---|---|
 | `seed.mainnet.organicbitcoin.org` | Aggregate DNS seed used by `obtcd` |
-| `seed1.mainnet.organicbitcoin.org` | Individual fallback seed node |
-| `seed2.mainnet.organicbitcoin.org` | Individual fallback seed node |
-| `seed3.mainnet.organicbitcoin.org` | Individual fallback seed node |
+| `seed1.mainnet.organicbitcoin.org` | Reserved for a proposed node |
+| `seed2.mainnet.organicbitcoin.org` | Reserved for a proposed node |
+| `seed3.mainnet.organicbitcoin.org` | Reserved for a proposed node |
 
 `obtcd` does not consume SRV records for peer discovery. The seed names must
 resolve to A and, where available, AAAA records. Peers connect to the network
@@ -52,10 +53,8 @@ cannot become an RPC endpoint by mistake.
 * Confirm `seed.mainnet.organicbitcoin.org` resolves to live P2P nodes.
 * Confirm each `seedN.mainnet.organicbitcoin.org` resolves to one node.
 * Confirm fresh bootstrap succeeds using DNS seed discovery.
-* Confirm fresh bootstrap succeeds using explicit fallback peers:
-  `--addpeer=seed1.mainnet.organicbitcoin.org:9527`,
-  `--addpeer=seed2.mainnet.organicbitcoin.org:9527`, and
-  `--addpeer=seed3.mainnet.organicbitcoin.org:9527`.
+* For each verified endpoint on the published peer list, start a fresh node
+  with `--addpeer=<published-host>:9527` and confirm it connects.
 * Capture DNS answers, node health, peer count, tip height, and expiry index
   state as release evidence.
 * Document the final region/provider layout in release notes.

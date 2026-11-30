@@ -328,8 +328,7 @@ Rejoice as you will now be listed as a [contributor](https://github.com/organicb
 - [&nbsp;&nbsp;] Code has been formatted with `go fmt`
 - [&nbsp;&nbsp;] Running `go test` does not fail any tests
 - [&nbsp;&nbsp;] Running `go vet` does not report any issues
-- [&nbsp;&nbsp;] Running [golint](https://github.com/golang/lint) does not
-  report any **new** issues that did not already exist
+- [&nbsp;&nbsp;] Run the repository linter with `make lint` and address new findings.
 
 ## Licensing of Contributions
 
