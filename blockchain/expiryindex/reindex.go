@@ -90,7 +90,10 @@ func clearExpiryIndexBuckets(dbTx database.Tx) error {
 		}
 	}
 
-	return resetExpiryIndexMetadata(dbTx)
+	if err := resetExpiryIndexMetadata(dbTx); err != nil {
+		return err
+	}
+	return finishClearingStats(dbTx)
 }
 
 // clearExpiryIndexBucketsBatched bounds transaction memory while clearing a
@@ -139,6 +142,21 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 					break
 				}
 			}
+			if deleted < batchSize {
+				return finishClearingStats(dbTx)
+			}
+			if totalDeleted == 0 {
+				// Bucket-by-bucket deletion temporarily breaks the forward and
+				// reverse mapping invariant. Hide counters until clearing finishes.
+				metaBucket := meta.Bucket(bktExpiryMeta)
+				if err := metaBucket.Delete(keyStatsTotalUTXOs); err != nil {
+					return err
+				}
+				if err := metaBucket.Delete(keyStatsTotalExpiryKeys); err != nil {
+					return err
+				}
+				return metaBucket.Put(keyStatsClearing, []byte{1})
+			}
 			return nil
 		})
 		if err != nil {
@@ -146,7 +164,7 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 		}
 
 		totalDeleted += int64(deleted)
-		if deleted == 0 {
+		if deleted < batchSize {
 			break
 		}
 		if totalDeleted%1_000_000 == 0 {
@@ -165,6 +183,15 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 			totalDeleted, elapsed.Seconds(), float64(totalDeleted)/elapsed.Seconds())
 	}
 	return nil
+}
+
+// finishClearingStats publishes an empty index in the transaction that verifies
+// all data buckets are empty.
+func finishClearingStats(dbTx database.Tx) error {
+	if err := dbPutIndexStats(dbTx, persistedIndexStats{}); err != nil {
+		return err
+	}
+	return dbTx.Metadata().Bucket(bktExpiryMeta).Delete(keyStatsClearing)
 }
 
 func isInterruptRequested(interrupt <-chan struct{}) bool {
