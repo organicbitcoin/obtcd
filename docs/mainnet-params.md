@@ -28,8 +28,9 @@ Source files:
 | DNS seed | `seed.mainnet.organicbitcoin.org` |
 
 The seed name is reserved in code but does not currently resolve to a public
-bootstrap service. See [OBTC Mainnet DNS Seed Design](mainnet-dns-seed.md). It
-must resolve to reviewed, live TCP `9527` nodes before any seed-backed public
+bootstrap service. See the [seed design](mainnet-dns-seed.md) and the
+[provisioning task](https://github.com/organicbitcoin/obtcd/issues/2).
+It must resolve to reviewed, live TCP `9527` nodes before any seed-backed public
 operating network or production launch claim.
 
 ## Address And Key Namespaces
@@ -100,7 +101,8 @@ Version-bits deployments:
 | REAP dust threshold | `720` satoshis |
 
 `400,000 WU` is the current candidate consensus ceiling in
-`chaincfg/params_obtc.go`; it is not a separate `200,000 WU` soft mainnet
+`chaincfg/params_obtc.go`. The planner in `mining/reap/params.go` takes its
+weight budget from that value. There is no separate `200,000 WU` soft mainnet
 default. Some historical experiments also use `400,000 WU`. That numerical
 overlap does not turn historical benchmark results into evidence about the
 current network or release readiness.

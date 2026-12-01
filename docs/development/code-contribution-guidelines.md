@@ -19,19 +19,19 @@ is outlined on this page.
 We highly encourage code contributions, however it is imperative that you adhere
 to the guidelines established on this page.
 
-## Substantial contributions only
+## Valuable, focused contributions
 
-Due to the prevalence of automated analysis and pull request authoring tools
-and online competitions that incentivize creating commits in popular
-repositories, the maintainers of this project are flooded with trivial pull
-requests that only change some typos or other insubstantial content (e.g. the
-year in the license file).
-If you are an honest user that wants to contribute to this project, please
-consider that every pull request takes precious time from the maintainers to
-review and consider the impact of changes. Time that could be spent writing
-features or fixing bugs.
-If you really want to contribute, consider reviewing and testing other users'
-pull requests instead. Or add value to the project by writing unit tests.
+Focused documentation fixes, reproducible bug reports, test improvements, and
+small usability changes are welcome when they materially improve correctness
+or contributor experience. Automated typo churn, speculative rewrites, and
+changes without a clear project benefit may be closed because every pull
+request requires maintainer review.
+
+First-time contributors do not need to understand the entire protocol. Changes
+to consensus, signatures, REAP, Replay Protection, expiry, reorganizations,
+mining templates, or wallet key management do require deeper evidence and
+review. See the repository's top-level `CONTRIBUTING.md` for the current entry
+path and review expectations.
 
 ## Minimum Recommended Skillset
 
@@ -43,7 +43,7 @@ the following basic qualifications you will likely find it quite difficult to
 contribute.
 
 - A reasonable understanding of bitcoin at a high level (see the
-  [Required Reading](#ReqReading) section for the original white paper)
+  [Required Reading](#required-reading) section for the original white paper)
 - Experience in some type of C-like language
 - An understanding of data structures and their performance implications
 - Familiarity with unit testing
@@ -276,13 +276,13 @@ manageable, commits.
 
 Keeping the above in mind, most small changes will be reviewed within a few
 days, while large or far reaching changes may take weeks.  This is a good reason
-to stick with the [Share Early, Share Often](#ShareOften) development practice
+to stick with the [Share Early, Share Often](#share-early-share-often) development practice
 outlined above.
 
 ## What is the review looking for?
 
-The review is mainly ensuring the code follows the [Development Practices](#DevelopmentPractices)
-and [Code Contribution Standards](#Standards).  However, there are a few other
+The review is mainly ensuring the code follows the [Development Practices](#development-practices)
+and [Code Contribution Standards](#contribution-standards).  However, there are a few other
 checks which are generally performed as follows:
 
 - The code is stable and has no stability or security concerns
@@ -318,7 +318,7 @@ Rejoice as you will now be listed as a [contributor](https://github.com/organicb
 
 - [&nbsp;&nbsp;] All changes are Go version 1.24.0 compliant for `obtcd`
 - [&nbsp;&nbsp;] The code being submitted is commented according to the
-  [Code Documentation and Commenting](#CodeDocumentation) section
+  [Code Documentation and Commenting](#code-documentation-and-commenting) section
 - [&nbsp;&nbsp;] For new code: Code is accompanied by tests which exercise both
   the positive and negative (error paths) conditions (if applicable)
 - [&nbsp;&nbsp;] For bug fixes: Code is accompanied by new tests which trigger
@@ -333,5 +333,5 @@ Rejoice as you will now be listed as a [contributor](https://github.com/organicb
 ## Licensing of Contributions
 
 All contributions must be licensed with the
-[ISC license](../LICENSE).  This is
+[ISC license](../../LICENSE).  This is
 the same license as all of the code in the btcd suite.
