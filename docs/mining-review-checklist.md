@@ -11,6 +11,8 @@ commitments, and validation rules.
 Non-goals: this document does not request mining adoption, pool adoption,
 firmware changes, Stratum protocol changes, or any revenue expectation.
 
+See [controlled mining and handover](../MINER_OPERATOR_REAP_NOTES.md#controlled-mining-and-shift-handover). Use the private testnet client configuration from [node checks](../NODE_OPERATOR_RUNBOOK.md#daily-checks).
+
 ## 1. Node and RPC baseline
 
 Start the node with the correct network flag and private RPC binding:
@@ -24,10 +26,10 @@ Confirm:
 
 ```bash
 ./btcctl --obtctestnet --rpcserver=127.0.0.1:19528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getblockchaininfo
+  --configfile="$HOME/.obtc-test-ctl.conf" --notls getblockchaininfo
 
 ./btcctl --obtctestnet --rpcserver=127.0.0.1:19528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getmininginfo
+  --configfile="$HOME/.obtc-test-ctl.conf" --notls getmininginfo
 ```
 
 ## 2. `getblocktemplate`
@@ -90,13 +92,13 @@ Useful RPCs:
 
 ```bash
 ./btcctl --obtctestnet --rpcserver=127.0.0.1:19528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getexpiryindexstats
+  --configfile="$HOME/.obtc-test-ctl.conf" --notls getexpiryindexstats
 
 ./btcctl --obtctestnet --rpcserver=127.0.0.1:19528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getexpirycommitment
+  --configfile="$HOME/.obtc-test-ctl.conf" --notls getexpirycommitment
 
 ./btcctl --obtctestnet --rpcserver=127.0.0.1:19528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getreapplan
+  --configfile="$HOME/.obtc-test-ctl.conf" --notls getreapplan
 ```
 
 Relevant code paths:

@@ -43,15 +43,7 @@ go install -v . ./cmd/...
 
 ## Startup
 
-Start with an explicit OBTC network flag.  For the public test network:
-
-```bash
-./btcd --obtctestnet \
-  --listen=0.0.0.0:19527 \
-  --rpclisten=127.0.0.1:19528 \
-  --rpcuser=<user> \
-  --rpcpass=<pass>
-```
-
-Mainnet-candidate releases should use the release notes and mainnet runbook for
-seed/addpeer policy before exposing a public node.
+Choose a [local regtest lab](../RUN_LOCAL_DEMO.md) or
+[public testnet configuration](testnet-join.md). The testnet guide includes
+explicit peers. Use the [OBTC handbook](index.md) for wallet pairing, service
+maintenance and incident response.

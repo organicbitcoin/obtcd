@@ -1,83 +1,15 @@
 # OBTC Public Testnet Self-Test
 
-This page is for invited testers who are helping try the OBTC limited public
-testnet.
+[OBTC handbook](index.md) · [Troubleshooting](../TROUBLESHOOTING.md)
 
-Canonical guide: [OBTC Public Testnet User Test](public-testnet-user-test.md).
-Use that page for new tests; this page is kept as a compatibility entry point
-for older limited-review links.
-
-This is not a public launch, not a mainnet release, not an investment or yield
-program, and not a request for promotion or endorsement. Testnet coins have no real-world value.
-
-Expected time for a first pass: 30-90 minutes. Thank you for taking the time to
-try this; short, honest feedback is enough.
-
-## What To Try
-
-The useful minimum test is:
-
-1. Install Go and build `obtcd` and `obtcwallet` from source.
-2. Start an `obtcd --obtctestnet` node from a clean data directory.
-3. Sync through the public seed peers.
-4. Create and start an `obtcwallet --obtctestnet` wallet.
-5. Request a small amount of testnet coin from the person who invited you.
-6. Confirm the wallet receives funds.
-7. Query UTXO expiry state with `obtc.getexpiry`.
-8. Renew one active UTXO with `obtc.renew`.
-9. Send a brief note about what worked and where you got stuck.
-
-## If You Use Cursor, Claude, Codex, Or Another AI Assistant
-
-You can ask an AI coding assistant to run most of this for you. It can install
-Go, build the repos, start the node and wallet, check sync, query expiry, and
-prepare the short feedback note.
-
-Important: do not paste wallet seed phrases, private keys, wallet private
-passphrases, or RPC passwords into an AI chat. If a command needs the wallet
-private passphrase, type it only into your local terminal when prompted.
-
-Copy this prompt into your AI assistant:
-
-```text
-Please help me try the OBTC limited public testnet on this machine.
-
-Follow this guide:
-https://github.com/organicbitcoin/obtcd/blob/master/docs/public-testnet-user-test.md
-
-Rules:
-- Use ~/obtc-testnet as the working directory.
-- Install Go 1.24.6+ only if it is missing or too old.
-- Clone and build:
-  https://github.com/organicbitcoin/obtcd
-  https://github.com/organicbitcoin/obtcwallet
-- Always use --obtctestnet.
-- Keep node RPC and wallet RPC bound to 127.0.0.1.
-- Do not expose wallet RPC or wallet agent ports to the public internet.
-- Do not ask me to paste wallet seed phrases, private keys, wallet private
-  passphrases, or RPC passwords into chat.
-- If the wallet private passphrase is needed, give me a command that prompts me
-  locally in the terminal.
-- Start obtcd, wait until it has peers and is synced, then create/start
-  btcwallet.
-- Generate one testnet receive address and stop so I can ask for testnet coins.
-- After I confirm coins were sent, check balance, run obtc.getexpiry, choose one
-  active outpoint, unlock locally, and run one obtc.renew.
-- At the end, give me a short note with:
-  OS, Go version, obtcd commit, obtcwallet commit, height, best hash, peer count,
-  whether obtc.getexpiry worked, renew txid if any, and the one thing that was
-  confusing.
-```
-
-The AI assistant should stop at two points:
-
-1. After generating a receive address, so you can ask for testnet coins.
-2. Before unlocking the wallet, so you can type the wallet private passphrase
-   locally instead of sending it through chat.
+This is the [canonical public testnet self-test entry](https://github.com/organicbitcoin/obtcd/blob/master/docs/limited-public-testnet-user-test.md).
+Testnet coins have no real-world value. Allow time for peer availability,
+manual funding and confirmations. The goal is to verify that an operator can
+find and renew a confirmed output before its deadline.
 
 ## Safety Rules
 
-- Always pass `--obtctestnet` to node, wallet, and CLI commands.
+- Select `--obtctestnet` on the node, wallet and `btcctl`. For `renewall` select the matching testnet agent endpoint.
 - Do not use mainnet funds or mainnet wallets.
 - Do not post seed phrases, private keys, wallet private passphrases, RPC
   passwords, private IP addresses, local private paths, or screenshots that
@@ -92,358 +24,92 @@ The AI assistant should stop at two points:
 
 ## Install Go
 
-Use Go `1.24.6` or newer. The node currently requires Go `1.24.0` or newer, and
-the wallet requires Go `1.24.6` or newer.
-
-### macOS
-
-```bash
-brew install go git
-go version
-```
-
-If Homebrew is not available, install Go from:
-
-```text
-https://go.dev/dl/
-```
-
-### Ubuntu / Debian
-
-The Go version in `apt` can be too old. If `apt` does not provide Go `1.24.6` or
-newer, install from the official tarball.
-
-```bash
-sudo apt update
-sudo apt install -y build-essential git curl ca-certificates
-
-curl -LO https://go.dev/dl/go1.24.6.linux-amd64.tar.gz
-sudo rm -rf /usr/local/go
-sudo tar -C /usr/local -xzf go1.24.6.linux-amd64.tar.gz
-
-echo 'export PATH=/usr/local/go/bin:$PATH' >> ~/.profile
-source ~/.profile
-
-go version
-```
-
-### Linux ARM64
-
-For ARM64 Linux, use the ARM64 tarball instead:
-
-```bash
-curl -LO https://go.dev/dl/go1.24.6.linux-arm64.tar.gz
-sudo rm -rf /usr/local/go
-sudo tar -C /usr/local -xzf go1.24.6.linux-arm64.tar.gz
-
-echo 'export PATH=/usr/local/go/bin:$PATH' >> ~/.profile
-source ~/.profile
-
-go version
-```
-
-### Windows
-
-Use WSL2 with Ubuntu and follow the Ubuntu steps above. Native Windows testing
-is not the preferred path for this limited test round.
+Install [Go](https://go.dev/doc/install) 1.24.6 or newer for the pair, Git,
+curl and Python 3. Check `go version` before building.
 
 ## Build From Source
 
-```bash
-mkdir -p ~/obtc-testnet
-cd ~/obtc-testnet
+From a clean workspace, build both repositories side by side.
 
+```bash
 git clone https://github.com/organicbitcoin/obtcd.git
 git clone https://github.com/organicbitcoin/obtcwallet.git
-
 (cd obtcd && go build -o ./btcd . && go build -o ./btcctl ./cmd/btcctl)
 (cd obtcwallet && go build -o ./btcwallet . && go build -o ./renewall ./cmd/renewall)
 ```
 
-Record the commits you used:
-
-```bash
-(cd ~/obtc-testnet/obtcd && git rev-parse HEAD)
-(cd ~/obtc-testnet/obtcwallet && git rev-parse HEAD)
-```
+See the [build and test guide](engineering.md#build-both-programs) for checks.
+Record both commits. Use a new `$HOME/obtc-testnet` directory with private
+permissions for the files below. Never reuse a directory from another network.
 
 ## Start An OBTC Testnet Node
 
-Start from a clean data directory and connect to the public seed peers.
+From the node checkout use the [foreground procedure](testnet-join.md).
+Verify that the testnet configuration lists these outbound peers.
 
-```bash
-mkdir -p ~/obtc-testnet/data/obtcd
-cd ~/obtc-testnet
-
-./obtcd/btcd --obtctestnet \
-  --datadir="$HOME/obtc-testnet/data/obtcd" \
-  --listen=0.0.0.0:19527 \
-  --rpclisten=127.0.0.1:19528 \
-  --rpcuser=obtc \
-  --rpcpass=obtcpass \
-  --txindex \
-  --expiryindex \
-  --notls \
-  --addpeer=seed1.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed2.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed3.testnet.organicbitcoin.org:19527
+```ini
+addpeer=seed1.testnet.organicbitcoin.org:19527
+addpeer=seed2.testnet.organicbitcoin.org:19527
+addpeer=seed3.testnet.organicbitcoin.org:19527
 ```
 
-Leave this terminal running. Open a second terminal for verification commands.
-
-```bash
-cd ~/obtc-testnet
-
-./obtcd/btcctl --obtctestnet \
-  --rpcserver=127.0.0.1:19528 \
-  --rpcuser=obtc \
-  --rpcpass=obtcpass \
-  --notls getblockchaininfo
-
-./obtcd/btcctl --obtctestnet \
-  --rpcserver=127.0.0.1:19528 \
-  --rpcuser=obtc \
-  --rpcpass=obtcpass \
-  --notls getpeerinfo
-
-./obtcd/btcctl --obtctestnet \
-  --rpcserver=127.0.0.1:19528 \
-  --rpcuser=obtc \
-  --rpcpass=obtcpass \
-  --notls getexpiryindexstats
-```
-
-For your own notes, record:
-
-- node height;
-- best block hash;
-- peer count;
-- whether `getexpiryindexstats.disabled` is `false`;
-- whether `getexpiryindexstats.tip_height` matches the node height.
+Leave the process running. Compare its best block with an independent testnet
+observer. Check that the expiry index is enabled and caught up. Stop here
+if the chain, peer list or checkpoint is uncertain.
 
 ## Create And Start A Wallet
 
-Create a new test wallet. Save the wallet private passphrase locally. You will
-need it to unlock the wallet before signing a renewal transaction.
-
-```bash
-mkdir -p ~/obtc-testnet/data/obtcwallet
-cd ~/obtc-testnet
-
-./obtcwallet/btcwallet --create \
-  --obtctestnet \
-  --appdata="$HOME/obtc-testnet/data/obtcwallet"
-```
-
-Start the wallet and connect it to your local node:
-
-```bash
-cd ~/obtc-testnet
-
-./obtcwallet/btcwallet --obtctestnet \
-  --appdata="$HOME/obtc-testnet/data/obtcwallet" \
-  --rpcconnect=127.0.0.1:19528 \
-  --btcdusername=obtc \
-  --btcdpassword=obtcpass \
-  --username=wallet \
-  --password=walletpass \
-  --rpclisten=127.0.0.1:19554 \
-  --experimentalrpclisten=127.0.0.1:19556 \
-  --noservertls \
-  --noclienttls
-```
-
-Leave this wallet terminal running.
-
-In another terminal, verify the wallet RPC:
-
-```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"height","method":"getblockcount","params":[]}' \
-  http://127.0.0.1:19554/
-```
+From the wallet checkout follow [create and connect](../WALLET_OPERATOR_RUNBOOK.md#create-and-connect).
+Run the `./btcwallet --create` step only once for a fresh test directory.
+Confirm a matching tip, a locked wallet and a new testnet receive address.
+Use the address only for this test.
 
 ## Request Testnet Coins
 
-There is no public faucet during this limited test stage. Testnet coins are sent
-manually.
-
-Default request size:
-
-- normal test request: `0.1` test OBTC;
-- maximum without extra explanation: `1.0` test OBTC;
-- larger requests must explain the test scenario.
-
-Generate a receive address:
-
-```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"addr","method":"getnewaddress","params":[]}' \
-  http://127.0.0.1:19554/
-```
-
-Send the person who invited you only:
-
-```text
-OBTC testnet address:
-Requested amount:
-Reason:
-```
-
-Do not send seed phrases, private keys, wallet private passphrases, or RPC
-passwords.
-
-After testnet coins are sent, check your balance:
-
-```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"balance","method":"getbalance","params":[]}' \
-  http://127.0.0.1:19554/
-```
+There is no public faucet or open coin request queue. Invited testers
+should agree on a transfer with their coordinator. Use the
+[invited follow-up form](https://github.com/organicbitcoin/obtcd/issues/new?template=public_testnet_coin_request.md)
+only if requested for that transfer. Public issues expose the test address.
+Wait for confirmation before spending. Without funding, report the build,
+sync and empty-wallet checks separately.
 
 ## Query Expiry State
 
-After the funding transaction confirms, query wallet expiry state:
+Use `obtc.getexpiry` for [wallet inspection](../WALLET_OPERATOR_RUNBOOK.md#inspect-expiry-before-signing).
+Record the confirmed outpoint, creation and expiry heights, last confirmation
+height and any warnings. The ordinary testnet lifetime is 144 blocks. Allow
+time for the transaction to confirm.
 
-```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"expiry","method":"obtc.getexpiry","params":[10]}' \
-  http://127.0.0.1:19554/
-```
+## Optional batch preview
 
-Record:
-
-- `tip_height`;
-- `window_blocks`;
-- one funded outpoint;
-- `create_height`;
-- `expiry_height`;
-- current status;
-- any `near_expiry_warning` or `too_late_to_renew_warning` fields.
-
-Only active or expiring UTXOs can be renewed. Expired UTXOs are intentionally
-not renewable by the normal wallet renewal path.
+Use the [selection-only exercise](../WALLET_OPERATOR_RUNBOOK.md#preview-a-batch).
+Compare with the wallet list. Record any truncation or exclusion. A preview
+does not sign, publish or extend the lifetime.
 
 ## Renew One Active UTXO
 
-Choose one active or expiring outpoint from `obtc.getexpiry`. The outpoint
-format is:
+Follow the `obtc.renew` [single-output renewal steps](../WALLET_OPERATOR_RUNBOOK.md#renew-one-active-test-output).
+Wait for the transaction to confirm, then verify the spent input, replacement
+outpoint, amount, fee and new expiry. Lock the wallet and stop it gracefully
+before stopping the node. To check recovery, follow the
+[restore drill](../WALLET_OPERATOR_RUNBOOK.md#backup-and-restore).
 
-```text
-<txid>:<vout>
-```
+## Optional coordinated mining test
 
-Unlock the wallet for signing:
-
-```bash
-python3 - <<'PY'
-import getpass
-import json
-import subprocess
-
-payload = {
-    "jsonrpc": "1.0",
-    "id": "unlock",
-    "method": "walletpassphrase",
-    "params": [getpass.getpass("Wallet private passphrase: "), 600],
-}
-
-subprocess.run(
-    [
-        "curl",
-        "--user",
-        "wallet:walletpass",
-        "-H",
-        "content-type: text/plain;",
-        "--data-binary",
-        json.dumps(payload),
-        "http://127.0.0.1:19554/",
-    ],
-    check=True,
-)
-PY
-```
-
-Run one funded renewal:
-
-```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"renew","method":"obtc.renew","params":[["<txid:vout>"],0.0001,null,0.00003,1]}' \
-  http://127.0.0.1:19554/
-```
-
-The parameter order is:
-
-```text
-outpoints, amount, targetAddress, maxFeeRate, minconf
-```
-
-Use `null` for `targetAddress` to let the wallet choose the renewal output
-address.
-
-After the renewal confirms, query `obtc.getexpiry` again and record the new
-expiry height:
-
-```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"expiry2","method":"obtc.getexpiry","params":[10]}' \
-  http://127.0.0.1:19554/
-```
-
-## Optional: Dry-Run Renewall
-
-If you want to test the batch renewal selector without signing or broadcasting
-transactions, keep the wallet's loopback agent gRPC service on `19556` running
-and synced. This is a different endpoint from legacy JSON-RPC on `19554`.
-The current `--dry-run` path does not need `--walletpass` or an unlock:
-
-```bash
-cd ~/obtc-testnet
-
-./obtcwallet/renewall \
-  --connect=127.0.0.1:19556 \
-  --amount=0.1 \
-  --notls \
-  --dry-run
-```
-
-Do not run non-dry-run `renewall` unless you have been asked to test batch
-renewal.
-
-## Optional: Coordinated Mining Test
-
-Mining is not the default path for this test. Please do not run open-ended
-mining on the public testnet without coordination.
-
-If you specifically want to try mining:
-
-1. Ask first and mark it as a mining test.
-2. Include your node commit, public P2P address if any, requested time window,
-   and mining payout address.
-3. Wait for confirmation.
-4. Mine only during the agreed window.
-5. Send the block hash, height, node commit, and logs with secrets removed.
-
-For a short coordinated test, the command shape is:
-
-```bash
-./obtcd/btcctl --obtctestnet \
-  --rpcserver=127.0.0.1:19528 \
-  --rpcuser=obtc \
-  --rpcpass=obtcpass \
-  --notls generate 1
-```
+Agree on a time window and testnet payout address with the operator first.
+Follow [miner operations](../MINER_OPERATOR_REAP_NOTES.md). Record the block
+hash, height, parent and node revision. End the test at the agreed time.
 
 ## Short Feedback
 
-Please send a short note through the agreed channel. A few sentences are enough.
-For example:
+Please send a short note. A few sentences are enough. You can reply in the same
+invited follow-up issue, or open a feedback issue:
+
+```text
+https://github.com/organicbitcoin/obtcd/issues/new?template=public_testnet_feedback.md
+```
+
+Example:
 
 ```text
 I was able to build both repos and sync the node to height <height>.
@@ -469,3 +135,9 @@ Relevant logs with secrets removed:
 
 Do not include seed phrases, private keys, wallet private passphrases, or RPC
 passwords in your feedback.
+
+For a reproducible bug, use:
+
+```text
+https://github.com/organicbitcoin/obtcd/issues/new?template=public_testnet_bug.md
+```

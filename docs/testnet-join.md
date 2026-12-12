@@ -1,22 +1,12 @@
 # OBTC Testnet Join Guide
 
-> Status: Phase 6 bootstrap guide (implementation-aligned)
+[OBTC handbook](index.md) · [Testnet exercise](limited-public-testnet-user-test.md) · [Node maintenance](../NODE_OPERATOR_RUNBOOK.md)
 
-This guide explains how to run and validate an **OBTC testnet** node using the current repository state.
+Use a fresh account and separate test data. Follow the [build guide](engineering.md)
+to create `./btcd` and `./btcctl`. Choose a foreground session for the public
+exercise or the managed service for a long-running observer.
 
-## 1. Prerequisites
-
-- Go toolchain installed
-- Build artifacts available in this repo
-- A machine that can expose TCP `19527` for inbound P2P (optional but recommended for seed candidates)
-
-Build binaries from repo root:
-
-```bash
-go build ./...
-```
-
-## 2. Network basics (current code baseline)
+## Network basics
 
 - Network flag: `--obtctestnet`
 - Network name: `obtctestnet`
@@ -28,7 +18,7 @@ go build ./...
   - `seed2.testnet.organicbitcoin.org:19527`
   - `seed3.testnet.organicbitcoin.org:19527`
 
-## 2.1 Testnet lifecycle parameters
+## Testnet lifecycle parameters
 
 The public OBTC testnet is an independent accelerated test chain. Its lifecycle
 values are intentionally short so expiry, renewal, and REAP paths can be tested
@@ -49,147 +39,62 @@ on human time scales. They are not Bitcoin mainnet-derived.
 | REAP dust threshold | `720 sat` |
 | REAP split | `70%` refund / `30%` security budget |
 
-## 3. Start a node
+## Configure a test node
 
-### Option A (recommended): phase6 helper script
+From the `obtcd` checkout, create `$HOME/obtc-testnet` with mode `0700`, then an owner-only file at
+`$HOME/obtc-testnet/node.conf`. Use a unique random RPC password and replace
+the placeholder. The same file can serve as `/etc/obtc-test/node.conf` for the
+[managed service](../NODE_OPERATOR_RUNBOOK.md#example-service-on-linux).
+For that service add `datadir=/var/lib/obtc-test/data` and
+`logdir=/var/lib/obtc-test/logs`. Protect the file and its parent directory.
 
-```bash
-# from repo root
-scripts/phase6/run_testnet_node.sh start
-scripts/phase6/run_testnet_node.sh status
+```ini
+listen=127.0.0.1:19527
+rpclisten=127.0.0.1:19528
+rpcuser=obtc
+rpcpass=REPLACE_WITH_NODE_RPC_PASSWORD
+notls=1
+txindex=1
+expiryindex=1
+addpeer=seed1.testnet.organicbitcoin.org:19527
+addpeer=seed2.testnet.organicbitcoin.org:19527
+addpeer=seed3.testnet.organicbitcoin.org:19527
 ```
 
-With custom peers and credentials:
+The flag in both startup paths explicitly selects testnet. This configuration
+permits outbound peer connections. Change only the P2P listen interface if
+you intend to operate a public peer. The cleartext RPC example is for a
+single-user loopback test host. Do not mix `--connect` with `--addpeer` or
+use `--prune` with `--txindex`. These explicit peer names can be unavailable.
+Do not assume DNS seeds are hardcoded into `chaincfg` for testnet.
+
+## Start a foreground node
 
 ```bash
-RPC_USER=myuser RPC_PASS=mypass \
-ADDPEERS=seed1.testnet.organicbitcoin.org:19527,seed2.testnet.organicbitcoin.org:19527,seed3.testnet.organicbitcoin.org:19527 \
-scripts/phase6/run_testnet_node.sh start
+umask 077
+test -r "$HOME/obtc-testnet/node.conf" &&
+  ./btcd --obtctestnet --configfile="$HOME/obtc-testnet/node.conf" \
+    --datadir="$HOME/obtc-testnet/data/obtcd" \
+    --logdir="$HOME/obtc-testnet/logs/obtcd"
 ```
 
-### Option B: raw btcd command
+In a second terminal create `$HOME/.obtc-test-ctl.conf` with only the
+matching `rpcuser` and `rpcpass` lines and mode `0600`. Run the
+[daily checks](../NODE_OPERATOR_RUNBOOK.md#daily-checks) from the same
+checkout. Confirm `obtctestnet`, live peers, a synced tip and a matching
+index before attaching a wallet. If peers are unavailable, check name
+resolution, outbound access and any scheduled testnet reset. Pause dependent
+tests when the agreed reference tip cannot be verified.
 
-```bash
-./btcd \
-  --obtctestnet \
-  --datadir=$HOME/.obtcd-testnet \
-  --listen=0.0.0.0:19527 \
-  --rpclisten=127.0.0.1:19528 \
-  --txindex \
-  --expiryindex \
-  --notls \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --addpeer=seed1.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed2.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed3.testnet.organicbitcoin.org:19527
-```
+## Hand over a public testnet peer
 
-### Option C: generate a config file first
+Keep two or three long-lived peers in independent locations, including an
+observer with the expiry index. Check public TCP 19527 reachability and
+confirm RPC remains private. Replace one peer at a time, validate outbound
+sync from a clean test directory, and update the advertised peer list.
+After a coordinated reset, compare the agreed genesis and checkpoint, use a
+new isolated data directory and retain old test evidence separately.
 
-```bash
-scripts/phase6/gen_testnet_conf.sh \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --addpeers=seed1.testnet.organicbitcoin.org:19527,seed2.testnet.organicbitcoin.org:19527,seed3.testnet.organicbitcoin.org:19527
-
-# then start node with generated config
-./btcd --configfile=./phase6-obtctestnet.conf
-```
-
-## 4. Validate node health
-
-Run smoke checks:
-
-```bash
-scripts/validation/testnet_smoke.sh \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --rpcserver=127.0.0.1:19528
-```
-
-Manual checks:
-
-```bash
-./cmd/btcctl/btcctl --obtctestnet --rpcuser=<u> --rpcpass=<p> --rpcserver=127.0.0.1:19528 getblockchaininfo
-./cmd/btcctl/btcctl --obtctestnet --rpcuser=<u> --rpcpass=<p> --rpcserver=127.0.0.1:19528 getpeerinfo
-./cmd/btcctl/btcctl --obtctestnet --rpcuser=<u> --rpcpass=<p> --rpcserver=127.0.0.1:19528 getchaintips
-./cmd/btcctl/btcctl --obtctestnet --rpcuser=<u> --rpcpass=<p> --rpcserver=127.0.0.1:19528 getmempoolinfo
-```
-
-If `--expiryindex` is enabled:
-
-```bash
-./cmd/btcctl/btcctl --obtctestnet --rpcuser=<u> --rpcpass=<p> --rpcserver=127.0.0.1:19528 getexpiryindexstats
-./cmd/btcctl/btcctl --obtctestnet --rpcuser=<u> --rpcpass=<p> --rpcserver=127.0.0.1:19528 listexpiring 0 99999999 100
-```
-
-## 5. Collect validation evidence (recommended)
-
-Append a markdown snapshot into a local validation record:
-
-```bash
-scripts/phase6/collect_validation_snapshot.sh \
-  --rpcuser=<u> \
-  --rpcpass=<p> \
-  --rpcserver=127.0.0.1:19528 \
-  --append /tmp/obtc-phase6-validation.md
-```
-
-Or write to a standalone file:
-
-```bash
-scripts/phase6/collect_validation_snapshot.sh \
-  --rpcuser=<u> \
-  --rpcpass=<p> \
-  --out /tmp/obtc-phase6-validation-snapshot.md
-```
-
-## 6. Seed/peering notes (Phase 6)
-
-- Seed readiness requires **2-3 long-lived nodes** (preferably multi-region).
-- At this stage, bootstrap should rely on the explicit public `--addpeer`
-  entries listed above. Do not assume DNS seeds are hardcoded into `chaincfg`.
-- Keep at least one observability node with `--expiryindex` enabled.
-
-Run a preflight check before accepting a seed candidate:
-
-```bash
-scripts/phase6/seed_preflight.sh \
-  --rpcuser=<u> \
-  --rpcpass=<p> \
-  --rpcserver=127.0.0.1:19528 \
-  --min-peers=1
-```
-
-For observer nodes that must expose expiry RPC:
-
-```bash
-scripts/phase6/seed_preflight.sh \
-  --rpcuser=<u> \
-  --rpcpass=<p> \
-  --strict-expiryindex
-```
-
-## 7. Common issues
-
-### No peers
-
-- Confirm port `19527` is reachable from Internet/VPN peers.
-- Add explicit peers via `--addpeer`.
-- Check firewall/security-group inbound and outbound rules.
-
-### RPC works but expiry RPC fails
-
-`getexpiryindexstats`/`listexpiring` may fail if node was started without `--expiryindex`.
-
-### Wrong chain/network
-
-If height/peers look wrong, verify you actually started with `--obtctestnet`.
-
-## 8. Minimal operator security baseline
-
-- Keep RPC bound to localhost (`127.0.0.1`).
-- Use strong, unique `rpcuser`/`rpcpass`.
-- Do not expose RPC port publicly unless behind strict access controls.
-- Rotate logs and monitor disk growth for long-running nodes.
+The [operator scripts](../scripts/phase6/README.md) include configuration
+generation, preflight and snapshot collection. Inspect each `--help` and
+select `obtctestnet` explicitly. Keep output private until redacted.

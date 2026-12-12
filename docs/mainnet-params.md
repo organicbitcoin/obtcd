@@ -80,6 +80,15 @@ Version-bits deployments:
 | Miner confirmation window | `2016` blocks |
 | Rule change activation threshold | `1916` blocks |
 
+### Difficulty transition
+
+At height 1,000,001 the node resets the required bits to `0x1d00ffff`.
+Subsequent blocks through 1,002,016 use ASERT with a one-hour half-life,
+anchored at the first independent block. Starting at 1,002,017 the anchor
+moves to 1,002,016 and the half-life is 48 hours. See [the parameters](../chaincfg/params_obtc.go)
+and [difficulty calculation](../blockchain/difficulty.go). This describes
+the implementation and does not announce a network launch.
+
 ## OBTC Fork And Expiry Parameters
 
 | Field | Value |

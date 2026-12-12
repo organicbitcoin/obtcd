@@ -29,45 +29,14 @@ Use this runbook for external connectivity once the project publishes a verified
 peer list. The [seed validation task](https://github.com/organicbitcoin/obtcd/issues/3)
 tracks that work.
 
-## Build
+## Preparation
 
-Build from the repository root:
-
-```bash
-go build -o ./btcd .
-go build -o ./btcctl ./cmd/btcctl
-go build -o ./obtc-status ./cmd/obtc-status
-```
-
-Run focused parameter checks before starting a public node:
-
-```bash
-go test ./chaincfg ./wire ./cmd/btcctl ./cmd/obtc-status
-```
-
-## Start A Mainnet-Candidate Node
-
-Choose a data directory with enough disk capacity for a full node and expiry
-index state.
-
-```bash
-./btcd \
-  --obtcmainnet \
-  --datadir=$HOME/.obtcd-mainnet \
-  --listen=0.0.0.0:9527 \
-  --rpclisten=127.0.0.1:9528 \
-  --txindex \
-  --expiryindex \
-  --notls \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --addpeer=<published-peer-1:9527> \
-  --addpeer=<published-peer-2:9527> \
-  --addpeer=<published-peer-3:9527>
-```
-
-Use `--connect=<peer:9527>` instead of `--addpeer=<peer:9527>` only when the
-node must connect exclusively to the listed peers.
+Use the [build guide](engineering.md). Before any public deployment,
+complete the [operator handover](mainnet-ops-runbook.md). The DNS name in
+the code does not establish a working service. A published list may use
+`--addpeer` for persistent connections or `--connect` for a restricted
+probe. Never combine these modes. A restricted probe cannot demonstrate
+automatic DNS discovery.
 
 ### Verifying the shared Bitcoin history
 
@@ -88,48 +57,9 @@ go test ./blockchain -run '^TestOBTCSharedHistory' -count=1
 
 ## Validate Node Health
 
-Check RPC connectivity:
-
-```bash
-./btcctl \
-  --obtcmainnet \
-  --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --notls \
-  getblockchaininfo
-```
-
-Check peer state:
-
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getconnectioncount
-
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getpeerinfo
-```
-
-Check expiry index state when `--expiryindex` is enabled:
-
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getexpiryindexstats
-
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls listexpiring 0 99999999 100
-```
-
-Run the status page locally:
-
-```bash
-./obtc-status \
-  --obtcmainnet \
-  --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --listen=127.0.0.1:8080
-```
+Use the [future acceptance procedure](mainnet-ops-runbook.md#fresh-sync-evidence)
+and record node, index and commitment state for the same block.
+The testnet examples in the daily checklist use different ports and data.
 
 ## Seed Node Criteria
 
@@ -160,8 +90,7 @@ criteria before it is listed in release material:
 * Confirm outbound TCP access to peer port `9527`.
 * Confirm inbound TCP `9527` if this node is expected to accept peers.
 * Once the project publishes a verified peer list, confirm its entries resolve
-  and reach the reviewed nodes. The example placeholders below the parameter
-  table stand for endpoints from that list.
+  and reach the reviewed nodes. Never substitute testnet peers.
 * Use `getaddednodeinfo true` and `getpeerinfo` to inspect connection state.
 
 ### RPC Works But Expiry RPC Fails

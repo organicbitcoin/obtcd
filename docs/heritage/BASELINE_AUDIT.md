@@ -1,5 +1,7 @@
 # OBTC Baseline Audit And Engineering Status
 
+> Historical record from June 2026. Paths in the original audit are relative to the repository root unless noted. See the [current handbook](../index.md) for operating instructions.
+
 Plan: OBTC 基线审计与工程状态盘点
 
 Branch: `codex/plan-01-baseline-audit`
@@ -14,9 +16,9 @@ protection semantics, or wallet renewal semantics.
 
 | Repository | Local path | Default branch observed | Audit baseline |
 |---|---|---:|---|
-| `organicbitcoin/obtcd` | `/Users/pengyu/src/obtcd` | `master` | `36e94c508ea35d1e9d36e992c5d3efa23f5b6ee4` |
-| `organicbitcoin/obtcwallet` | `/Users/pengyu/src/obtcwallet` | `master` | local `master`, fetched before audit |
-| `organicbitcoin/obtc-website` | `/Users/pengyu/src/obtc-website` | `main` | local `main`, fetched before audit |
+| `organicbitcoin/obtcd` | `../obtcd` | `master` | `36e94c508ea35d1e9d36e992c5d3efa23f5b6ee4` |
+| `organicbitcoin/obtcwallet` | `../obtcwallet` | `master` | local `master`, fetched before audit |
+| `organicbitcoin/obtc-website` | `../obtc-website` | `main` | local `main`, fetched before audit |
 
 需要人工确认:
 
@@ -93,7 +95,7 @@ Code source of truth: `obtcd/chaincfg/params_obtc.go`.
 | HD private / public | `0B47B01E` / `0B47B5D4` | `chaincfg/params_obtc.go:156` |
 | BIP44 coin type | `20260` | `chaincfg/params_obtc.go:160` |
 
-Full cross-network parameter references are in `PARAMETER_REFERENCES.md`.
+Full cross-network parameter references are in [the parameter inventory](PARAMETER_REFERENCES.md).
 
 ## Implementation Summary
 
@@ -191,7 +193,7 @@ Examples:
   `obtcwallet/config_autorenew_test.go:25`,
   `obtcwallet/wallet/autorenew_test.go:12`.
 
-Remaining gaps and partial coverage are listed in `TEST_COVERAGE_GAPS.md`.
+Remaining gaps and partial coverage are listed in [the test inventory](TEST_COVERAGE_GAPS.md).
 
 ## CI Summary
 
@@ -251,7 +253,7 @@ Parameter values are mostly aligned across current docs:
 
 Main documentation risks are stale status text, release-readiness ambiguity,
 and missing automated cross-repo doc checks. Details are in
-`DOCUMENTATION_RISKS.md`.
+[the documentation inventory](DOCUMENTATION_RISKS.md).
 
 ## Release Readiness Summary
 

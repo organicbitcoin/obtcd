@@ -4,11 +4,15 @@ This file lists consensus-adjacent scenarios that are not fully covered by the
 focused tests added in Plan 03. Items marked "needs human confirmation" should
 not be resolved by guessing from tests alone.
 
+The [competing-chain test](blockchain/expiryindex/reorg_safety_test.go)
+now covers disconnecting branch A, connecting branch B and comparing the
+accumulator, counters, scans and REAP prefix against a fresh rebuild.
+This covers index behavior. Independent node sync remains a separate check.
+
 ## P1 Remaining
 
 | Area | Gap | Reason | Recommended Follow-up |
 |---|---|---|---|
-| Expiry index reorg evidence | Current tests cover connect/disconnect and long rollback mechanics, but do not include a reviewer-facing scenario that names "expiry commitment root after competing-chain reorg". | Existing expiryindex tests prove the mechanics, but the scenario is spread across recovery/rebuild/sequence tests. | Add a named integration test that connects chain A, disconnects to fork point, connects chain B, and asserts the accumulator root equals a rebuilt index. |
 | Coinbase maturity for REAP tax outputs | REAP tax is accounted as transaction fee and paid through coinbase. Existing consensus code therefore uses normal coinbase maturity, but no OBTC-specific named test spends the REAP-tax-derived coinbase output after/before maturity. | The value is not separately tagged once it enters the coinbase output. | Add a full-block or rpctest scenario that overclaims/claims REAP tax, then attempts to spend the resulting coinbase before and after maturity. |
 | Full-block exact REAP tax claim | Mining template tests assert coinbase value includes REAP tax. Full-block tests now reject overclaim, but do not connect a hand-built full block that claims exactly `subsidy + REAP tax`. | Template path covers the positive case; full-block path covers the negative overclaim case. | Add a full-block positive test if external reviewers want both positive and negative cases in the same package. |
 | Taproot wrong-domain signature failure | Taproot tests cover missing option, replay option success, and VM success with replay-protected hash type. A test that signs with the wrong taproot domain but appends the replay bit would be more direct. | Current signing helpers compute the domain from the hash type and option, so constructing this requires lower-level manual schnorr signing. | Add explicit wrong-domain key-path and script-path taproot tests using manual digest construction. |

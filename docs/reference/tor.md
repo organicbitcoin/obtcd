@@ -1,10 +1,10 @@
 # Configuring TOR
 
 btcd provides full support for anonymous networking via the
-[Tor Project](https://www.torproject.org/), including [client-only](#Client)
-and [hidden service](#HiddenService) configurations along with
-[stream isolation](#TorStreamIsolation).  In addition, btcd supports a hybrid,
-[bridge mode](#Bridge) which is not anonymous, but allows it to operate as a
+[Tor Project](https://www.torproject.org/), including [client-only](#client-only)
+and [hidden service](#client-server-via-tor-hidden-service) configurations along with
+[stream isolation](#tor-stream-isolation).  In addition, btcd supports a hybrid,
+[bridge mode](#bridge-mode-not-anonymous) which is not anonymous, but allows it to operate as a
 bridge between regular nodes and hidden service nodes without routing the
 regular connections through Tor.
 
@@ -28,7 +28,7 @@ specified proxy.
 
 NOTE: Specifying the `--proxy` flag disables listening by default since you will
 not be reachable for inbound connections unless you also configure a Tor
-[hidden service](#HiddenService).
+[hidden service](#client-server-via-tor-hidden-service).
 
 ### Command line example
 

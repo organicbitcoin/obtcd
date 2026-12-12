@@ -1,57 +1,56 @@
-# OBTC Node Documentation
+# OBTC documentation
 
-This repository contains the OBTC node implementation derived from btcd. The
-binary names and Go module path stay close to upstream btcd to reduce merge
-friction, but the runtime networks, ports, address namespaces, expiry index,
-REAP validation, and replay-protection behavior are OBTC-specific.
+Start here for both the node and the [wallet](https://github.com/organicbitcoin/obtcwallet).
+This guide follows the source revision you are reading. For a reproducible
+run, record the commit of **each** repository and open these pages at those
+commits. A document on `master` can describe features absent from a release.
 
-Start with the OBTC operator documents first. Use the inherited btcd reference
-documents when you need details about configuration, RPC, networking, Docker,
-mining, or development practices that are still shared with btcd.
+**Scope.** Use disposable keys on local regtest or public testnet. The
+[MC1 decision](../MAINNET_CANDIDATE_GO_NO_GO.md) covered source review.
+The [candidate limitations](../KNOWN_LIMITATIONS.md) still matter. A passing
+test or local build does not authorize public mainnet operation or custody.
 
-## Start Here
+## Choose a task
 
-* [Contributor Quickstart](contributing/QUICKSTART.md)
-* [Contribution Guidelines](../CONTRIBUTING.md)
-* [Mainnet Candidate External Review Packet](../EXTERNAL_REVIEW_PACKET.md)
-* [Mainnet Candidate Release Notes](../MAINNET_CANDIDATE_RELEASE_NOTES.md)
-* [Mainnet Candidate Test Report](../MAINNET_CANDIDATE_TEST_REPORT.md)
-* [Known Limitations](../KNOWN_LIMITATIONS.md)
-* [Security Review Checklist](../SECURITY_REVIEW_CHECKLIST.md)
-* [Node Operator Runbook](../NODE_OPERATOR_RUNBOOK.md)
-* [Wallet Operator Runbook](../WALLET_OPERATOR_RUNBOOK.md)
-* [Reviewer Quick Start](reviewer-quickstart.md)
-* [Getting Started](getting-started.md)
-* [OBTC Mainnet Join Runbook](mainnet-join.md)
-* [OBTC Mainnet Operations Runbook](mainnet-ops-runbook.md)
-* [OBTC Testnet Join Guide](testnet-join.md)
-* [Network Parameters](network-parameters.md)
-* [OBTC Mainnet Parameters](mainnet-params.md)
-* [Mining Review Checklist](mining-review-checklist.md)
+| Goal | Start here | What to check |
+|---|---|---|
+| Verify a change without running a node | [Build and test](engineering.md) | Match both revisions and run the relevant regression tests. |
+| See the lifecycle in one local session | [Regtest lab](../RUN_LOCAL_DEMO.md) and [block inspection](../REGTEST_EXPIRY_REAP_DEMO.md) | Follow an output into the expiry queue and compare the plan with the next block. |
+| Try an end-to-end transfer and renewal | [Public testnet exercise](limited-public-testnet-user-test.md) | Obtain test coins, verify one confirmation and find the replacement output. |
+| Deploy and maintain a test node | [Node operations](../NODE_OPERATOR_RUNBOOK.md) and [testnet peers](testnet-join.md) | Check service isolation, sync, daily observations, recovery and rollback. |
+| Maintain a test wallet | [Wallet operations](../WALLET_OPERATOR_RUNBOOK.md) | Inspect expiry, preview a batch, restore a backup and reconcile transactions. |
+| Review mining software | [Miner operations](../MINER_OPERATOR_REAP_NOTES.md) and [template review](mining-review-checklist.md) | Verify the parent, coinbase, commitments, prefix and fees. |
+| Triage an incident | [Symptom guide](../TROUBLESHOOTING.md) and [reporting policy](../SECURITY.md) | Pause dependent work, preserve evidence and redact secrets. |
+| Plan a future handover | [Candidate requirements](mainnet-join.md), [DNS design](mainnet-dns-seed.md) and [operator acceptance](mainnet-ops-runbook.md) | Identify pending peer, storage, observation and release decisions. |
 
-## Reference
+## Network and tool names
 
-* [Configuration](reference/configuration.md)
-* [JSON RPC API](reference/json-rpc-api.md)
-* [Controlling btcd with btcctl](reference/controlling.md)
-* [Mining](reference/mining.md)
-* [Wallet Boundary](reference/wallet.md)
-* [Tor](reference/tor.md)
-* [Docker](reference/docker.md)
-* [Update](reference/update.md)
+The repositories are `obtcd` and `obtcwallet`. Their default builds here
+produce `btcd`, `btcctl`, `btcwallet` and `renewall`. Pass an explicit
+OBTC network flag. Keep the node, wallet and each network in separate
+directories. Only P2P belongs on a public interface.
 
-## Development
+| Context | Network flag | Node P2P | Node RPC | Wallet JSON-RPC | Agent gRPC example |
+|---|---|---:|---:|---:|---:|
+| Disposable local lab | `--obtcregtest` | 29527 | 29528 | 29554 | 29556 |
+| Public test coins | `--obtctestnet` | 19527 | 19528 | 19554 | 19556 |
+| Candidate design only | `--obtcmainnet` | 9527 | 9528 | 9554 | Unassigned here |
 
-* [Developer Resources](development/developer-resources.md)
-* [Code Contribution Guidelines](development/code-contribution-guidelines.md)
-* [Code Formatting Rules](development/code-formatting-rules.md)
-* [Contact](development/contact.md)
+The last column is an explicit listener choice. `renewall` talks to the
+wallet agent, not the node. See [network parameters](network-parameters.md),
+[candidate parameters](mainnet-params.md) and the [wallet boundary](reference/wallet.md).
 
-## Heritage
+## Technical reference
 
-* [btcd Heritage Notes](heritage/btcd-notes.md)
+- [Read the code and select tests](engineering.md) · [Test vectors](../REVIEW_TEST_VECTORS.md) · [Fixtures](../REVIEW_FIXTURE_VECTORS.md) · [Test coverage](../CONSENSUS_TEST_COVERAGE.md)
+- [Contributor quickstart](contributing/QUICKSTART.md) · [Build requirements](getting-started.md) · [Contributing](../CONTRIBUTING.md) · [Developer resources](development/developer-resources.md)
+- [Configuration](reference/configuration.md) · [JSON-RPC](reference/json-rpc-api.md) · [btcctl](reference/controlling.md) · [Mining](reference/mining.md) · [Tor](reference/tor.md) · [Docker](reference/docker.md) · [Update](reference/update.md)
+- [Code review guidelines](development/code-contribution-guidelines.md) · [Formatting](development/code-formatting-rules.md) · [Contact](development/contact.md) · [Upstream history](heritage/btcd-notes.md)
 
-## License
+## Review and release records
 
-btcd and obtcd are licensed under the [copyfree](http://copyfree.org) ISC
-License.
+- [Reviewer quickstart](reviewer-quickstart.md) · [External review packet](../EXTERNAL_REVIEW_PACKET.md) · [Security checklist](../SECURITY_REVIEW_CHECKLIST.md)
+- [MC1 release notes](../MAINNET_CANDIDATE_RELEASE_NOTES.md) · [Test report](../MAINNET_CANDIDATE_TEST_REPORT.md) · [RC entry criteria](../MAINNET_RC_ENTRY_CRITERIA.md)
+- [June 2026 audit](heritage/BASELINE_AUDIT.md) records the historical state. Use current code, runbooks and tests for new work.
+
+Documentation follows the repository [license](../LICENSE).

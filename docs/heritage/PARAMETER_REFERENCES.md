@@ -1,5 +1,7 @@
 # OBTC Parameter References
 
+> Historical record from June 2026. Paths in the original audit are relative to the repository root unless noted. See the [current handbook](../index.md) for operating instructions.
+
 Audit date: 2026-06-30
 
 Scope: code and documentation references for OBTC parameters. Code source of

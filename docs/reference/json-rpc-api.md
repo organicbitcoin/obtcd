@@ -5,6 +5,36 @@ behavior.  Examples have been adjusted to use the OBTC testnet node RPC port
 `19528` where a concrete endpoint is needed.  For OBTC mainnet-candidate, use
 `9528` unless the node was started with a custom `--rpclisten`.
 
+## OBTC node methods
+
+Use a private node RPC connection for these calls. The wallet exposes
+[expiry inspection and renewal](../../WALLET_OPERATOR_RUNBOOK.md) separately.
+The node's `--expiryindex` flag exposes the scan and monitoring interface.
+It does not switch off the consensus commitment requirements when omitted.
+
+| Method | Arguments | Interpret the response |
+|---|---|---|
+| `getexpiryindexstats` | None | Check `disabled` first. Compare `tip_height` with the best block. Counters and `network_params` describe the enabled index. |
+| `listexpiring` | Optional positional `start_height`, `end_height`, `max_results`, `start_after`, `min_amount_sat` | Scans an inclusive range of expiry heights. The default begins at the tip and goes 144 blocks ahead. The requested page defaults to 1,000 scanned rows and is bounded by the network batch limit. |
+| `getexpirycommitment` | None | Compare `tip_hash` and `tip_height` before comparing `root`. Distinguish `active` at this tip from `active_at_next_height`. |
+| `getreapplan` | None | A read-only next-block projection. Inspect `enabled`, `active`, `reason`, `height`, `picked`, `tax_total`, `refund_total`, `est_weight` and optional `marker_hash`. Totals are in satoshis. |
+
+For a regtest example run `listexpiring 145 145 20` at height 144.
+When the response includes `next_height` and `next_outpoint`, use those as
+the new start height and `start_after` (`txid:vout`). Keep the end height
+and filter fixed. `total_results` counts this page's returned rows. The
+amount filter applies after scanning, so an empty `expiring_utxos` array
+can still have a continuation cursor. Stop when the cursor is absent.
+Restart a consistent report if its underlying tip changes. Listing order
+is not the canonical amount-ordered mining prefix.
+
+For a stale preview, refresh the chain and index tips before retrying.
+A planning estimate does not guarantee inclusion or exact serialized weight.
+See the [request types](../../btcjson/obtcextcmds.go),
+[response types](../../btcjson/obtcextresults.go) and [node handlers](../../rpcserver.go).
+
+## Shared RPC reference
+
 1. [Overview](#Overview)<br />
 2. [HTTP POST Versus Websockets](#HttpPostVsWebsockets)<br />
 3. [Authentication](#Authentication)<br />
@@ -1090,7 +1120,7 @@ various languages.
 **9.1 Go**
 
 This section provides examples of using the RPC interface using Go and the
-[rpcclient](../rpcclient) package.
+[rpcclient](../../rpcclient) package.
 
 * [Using getblockcount to Retrieve the Current Block Height](#ExampleGetBlockCount)
 * [Using getblock to Retrieve the Genesis Block](#ExampleGetBlock)
@@ -1102,7 +1132,7 @@ This section provides examples of using the RPC interface using Go and the
 **9.1.1 Using getblockcount to Retrieve the Current Block Height**<br />
 
 The following is an example Go application which uses the
-[rpcclient](../rpcclient) package to connect with
+[rpcclient](../../rpcclient) package to connect with
 a btcd instance via Websockets, issues [getblockcount](#getblockcount) to
 retrieve the current block height, and displays it.
 
@@ -1164,7 +1194,7 @@ Which results in:
 **9.1.2 Using getblock to Retrieve the Genesis Block**<br />
 
 The following is an example Go application which uses the
-[rpcclient](../rpcclient) package to connect with
+[rpcclient](../../rpcclient) package to connect with
 a btcd instance via Websockets, issues [getblock](#getblock) to retrieve
 information about the Genesis block, and display a few details about it.
 
@@ -1254,7 +1284,7 @@ Num transactions: 1
 Notifications (Websocket-specific)**<br />
 
 The following is an example Go application which uses the
-[rpcclient](../rpcclient) package to connect with
+[rpcclient](../../rpcclient) package to connect with
 a btcd instance via Websockets and registers for
 [blockconnected](#blockconnected) and [blockdisconnected](#blockdisconnected)
 notifications with [notifyblocks](#notifyblocks).  It also sets up handlers for

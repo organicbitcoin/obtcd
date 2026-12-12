@@ -4,6 +4,29 @@ REAP is a block-internal system transaction. It is constructed by the mining
 template path from the node's expired UTXO view and is validated by consensus
 rules when the block is checked.
 
+## Controlled mining and shift handover
+
+Use [local regtest](RUN_LOCAL_DEMO.md) first. On public testnet, agree on
+the active producer, payout address, observer, block count and time window.
+Keep a single designated producer during a coordinated experiment. Stop it
+and confirm shutdown before transferring the role.
+
+1. Check node and observer chain identity, common parent and commitment.
+   Confirm the payout address belongs to the test network. For local
+   `generate` the node needs `--miningaddr`.
+2. Capture `getmininginfo`, `getreapplan` and the requested `getblocktemplate`
+   response where available. Record the parent, height, coinbase mode and
+   required commitment outputs. Discard work when the parent changes.
+3. For an agreed single-block lab run, inspect the resulting block with
+   `getblock HASH 2`. Check the actual transaction order, input prefix,
+   serialized weight, refund scripts and coinbase bound. A miner can omit
+   REAP. Record whether it was included and why, especially for low-tax
+   batches. Do not infer queue progress from block production alone.
+4. Confirm acceptance on the observer. On inconsistent parents, differing
+   roots or unexplained rejection, stop distributing work, preserve the
+   rejected template privately and use the [incident procedure](NODE_OPERATOR_RUNBOOK.md#incident-handover).
+   Record the last accepted height, hash, next operator and pending work.
+
 ## Why REAP Does Not Use Mempool
 
 REAP spends expired UTXOs according to global canonical rules. Ordinary mempool
@@ -69,7 +92,7 @@ not claim more. Consensus rejects overclaim.
 
 - Expiry index tip height versus chain tip height.
 - Expiry commitment root/tip synchronization.
-- `getreapplan` candidate count, picked count, skipped count, estimated weight,
+- `getreapplan` picked count, estimated weight,
   refund total, and tax total.
 - Number of mined REAP blocks.
 - REAP transaction input count and weight.

@@ -168,6 +168,9 @@ jobs:
           EOF
           go run validate_obtc.go
 
+      - name: Check local documentation links
+        run: make check-doc-links
+
       - name: Check OBTC Parameter Consistency
         run: |
           echo "Checking OBTC parameter consistency..."
