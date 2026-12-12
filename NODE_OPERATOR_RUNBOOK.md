@@ -1,266 +1,172 @@
-# OBTC Mainnet Candidate Node Operator Runbook
+# Node deployment and maintenance
 
-This runbook is for operators and reviewers running `obtcd` for Mainnet
-Candidate review, public testnet, or local regtest. It is not production launch
-guidance.
+[OBTC handbook](docs/index.md) · [Testnet setup](docs/testnet-join.md) · [Wallet operations](WALLET_OPERATOR_RUNBOOK.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-## Build `obtcd`
+This is the day-to-day procedure for a testnet operator. Regtest uses its own
+[disposable lab](RUN_LOCAL_DEMO.md). A future mainnet operator needs separate
+[bootstrap approval and observation](docs/mainnet-ops-runbook.md). Do not
+substitute a different network flag into a running instance.
 
-```bash
-git clone https://github.com/organicbitcoin/obtcd.git
-cd obtcd
-git rev-parse HEAD
+## Prepare a host
 
-go build -o ./btcd .
-go build -o ./btcctl ./cmd/btcctl
-go build -o ./obtc-status ./cmd/obtc-status
-```
+1. Assign an operator, a backup contact and a maintenance window. Record the
+   network, role, source commit, binary digest, toolchain, configuration
+   revision, storage location, indexes, listeners and rollback owner.
+2. Build the [node tools](docs/engineering.md) and check the matching release
+   notes. Use versioned, read-only binary directories. Keep the prior set.
+3. Give the service its own unprivileged user, writable home, data volume and
+   log directory. Size storage from measured chain, index, temporary rebuild,
+   log and backup growth. Reserve room for a second copy before a migration.
+   Configure clock sync and alerts for disk, memory pressure and process restarts.
+4. Choose the [testnet configuration](docs/testnet-join.md). Verify the file
+   exists and is readable by the service user only. Keep the config and RPC
+   credentials outside the checkout. The node appends the network name to
+   `datadir` and `logdir`. Never point two processes at the same database.
+5. For a public peer allow inbound P2P only. Keep node RPC, wallet RPC, agent
+   gRPC, status and monitoring on loopback. Use a protected management tunnel
+   for remote observation. Check actual bindings and upstream firewall policy.
+   Use TLS when leaving the isolated loopback test environment.
 
-Optional release artifacts:
+### Example service on Linux
 
-```bash
-scripts/phase6/build_release_artifacts.sh \
-  --version mainnet-candidate-2026-07 \
-  --goos linux \
-  --goarch amd64
-```
-
-The candidate tag is `mainnet-candidate-2026-07`. Local release packages,
-checksums, and SSH detached signatures were generated for review on 2026-07-01.
-Public GitHub Release upload remains a release operation.
-
-## Configure Mainnet Candidate Parameters
-
-Use `--obtcmainnet` for Mainnet Candidate review.
-
-| Field | Value |
-|---|---|
-| P2P | `9527` |
-| RPC | `9528` |
-| Bech32 HRP | `obtc` |
-| Fork height | `1000000` provisional |
-| Replay protection | `1000001` |
-| Expiry / REAP / commitment activation | `1002016` |
-
-Config example:
+This example assumes the configuration in the testnet setup guide, an
+`obtc` service account, a writable home under `/var/lib/obtc-test` and binaries
+installed under `/opt/obtc-test/current`. Adapt and inspect the paths first.
+Set the stop timeout from a measured graceful shutdown with margin.
 
 ```ini
-obtcmainnet=1
-datadir=/var/lib/obtcd-mainnet
-listen=0.0.0.0:9527
-rpclisten=127.0.0.1:9528
-rpcuser=<rpc_user>
-rpcpass=<rpc_pass>
-notls=1
-txindex=1
-expiryindex=1
-addpeer=<published-peer-1:9527>
-addpeer=<published-peer-2:9527>
+[Unit]
+Description=OBTC testnet observer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=obtc
+Group=obtc
+WorkingDirectory=/var/lib/obtc-test
+Environment=HOME=/var/lib/obtc-test
+UMask=0077
+ExecStartPre=/usr/bin/test -r /etc/obtc-test/node.conf
+ExecStart=/opt/obtc-test/current/btcd --obtctestnet --configfile=/etc/obtc-test/node.conf
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=10min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-Do not expose RPC to the public Internet.
-
-## Run A Testnet Node
+Install the reviewed unit as `obtcd-testnet.service`. Choose **either** this
+service **or** the foreground process. On the prepared test host, reload the
+unit and test one start before enabling restart at boot.
 
 ```bash
-./btcd --obtctestnet \
-  --datadir="$HOME/.obtcd-testnet" \
-  --listen=0.0.0.0:19527 \
-  --rpclisten=127.0.0.1:19528 \
-  --rpcuser=obtc \
-  --rpcpass=obtcpass \
-  --txindex \
-  --expiryindex \
-  --notls \
-  --addpeer=seed1.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed2.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed3.testnet.organicbitcoin.org:19527
+sudo systemctl daemon-reload
+sudo systemctl start obtcd-testnet
+sudo systemctl status obtcd-testnet
+sudo journalctl -u obtcd-testnet -n 50 --no-pager
 ```
 
-More detail: [docs/testnet-join.md](docs/testnet-join.md).
+Confirm the actual process, network and storage layout. Check persistent file
+logs as well as the journal. Set retention and disk limits for both. The node
+rotates its own files. Do not have a second rotator truncate a live log.
 
-## Run Regtest
+## Daily checks
+
+Use a private `btcctl` config containing the matching `rpcuser` and `rpcpass`.
+These commands assume the loopback testnet configuration and run from the
+node build directory. Use the same binary revision as the service.
 
 ```bash
-MINING_ADDR="<obtcregtest address>"
-
-./btcd --obtcregtest \
-  --datadir="$HOME/.obtcd-regtest" \
-  --listen=127.0.0.1:29527 \
-  --rpclisten=127.0.0.1:29528 \
-  --rpcuser=obtc \
-  --rpcpass=obtcpass \
-  --txindex \
-  --expiryindex \
-  --notls \
-  --miningaddr="$MINING_ADDR"
+obtc_test_ctl() {
+  ./btcctl --configfile="$HOME/.obtc-test-ctl.conf" --obtctestnet \
+    --rpcserver=127.0.0.1:19528 --notls "$@"
+}
+obtc_test_ctl getblockchaininfo
+obtc_test_ctl getconnectioncount
+obtc_test_ctl getchaintips
+obtc_test_ctl getmempoolinfo
+obtc_test_ctl getexpiryindexstats
+obtc_test_ctl getexpirycommitment
+obtc_test_ctl getreapplan
+obtc_test_ctl getblockchaininfo
 ```
 
-Plan 07 reproducible demo scripts are merged into `master` and included in the
-`mainnet-candidate-2026-07` tag. Final-tag local demo evidence was captured on
-2026-07-01.
+Run after startup, on each shift, after changes and on alerts. Start with a
+healthy sample and set alert thresholds from observed rates on this network.
 
-## View Peers
+| Signal | Expected observation | If it differs |
+|---|---|---|
+| Chain identity | `chain` is `obtctestnet`. The two samples agree on the best hash for a stable capture. | Stop dependent clients on a network mismatch. If a block arrived, repeat the sample. |
+| Progress | Headers and blocks approach the independent observer. Outbound peers persist. | Check `getpeerinfo`, DNS, clock, peer availability and the agreed test mining schedule. A peer count alone does not establish sync. |
+| Chain agreement | Compare `getblockhash HEIGHT` on two nodes at the same height. | For a persistent split, record both hashes, parents, versions and `getchaintips` before restarting. |
+| Index | `disabled=false` and indexed tip catches up. The commitment tip hash matches the same chain tip. | Check startup scan or rebuild progress. Compare roots only for the same block hash. |
+| REAP | Record plan height, `picked`, estimated weight, tax and refund totals. | Check activation and candidate age before treating an empty plan as a fault. Review [miner checks](MINER_OPERATOR_REAP_NOTES.md). |
+| Capacity | Service uptime, disk growth, free inodes, memory and I/O follow baseline. | Reserve space, reduce nonessential probes or stop gracefully before exhaustion. Never discard block files by hand. |
 
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getconnectioncount
+For a status UI, see [local lab](RUN_LOCAL_DEMO.md). A status page can be
+stale. Use direct RPC evidence for a handover. Record UTC time, role, commit,
+height, hash, peer count, index tip, root and exceptions. Redact peer
+addresses and credentials before sharing.
 
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getpeerinfo
-```
+## Backup and recovery
 
-For testnet, replace `--obtcmainnet` with `--obtctestnet` and port `9528` with
-`19528`.
+1. Pause mining, wallet submissions and automation. Capture the last healthy
+   sample. Stop through the service manager (`sudo systemctl stop obtcd-testnet`)
+   or use `obtc_test_ctl stop` for a foreground node. Wait for process exit
+   and database close. Disable any other restart mechanism during maintenance.
+2. Snapshot the entire stopped network data directory as one unit. Retain
+   matching binaries and a secured configuration copy. Store an encrypted,
+   checksummed backup separately. A node backup does not restore a wallet.
+3. Restore a verified copy to a **different** directory on an isolated test
+   host. Check ownership and the namespace. Start with the original build,
+   private listeners and the same index settings. Compare the recorded hash,
+   then catch up and repeat the daily checks. Record recovery time.
+4. For an index-only fault, first rule out a wrong network, a disabled scan RPC,
+   an unfinished startup scan or an inconsistent chain database. Preserve the
+   original. With sufficient space, test `--reindex-expiry` once on a stopped
+   copy using the original network and `--expiryindex`. It **resets persisted
+   index state** and rebuilds on startup. Remove the flag before the next start.
+   Do not pair it with index-drop switches. Compare the restored root, tip
+   hash and sampled pages against a healthy observer.
+5. For unexplained storage corruption or a persistent root mismatch, keep
+   the copy isolated. Recover from a verified backup or synchronize a fresh
+   directory on the authorized test network. Retain the failing copy for review.
 
-## View Sync State
+Older databases can require a one-time full counter scan. See [index
+storage](blockchain/expiryindex/README.md) before classifying a slow first
+start as a stalled process.
 
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getblockchaininfo
+## Rolling upgrade and rollback
 
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getchaintips
-```
+- Review [changes](CHANGELOG.md), protocol compatibility, schema migrations
+  and available space. Verify the signed source or release material and the
+  binary digests. A checksum by itself cannot authenticate the publisher.
+- Rehearse restore and upgrade on a copy. Keep a second observer on the
+  previous build while upgrading one non-mining node. Never upgrade all
+  bootstrap peers together. Remove a peer from service before stopping it.
+- Stop and back up as above. Switch the binary directory and reviewed config
+  together. Start once, repeat the checks over several new blocks, test an
+  RPC client and compare a common height with the observer. Restore traffic
+  gradually. Record the last healthy sample and the next operator.
+- On repeated crashes, lost peers, sustained lag, wrong-network state or
+  divergent commitments, halt rollout. Stop the new process and preserve
+  its logs. Restore the **matching** previous binary, config and pre-upgrade
+  snapshot into a separate directory if the previous release can still follow
+  the active rules. Never open migrated data with an older binary on guesswork.
+  Otherwise keep services paused and obtain a compatible fix.
 
-Record height, best hash, peer count, and whether the node is in initial block
-download.
+## Incident handover
 
-## View Expiry Index State
-
-Start with `--expiryindex`, then run:
-
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getexpiryindexstats
-
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls listexpiring 0 1002016 100
-```
-
-Expected for an enabled index:
-
-- `disabled: false`;
-- `tip_height` catches up to chain tip;
-- `network_params` matches [docs/mainnet-params.md](docs/mainnet-params.md).
-
-## View Expiry Commitment
-
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getexpirycommitment
-```
-
-Review:
-
-- `root`;
-- `tip_height`;
-- `tip_hash`;
-- `enable_at_height`;
-- `active`;
-- `active_at_next_height`.
-
-## View REAP State And Logs
-
-Dry-run next-block plan:
-
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getreapplan
-```
-
-Search logs for REAP/template entries:
-
-```bash
-rg -n "REAP|reap|template|expiry commitment|coinbase" /var/log/obtcd
-```
-
-Pre-activation mainnet-candidate nodes should report inactive or no candidates
-until activation conditions are met.
-
-## Status Page
-
-```bash
-./obtc-status --obtcmainnet \
-  --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --notls \
-  --listen=127.0.0.1:9680
-```
-
-Open `http://127.0.0.1:9680/status` from the local machine or an SSH tunnel.
-
-## Reindex And Corrupted Index Handling
-
-If the chain data is intact but ExpiryIndex state is suspected stale or corrupt:
-
-1. Stop the node safely.
-2. Back up logs and the data directory metadata needed for review.
-3. Restart with `--reindex-expiry` and `--expiryindex`.
-4. Wait for the index to rebuild.
-5. Confirm `getexpiryindexstats.tip_height` reaches the chain tip.
-6. Capture logs and `getexpirycommitment`.
-
-Example:
-
-```bash
-./btcd --obtcmainnet \
-  --datadir=/var/lib/obtcd-mainnet \
-  --expiryindex \
-  --reindex-expiry \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --notls
-```
-
-Do not delete data directories unless you are intentionally starting a fresh
-sync or have a separate backup and incident record.
-
-## Safe Stop
-
-Preferred:
-
-```bash
-./btcctl --obtcmainnet --rpcserver=127.0.0.1:9528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls stop
-```
-
-With systemd:
-
-```bash
-sudo systemctl stop obtcd-mainnet
-sudo systemctl status obtcd-mainnet
-```
-
-Avoid killing the process unless the node is unresponsive.
-
-## Upgrade Candidate Version
-
-1. Read [CHANGELOG.md](CHANGELOG.md) and release notes.
-2. Record current commit, height, best hash, and expiry index tip.
-3. Stop the node safely.
-4. Install new binaries.
-5. Start with the same network flag and data directory.
-6. Confirm peer count, chain tip, expiry index, commitment, and logs.
-7. Keep rollback binaries and logs until the candidate has run long enough for
-   your operator policy.
-
-## Bug Report
-
-File public non-sensitive reports at:
-
-<https://github.com/organicbitcoin/obtcd/issues>
-
-Include:
-
-- commit hash;
-- network flag;
-- node command or config with secrets removed;
-- height and best hash;
-- peer count;
-- expiry index stats;
-- relevant logs;
-- expected and observed behavior.
-
-Sensitive reports should use GitHub private vulnerability reporting if enabled.
+For a persistent fork, commitment mismatch, unintended RPC exposure or
+suspected credential disclosure, isolate the affected service. Stop signing,
+template distribution and writes that depend on its state. Rotate affected
+credentials through a trusted channel. Save a private timeline with versions,
+first bad block, last good hash, actions, owner and next check. Use the
+[security policy](SECURITY.md) for sensitive reports. Resume only after two
+independent observations agree at a shared height, the failure is explained
+and the owner has recorded recovery. Use the [symptom guide](TROUBLESHOOTING.md)
+for routine faults.

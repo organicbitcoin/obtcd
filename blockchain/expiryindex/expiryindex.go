@@ -324,8 +324,11 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	}
 
 	// Validate the expiry commitment before processing (pre-state commitment).
-	if err := idx.validateExpiryCommitment(block, mh.Digest()); err != nil {
-		return err
+	// Avoid an expensive modular inverse when no commitment is required.
+	if idx.isCommitmentActive(blockHeight) {
+		if err := idx.validateExpiryCommitment(block, mh.Digest()); err != nil {
+			return err
+		}
 	}
 
 	// Process all transactions in the block.
@@ -407,8 +410,10 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 
 	// Update our internal state
 	idx.curTipHeight = blockHeight
-	idx.devLogf("ExpiryIndex ConnectBlock done height=%d spent=%d added=%d skippedGenesisCreated=%d skippedUnspendable=%d root=%x",
-		blockHeight, spentCount, addedCount, genesisCreatedCount, unspendableCount, mh.Digest())
+	if idx.devLogEnabled() {
+		idx.devLogf("ExpiryIndex ConnectBlock done height=%d spent=%d added=%d skippedGenesisCreated=%d skippedUnspendable=%d root=%x",
+			blockHeight, spentCount, addedCount, genesisCreatedCount, unspendableCount, mh.Digest())
+	}
 
 	return nil
 }
@@ -965,17 +970,41 @@ func (idx *ExpiryIndex) ReapPrefixCandidates(blockHeight int32,
 func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 	maxResults int, startAfter *wire.OutPoint) ([]*ExpiringUTXO, bool, error) {
 
+	var results []*ExpiringUTXO
+	hasMore, err := idx.scanExpiringUTXOs(fromKey, toKey, maxResults, startAfter,
+		nil, func(_ database.Tx, row ExpiringUTXO) error {
+			results = append(results, &row)
+			return nil
+		})
+	return results, hasMore, err
+}
+
+// scanExpiringUTXOs keeps both scan variants on the same exclusive cursor and
+// lets callers resolve related data in the same read transaction.
+func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
+	maxResults int, startAfter *wire.OutPoint, tipHash *chainhash.Hash,
+	visit func(database.Tx, ExpiringUTXO) error) (bool, error) {
+
 	if idx.disabled {
-		return nil, false, fmt.Errorf("expiry index is disabled")
+		return false, fmt.Errorf("expiry index is disabled")
 	}
 	if maxResults <= 0 {
-		return nil, false, nil
+		return false, nil
 	}
 
-	var results []*ExpiringUTXO
+	var scanned int
 	var hasMore bool
 
 	err := idx.db.View(func(dbTx database.Tx) error {
+		if tipHash != nil {
+			hash, err := dbGetAccumulatorTipHash(dbTx)
+			if err != nil {
+				return err
+			}
+			if hash != *tipHash {
+				return fmt.Errorf("expiry index tip changed, retry the scan")
+			}
+		}
 		expiryBucket := dbTx.Metadata().Bucket(bktExpiry2Outpoints)
 		if expiryBucket == nil {
 			return fmt.Errorf("expiry-to-outpoints bucket does not exist")
@@ -1011,15 +1040,16 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 			if expiryKey > toKey {
 				break
 			}
-			if len(results) >= maxResults {
+			if scanned >= maxResults {
 				hasMore = true
 				break
 			}
 
-			results = append(results, &ExpiringUTXO{
-				OutPoint:  *outpoint,
-				ExpiryKey: expiryKey,
-			})
+			row := ExpiringUTXO{OutPoint: *outpoint, ExpiryKey: expiryKey}
+			if err := visit(dbTx, row); err != nil {
+				return err
+			}
+			scanned++
 
 			found = cursor.Next()
 		}
@@ -1029,9 +1059,9 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 
 	if err == nil {
 		idx.devLogf("ExpiryIndex scan from=%d to=%d max=%d startAfter=%v results=%d hasMore=%t",
-			fromKey, toKey, maxResults, startAfter, len(results), hasMore)
+			fromKey, toKey, maxResults, startAfter, scanned, hasMore)
 	}
-	return results, hasMore, err
+	return hasMore, err
 }
 
 func compareOutPoint(a, b *wire.OutPoint) int {
@@ -1309,6 +1339,13 @@ func (idx *ExpiryIndex) tryFastRebuildOrFallback(chainTipHeight int32) error {
 		return nil
 	}
 	if errors.Is(err, errRebuildInterrupted) {
+		return err
+	}
+
+	// Replaying history would mask a broken source database and leave
+	// the node serving inconsistent local data.
+	var dbErr database.Error
+	if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrCorruption {
 		return err
 	}
 

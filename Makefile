@@ -92,6 +92,10 @@ release-install:
 #? check: Run `make unit`
 check: unit
 
+#? check-doc-links: Check handbook links and section anchors without network access
+check-doc-links:
+	python3 scripts/check_doc_links.py
+
 #? check-obtc-parameters: Check OBTC parameter consistency against code and docs
 check-obtc-parameters:
 	@$(call print, "Checking OBTC parameter consistency.")
@@ -159,6 +163,7 @@ tidy-module:
 	default \
 	build \
 	check \
+	check-doc-links \
 	check-obtc-parameters \
 	check-obtc-parameters-tests \
 	unit \

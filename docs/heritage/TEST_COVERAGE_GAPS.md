@@ -1,5 +1,7 @@
 # OBTC Test Coverage And Gaps
 
+> Historical record from June 2026. Paths in the original audit are relative to the repository root unless noted. See the [current handbook](../index.md) for operating instructions.
+
 Audit date: 2026-06-30
 
 Scope: OBTC-specific or OBTC-relevant tests in `obtcd`, `obtcwallet`, and CI.

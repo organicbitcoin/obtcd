@@ -27,29 +27,11 @@ material.
 
 ## 2. Run The Demo
 
-```bash
-cd ~/obtc-demo/obtcd
-RESET=1 ./scripts/demo-regtest-expiry-reap.sh
-```
-
-The script:
-
-1. builds `btcd`, `btcctl`, `devnetsim`, and `obtc-status`;
-2. starts `btcd --obtcregtest --txindex --expiryindex --notls`;
-3. mines to height `120`, past expiry, commitment, REAP, and replay activation;
-4. prints chain info, expiry index stats, expiry commitment state, and
-   `getreapplan`;
-5. mines to height `144`, where the next block height is the first coinbase
-   expiry height under the regtest window;
-6. prints `listexpiring 145 145 20` and the next-block REAP plan;
-7. mines one more block and prints the full verbose block;
-8. prints minimal status JSON.
-
-Use `KEEP_NODE=1` to leave RPC online:
-
-```bash
-RESET=1 KEEP_NODE=1 ./scripts/demo-regtest-expiry-reap.sh
-```
+Use the [local regtest lab](RUN_LOCAL_DEMO.md) with a fresh scratch
+directory. Choose `KEEP_NODE=1` for manual inspection. The script mines
+to 120 and 144, captures the next plan, mines 145 and prints the block.
+The remaining examples assume local default credentials and separately
+built tools in the checkout. See the [build guide](docs/engineering.md).
 
 ## 3. Manual RPC Commands
 
@@ -121,7 +103,7 @@ expiry window for next-block REAP planning. Normal spending eligibility is based
 on chain height, not wall-clock time.
 
 Wallet-side `ok`, `expiring`, and `expired` labels are shown through
-`obtc.getexpiry`; see [RUN_WALLET.md](RUN_WALLET.md).
+`obtc.getexpiry`; see [wallet operations](WALLET_OPERATOR_RUNBOOK.md).
 
 ## 5. Observe REAP Template Planning
 

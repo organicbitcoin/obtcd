@@ -760,7 +760,7 @@ var helpDescsEnUS = map[string]string{
 	"listexpiring--synopsis":    "Returns a list of UTXOs that will expire within a specified height range",
 	"listexpiring-startheight":  "The minimum height at which UTXOs expire (optional)",
 	"listexpiring-endheight":    "The maximum height at which UTXOs expire (optional)",
-	"listexpiring-maxresults":   "Maximum number of results to return (optional)",
+	"listexpiring-maxresults":   "Maximum rows to scan per page, capped at the network list_batch_limit (optional)",
 	"listexpiring-startafter":   "Pagination cursor in the form txid:vout (optional)",
 	"listexpiring-minamountsat": "Only return UTXOs with value >= min_amount_sat (optional)",
 
@@ -776,7 +776,7 @@ var helpDescsEnUS = map[string]string{
 	"expiringutxoresult-expiry_height":    "Block height when UTXO expires",
 	"expiringutxoresult-create_height":    "Block height where transaction was confirmed",
 	"expiringutxoresult-blocks_to_expiry": "Number of blocks until expiry",
-	"expiringutxoresult-amount_sat":       "UTXO value in satoshis (0 if not found in UTXO set)",
+	"expiringutxoresult-amount_sat":       "Indexed UTXO value in satoshis",
 
 	// GetExpiryIndexStatsCmd help.
 	"getexpiryindexstats--synopsis": "Returns statistics about the expiry index",

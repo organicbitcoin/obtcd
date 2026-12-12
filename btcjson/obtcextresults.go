@@ -21,8 +21,8 @@ type ExpiringUTXOResult struct {
 	// BlocksToExpiry is the number of blocks until expiry
 	BlocksToExpiry int64 `json:"blocks_to_expiry"`
 
-	// AmountSat is the value of the UTXO in satoshis.
-	// Zero if the UTXO could not be found in the UTXO set.
+	// AmountSat is the indexed output value in satoshis. Missing index records
+	// fail the page instead of returning a synthetic zero.
 	AmountSat int64 `json:"amount_sat"`
 }
 

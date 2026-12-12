@@ -8,6 +8,7 @@
 explicit lifecycle.** It keeps Bitcoin's UTXO model but adds a new rule: very
 old outputs must be spent or renewed. It does not change Bitcoin.
 
+[Operator handbook](docs/index.md) ·
 [Learn](docs/reviewer-quickstart.md) ·
 [Build](docs/contributing/QUICKSTART.md) ·
 [Test](#test) ·
@@ -175,87 +176,28 @@ go test ./mining -run 'REAP|Accounting|Witness' -count=1
 Use [Public Testnet Self-Test](docs/limited-public-testnet-user-test.md) as the
 canonical public testnet self-test entry for external node and wallet testers.
 It covers `obtcd` and `obtcwallet` builds, seed peers, node startup, wallet
-creation, manual test coin requests, `obtc.getexpiry`, `obtc.renew`, and the
+creation, invited test coin transfers, `obtc.getexpiry`, `obtc.renew`, and the
 no-value testnet coin boundary.
 
 The lower-level [Testnet Join Guide](docs/testnet-join.md) remains available for
 seed candidates and operator-oriented network details.
 
-## Minimal testnet node
+Check these entries against your private testnet configuration. Keep RPC on
+loopback and use separate credentials as described in the join guide.
 
-```bash
-./btcd --obtctestnet \
-  --listen=0.0.0.0:19527 \
-  --rpclisten=127.0.0.1:19528 \
-  --rpcuser=testuser \
-  --rpcpass=testpass \
-  --txindex \
-  --expiryindex \
-  --notls \
-  --addpeer=seed1.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed2.testnet.organicbitcoin.org:19527 \
-  --addpeer=seed3.testnet.organicbitcoin.org:19527
-```
-
-Check basic RPC connectivity:
-
-```bash
-./btcctl --obtctestnet \
-  --rpcuser=testuser \
-  --rpcpass=testpass \
-  --rpcserver=127.0.0.1:19528 \
-  --notls \
-  getinfo
-```
-
-Inspect OBTC expiry and REAP state:
-
-```bash
-./btcctl --obtctestnet \
-  --rpcuser=testuser \
-  --rpcpass=testpass \
-  --rpcserver=127.0.0.1:19528 \
-  --notls \
-  getexpiryindexstats
-
-./btcctl --obtctestnet \
-  --rpcuser=testuser \
-  --rpcpass=testpass \
-  --rpcserver=127.0.0.1:19528 \
-  --notls \
-  getexpirycommitment
-
-./btcctl --obtctestnet \
-  --rpcuser=testuser \
-  --rpcpass=testpass \
-  --rpcserver=127.0.0.1:19528 \
-  --notls \
-  getreapplan
-```
-
-Start the read-only status page against the same node:
-
-```bash
-./obtc-status \
-  --obtctestnet \
-  --rpcuser=testuser \
-  --rpcpass=testpass \
-  --rpcserver=127.0.0.1:19528 \
-  --notls
+```ini
+rpclisten=127.0.0.1:19528
+addpeer=seed1.testnet.organicbitcoin.org:19527
+addpeer=seed2.testnet.organicbitcoin.org:19527
+addpeer=seed3.testnet.organicbitcoin.org:19527
 ```
 
 ## Documentation
 
-- [Mainnet Candidate External Review Packet](EXTERNAL_REVIEW_PACKET.md)
-- [Mainnet Candidate Release Notes](MAINNET_CANDIDATE_RELEASE_NOTES.md)
-- [Mainnet Candidate Test Report](MAINNET_CANDIDATE_TEST_REPORT.md)
-- [Known Limitations](KNOWN_LIMITATIONS.md)
-- [OBTC Node Documentation](docs/)
-- [OBTC Public Testnet User Test](docs/public-testnet-user-test.md)
-- [OBTC Mainnet Join Runbook](docs/mainnet-join.md)
-- [Public Testnet Self-Test](docs/limited-public-testnet-user-test.md)
-- [OBTC Testnet Join Guide](docs/testnet-join.md)
-- [Network Parameters](docs/network-parameters.md)
+Start with the [OBTC handbook](docs/index.md) for the node and wallet,
+including [engineering and tests](docs/engineering.md), [service maintenance](NODE_OPERATOR_RUNBOOK.md),
+[wallet recovery](WALLET_OPERATOR_RUNBOOK.md#backup-and-restore) and
+[future operator handover](docs/mainnet-ops-runbook.md).
 
 For an optional isolated two-node devnet demo and additional scenarios:
 

@@ -1,246 +1,209 @@
-# OBTC Mainnet Candidate Wallet Operator Runbook
+# Wallet operations and recovery
 
-Wallet operations use the companion repository:
+[OBTC handbook](docs/index.md) · [Node maintenance](NODE_OPERATOR_RUNBOOK.md) · [Wallet code and flags](https://github.com/organicbitcoin/obtcwallet/blob/master/WALLET_RENEWAL_RUNBOOK.md) · [Wallet risk review](https://github.com/organicbitcoin/obtcwallet/blob/master/WALLET_OPERATOR_RISK_REVIEW.md)
 
-<https://github.com/organicbitcoin/obtcwallet>
+Use a new wallet and **test coins only**. Never provide an existing Bitcoin
+seed, backup or key. Do not send secrets to a maintainer, issue tracker,
+assistant or chat. This procedure assumes a single-user local test host,
+a synced node and a matching wallet build. Record both commits with the run.
+For an older release, check the fields and flags supported by that build.
 
-This runbook is for testnet/regtest review and Mainnet Candidate operator
-preparation. It is not an instruction to import real Bitcoin wallet material.
+## Create and connect
 
-## Build `obtcwallet`
+Build both [sibling repositories](docs/engineering.md). Run wallet commands
+in the `obtcwallet` checkout. Choose one row and a fresh application directory.
 
-```bash
-git clone https://github.com/organicbitcoin/obtcwallet.git
-cd obtcwallet
-git rev-parse HEAD
+| Lab | Flag | Node RPC | Wallet RPC | Explicit agent listener |
+|---|---|---:|---:|---:|
+| [Public testnet](docs/limited-public-testnet-user-test.md) | `--obtctestnet` | 19528 | 19554 | 19556 |
+| [Local regtest](RUN_LOCAL_DEMO.md) | `--obtcregtest` | 29528 | 29554 | 29556 |
 
-go build -o ./btcwallet .
-go build -o ./renewall ./cmd/renewall
-go build -o ./walletapp ./cmd/walletapp
-```
-
-Local focused test:
-
-```bash
-go test ./wallet ./rpc/legacyrpc ./rpc/rpcserver ./cmd/renewall -count=1
-```
-
-## Create A Test Wallet
-
-For testnet:
+The following commands use testnet. For regtest, change **all** the ports,
+the flag and the app directory. Verify the node's `getblockchaininfo.chain`
+and compare its height and hash with the intended peer before using funds.
 
 ```bash
-mkdir -p ~/obtc-testnet/data/obtcwallet
-
-./btcwallet --create \
-  --obtctestnet \
-  --appdata="$HOME/obtc-testnet/data/obtcwallet"
+umask 077
+app="$HOME/obtc-testnet/data/obtcwallet"
+mkdir -p "$app"
+./btcwallet --create --obtctestnet --appdata="$app"
 ```
 
-For regtest, use `--obtcregtest` and a separate data directory. Type wallet
-passphrases only into the local terminal prompt.
+Complete the prompts locally. Preserve the recovery material offline and
+separate from the backup. Create `$app/btcwallet.conf` with mode `0600`.
+Replace both password placeholders and match the node's RPC username.
+Use distinct RPC credentials and a separate wallet passphrase. The test
+configuration below requires a loopback node with TLS disabled. With TLS,
+remove both TLS overrides and configure the trusted certificates.
 
-## Connect Wallet To Node
-
-Testnet example:
+```ini
+rpcconnect=127.0.0.1:19528
+btcdusername=obtc
+btcdpassword=REPLACE_WITH_NODE_RPC_PASSWORD
+username=wallet
+password=REPLACE_WITH_DISTINCT_WALLET_RPC_PASSWORD
+rpclisten=127.0.0.1:19554
+experimentalrpclisten=127.0.0.1:19556
+noservertls=1
+noclienttls=1
+autorenew=0
+```
 
 ```bash
-./btcwallet --obtctestnet \
-  --appdata="$HOME/obtc-testnet/data/obtcwallet" \
-  --rpcconnect=127.0.0.1:19528 \
-  --btcdusername=obtc \
-  --btcdpassword=obtcpass \
-  --username=wallet \
-  --password=walletpass \
-  --rpclisten=127.0.0.1:19554 \
-  --experimentalrpclisten=127.0.0.1:19556 \
-  --noservertls \
-  --noclienttls \
-  --autorenew=0
+./btcwallet --obtctestnet --appdata="$app" --configfile="$app/btcwallet.conf"
 ```
 
-Keep wallet RPC and the experimental gRPC listener on loopback unless you have a
-separate access-control plan.
-
-## View Wallet UTXOs And Balance
+Leave the wallet in the foreground. In a separate terminal, define this
+loopback-only helper. `curl` prompts for the **wallet RPC password**.
+Use only the literal method names and JSON argument arrays shown here.
+Read the JSON `error` field even if the HTTP request succeeds.
 
 ```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"balance","method":"getbalance","params":[]}' \
-  http://127.0.0.1:19554/
-
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"utxo","method":"listunspent","params":[]}' \
-  http://127.0.0.1:19554/
+obtc_test_wallet() {
+  curl --noproxy '*' --silent --show-error --user wallet \
+    -H 'Content-Type: application/json' \
+    --data-binary "{\"jsonrpc\":\"1.0\",\"id\":\"lab\",\"method\":\"$1\",\"params\":$2}" \
+    http://127.0.0.1:19554/
+}
+obtc_test_wallet getblockcount '[]'
+obtc_test_wallet getbestblockhash '[]'
+obtc_test_wallet walletislocked '[]'
+obtc_test_wallet getnewaddress '[]'
 ```
 
-Generate a test receive address:
+Confirm the wallet has caught up to the **same block hash** as the node.
+A successful RPC alone does not establish sync. Use the new address for the
+[test coin request](docs/limited-public-testnet-user-test.md#request-testnet-coins)
+or local regtest funding. Check again after confirmation.
+
+## Inspect expiry before signing
 
 ```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"addr","method":"getnewaddress","params":[]}' \
-  http://127.0.0.1:19554/
+obtc_test_wallet getbalance '[]'
+obtc_test_wallet listunspent '[]'
+obtc_test_wallet obtc.getexpiry '[20]'
 ```
 
-## View Expiry
+Compare `tip_height` with the node. Review the exact `outpoint` (`txid:vout`),
+`amount_sat`, `create_height`, `expiry_height` and `blocks_to_expiry`. Increase
+the result limit for a larger test wallet. Check `status`, `dust_risk`,
+`renewal_risk` and `near_expiry_warning`. Where present, `nominal_expiry_height`
+is the creation height plus the window. `expiry_height` accounts for when
+enforcement begins. `latest_renew_height` is the last possible confirmation
+height. If `renewable_in_next_block` is false, stop. A transaction sent to
+the mempool has **not** renewed anything until confirmed.
+
+## Preview a batch
+
+Run from the wallet checkout. The agent port is separate from the JSON-RPC
+port. No signing passphrase is needed for selection.
 
 ```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"expiry","method":"obtc.getexpiry","params":[20]}' \
-  http://127.0.0.1:19554/
+./renewall --connect=127.0.0.1:19556 --notls --dry-run \
+  --amount=0.0001 --minconf=1 --fetchlimit=1000 --limit=5 \
+  --window-start=144 --window-end=13
 ```
 
-Review:
+- This test-only example selects within the short 144-block lifetime and
+  leaves a warning margin. It can select healthy outputs. Without window
+  flags the CLI normally selects expiring outputs. A zero count can also
+  mean a stale view, insufficient confirmations or a filter mismatch.
+- `--fetchlimit` bounds rows fetched. Treat a truncation warning as an
+  incomplete scan. Review the limit or update the server before proceeding.
+  `--limit` caps the selection shown or the number of successful renewals.
+  Input failures can cause execution to consider later candidates.
+- A dry run lists candidates. It cannot guarantee the final fee, signer
+  availability or publication. For a first drill use the single-outpoint
+  path below. The CLI's `--maxfeerate` is in coins per kB, while the
+  scheduler's `autorenewmaxfeerate` uses sat per kB.
+- Where supported, `--strict-exit` reports a nonzero exit after the run
+  if any individual preview or submission failed. Default execution can
+  continue past these failures. Inspect per-item results in either mode.
+  Already submitted transactions are not reversed. Reconcile before retry.
 
-- `outpoint`;
-- `amount_sat`;
-- `create_height`;
-- `expiry_height`;
-- `blocks_to_expiry`;
-- `status`;
-- `dust_risk`;
-- `renewal_risk`.
+## Renew one active test output
 
-## Manual Renew
-
-Dry review the candidate first with `obtc.getexpiry`, then renew selected
-outpoints:
+Choose a confirmed, spendable outpoint with enough value for the requested
+amount and fee. Review ownership of the destination. This example uses a
+fresh wallet destination (`null`), 0.0001 test OBTC, a maximum rate of
+0.00003 test OBTC per kB and one minimum confirmation. Adjust only after
+review. If the wallet is locked, unlock briefly at the local terminal.
+The command below sends the private passphrase via the request body without
+putting it on the process command line. It needs an interactive terminal.
 
 ```bash
-curl --user wallet:walletpass \
-  -H 'content-type: text/plain;' \
-  --data-binary '{"jsonrpc":"1.0","id":"renew","method":"obtc.renew","params":[["TXID:VOUT"],0.5,"TARGET_OBTC_ADDRESS",0.00005,1]}' \
-  http://127.0.0.1:19554/
+python3 - <<'PY'
+import getpass, json, subprocess
+body = json.dumps({"jsonrpc": "1.0", "id": "test", "method": "walletpassphrase",
+                   "params": [getpass.getpass("Wallet private passphrase: "), 60]})
+reply = subprocess.run(
+    ["curl", "--noproxy", "*", "--silent", "--show-error", "--user", "wallet",
+     "-H", "Content-Type: application/json", "--data-binary", "@-",
+     "http://127.0.0.1:19554/"],
+    input=body, text=True, capture_output=True, check=True)
+if json.loads(reply.stdout).get("error") is not None:
+    raise SystemExit("Unlock failed. Stop and inspect the wallet locally.")
+PY
 ```
 
-Parameter order:
-
-1. outpoint list;
-2. renewal amount in OBTC;
-3. optional target address;
-4. optional max fee rate in OBTC/kB;
-5. optional minimum confirmations.
-
-After confirmation, run `obtc.getexpiry` again and verify the new output create
-height and expiry height.
-
-## Renewall Dry-Run
-
-Dry-run must not sign or publish:
+Only after a successful unlock, replace `TXID:VOUT` below with the reviewed
+test input. Lock again even if the request times out or returns an error.
 
 ```bash
-./renewall \
-  --connect=127.0.0.1:19556 \
-  --notls \
-  --amount=0.5 \
-  --limit=10 \
-  --dry-run
+obtc_test_wallet obtc.renew '[["TXID:VOUT"],0.0001,null,0.00003,1]'
+obtc_test_wallet walletlock '[]'
+obtc_test_wallet walletislocked '[]'
 ```
 
-Useful filters:
+Record the transaction ID privately. After confirmation, verify the old
+outpoint was spent and the replacement has the intended amount, new creation
+height and later expiry. Check change and fees separately. If RPC fails,
+inspect transaction history and the node's view before attempting another
+submission. A timeout does not establish that publication failed.
 
-```bash
-./renewall --connect=127.0.0.1:19556 --notls --amount=0.5 --dry-run --window-start=52560 --window-end=25920
-./renewall --connect=127.0.0.1:19556 --notls --amount=0.5 --dry-run --include-near-expiry
-```
+## Daily operation and automation
 
-## Configure Auto-Renew
+Keep automatic renewal off for routine operation. Review tip agreement,
+lock state, impending deadlines, unconfirmed submissions and available
+storage every shift. On a stale tip, fork, rescan, inaccessible signer or
+fee/budget rejection, pause submissions and investigate the cause.
 
-Auto-renew is opt-in and should remain disabled unless this run explicitly tests
-it.
+For a separate funded test of the scheduler, isolate a disposable wallet.
+Use a bounded window compatible with its network, a positive amount and
+explicit confirmation, fee, count and total limits. The long default window
+cannot select normal 144-block outputs. Run a corresponding batch selection
+first. Do not run an independent scheduled CLI against the same wallet.
+Check a locked run, no candidates, a temporary RPC loss, failure backoff,
+restart and recovery. Confirm there are no duplicate submissions. Return to
+`autorenew=0` and restart before using the wallet for manual tests again.
+Record failures privately. A successful dry run is insufficient evidence
+for unattended use.
 
-Example controlled test configuration:
+## Backup and restore
 
-```bash
-./btcwallet --obtctestnet \
-  --autorenew=1 \
-  --autorenewamount=0.5 \
-  --autorenewinterval=30m \
-  --autorenewfailurebackoff=15m \
-  --autorenewwindowstart=52560 \
-  --autorenewwindowend=25920 \
-  --autorenewmaxutxos=10 \
-  --autorenewmaxfeerate=5000 \
-  --autorenewmaxrenewamountperrun=2.5
-```
+1. Pause scheduled jobs, lock the wallet, record both commits, synced hash,
+   a known test address, confirmed balance, pending transaction IDs and
+   selected outpoints. Stop the wallet gracefully and wait for it to exit.
+2. Copy the full stopped app directory, including the network's `wallet.db`,
+   with permissions preserved. Protect credentials separately. Encrypt and
+   checksum the backup, store it away from the node and test retrieval.
+   Seed-only recovery can omit imports, labels and non-derived information.
+3. Restore a verified copy to a **new** app directory on an isolated test
+   host. Check the config for old paths, signers, listeners and jobs.
+   Keep the original offline. Use the same version and network, explicit
+   restored paths, fresh loopback credentials and automation disabled.
+   Do not use `--create` when restoring the database.
+4. Allow catch-up or rescan to finish against the matching synchronized
+   node. Compare at the recorded hash or reconcile later blocks. Verify
+   the known address, transaction history, pending spends, balance, expiry
+   list and lock state. Start with a dry run. Never drop transaction history
+   on the only copy. If recovery fails, preserve both copies for diagnosis.
+5. For an upgrade, rehearse the new build on the copy first. Stop the old
+   service before switching. On migration or signing errors restore the
+   matching prior build and pre-upgrade backup separately, reconcile any
+   transactions since the snapshot and verify sync before resuming.
+   Never let two restored copies sign concurrently.
 
-Before enabling:
-
-- run `renewall --dry-run`;
-- confirm wallet is synced;
-- confirm fee and budget settings;
-- confirm operator monitoring and logs;
-- confirm rollback plan.
-
-## Auto-Renew Logs
-
-Review logs for:
-
-- candidate count;
-- selected outpoints;
-- skipped reasons;
-- fee-limit or budget-limit skips;
-- renewal success and failure counts;
-- backoff active messages;
-- locked-wallet messages.
-
-Logs must not contain seed phrases, private keys, or wallet passphrases.
-
-## Fee Limit Handling
-
-Use:
-
-- `obtc.renew` max fee rate parameter;
-- `renewall --maxfeerate`;
-- auto-renew `--autorenewmaxfeerate`.
-
-If a fee limit blocks renewal, record the configured limit, wallet height,
-selected outpoint, and error message. Do not raise fee limits without an
-operator decision.
-
-## Budget Limit Handling
-
-Use:
-
-- `renewall --limit`;
-- auto-renew `--autorenewmaxutxos`;
-- auto-renew `--autorenewmaxrenewamountperrun`.
-
-Budget truncation should be visible in run logs or dry-run output. If the
-wallet selects unexpected candidates, file a wallet issue with redacted output.
-
-## Wallet Locked
-
-Expected behavior:
-
-- `obtc.getexpiry` can be queried while locked;
-- signing requires unlock or local signer access;
-- locked wallets should not auto-sign;
-- local passphrases should be typed only into a local terminal or local
-  environment.
-
-## Private-Key Safety
-
-Do not use a Bitcoin seed phrase, Bitcoin private key, real wallet backup, or
-real-fund claim attempt in this review flow.
-
-## Wallet Bug Report
-
-Use:
-
-<https://github.com/organicbitcoin/obtcwallet/issues>
-
-Include:
-
-- wallet commit;
-- node commit;
-- network flag;
-- exact wallet and node commands with secrets removed;
-- wallet height and node height;
-- `obtc.getexpiry` output with sensitive fields removed;
-- txid if a testnet/regtest renewal was submitted;
-- expected and observed behavior.
+For credential exposure or unexpected spending, disconnect the affected
+wallet, halt automation and use the [private reporting guidance](SECURITY.md).
+Do not post the database, raw logs, passphrases or address inventory.

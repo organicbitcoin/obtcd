@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/txscript"
@@ -99,14 +100,22 @@ func (ms *mapSlice) put(op wire.OutPoint, entry *UtxoEntry, totalEntryMemory uin
 	ms.mtx.Lock()
 	defer ms.mtx.Unlock()
 
+	ms.storeLocked(op, entry, totalEntryMemory, true)
+}
+
+// storeLocked returns the resident entry and whether this call added a key.
+// A read-through fill must not overwrite an entry installed by another reader.
+// The caller holds ms.mtx throughout insertion and memory accounting.
+func (ms *mapSlice) storeLocked(op wire.OutPoint, entry *UtxoEntry, totalEntryMemory uint64, replace bool) (*UtxoEntry, bool) {
 	// Look for the key in the maps.
 	for i := range ms.maxEntries {
 		m := ms.maps[i]
-		_, found := m[op]
-		if found {
-			// If the key is found, overwrite it.
-			m[op] = entry
-			return // Return as we were successful in adding the entry.
+		if current, found := m[op]; found {
+			if replace {
+				m[op] = entry
+				return entry, false
+			}
+			return current, false
 		}
 	}
 
@@ -120,7 +129,7 @@ func (ms *mapSlice) put(op wire.OutPoint, entry *UtxoEntry, totalEntryMemory uin
 		}
 
 		m[op] = entry
-		return // Return as we were successful in adding the entry.
+		return entry, true
 	}
 
 	// We only reach this code if we've failed to insert into the map above as
@@ -128,6 +137,7 @@ func (ms *mapSlice) put(op wire.OutPoint, entry *UtxoEntry, totalEntryMemory uin
 	// it.
 	m := ms.makeNewMap(totalEntryMemory)
 	m[op] = entry
+	return entry, true
 }
 
 // delete attempts to delete the given outpoint in all of the maps. No-op if the
@@ -320,15 +330,17 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	// NOTE: When the fetched entry is nil, it is still added to the cache
 	// as a miss; this prevents future lookups to perform the same database
 	// fetch.
-	for i := range dbEntries {
-		s.cachedEntries.put(missingOps[i], dbEntries[i], s.totalEntryMemory)
-		s.totalEntryMemory += dbEntries[i].memoryUsage()
+	// Several readers can miss the same key before any finishes the DB read.
+	// The chain's read lock excludes spend/flush operations, but not other fills.
+	s.cachedEntries.mtx.Lock()
+	for i, op := range missingOps {
+		resident, inserted := s.cachedEntries.storeLocked(op, dbEntries[i], s.totalEntryMemory, false)
+		if inserted {
+			s.totalEntryMemory += resident.memoryUsage()
+		}
+		entries[missingOpsIdx[i]] = resident
 	}
-
-	// Fill in the entries with the ones fetched from the database.
-	for i := range missingOpsIdx {
-		entries[missingOpsIdx[i]] = dbEntries[i]
-	}
+	s.cachedEntries.mtx.Unlock()
 
 	return entries, nil
 }
@@ -607,10 +619,15 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 
 	// Load the consistency status from the database.
 	var statusBytes []byte
-	s.db.View(func(dbTx database.Tx) error {
-		statusBytes = dbFetchUtxoStateConsistency(dbTx)
+	if err := s.db.View(func(dbTx database.Tx) error {
+		if status := dbFetchUtxoStateConsistency(dbTx); status != nil {
+			statusBytes = make([]byte, len(status))
+			copy(statusBytes, status)
+		}
 		return nil
-	})
+	}); err != nil {
+		return fmt.Errorf("read UTXO recovery point: %w", err)
+	}
 
 	// If no status was found, the database is old and didn't have a cached utxo
 	// state yet. In that case, we set the status to the best state and write
@@ -648,6 +665,9 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	}
 
 	lastFlushNode := b.index.LookupNode(statusHash)
+	if lastFlushNode == nil {
+		return AssertError(fmt.Sprintf("unknown UTXO recovery point %s", statusHash))
+	}
 	log.Infof("Reconstructing UTXO state after an unclean shutdown. The UTXO state is "+
 		"consistent at block %s (%d) but the chainstate is at block %s (%d),  This may "+
 		"take a long time...", statusHash.String(), lastFlushNode.height,
@@ -656,7 +676,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	// Even though this should always be true, make sure the fetched hash is in
 	// the best chain.
 	fork := b.bestChain.FindFork(lastFlushNode)
-	if fork == nil {
+	if fork == nil || fork != lastFlushNode {
 		return AssertError(fmt.Sprintf("last utxo consistency status contains "+
 			"hash that is not in best chain: %v", statusHash))
 	}
@@ -714,6 +734,13 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		}
 	}
 	log.Debug("UTXO state reconstruction done")
+
+	// A small replay can fit entirely in memory. An OBTC index rebuilding
+	// from disk must see these entries and the correct flush marker together.
+	// Clean startup returns above without an extra flush.
+	if b.indexManager != nil && chaincfg.IsOBTC(b.chainParams) {
+		return b.FlushUtxoCache(FlushRequired)
+	}
 
 	// Set the last flush hash as it's the default value of 0s.
 	s.lastFlushHash = tip.hash

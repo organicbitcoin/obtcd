@@ -8,24 +8,24 @@ boundaries for the OBTC repository.
 ```
 obtcd/ (repo root)
   blockchain/
-    expiryindex/       # Week 2: expiry index
-    validation_reap.go # Week 4+: REAP consensus validation
+    expiryindex/       # Index storage, scans and commitment snapshots
+    validation_reap.go # REAP consensus validation
   chaincfg/
     params_obtc.go     # OBTC network parameters
   mining/
-    reap/              # Week 3: selector and blueprint construction
-    template_reap.go   # Week 4: template injection
+    reap/              # Selector and blueprint construction
+    template_reap.go   # Template integration
   mempool/
-    policy.go          # Week 4: REAP policy limits
-  rpc/
-    rpcserver.go       # RPC entry point
+    policy.go          # Transaction policy
+  rpcserver.go         # Node RPC handlers
   cmd/
-    gengenesis/        # Week 6/8: genesis generator
-    checkgenesis/      # Week 6/8: genesis validator
-    obtc-status/       # Week 6: minimal status page
+    btcctl/            # RPC client
+    devnetsim/         # Local simulation tools
+    obtc-status/       # Read-only status page
   scripts/
-    devnet-up.sh       # Week 1: devnet bootstrap script
-    validation/        # Week 2: validation scripts and tools
+    devnet-up.sh       # Devnet bootstrap
+    validation/        # Validation scripts and tools
+    phase6/            # Operator tooling
   docs/
     index.md
     getting-started.md
@@ -38,7 +38,7 @@ obtcd/ (repo root)
 
 ## Notes
 
-- The layout above is a recommended placement guide and mixes implemented and planned work.
+- The layout above is a recommended placement guide.
 - If the live repository layout differs, treat the repository state as the source of truth and update this file when needed.
 - Keep new modules grouped by responsibility instead of adding unrelated files at the repository root.
 - Keep internal planning, roadmap, and draft strategy documents outside this public node repository.
