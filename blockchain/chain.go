@@ -2258,6 +2258,17 @@ func New(config *Config) (*BlockChain, error) {
 		return nil, err
 	}
 
+	// Expiry index initialization can read the on-disk UTXO set rather
+	// than replaying blocks. Complete crash recovery before exposing that
+	// snapshot to an OBTC index manager.
+	bestNode := b.bestChain.Tip()
+	recoverBeforeIndex := config.IndexManager != nil && chaincfg.IsOBTC(b.chainParams)
+	if recoverBeforeIndex {
+		if err := b.InitConsistentState(bestNode, config.Interrupt); err != nil {
+			return nil, err
+		}
+	}
+
 	if config.IndexManagerSetup != nil {
 		if err := config.IndexManagerSetup(&b); err != nil {
 			return nil, err
@@ -2278,11 +2289,10 @@ func New(config *Config) (*BlockChain, error) {
 		return nil, err
 	}
 
-	// Make sure the utxo state is catched up if it was left in an inconsistent
-	// state.
-	bestNode := b.bestChain.Tip()
-	if err := b.InitConsistentState(bestNode, config.Interrupt); err != nil {
-		return nil, err
+	if !recoverBeforeIndex {
+		if err := b.InitConsistentState(bestNode, config.Interrupt); err != nil {
+			return nil, err
+		}
 	}
 	log.Infof("Chain state (height %d, hash %v, totaltx %d, work %v)",
 		bestNode.height, bestNode.hash, b.stateSnapshot.TotalTxns,

@@ -56,8 +56,8 @@ func (b *BlockChain) ForEachUTXOWithAmount(fn func(outpoint wire.OutPoint,
 	b.chainLock.RLock()
 	defer b.chainLock.RUnlock()
 
-	return ForEachUTXOInDB(b.db, func(entry UTXOSnapshotEntry) error {
-		return fn(entry.OutPoint, entry.BlockHeight, entry.Amount)
+	return walkUTXOSet(b.db, func(op wire.OutPoint, entry *UtxoEntry) error {
+		return fn(op, entry.BlockHeight(), entry.Amount())
 	})
 }
 
@@ -136,42 +136,44 @@ func HeaderByHeightFromDB(db database.DB, height int32) (*wire.BlockHeader, erro
 // It is intended for read-only offline tools that open a synced node database
 // without constructing a BlockChain instance.
 func ForEachUTXOInDB(db database.DB, fn func(entry UTXOSnapshotEntry) error) error {
-	return db.View(func(dbTx database.Tx) error {
-		utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
-		if utxoBucket == nil {
-			return nil // empty UTXO set
+	return walkUTXOSet(db, func(op wire.OutPoint, entry *UtxoEntry) error {
+		return fn(UTXOSnapshotEntry{
+			OutPoint:    op,
+			BlockHeight: entry.BlockHeight(),
+			Amount:      entry.Amount(),
+			IsCoinBase:  entry.IsCoinBase(),
+			PkScript:    append([]byte(nil), entry.PkScript()...),
+		})
+	})
+}
+
+// walkUTXOSet keeps decoded entries local to the read transaction. Index
+// rebuilds only use the outpoint, creation height and amount. A partial scan
+// must never be reported as a successful snapshot.
+func walkUTXOSet(db database.DB, fn func(wire.OutPoint, *UtxoEntry) error) error {
+	return db.View(func(tx database.Tx) error {
+		b := tx.Metadata().Bucket(utxoSetBucketName)
+		if b == nil {
+			return database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
 		}
-
-		cursor := utxoBucket.Cursor()
-		for ok := cursor.First(); ok; ok = cursor.Next() {
-			key := cursor.Key()
-			value := cursor.Value()
-
-			// Parse outpoint from key: <hash(32)><VLQ-encoded index>.
-			if len(key) < chainhash.HashSize+1 {
-				continue
+		c := b.Cursor()
+		for ok := c.First(); ok; ok = c.Next() {
+			key := c.Key()
+			if len(key) < chainhash.HashSize+1 || len(key) > chainhash.HashSize+5 {
+				return database.Error{ErrorCode: database.ErrCorruption, Description: "invalid UTXO key length"}
 			}
-			var hash chainhash.Hash
-			copy(hash[:], key[:chainhash.HashSize])
-			idx, _ := deserializeVLQ(key[chainhash.HashSize:])
-
-			entry, err := deserializeUtxoEntry(value)
+			suffix := key[chainhash.HashSize:]
+			index, n := deserializeVLQ(suffix)
+			if n != len(suffix) || suffix[n-1]&0x80 != 0 || index > uint64(^uint32(0)) {
+				return database.Error{ErrorCode: database.ErrCorruption, Description: "invalid UTXO index encoding"}
+			}
+			op := wire.OutPoint{Index: uint32(index)}
+			copy(op.Hash[:], key[:chainhash.HashSize])
+			entry, err := deserializeUtxoEntry(c.Value())
 			if err != nil {
-				continue // skip corrupt entries to preserve legacy iterator behavior.
+				return database.Error{ErrorCode: database.ErrCorruption, Description: fmt.Sprintf("invalid UTXO %s: %v", op, err), Err: err}
 			}
-
-			pkScript := entry.PkScript()
-			pkScriptCopy := make([]byte, len(pkScript))
-			copy(pkScriptCopy, pkScript)
-
-			op := wire.OutPoint{Hash: hash, Index: uint32(idx)}
-			if err := fn(UTXOSnapshotEntry{
-				OutPoint:    op,
-				BlockHeight: entry.BlockHeight(),
-				Amount:      entry.Amount(),
-				IsCoinBase:  entry.IsCoinBase(),
-				PkScript:    pkScriptCopy,
-			}); err != nil {
+			if err := fn(op, entry); err != nil {
 				return err
 			}
 		}
