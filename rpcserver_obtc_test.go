@@ -398,24 +398,18 @@ func TestHandleGetReapPlanNotYetActive(t *testing.T) {
 }
 
 func TestHandleGetReapPlanNoExpiredUTXOs(t *testing.T) {
-	chain, idx, teardown := createTestExpiryRPCState(t)
-	defer teardown()
-
-	// Force "active" by lying about height: set ExpiryIndex to a subtype
-	// that returns 0 results.  Easiest: just use a chain at genesis but set
-	// params with EnableAtHeight=0 via a copy.
-	params := chaincfg.ObtcRegTestParams
-	// We cannot directly mutate params easily; test the "active + 0 expired"
-	// path by using the real chain (height=0, EnableAtHeight=0 would be
-	// needed).  Instead check that if we fake active status, we get Picked=0.
-	// This is covered indirectly: with real params and height 0 the scan
-	// returns no expired UTXOs anyway.
-	s := &rpcServer{cfg: rpcserverConfig{
-		Chain:       chain,
-		ChainParams: &params,
-		ExpiryIndex: idx,
-	}}
-	_ = s // verify struct builds; active-path test covered by integration tests
+	// At height 109 the next block activates REAP. The earliest non-genesis
+	// output only becomes eligible at height 145.
+	s := newPreviewRPC(t, 109, 0)
+	result, err := handleGetReapPlan(s, btcjson.NewGetReapPlanCmd(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := result.(*btcjson.GetReapPlanResult)
+	want := btcjson.GetReapPlanResult{Height: 110, Enabled: true, Active: true}
+	if *got != want {
+		t.Fatalf("active preview with no expired outputs: got %+v, want %+v", got, want)
+	}
 }
 
 // ---------------------------------------------------------------------------

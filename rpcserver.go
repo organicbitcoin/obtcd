@@ -4081,11 +4081,15 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 		startAfter = parsed
 	}
 
-	// Compute expiry window for create height derivation once.
+	// A client may request more rows than fit in one network page. Keep
+	// returning a cursor so it can continue without losing any rows.
 	var windowBlocks uint64
 	if s.cfg.ChainParams != nil {
 		if ep := chaincfg.GetExpiryParams(s.cfg.ChainParams); ep != nil {
 			windowBlocks = ep.WindowBlocks
+			if ep.ListBatchLimit > 0 && maxResults > ep.ListBatchLimit {
+				maxResults = ep.ListBatchLimit
+			}
 		}
 	}
 
@@ -4093,7 +4097,8 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	// the DB and rely on hasMore for pagination.  Under a min_amount_sat
 	// filter, fewer items may be returned per page, but the cursor always
 	// advances past the last *scanned* item, ensuring reliable iteration.
-	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringUTXOs(fromKey, toKey, maxResults, startAfter)
+	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringUTXOsWithAmounts(
+		fromKey, toKey, maxResults, startAfter, best.Hash)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
@@ -4103,48 +4108,42 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 
 	// Build results, optionally filtering by amount.
 	results := make([]btcjson.ExpiringUTXOResult, 0, len(scanned))
-	var lastScanned *btcjson.ExpiringUTXOResult
+	// Outputs of the same transaction are adjacent in expiry scan order.
+	var prevTx chainhash.Hash
+	var txID string
 	for _, utxo := range scanned {
+		if c.MinAmountSat != nil && utxo.Amount < *c.MinAmountSat {
+			continue
+		}
+		if txID == "" || prevTx != utxo.OutPoint.Hash {
+			prevTx = utxo.OutPoint.Hash
+			txID = prevTx.String()
+		}
 		blocksToExpiry := int64(utxo.ExpiryKey) - int64(currentHeight)
 		var createHeight uint64
 		if windowBlocks > 0 && utxo.ExpiryKey >= windowBlocks {
 			createHeight = utxo.ExpiryKey - windowBlocks
 		}
 
-		// Fetch UTXO amount from the UTXO set.
-		var amountSat int64
-		entry, fetchErr := s.cfg.Chain.FetchUtxoEntry(utxo.OutPoint)
-		if fetchErr == nil && entry != nil && !entry.IsSpent() {
-			amountSat = entry.Amount()
-		}
-
-		r := btcjson.ExpiringUTXOResult{
-			TxID:           utxo.OutPoint.Hash.String(),
+		results = append(results, btcjson.ExpiringUTXOResult{
+			TxID:           txID,
 			Vout:           utxo.OutPoint.Index,
 			ExpiryHeight:   utxo.ExpiryKey,
 			CreateHeight:   createHeight,
 			BlocksToExpiry: blocksToExpiry,
-			AmountSat:      amountSat,
-		}
-
-		// Track last scanned for pagination cursor (regardless of filter).
-		lastScanned = &r
-
-		// Apply min_amount_sat filter.
-		if c.MinAmountSat != nil && amountSat < *c.MinAmountSat {
-			continue
-		}
-		results = append(results, r)
+			AmountSat:      utxo.Amount,
+		})
 	}
 
 	// Pagination cursor is based on the last *scanned* item (not the last
 	// filtered-in item) so clients can always make progress.
 	var nextHeight *int32
 	var nextOutpoint *string
-	if hasMore && lastScanned != nil {
-		next := int32(lastScanned.ExpiryHeight)
+	if hasMore && len(scanned) > 0 {
+		lastScanned := scanned[len(scanned)-1]
+		next := int32(lastScanned.ExpiryKey)
 		nextHeight = &next
-		cursor := fmt.Sprintf("%s:%d", lastScanned.TxID, lastScanned.Vout)
+		cursor := lastScanned.OutPoint.String()
 		nextOutpoint = &cursor
 	}
 
@@ -4226,9 +4225,11 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	_ = cmd.(*btcjson.GetReapPlanCmd) // no parameters
 
+	var best *blockchain.BestState
 	nextHeight := int32(0)
 	if s.cfg.Chain != nil {
-		nextHeight = s.cfg.Chain.BestSnapshot().Height + 1
+		best = s.cfg.Chain.BestSnapshot()
+		nextHeight = best.Height + 1
 	}
 
 	// Index must be present.
@@ -4279,104 +4280,82 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		}
 	}
 
-	// Collect expired outpoints to build the UTXO view.
-	fromKey := uint64(0)
-	toKey := uint64(nextHeight)
-	scanBatch := p.ScanBatch
-	prefixLimit := p.PrefixCandidateLimit()
-	maxCandidates := prefixLimit * 20
-	if maxCandidates < prefixLimit {
-		maxCandidates = prefixLimit
+	// Match the configured template policy, including its exclusive weight
+	// limit. The RPC only previews the REAP portion of a template.
+	var maxWeight int64
+	if cfg != nil {
+		maxWeight = int64(cfg.BlockMaxWeight)
 	}
-	if maxCandidates > 50000 {
-		maxCandidates = 50000
+	result, err := previewREAP(s, nextHeight, p, maxWeight)
+	if err != nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+			fmt.Sprintf("REAP preview failed: %v", err))
+	}
+	// The index and UTXO view use separate read transactions. Discard a
+	// stale plan if a new tip was published while preparing the preview.
+	hash, height, err := s.cfg.ExpiryIndex.IndexTip()
+	if err != nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+			fmt.Sprintf("failed to read expiry index tip: %v", err))
+	}
+	if best == nil || height != best.Height || *hash != best.Hash ||
+		s.cfg.Chain.BestSnapshot() != best {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+			"chain or expiry index tip changed, retry the REAP preview")
+	}
+	return result, nil
+}
+
+// previewREAP uses the same bounded strict prefix and serialized weight checks
+// as maybeBuildREAPTx. An outpoint-ordered page is not a valid substitute for
+// the amount-ordered prefix when many entries share an expiry height.
+func previewREAP(s *rpcServer, nextHeight int32, p reap.REAPParams,
+	maxWeight int64) (*btcjson.GetReapPlanResult, error) {
+
+	result := &btcjson.GetReapPlanResult{
+		Height: nextHeight, Enabled: true, Active: true,
+	}
+	candidates, err := s.cfg.ExpiryIndex.ReapPrefixCandidates(nextHeight, p.PrefixCandidateLimit())
+	if err != nil {
+		return nil, err
+	}
+	plan, err := reap.SelectPrefixCandidates(context.Background(), nextHeight, candidates, p)
+	if err != nil {
+		return nil, err
+	}
+	if len(plan.Inputs) == 0 {
+		return result, nil
 	}
 
-	outpoints := make([]wire.OutPoint, 0, maxCandidates)
-	var cursorAfter *wire.OutPoint
-	for len(outpoints) < maxCandidates {
-		rows, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringUTXOs(fromKey, toKey, scanBatch, cursorAfter)
-		if err != nil {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCInternal.Code,
-				Message: fmt.Sprintf("failed to scan expiring UTXOs: %v", err),
-			}
-		}
-		for _, r := range rows {
-			outpoints = append(outpoints, r.OutPoint)
-			if len(outpoints) >= maxCandidates {
-				break
-			}
-		}
-		if !hasMore || len(rows) == 0 {
-			break
-		}
-		last := rows[len(rows)-1]
-		fromKey = last.ExpiryKey
-		op := last.OutPoint
-		cursorAfter = &op
-	}
-
-	if len(outpoints) == 0 {
-		return &btcjson.GetReapPlanResult{
-			Height:  nextHeight,
-			Enabled: true,
-			Active:  true,
-			Picked:  0,
-		}, nil
-	}
-
-	// Build a dummy tx to fetch the required UTXO view.
+	// Only the selected inputs need scripts to build the actual blueprint.
 	dummy := wire.NewMsgTx(1)
-	for _, op := range outpoints {
-		op := op
+	for _, op := range plan.Inputs {
 		dummy.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
 	}
 	view, err := s.cfg.Chain.FetchUtxoView(btcutil.NewTx(dummy))
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: fmt.Sprintf("failed to fetch UTXO view: %v", err),
-		}
+		return nil, err
 	}
-
-	// Run REAP candidate selection (read-only).
-	plan, err := reap.SelectCandidates(context.Background(), nextHeight, s.cfg.ExpiryIndex, view, p)
+	tx, plan, _, err := reap.BuildBudgetedBlueprint(plan, view, p, maxWeight)
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: fmt.Sprintf("REAP candidate selection failed: %v", err),
-		}
+		return nil, err
+	}
+	if tx == nil {
+		return result, nil
 	}
 
-	if len(plan.Inputs) == 0 {
-		return &btcjson.GetReapPlanResult{
-			Height:  nextHeight,
-			Enabled: true,
-			Active:  true,
-			Picked:  0,
-		}, nil
-	}
-
-	// Build dry-run summary.
+	// Preserve the RPC's model estimate for the final (possibly trimmed)
+	// prefix. The budget decision above uses actual serialized weight.
 	summary, err := reap.BuildDryRunSummary(plan, view, p)
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: fmt.Sprintf("REAP dry-run summary failed: %v", err),
-		}
+		return nil, err
 	}
-
-	return &btcjson.GetReapPlanResult{
-		Height:      nextHeight,
-		Enabled:     true,
-		Active:      true,
-		Picked:      summary.Picked,
-		TaxTotal:    summary.TaxTotal,
-		RefundTotal: summary.RefundTotal,
-		EstWeight:   summary.EstWeight,
-		MarkerHash:  summary.MarkerHash,
-	}, nil
+	result.Picked = summary.Picked
+	result.TaxTotal = summary.TaxTotal
+	result.RefundTotal = summary.RefundTotal
+	result.EstWeight = summary.EstWeight
+	result.MarkerHash = summary.MarkerHash
+	return result, nil
 }
 
 // handleGetExpiryCommitment implements the getexpirycommitment command.
