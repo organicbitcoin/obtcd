@@ -409,6 +409,9 @@ func TestSmartRebuildChoosesExpectedStrategy(t *testing.T) {
 			for height := test.indexTipHeight + 1; height <= test.chainTipHeight; height++ {
 				if height >= 0 {
 					mock.blocks[height] = createTestBlock(t, height)
+					if parent := mock.blocks[height-1]; parent != nil {
+						mock.blocks[height].MsgBlock().Header.PrevBlock = *parent.Hash()
+					}
 				}
 			}
 			idx.chain = mock
@@ -459,6 +462,9 @@ func TestTryFastRebuildOrFallbackRestartsIncrementalFromCleanState(t *testing.T)
 	}
 	for height := int32(0); height <= 5; height++ {
 		mock.blocks[height] = createTestBlock(t, height)
+		if parent := mock.blocks[height-1]; parent != nil {
+			mock.blocks[height].MsgBlock().Header.PrevBlock = *parent.Hash()
+		}
 	}
 	idx.chain = mock
 

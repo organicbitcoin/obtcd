@@ -41,6 +41,26 @@ func BIP30Replacements() [2]BIP30Replacement {
 	return bip30Replacements
 }
 
+var (
+	block91812Hash = newHashFromStr("00000000000af0aed4792b1acee3d966af36cf5def14935db8de83d6f9306f2f")
+	block91722Hash = newHashFromStr("00000000000271a2dc26e7667f8419f2e15416dc6955e5a6c6cdf3f2574dd08e")
+)
+
+// IsBIP30Original reports whether op is one of the two historical coinbase
+// outputs in its original block. The repeated transaction alone cannot
+// distinguish the original block from the overwrite or a different fork.
+func IsBIP30Original(block *btcutil.Block, op wire.OutPoint) bool {
+	switch block.Height() {
+	case bip30Replacements[0].OriginalHeight:
+		return op == bip30Replacements[0].OutPoint &&
+			block.Hash().IsEqual(block91812Hash)
+	case bip30Replacements[1].OriginalHeight:
+		return op == bip30Replacements[1].OutPoint &&
+			block.Hash().IsEqual(block91722Hash)
+	}
+	return false
+}
+
 // BIP30Overwrite reports the outpoint and original creation height only for
 // the two exact Bitcoin blocks and their original coinbase outputs.
 func BIP30Overwrite(block *btcutil.Block) (wire.OutPoint, int32, bool) {
