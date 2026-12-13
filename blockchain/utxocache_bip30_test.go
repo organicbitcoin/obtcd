@@ -56,9 +56,9 @@ func TestUtxoCacheBIP30Overwrite(t *testing.T) {
 				cache := newUtxoCache(db, 1<<20)
 				flush := func(block *btcutil.Block, view *UtxoViewpoint) {
 					t.Helper()
+					state := &BestState{Hash: *block.Hash()}
 					err := db.Update(func(tx database.Tx) error {
-						state := &BestState{Hash: *block.Hash()}
-						if err := cache.flush(tx, FlushRequired, state); err != nil {
+						if err := cache.writeCache(tx, state); err != nil {
 							return err
 						}
 						return dbPutUtxoView(tx, view)
@@ -66,8 +66,9 @@ func TestUtxoCacheBIP30Overwrite(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+					cache.finishFlush(state)
 				}
-				if err := cache.addTxOuts(first.Transactions()[0], first.Height()); err != nil {
+				if err := cache.addTxOut(op, first.MsgBlock().Transactions[0].TxOut[0], true, first.Height()); err != nil {
 					t.Fatal(err)
 				}
 				if test.persist {
