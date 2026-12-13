@@ -7,6 +7,7 @@ package expiryindex
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1085,13 +1086,18 @@ func TestDisconnectBlockErrorsOnShortSpentJournal(t *testing.T) {
 		wire.OutPoint{Hash: chainhash.DoubleHashH([]byte("indexed")), Index: 0},
 		wire.OutPoint{Hash: chainhash.DoubleHashH([]byte("prestart")), Index: 1},
 	)
+	if err := db.Update(func(dbTx database.Tx) error {
+		return idx.ConnectBlock(dbTx, block, nil)
+	}); err != nil {
+		t.Fatalf("seed connected block: %v", err)
+	}
 	shortSpentJournal := []blockchain.SpentTxOut{{Height: 149}}
 
 	err = db.Update(func(dbTx database.Tx) error {
 		return idx.DisconnectBlock(dbTx, block, shortSpentJournal)
 	})
-	if err == nil {
-		t.Fatal("expected DisconnectBlock to fail with undersized spent journal")
+	if err == nil || !strings.Contains(err.Error(), "stxo index 1 out of range") {
+		t.Fatalf("expected undersized spent journal error, got %v", err)
 	}
 }
 

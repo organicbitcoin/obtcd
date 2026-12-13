@@ -119,7 +119,14 @@ func (idx *ExpiryIndex) SetChainAccessor(chain ChainAccessor) {
 	if idx.disabled || !idx.initialized {
 		return
 	}
-	if err := idx.smartRebuild(idx.curTipHeight); err != nil {
+	// Block callbacks may have returned before a surrounding transaction
+	// was aborted. Always resume from the durable tip.
+	_, height, err := idx.IndexTip()
+	if err != nil {
+		log.Errorf("ExpiryIndex: cannot read deferred rebuild tip: %v", err)
+		return
+	}
+	if err := idx.smartRebuild(height); err != nil {
 		log.Errorf("ExpiryIndex: deferred smartRebuild failed: %v", err)
 	}
 }
@@ -369,7 +376,7 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 			for _, txIn := range msgTx.TxIn {
 				op := &txIn.PreviousOutPoint
 
-				if err := idx.removeIndexedOutput(dbTx, op, mh); err != nil {
+				if err := idx.removeIndexedOutput(dbTx, op, mh, nil); err != nil {
 					return fmt.Errorf("failed to disconnect txout %v: %v",
 						txIn.PreviousOutPoint, err)
 				}
@@ -506,7 +513,7 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 				Index: uint32(voutIdx),
 			}
 
-			if err := idx.removeIndexedOutput(dbTx, outpoint, mh); err != nil {
+			if err := idx.removeIndexedOutput(dbTx, outpoint, mh, block); err != nil {
 				return fmt.Errorf("failed to disconnect txout %v: %v", outpoint, err)
 			}
 		}
@@ -723,13 +730,14 @@ func (idx *ExpiryIndex) shouldIndexCreateHeight(createHeight int32) bool {
 
 // disconnectTxOut removes a UTXO from the expiry index
 func (idx *ExpiryIndex) disconnectTxOut(dbTx database.Tx, outpoint *wire.OutPoint) error {
-	return idx.removeIndexedOutput(dbTx, outpoint, nil)
+	return idx.removeIndexedOutput(dbTx, outpoint, nil, nil)
 }
 
-// removeIndexedOutput removes exactly the entry present in the index. On a
-// deep rollback the overwritten original may already be absent. Subtracting
-// its nominal key again would leave an extra factor in the denominator.
-func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.OutPoint, mh *MuHash) error {
+// removeIndexedOutput removes an indexed output. For a spend, createdIn is
+// nil because the input may predate indexing. During rollback, the caller
+// passes the block that created the output so we can verify its mapping.
+func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.OutPoint,
+	mh *MuHash, createdIn *btcutil.Block) error {
 	encodedOutpoint := encodeOutPoint(outpoint)
 
 	// Get the expiry key for this outpoint
@@ -740,13 +748,25 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 
 	encodedExpiryKey := outpointBucket.Get(encodedOutpoint)
 	if encodedExpiryKey == nil {
-		// Not found - this could be a UTXO that was created before indexing started
-		return nil
+		// Disconnecting an overwrite does not restore the original.
+		// A deeper rollback therefore has nothing left to subtract.
+		if createdIn == nil || (idx.params.Net == wire.ObtcMainNet &&
+			blockchain.IsBIP30Original(createdIn, *outpoint)) {
+			return nil
+		}
+		return fmt.Errorf("inconsistent index: missing expiry mapping for output created at height %d", createdIn.Height())
 	}
 
 	expiryKey, err := decodeExpiryKey(encodedExpiryKey)
 	if err != nil {
 		return fmt.Errorf("failed to decode expiry key: %v", err)
+	}
+	if createdIn != nil {
+		expected := idx.expiryParams.CalculateExpiryKey(createdIn.Height())
+		if expiryKey != expected {
+			return fmt.Errorf("inconsistent index: unexpected expiry key %d for output created at height %d, want %d",
+				expiryKey, createdIn.Height(), expected)
+		}
 	}
 
 	expiryBucket := dbTx.Metadata().Bucket(bktExpiry2Outpoints)
@@ -1329,9 +1349,6 @@ type ExpiryIndexStats struct {
 
 // smartRebuild determines the optimal strategy for building/updating the index
 func (idx *ExpiryIndex) smartRebuild(indexTipHeight int32) error {
-	// Get the current blockchain tip height
-	// Note: This should be provided by the blockchain instance
-	// For now, we'll assume it's accessible via a method
 	chainTipHeight := idx.getChainTipHeight()
 
 	// Calculate the lag between index and chain
@@ -1349,7 +1366,21 @@ func (idx *ExpiryIndex) smartRebuild(indexTipHeight int32) error {
 		log.Infof("ExpiryIndex: Significant lag detected (%d blocks), using fast rebuild", lag)
 		return idx.tryFastRebuildOrFallback(chainTipHeight)
 	} else if lag > 0 {
-		// Small lag - incremental catch-up is more efficient
+		// The manager checks for orphan tips after Init. Do not mask an
+		// orphan by appending blocks from the new branch before rollback.
+		if source, ok := idx.chain.(interface {
+			MainChainHasBlock(*chainhash.Hash) bool
+		}); ok {
+			hash, _, err := idx.IndexTip()
+			if err != nil {
+				return err
+			}
+			if !source.MainChainHasBlock(hash) {
+				log.Infof("ExpiryIndex: deferring detached tip %v to index manager", hash)
+				return nil
+			}
+		}
+
 		log.Infof("ExpiryIndex: Small lag detected (%d blocks), using incremental catch-up", lag)
 		return idx.incrementalCatchUp(indexTipHeight, chainTipHeight)
 	}
@@ -1565,6 +1596,17 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 		return errRebuildInterrupted
 	}
 
+	if err := idx.requireChain(); err != nil {
+		return err
+	}
+	parent, tip, err := idx.IndexTip()
+	if err != nil {
+		return err
+	}
+	if tip != fromHeight {
+		return fmt.Errorf("expiry catch-up requested from %d, persisted tip is %d", fromHeight, tip)
+	}
+
 	log.Infof("ExpiryIndex: Incremental catch-up from %d to %d", fromHeight, toHeight)
 	startTime := time.Now()
 
@@ -1578,19 +1620,27 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 			return fmt.Errorf("failed to get block at height %d: %v", height, err)
 		}
 
-		// Get spent transaction outputs for this block
-		stxos, err := idx.getSpentTxOuts(height)
-		if err != nil {
-			return fmt.Errorf("failed to get spent txouts for height %d: %v", height, err)
+		if block == nil || block.Height() != height {
+			return fmt.Errorf("expiry catch-up received an unexpected block at height %d", height)
+		}
+		if block.MsgBlock().Header.PrevBlock != *parent {
+			return fmt.Errorf("expiry catch-up at height %d: parent %v does not match indexed tip %v",
+				height, block.MsgBlock().Header.PrevBlock, parent)
 		}
 
-		// Update index with this block
+		// Read the journal for the exact block we checked. A second
+		// height lookup can select a different branch during a reorg.
+		stxos, err := idx.chain.FetchSpendJournal(block)
+		if err != nil {
+			return fmt.Errorf("failed to get spent txouts for height %d: %w", height, err)
+		}
 		err = idx.db.Update(func(dbTx database.Tx) error {
 			return idx.ConnectBlock(dbTx, block, stxos)
 		})
 		if err != nil {
-			return fmt.Errorf("failed to connect block %d: %v", height, err)
+			return fmt.Errorf("failed to connect block %d: %w", height, err)
 		}
+		parent = block.Hash()
 
 		// Log progress periodically
 		if height%1000 == 0 || height == toHeight {
@@ -1642,16 +1692,4 @@ func (idx *ExpiryIndex) getBlockByHeight(height int32) (*btcutil.Block, error) {
 		return nil, err
 	}
 	return idx.chain.BlockByHeight(height)
-}
-
-// getSpentTxOuts retrieves spent transaction outputs for a block at the given height.
-func (idx *ExpiryIndex) getSpentTxOuts(height int32) ([]blockchain.SpentTxOut, error) {
-	if err := idx.requireChain(); err != nil {
-		return nil, err
-	}
-	block, err := idx.chain.BlockByHeight(height)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get block at height %d: %v", height, err)
-	}
-	return idx.chain.FetchSpendJournal(block)
 }

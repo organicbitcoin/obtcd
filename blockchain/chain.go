@@ -561,12 +561,8 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 // connectBlock handles connecting the passed node/block to the end of the main
 // (best) chain.
 //
-// Passing in a utxo view is optional.  If the passed in utxo view is nil,
-// connectBlock will assume that the utxo cache has already connected all the
-// txs in the block being connected.
-// If a utxo view is passed in, this passed utxo view must have all referenced
-// txos the block spends marked as spent and all of the new txos the block creates
-// added to it.
+// The private view must contain the updated inputs and outputs for this
+// block. The cache takes ownership of those entries after commit.
 //
 // The passed stxos slice must be populated with all of the information for the
 // spent txos.  This approach is used because the connection validation that
@@ -575,7 +571,11 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
-	stxos []SpentTxOut) error {
+	view *UtxoViewpoint, stxos []SpentTxOut) error {
+
+	if view == nil {
+		return AssertError("connectBlock requires a staged UTXO view")
+	}
 
 	// Make sure it's extending the end of the best chain.
 	prevHash := &block.MsgBlock().Header.PrevBlock
@@ -617,7 +617,9 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		curTotalTxns+numTxns, CalcPastMedianTime(node),
 	)
 
-	// Atomically insert info into the database.
+	// A prune may need to persist both the previously committed cache
+	// and this block's private view before dropping recovery data.
+	var flushed bool
 	err = b.db.Update(func(dbTx database.Tx) error {
 		// If the pruneTarget isn't 0, we should attempt to delete older blocks
 		// from the database.
@@ -649,10 +651,13 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 				if needsFlush {
 					// Since the deleted hashes are past our last
 					// flush block, flush the utxo cache now.
-					err = b.utxoCache.flush(dbTx, FlushRequired, state)
-					if err != nil {
+					if err := b.utxoCache.writeCache(dbTx, state); err != nil {
 						return err
 					}
+					if err := dbPutUtxoView(dbTx, view); err != nil {
+						return err
+					}
+					flushed = true
 				}
 			}
 		}
@@ -693,6 +698,12 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		return err
 	}
 
+	if flushed {
+		b.utxoCache.finishFlush(state)
+	} else {
+		b.utxoCache.applyBlockView(block, view)
+	}
+
 	// This node is now the end of the best chain.
 	b.bestChain.SetTip(node)
 
@@ -716,9 +727,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 
 	// Since we may have changed the UTXO cache, we make sure it didn't exceed its
 	// maximum size.  If we're pruned and have flushed already, this will be a no-op.
-	return b.db.Update(func(dbTx database.Tx) error {
-		return b.utxoCache.flush(dbTx, FlushIfNeeded, state)
-	})
+	return b.utxoCache.flush(FlushIfNeeded, b.BestSnapshot())
 }
 
 // disconnectBlock handles disconnecting the passed node/block from the end of
@@ -780,7 +789,7 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 		// reorganization modifies the database directly, the cache
 		// will be left in an inconsistent state if we don't flush it
 		// prior to the dbPutUtxoView that happens below.
-		err = b.utxoCache.flush(dbTx, FlushRequired, state)
+		err = b.utxoCache.writeCache(dbTx, state)
 		if err != nil {
 			return err
 		}
@@ -822,6 +831,7 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 	if err != nil {
 		return err
 	}
+	b.utxoCache.finishFlush(state)
 
 	// Prune fully spent entries and mark all entries in the view unmodified
 	// now that the modifications have been committed to the database.
@@ -942,10 +952,7 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		n := e.Value.(*blockNode)
 		block := attachBlocks[i]
 
-		// Update the cache to mark all utxos referenced by the block
-		// as spent and add all transactions being created by this block
-		// to it.  Also, provide an stxo slice so the spent txout
-		// details are generated.
+		// Isolate each attachment until the index and chain writes commit.
 		if err := checkReapGlobalPrefix(block, n.height,
 			b.reapPrefixSource, b.chainParams); err != nil {
 			if _, ok := err.(RuleError); ok {
@@ -954,13 +961,13 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 			return err
 		}
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
-		err = b.utxoCache.connectTransactions(block, &stxos)
-		if err != nil {
+		pending := NewUtxoViewpoint()
+		if err := pending.stageBlock(b.utxoCache, block, &stxos); err != nil {
 			return err
 		}
 
 		// Update the database and chain state.
-		err = b.connectBlock(n, block, stxos)
+		err = b.connectBlock(n, block, pending, stxos)
 		if err != nil {
 			return err
 		}
@@ -1187,24 +1194,14 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		// Skip checks if node has already been fully validated.
 		fastAdd = fastAdd || b.index.NodeStatus(node).KnownValid()
 
-		// Perform several checks to verify the block can be connected
-		// to the main chain without violating any rules and without
-		// actually connecting the block.
+		// Keep spends and outputs private until the database accepts the
+		// block. Validation already builds the view and can supply the
+		// spend journal without connecting every transaction a second time.
+		view := NewUtxoViewpoint()
+		view.SetBestHash(parentHash)
+		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
 		if !fastAdd {
-			// We create a viewpoint here to avoid spending or adding new
-			// coins to the utxo cache.
-			//
-			// checkConnectBlock spends and adds utxos before doing the
-			// signature validation and if the signature validation fails,
-			// we would be forced to undo the utxo cache.
-			//
-			// TODO (kcalvinalvin): Doing all of the validation before connecting
-			// the tx inside check connect block would allow us to pass the utxo
-			// cache directly to the check connect block.  This would save on the
-			// expensive memory allocation done by fetch input utxos.
-			view := NewUtxoViewpoint()
-			view.SetBestHash(parentHash)
-			err := b.checkConnectBlock(node, block, view, nil)
+			err := b.checkConnectBlock(node, block, view, &stxos)
 			if err == nil {
 				b.index.SetStatusFlags(node, statusValid)
 			} else if _, ok := err.(RuleError); ok {
@@ -1220,8 +1217,6 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 			}
 		}
 
-		// Connect the transactions to the cache.  All the txs are considered valid
-		// at this point as they have passed validation or was considered valid already.
 		if err := checkReapGlobalPrefix(block, node.height,
 			b.reapPrefixSource, b.chainParams); err != nil {
 			if _, ok := err.(RuleError); ok {
@@ -1230,14 +1225,14 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 			}
 			return false, err
 		}
-		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
-		err := b.utxoCache.connectTransactions(block, &stxos)
-		if err != nil {
-			return false, err
+		if fastAdd {
+			if err := view.stageBlock(b.utxoCache, block, &stxos); err != nil {
+				return false, err
+			}
 		}
 
 		// Connect the block to the main chain.
-		err = b.connectBlock(node, block, stxos)
+		err := b.connectBlock(node, block, view, stxos)
 		if err != nil {
 			// If we got hit with a rule error, then we'll mark
 			// that status of the block as invalid and flush the

@@ -226,6 +226,31 @@ func outpointFromInt(i int) wire.OutPoint {
 	return wire.OutPoint{Hash: hash, Index: uint32(i)}
 }
 
+// Single-entry helpers exercise the same publication path as full blocks.
+func (s *utxoCache) addTxOut(op wire.OutPoint, out *wire.TxOut, coinbase bool, height int32) error {
+	view := NewUtxoViewpoint()
+	view.addTxOut(op, out, coinbase, height)
+	if entry := view.LookupEntry(op); entry != nil {
+		s.applyEntry(op, entry, false)
+	}
+	return nil
+}
+
+func (s *utxoCache) addTxIn(in *wire.TxIn, _ *[]SpentTxOut) error {
+	op := in.PreviousOutPoint
+	view := NewUtxoViewpoint()
+	if err := view.fetchUtxosFromCache(s, []wire.OutPoint{op}); err != nil {
+		return err
+	}
+	entry := view.LookupEntry(op)
+	if entry == nil {
+		return fmt.Errorf("missing test input %v", op)
+	}
+	entry.Spend()
+	s.applyEntry(op, entry, false)
+	return nil
+}
+
 func TestUtxoCacheEntrySize(t *testing.T) {
 	type block struct {
 		txOuts []*wire.TxOut
@@ -475,9 +500,7 @@ func TestUtxoCacheFlush(t *testing.T) {
 	}
 
 	// Flush.
-	err = chain.db.Update(func(dbTx database.Tx) error {
-		return cache.flush(dbTx, FlushRequired, chain.stateSnapshot)
-	})
+	err = cache.flush(FlushRequired, chain.stateSnapshot)
 	if err != nil {
 		t.Fatalf("unexpected error while flushing cache: %v", err)
 	}
@@ -538,9 +561,7 @@ func TestUtxoCacheFlush(t *testing.T) {
 	}
 
 	// Flush.
-	err = chain.db.Update(func(dbTx database.Tx) error {
-		return cache.flush(dbTx, FlushRequired, chain.stateSnapshot)
-	})
+	err = cache.flush(FlushRequired, chain.stateSnapshot)
 	if err != nil {
 		t.Fatalf("unexpected error while flushing cache: %v", err)
 	}
@@ -575,9 +596,7 @@ func TestUtxoCacheFlush(t *testing.T) {
 	}
 
 	// Attempt to flush with flush periodic.  Shouldn't flush.
-	err = chain.db.Update(func(dbTx database.Tx) error {
-		return cache.flush(dbTx, FlushPeriodic, chain.stateSnapshot)
-	})
+	err = cache.flush(FlushPeriodic, chain.stateSnapshot)
 	if err != nil {
 		t.Fatalf("unexpected error while flushing cache: %v", err)
 	}
@@ -590,9 +609,7 @@ func TestUtxoCacheFlush(t *testing.T) {
 	cache.lastFlushTime = time.Now().Add(-time.Minute * 6)
 
 	// Attempt to flush with flush periodic.  Should flush now.
-	err = chain.db.Update(func(dbTx database.Tx) error {
-		return cache.flush(dbTx, FlushPeriodic, chain.stateSnapshot)
-	})
+	err = cache.flush(FlushPeriodic, chain.stateSnapshot)
 	if err != nil {
 		t.Fatalf("unexpected error while flushing cache: %v", err)
 	}
