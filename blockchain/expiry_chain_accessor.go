@@ -6,6 +6,7 @@ package blockchain
 
 import (
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -26,6 +27,12 @@ func NewExpiryChainAccessor(chain *BlockChain) *ExpiryChainAccessor {
 // BestHeight returns the current best chain tip height.
 func (a *ExpiryChainAccessor) BestHeight() int32 {
 	return a.chain.BestSnapshot().Height
+}
+
+// MainChainHasBlock lets the index manager unwind a detached index tip
+// before the expiry index attempts to catch up with the current branch.
+func (a *ExpiryChainAccessor) MainChainHasBlock(hash *chainhash.Hash) bool {
+	return a.chain.MainChainHasBlock(hash)
 }
 
 // BlockByHeight returns the block at the given height on the main chain.

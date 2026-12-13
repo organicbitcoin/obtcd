@@ -31,8 +31,8 @@ func TestChainAccessorNotSetErrors(t *testing.T) {
 	if _, err := idx.getBlockByHeight(10); err == nil || !strings.Contains(err.Error(), "chain accessor not set") {
 		t.Fatalf("expected chain accessor error from getBlockByHeight, got %v", err)
 	}
-	if _, err := idx.getSpentTxOuts(10); err == nil || !strings.Contains(err.Error(), "chain accessor not set") {
-		t.Fatalf("expected chain accessor error from getSpentTxOuts, got %v", err)
+	if err := idx.incrementalCatchUp(9, 10); err == nil || !strings.Contains(err.Error(), "chain accessor not set") {
+		t.Fatalf("expected chain accessor error from incrementalCatchUp, got %v", err)
 	}
 }
 

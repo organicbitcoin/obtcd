@@ -104,6 +104,9 @@ func TestSetChainAccessorIncrementalCatchUpMatchesLiveIndex(t *testing.T) {
 		}
 
 		block, newOut := buildSpendBlock(height, prevOut, commitRoot)
+		if parent := mock.blocks[height-1]; parent != nil {
+			block.MsgBlock().Header.PrevBlock = *parent.Hash()
+		}
 		stxos := []blockchain.SpentTxOut{{
 			Amount:     1_0000_0000,
 			PkScript:   []byte{0x51},
