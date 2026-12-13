@@ -399,6 +399,10 @@ type dbCache struct {
 //
 // The snapshot must be released after use by calling Release.
 func (c *dbCache) Snapshot() (*dbCacheSnapshot, error) {
+	// A flush must not drop the overlay between taking the LevelDB
+	// snapshot and capturing the corresponding cached keys.
+	c.cacheLock.RLock()
+	defer c.cacheLock.RUnlock()
 	dbSnapshot, err := c.ldb.GetSnapshot()
 	if err != nil {
 		str := "failed to open transaction"
@@ -408,13 +412,11 @@ func (c *dbCache) Snapshot() (*dbCacheSnapshot, error) {
 	// Since the cached keys to be added and removed use an immutable treap,
 	// a snapshot is simply obtaining the root of the tree under the lock
 	// which is used to atomically swap the root.
-	c.cacheLock.RLock()
 	cacheSnapshot := &dbCacheSnapshot{
 		dbSnapshot:    dbSnapshot,
 		pendingKeys:   c.cachedKeys,
 		pendingRemove: c.cachedRemove,
 	}
-	c.cacheLock.RUnlock()
 	return cacheSnapshot, nil
 }
 
@@ -437,6 +439,7 @@ func (c *dbCache) updateDB(fn func(ldbTx *leveldb.Transaction) error) error {
 
 	// Commit the leveldb transaction and convert any errors as needed.
 	if err := ldbTx.Commit(); err != nil {
+		ldbTx.Discard()
 		return convertErr("failed to commit leveldb transaction", err)
 	}
 	return nil
@@ -576,7 +579,9 @@ func (c *dbCache) needsFlush(tx *transaction) bool {
 func (c *dbCache) commitTx(tx *transaction) error {
 	// Flush the cache and write the current transaction directly to the
 	// database if a flush is needed.
-	if c.needsFlush(tx) {
+	// A prune must commit the removed locations to LevelDB before any
+	// flat file can disappear, even on a newly opened, nearly empty cache.
+	if tx.pruneEnd != 0 || c.needsFlush(tx) {
 		if err := c.flush(); err != nil {
 			if errors.Is(err, syscall.ENOSPC) {
 				log.Errorf("%v. Cannot save any more blocks "+

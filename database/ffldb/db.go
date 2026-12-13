@@ -74,6 +74,10 @@ var (
 	// writeLocKeyName is the key used to store the current write file
 	// location.
 	writeLocKeyName = []byte("ffldb-writeloc")
+
+	// Record a committed prune even when an old snapshot or a filesystem
+	// error keeps the first file on disk.
+	prunedKeyName = []byte("ffldb-pruned")
 )
 
 // Common error strings.
@@ -966,9 +970,10 @@ type transaction struct {
 	pendingBlocks    map[chainhash.Hash]int
 	pendingBlockData []pendingBlock
 
-	// Files that need to be deleted on commit.  These are the files that
-	// are marked as files to be deleted during pruning.
-	pendingDelFileNums []uint32
+	// A prune always removes a contiguous prefix [pruneStart, pruneEnd).
+	// An end of zero means that this transaction has no pending prune.
+	pruneStart, pruneEnd uint32
+	readers              *pruneReaders
 
 	// Keys that need to be stored or deleted on commit.
 	pendingKeys   *treap.Mutable
@@ -1597,9 +1602,6 @@ func (tx *transaction) close() {
 	tx.pendingBlocks = nil
 	tx.pendingBlockData = nil
 
-	// Clear pending file deletions.
-	tx.pendingDelFileNums = nil
-
 	// Clear pending keys that would have been written or deleted on commit.
 	tx.pendingKeys = nil
 	tx.pendingRemove = nil
@@ -1610,6 +1612,10 @@ func (tx *transaction) close() {
 		tx.snapshot = nil
 	}
 
+	if tx.readers != nil {
+		tx.db.prune.release(tx.db.store, tx.readers)
+		tx.readers = nil
+	}
 	tx.db.closeLock.RUnlock()
 
 	// Release the writer lock for writable transactions to unblock any
@@ -1626,17 +1632,8 @@ func (tx *transaction) close() {
 //
 // This function MUST only be called when there is pending data to be written.
 func (tx *transaction) writePendingAndCommit() error {
-	// Loop through all the pending file deletions and delete them.
-	// We do this first before doing any of the writes as we can't undo
-	// deletions of files.
-	for _, fileNum := range tx.pendingDelFileNums {
-		// Make sure the file is closed before attempting to delete it.
-		tx.db.store.closeFile(fileNum)
-
-		err := tx.db.store.deleteFileFunc(fileNum)
-		if err != nil {
-			// Nothing we can do if we fail to delete blocks besides
-			// return an error.
+	if tx.pruneEnd != 0 {
+		if err := tx.metaBucket.Put(prunedKeyName, []byte{1}); err != nil {
 			return err
 		}
 	}
@@ -1688,12 +1685,20 @@ func (tx *transaction) writePendingAndCommit() error {
 
 	// Atomically update the database cache.  The cache automatically
 	// handles flushing to the underlying persistent storage database.
-	return tx.db.cache.commitTx(tx)
+	if err := tx.db.cache.commitTx(tx); err != nil {
+		rollback()
+		return err
+	}
+	if tx.pruneEnd != 0 {
+		tx.db.prune.schedule(tx.db.store, tx.pruneStart, tx.pruneEnd)
+	}
+	return nil
 }
 
-// PruneBlocks deletes the block files until it reaches the target size
-// (specified in bytes).  Throws an error if the target size is below
-// the maximum size of a single block file.
+// PruneBlocks stages removal of a prefix of block files. Commit drops
+// the block locations before removing the files. Old snapshots and
+// filesystem errors may delay disk reclamation. The target in bytes must
+// be at least the maximum size of a single block file.
 //
 // This function is part of the database.Tx interface implementation.
 func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) {
@@ -1742,38 +1747,28 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 		totalSize-targetSize,
 		targetSize/(1024*1024))
 
-	deletedFiles := make(map[uint32]struct{})
-
-	// We use < not <= so that the last file is never deleted.  There are other checks in place
-	// but setting it to < here doesn't hurt.
-	for i := uint32(first); i < uint32(last); i++ {
-		// Add the block file to be deleted to the list of files pending deletion to
-		// delete when the transaction is committed.
-		if tx.pendingDelFileNums == nil {
-			tx.pendingDelFileNums = make([]uint32, 0, 1)
-		}
-		tx.pendingDelFileNums = append(tx.pendingDelFileNums, i)
-
-		// Add the file index to the deleted files map so that we can later
-		// delete the block location index.
-		deletedFiles[i] = struct{}{}
-
-		// If we're already at or below the target usage, break and don't
-		// try to delete more files.
+	// Preserve the last file, which may be the active writer. Select a
+	// half-open range so repeated calls can only extend an existing prune.
+	start, end := uint32(first), uint32(first)
+	for end < uint32(last) && totalSize > targetSize {
+		end++
 		totalSize -= maxSize
-		if totalSize <= targetSize {
-			break
-		}
 	}
 
-	// Delete the indexed block locations for the files that we've just deleted.
+	// Older readers can defer physical deletion. Avoid another complete
+	// index scan if this transaction or a committed prune covers the range.
+	if end <= tx.pruneEnd || tx.db.prune.covers(end) {
+		return nil, nil
+	}
+	tx.pruneStart, tx.pruneEnd = start, end
+
+	// Remove the locations in the same transaction as the chain state.
 	var deletedBlockHashes []chainhash.Hash
 	cursor := tx.blockIdxBucket.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
 		loc := deserializeBlockLoc(cursor.Value())
 
-		_, found := deletedFiles[loc.blockFileNum]
-		if found {
+		if loc.blockFileNum >= start && loc.blockFileNum < end {
 			deletedBlockHashes = append(deletedBlockHashes, *(*chainhash.Hash)(cursor.Key()))
 			err := cursor.Delete()
 			if err != nil {
@@ -1782,7 +1777,7 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 		}
 	}
 
-	log.Tracef("Finished pruning. Database now at %d bytes", totalSize)
+	log.Tracef("Staged prune to approximately %d bytes", totalSize)
 
 	return deletedBlockHashes, nil
 }
@@ -1791,15 +1786,16 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 //
 // This function is part of the database.Tx interface implementation.
 func (tx *transaction) BeenPruned() (bool, error) {
-	first, last, _, err := scanBlockFiles(tx.db.store.basePath)
-	if err != nil {
+	if err := tx.checkClosed(); err != nil {
 		return false, err
 	}
-
-	// If the database is pruned, then the first .fdb will not be there.
-	// We also check that there isn't just 1 file on disk or if there are
-	// no files on disk by checking if first != last.
-	return first != 0 && (first != last), nil
+	if tx.metaBucket.Get(prunedKeyName) != nil {
+		return true, nil
+	}
+	// Older databases have no marker. One retained file is sufficient
+	// evidence when its number is greater than zero.
+	first, _, _, err := scanBlockFiles(tx.db.store.basePath)
+	return first > 0, err
 }
 
 // Commit commits all changes that have been made to the root metadata bucket
@@ -1865,6 +1861,8 @@ type db struct {
 	closed    bool         // Is the database closed?
 	store     *blockStore  // Handles read/writing blocks to flat files.
 	cache     *dbCache     // Cache layer which wraps underlying leveldb DB.
+
+	prune pruneState
 }
 
 // Enforce db implements the database.DB interface.
@@ -1907,10 +1905,17 @@ func (db *db) begin(writable bool) (*transaction, error) {
 			nil)
 	}
 
-	// Grab a snapshot of the database cache (which in turn also handles the
-	// underlying database).
+	// Register before obtaining the snapshot so a concurrent prune cannot
+	// miss a reader that still sees the previous locations.
+	var readers *pruneReaders
+	if !writable {
+		readers = db.prune.acquire()
+	}
 	snapshot, err := db.cache.Snapshot()
 	if err != nil {
+		if readers != nil {
+			db.prune.release(db.store, readers)
+		}
 		db.closeLock.RUnlock()
 		if writable {
 			db.writeLock.Unlock()
@@ -1922,6 +1927,7 @@ func (db *db) begin(writable bool) (*transaction, error) {
 	// The metadata and block index buckets are internal-only buckets, so
 	// they have defined IDs.
 	tx := &transaction{
+		readers:       readers,
 		writable:      writable,
 		db:            db,
 		snapshot:      snapshot,

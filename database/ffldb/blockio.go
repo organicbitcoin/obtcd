@@ -345,11 +345,14 @@ func (s *blockStore) blockFile(fileNum uint32) (*lockableFile, error) {
 	// When the requested block file is open for writes, return it.
 	wc := s.writeCursor
 	wc.RLock()
-	if fileNum == wc.curFileNum && wc.curFile.file != nil {
+	if fileNum == wc.curFileNum {
 		obf := wc.curFile
 		obf.RLock()
-		wc.RUnlock()
-		return obf, nil
+		if obf.file != nil {
+			wc.RUnlock()
+			return obf, nil
+		}
+		obf.RUnlock()
 	}
 	wc.RUnlock()
 
@@ -458,6 +461,13 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 		wc.Lock()
 		wc.curFile.Lock()
 		if wc.curFile.file != nil {
+			// A later commit syncs the current file only. Flush this one
+			// before advancing the write cursor across the file boundary.
+			if err := wc.curFile.file.Sync(); err != nil {
+				wc.curFile.Unlock()
+				wc.Unlock()
+				return blockLocation{}, makeDbErr(database.ErrDriverSpecific, "failed to sync completed block file", err)
+			}
 			_ = wc.curFile.file.Close()
 			wc.curFile.file = nil
 		}
@@ -680,6 +690,8 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
 	// Grab the write cursor mutex since it is modified throughout this
 	// function.
 	wc := s.writeCursor
+	s.obfMutex.Lock()
+	defer s.obfMutex.Unlock()
 	wc.Lock()
 	defer wc.Unlock()
 

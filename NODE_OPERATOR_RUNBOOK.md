@@ -142,6 +142,22 @@ Older databases can require a one-time full counter scan. See [index
 storage](blockchain/expiryindex/README.md) before classifying a slow first
 start as a stalled process.
 
+### Interrupted index rebuild or delayed pruning
+
+If startup reports `failed to clear expiry index for rebuild`, preserve
+the error and the stopped database. The node refuses to replay blocks
+over a partial index. Check free space, write access and storage health
+before retrying on an isolated copy. Apply the BIP30 checks below first
+if the logs also report an audit failure.
+
+For a pruned node, old readers may briefly keep block files after their
+locations have been removed from the current index. A
+`Prune committed but could not remove block file` warning means the
+logical prune succeeded and disk space is still in use. Check filesystem
+errors and permissions. A subsequent prune covering the same files will
+retry cleanup. Monitor free space and stop gracefully before it runs out.
+Never remove individual files by hand.
+
 ### BIP30 upgrade check
 
 For an existing OBTC mainnet index at height 91722 or later without a
