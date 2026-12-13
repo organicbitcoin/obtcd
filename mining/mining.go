@@ -621,6 +621,15 @@ mempoolLoop:
 	// transaction.
 	blockWeight := uint32((blockHeaderOverhead * blockchain.WitnessScaleFactor) +
 		blockchain.GetTransactionWeight(coinbaseTx))
+	// Reserve the expiry output before selecting transactions. The actual
+	// root is read later and appended after any witness commitment. With
+	// at most three coinbase outputs, the output count stays one byte.
+	ep := chaincfg.GetExpiryParams(g.chainParams)
+	expiryActive := ep != nil && nextBlockHeight >= ep.ExpiryCommitmentEnableAtHeight
+	if expiryActive {
+		out := wire.TxOut{PkScript: make([]byte, expiryindex.ExpiryCommitmentScriptLen)}
+		blockWeight += uint32(out.SerializeSize()) * blockchain.WitnessScaleFactor
+	}
 	blockSigOpCost := coinbaseSigOpCost
 	totalFees := int64(0)
 
@@ -635,6 +644,7 @@ mempoolLoop:
 	segwitActive := segwitState == blockchain.ThresholdActive
 
 	witnessIncluded := false
+	var witnessWeight uint32
 
 	var plannedREAPTx *btcutil.Tx
 	var plannedREAPFee int64
@@ -663,6 +673,7 @@ mempoolLoop:
 		// depending on the sort order) transaction.
 		prioItem := heap.Pop(priorityQueue).(*txPrioItem)
 		tx := prioItem.tx
+		firstWitness := segwitActive && !witnessIncluded && tx.HasWitness()
 
 		switch {
 		// If segregated witness has not been activated yet, then we
@@ -670,17 +681,9 @@ mempoolLoop:
 		case !segwitActive && tx.HasWitness():
 			continue
 
-		// Otherwise, Keep track of if we've included a transaction
-		// with witness data or not. If so, then we'll need to include
-		// the witness commitment as the last output in the coinbase
-		// transaction.
-		case segwitActive && !witnessIncluded && tx.HasWitness():
-			// If we're about to include a transaction bearing
-			// witness data, then we'll also need to include a
-			// witness commitment in the coinbase transaction.
-			// Therefore, we account for the additional weight
-			// within the block with a model coinbase tx with a
-			// witness commitment.
+		// Model the commitment once. Charge its weight only when a
+		// witness transaction is actually selected.
+		case firstWitness && witnessWeight == 0:
 			coinbaseCopy := btcutil.NewTx(coinbaseTx.MsgTx().Copy())
 			coinbaseCopy.MsgTx().TxIn[0].Witness = [][]byte{
 				bytes.Repeat([]byte("a"),
@@ -691,16 +694,8 @@ mempoolLoop:
 					blockchain.CoinbaseWitnessPkScriptLength),
 			})
 
-			// In order to accurately account for the weight
-			// addition due to this coinbase transaction, we'll add
-			// the difference of the transaction before and after
-			// the addition of the commitment to the block weight.
-			weightDiff := blockchain.GetTransactionWeight(coinbaseCopy) -
-				blockchain.GetTransactionWeight(coinbaseTx)
-
-			blockWeight += uint32(weightDiff)
-
-			witnessIncluded = true
+			witnessWeight = uint32(blockchain.GetTransactionWeight(coinbaseCopy) -
+				blockchain.GetTransactionWeight(coinbaseTx))
 		}
 
 		// Grab any transactions which depend on this one.
@@ -708,6 +703,9 @@ mempoolLoop:
 
 		// Enforce maximum block size.  Also check for overflow.
 		txWeight := uint32(blockchain.GetTransactionWeight(tx))
+		if firstWitness {
+			txWeight += witnessWeight
+		}
 		blockPlusTxWeight := blockWeight + txWeight
 		if blockPlusTxWeight < blockWeight ||
 			blockPlusTxWeight >= normalTxWeightLimit {
@@ -813,7 +811,8 @@ mempoolLoop:
 		// save the fees and signature operation counts to the block
 		// template.
 		blockTxns = append(blockTxns, tx)
-		blockWeight += txWeight
+		blockWeight = blockPlusTxWeight
+		witnessIncluded = witnessIncluded || firstWitness
 		blockSigOpCost += int64(sigOpCost)
 		totalFees += prioItem.fee
 		txFees = append(txFees, prioItem.fee)
@@ -906,9 +905,8 @@ mempoolLoop:
 	// Now that the actual transactions have been selected, update the
 	// block weight for the real transaction count and coinbase value with
 	// the total fees accordingly.
-	blockWeight -= wire.MaxVarIntPayload -
-		(uint32(wire.VarIntSerializeSize(uint64(len(blockTxns)))) *
-			blockchain.WitnessScaleFactor)
+	countSize := uint32(wire.VarIntSerializeSize(uint64(len(blockTxns))))
+	blockWeight -= (wire.MaxVarIntPayload - countSize) * blockchain.WitnessScaleFactor
 	coinbaseTx.MsgTx().TxOut[0].Value += totalFees
 	txFees[0] = -totalFees
 
@@ -921,9 +919,7 @@ mempoolLoop:
 	}
 
 	// If the expiry commitment is active, embed Root_{n-1} in the coinbase.
-	if ep := chaincfg.GetExpiryParams(g.chainParams); ep != nil &&
-		nextBlockHeight >= ep.ExpiryCommitmentEnableAtHeight {
-
+	if expiryActive {
 		if g.expiryState == nil {
 			return nil, fmt.Errorf("expiry commitment state source is unavailable at height %d", nextBlockHeight)
 		}
