@@ -523,12 +523,13 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		err := s.db.Update(func(dbTx database.Tx) error {
 			return dbPutUtxoStateConsistency(dbTx, &tip.hash)
 		})
+		if err != nil {
+			return err
+		}
 
-		// Set the last flush hash as it's the default value of 0s.
 		s.lastFlushHash = tip.hash
 		s.lastFlushTime = time.Now()
-
-		return err
+		return nil
 	}
 
 	statusHash, err := chainhash.NewHash(statusBytes)
@@ -567,6 +568,12 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		return AssertError(fmt.Sprintf("last utxo consistency status contains "+
 			"hash that is not in best chain: %v", statusHash))
 	}
+
+	// Pruning must retain the blocks needed to replay from the persisted
+	// checkpoint. Only a successful flush during or after replay can move
+	// this horizon forward, even if the entire replay fits in memory.
+	s.lastFlushHash = *statusHash
+	s.lastFlushTime = time.Now()
 
 	// We never disconnect blocks as they cannot be inconsistent during a reorganization.
 	// This is because The cache is flushed before the reorganization begins and the utxo
@@ -626,10 +633,6 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	if b.indexManager != nil && chaincfg.IsOBTC(b.chainParams) {
 		return b.FlushUtxoCache(FlushRequired)
 	}
-
-	// Set the last flush hash as it's the default value of 0s.
-	s.lastFlushHash = tip.hash
-	s.lastFlushTime = time.Now()
 
 	return nil
 }
