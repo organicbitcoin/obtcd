@@ -125,10 +125,12 @@ addresses and credentials before sharing.
    host. Check ownership and the namespace. Start with the original build,
    private listeners and the same index settings. Compare the recorded hash,
    then catch up and repeat the daily checks. Record recovery time.
-4. For an index-only fault, first rule out a wrong network, a disabled scan RPC,
-   an unfinished startup scan or an inconsistent chain database. Preserve the
-   original. With sufficient space, test `--reindex-expiry` once on a stopped
-   copy using the original network and `--expiryindex`. It **resets persisted
+4. For a [BIP30 audit failure](#bip30-upgrade-check), stop here and preserve
+   the database. For other index-only faults, rule out a wrong network, a
+   disabled scan RPC, an unfinished startup scan or an inconsistent chain
+   database. Preserve the original. With sufficient space, test
+   `--reindex-expiry` once on a stopped copy using the original network
+   and `--expiryindex`. It **resets persisted
    index state** and rebuilds on startup. Remove the flag before the next start.
    Do not pair it with index-drop switches. Compare the restored root, tip
    hash and sampled pages against a healthy observer.
@@ -139,6 +141,24 @@ addresses and credentials before sharing.
 Older databases can require a one-time full counter scan. See [index
 storage](blockchain/expiryindex/README.md) before classifying a slow first
 start as a stalled process.
+
+### BIP30 upgrade check
+
+For an existing OBTC mainnet index at height 91722 or later without a
+matching BIP30 audit marker, back up the stopped node and allow downtime for one
+sequential scan of all indexed outpoints. The scan uses constant extra
+working memory. A graceful interruption leaves the audit unmarked, so the
+next startup repeats the scan from the beginning. The marker records how
+many of the two repeats the index has processed. Checking from the first
+original reward also covers old databases rolled back across a repeat.
+
+Before commitment activation, the audit can correct the accumulator only
+when the entire difference matches one or both known stale contributions
+from the [historical overwrites](docs/engineering.md#run-targeted-checks).
+It leaves live outputs intact. If either the index or chain has reached
+activation and roots differ, keep the node stopped. Do the same for an
+incompatible schema after activation or an unexplained discrepancy. Preserve the database and logs for [incident handover](#incident-handover).
+Do not force `--reindex-expiry` or retry automatically.
 
 ## Rolling upgrade and rollback
 
