@@ -500,7 +500,23 @@ func (s *utxoCache) connectTransaction(
 // the passed block.  In addition, when the 'stxos' argument is not nil, it will
 // be updated to append an entry for each spent txout.
 func (s *utxoCache) connectTransactions(block *btcutil.Block, stxos *[]SpentTxOut) error {
-	for _, tx := range block.Transactions() {
+	txs := block.Transactions()
+	if op, _, overwrite := BIP30Overwrite(block); overwrite {
+		// In the two historical BIP30 exceptions the coinbase reuses
+		// an outpoint that may already be on disk. A spend before the
+		// next flush must leave a deletion for that key. Conservatively
+		// clear tfFresh without reading the database.
+		previous, _ := s.cachedEntries.get(op)
+		if err := s.connectTransaction(txs[0], block.Height(), stxos); err != nil {
+			return err
+		}
+		replacement, _ := s.cachedEntries.get(op)
+		replacement.packedFlags &^= tfFresh
+		s.totalEntryMemory -= previous.memoryUsage()
+		txs = txs[1:]
+	}
+
+	for _, tx := range txs {
 		err := s.connectTransaction(tx, block.Height(), stxos)
 		if err != nil {
 			return err

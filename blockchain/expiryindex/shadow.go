@@ -205,6 +205,12 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		if err := dbPutTipHeightIndexed(dbTx, opts.ChainTipHeight); err != nil {
 			return err
 		}
+		// A completed UTXO build only contains live outpoints.
+		if params.Net == wire.ObtcMainNet {
+			if err := dbPutBIP30Stage(dbTx, opts.ChainTipHeight); err != nil {
+				return err
+			}
+		}
 		return dbPutIndexVersion(dbTx, CurrentIndexVersion)
 	})
 	if err != nil {

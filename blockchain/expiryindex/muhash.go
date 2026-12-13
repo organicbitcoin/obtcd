@@ -108,8 +108,15 @@ func (m *MuHash) Deserialize(data []byte) error {
 		return fmt.Errorf("muhash: invalid data length %d, want %d",
 			len(data), muhashSerializedSize)
 	}
-	m.numerator = leToBigInt(data[:muhashByteLen])
-	m.denominator = leToBigInt(data[muhashByteLen:])
+	// All persisted factors are nonzero field elements. Reject damaged
+	// state before Digest tries to invert an invalid denominator.
+	numerator := leToBigInt(data[:muhashByteLen])
+	denominator := leToBigInt(data[muhashByteLen:])
+	if numerator.Sign() == 0 || numerator.Cmp(muhashPrime) >= 0 ||
+		denominator.Sign() == 0 || denominator.Cmp(muhashPrime) >= 0 {
+		return fmt.Errorf("muhash: invalid serialized field element")
+	}
+	m.numerator, m.denominator = numerator, denominator
 	return nil
 }
 

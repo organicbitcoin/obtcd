@@ -193,9 +193,18 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 		return fmt.Errorf("failed to create expiry index buckets: %v", err)
 	}
 
-	// Initialize the index version
-	if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
-		return fmt.Errorf("failed to store index version: %v", err)
+	// The manager's tip can be absent while the expiry database already
+	// exists. Preserve its schema version for Init to inspect before reset.
+	version, err := dbGetIndexVersion(dbTx)
+	if err != nil {
+		return fmt.Errorf("failed to read index version: %w", err)
+	}
+	if version == 0 {
+		if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
+			return fmt.Errorf("failed to store index version: %v", err)
+		}
+	} else if version != CurrentIndexVersion {
+		return nil
 	}
 	_, statsInitialized, err := dbGetIndexStats(dbTx)
 	if errors.Is(err, errIndexClearing) {
@@ -256,6 +265,12 @@ func (idx *ExpiryIndex) Init() error {
 	}
 
 	if storedVersion != 0 && storedVersion != CurrentIndexVersion {
+		// An incompatible schema cannot be audited safely. Do not discard
+		// a potentially committed root without an operator decision.
+		if idx.params.Net == wire.ObtcMainNet && indexTipHeight >= 0 &&
+			idx.commitmentsStarted(indexTipHeight) {
+			return fmt.Errorf("cannot reset expiry index version %d after activation, preserve the database and verify the committed history", storedVersion)
+		}
 		log.Infof("ExpiryIndex: resetting index for version upgrade %d -> %d",
 			storedVersion, CurrentIndexVersion)
 		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
@@ -273,6 +288,10 @@ func (idx *ExpiryIndex) Init() error {
 
 	if err := idx.ensurePersistedStats(); err != nil {
 		return fmt.Errorf("failed to initialize persisted index stats: %v", err)
+	}
+
+	if err := idx.checkBIP30State(indexTipHeight); err != nil {
+		return err
 	}
 
 	// Set the current tip height
@@ -331,9 +350,12 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 		}
 	}
 
+	if err := idx.removeBIP30Contribution(dbTx, block, mh); err != nil {
+		return err
+	}
+
 	// Process all transactions in the block.
 	blockHash := block.Hash()
-	outpointBucket := dbTx.Metadata().Bucket(bktOutpoint2Expiry)
 	spentCount := 0
 	addedCount := 0
 	genesisCreatedCount := 0
@@ -347,14 +369,7 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 			for _, txIn := range msgTx.TxIn {
 				op := &txIn.PreviousOutPoint
 
-				// Update accumulator before removing from index.
-				encodedEK := outpointBucket.Get(encodeOutPoint(op))
-				if encodedEK != nil {
-					ek, _ := decodeExpiryKey(encodedEK)
-					mh.Remove(computeEntryData(op, ek))
-				}
-
-				if err := idx.disconnectTxOut(dbTx, op); err != nil {
+				if err := idx.removeIndexedOutput(dbTx, op, mh); err != nil {
 					return fmt.Errorf("failed to disconnect txout %v: %v",
 						txIn.PreviousOutPoint, err)
 				}
@@ -447,6 +462,14 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 		return fmt.Errorf("failed to load accumulator: %v", err)
 	}
 
+	if idx.params.Net == wire.ObtcMainNet {
+		if _, _, ok := blockchain.BIP30Overwrite(block); ok {
+			if err := dbPutBIP30Stage(dbTx, blockHeight-1); err != nil {
+				return err
+			}
+		}
+	}
+
 	// Process all transactions in the block.
 	//
 	// The stxos slice is a flat list ordered by transaction order (excluding
@@ -483,10 +506,7 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 				Index: uint32(voutIdx),
 			}
 
-			expiryKey := idx.expiryParams.CalculateExpiryKey(blockHeight)
-			mh.Remove(computeEntryData(outpoint, expiryKey))
-
-			if err := idx.disconnectTxOut(dbTx, outpoint); err != nil {
+			if err := idx.removeIndexedOutput(dbTx, outpoint, mh); err != nil {
 				return fmt.Errorf("failed to disconnect txout %v: %v", outpoint, err)
 			}
 		}
@@ -703,7 +723,13 @@ func (idx *ExpiryIndex) shouldIndexCreateHeight(createHeight int32) bool {
 
 // disconnectTxOut removes a UTXO from the expiry index
 func (idx *ExpiryIndex) disconnectTxOut(dbTx database.Tx, outpoint *wire.OutPoint) error {
-	// Encode the outpoint for lookup
+	return idx.removeIndexedOutput(dbTx, outpoint, nil)
+}
+
+// removeIndexedOutput removes exactly the entry present in the index. On a
+// deep rollback the overwritten original may already be absent. Subtracting
+// its nominal key again would leave an extra factor in the denominator.
+func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.OutPoint, mh *MuHash) error {
 	encodedOutpoint := encodeOutPoint(outpoint)
 
 	// Get the expiry key for this outpoint
@@ -787,6 +813,9 @@ func (idx *ExpiryIndex) disconnectTxOut(dbTx database.Tx, outpoint *wire.OutPoin
 		return fmt.Errorf("failed to update index stats: %v", err)
 	}
 
+	if mh != nil {
+		mh.Remove(computeEntryData(outpoint, expiryKey))
+	}
 	return nil
 }
 
@@ -1507,6 +1536,9 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			return fmt.Errorf("failed to update tip height: %v", err)
 		}
 		idx.curTipHeight = chainTipHeight
+		if idx.params.Net == wire.ObtcMainNet {
+			return dbPutBIP30Stage(dbTx, chainTipHeight)
+		}
 		return nil
 	})
 	if err != nil {

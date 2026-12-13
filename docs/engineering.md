@@ -49,6 +49,7 @@ with no matching tests gives no evidence about the named behavior.
 ```bash
 go test ./chaincfg ./wire -count=1
 go test ./blockchain -run 'TestOBTCSharedHistory|TestOBTCFork|TestCheckReapGlobalPrefix' -count=1
+go test ./blockchain ./blockchain/expiryindex -run BIP30 -count=1
 go test ./blockchain/expiryindex -run 'Reorg|Rebuild|Commitment|Scan' -count=1
 go test ./mining ./mining/reap ./mempool -run 'REAP|Reap|Template|Budget' -count=1
 go test . -run 'ListExpiring|GetExpiry|GetReapPlan|PreviewREAP' -count=1
@@ -58,9 +59,17 @@ python3 scripts/check_obtc_parameters.py
 python3 -m unittest discover -s scripts -p '*parameter*test*.py'
 ```
 
-The historical fixture covers the first 14,131 blocks. It does not establish
-a successful full sync. Review missing optional repositories in the parameter
-report. For broader coverage see [consensus tests](../CONSENSUS_TEST_COVERAGE.md)
+The shared-history fixture covers the first 14,131 blocks. Separate BIP30
+fixtures cover the coinbase overwrites at blocks 91842 and 91880. They reuse
+outpoints from blocks 91812 and 91722 respectively. The node processes all
+four blocks. For each [exact historical match](../blockchain/bip30.go), the
+[expiry index](../blockchain/expiryindex/bip30.go) removes the old MuHash
+contribution before adding the replacement. The replacement remains live.
+Compare the resulting root with a rebuild at the same tip.
+
+These fixtures do not establish a successful full sync. Review missing optional
+repositories in the parameter report. For broader coverage see
+[consensus tests](../CONSENSUS_TEST_COVERAGE.md)
 and [wallet tests](https://github.com/organicbitcoin/obtcwallet/blob/master/WALLET_LIFECYCLE_TESTS.md).
 Root-module tests do not automatically traverse nested Go modules.
 

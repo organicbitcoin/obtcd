@@ -1,0 +1,66 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package blockchain
+
+import (
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/wire"
+)
+
+// BIP30Replacement describes the sole output of a historical coinbase
+// repeated before the original was spent. Both occurrences share the outpoint.
+type BIP30Replacement struct {
+	OutPoint       wire.OutPoint
+	OriginalHeight int32
+	RepeatHeight   int32
+}
+
+// Keep these in repeat order. Block acceptance remains in isBIP0030Node.
+// This table only identifies the state overwritten by each exception.
+var bip30Replacements = [...]BIP30Replacement{
+	{
+		OutPoint: wire.OutPoint{
+			Hash: *newHashFromStr("d5d27987d2a3dfc724e359870c6644b40e497bdc0589a033220fe15429d88599"),
+		},
+		OriginalHeight: 91812,
+		RepeatHeight:   91842,
+	},
+	{
+		OutPoint: wire.OutPoint{
+			Hash: *newHashFromStr("e3bf3d07d4b0375638d5f1db5255fe07ba2c4cb067cd81b84ee974b6585fb468"),
+		},
+		OriginalHeight: 91722,
+		RepeatHeight:   91880,
+	},
+}
+
+// BIP30Replacements returns a copy for auditing historical index state.
+// A height alone is never sufficient to identify a block being connected.
+func BIP30Replacements() [2]BIP30Replacement {
+	return bip30Replacements
+}
+
+// BIP30Overwrite reports the outpoint and original creation height only for
+// the two exact Bitcoin blocks and their original coinbase outputs.
+func BIP30Overwrite(block *btcutil.Block) (wire.OutPoint, int32, bool) {
+	var entry *BIP30Replacement
+	switch block.Height() {
+	case bip30Replacements[0].RepeatHeight:
+		if block.Hash().IsEqual(block91842Hash) {
+			entry = &bip30Replacements[0]
+		}
+	case bip30Replacements[1].RepeatHeight:
+		if block.Hash().IsEqual(block91880Hash) {
+			entry = &bip30Replacements[1]
+		}
+	}
+	if entry == nil || len(block.MsgBlock().Transactions) == 0 {
+		return wire.OutPoint{}, 0, false
+	}
+	tx := block.Transactions()[0]
+	if !IsCoinBase(tx) || len(tx.MsgTx().TxOut) != 1 || *tx.Hash() != entry.OutPoint.Hash {
+		return wire.OutPoint{}, 0, false
+	}
+	return entry.OutPoint, entry.OriginalHeight, true
+}
