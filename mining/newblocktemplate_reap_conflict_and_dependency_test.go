@@ -860,20 +860,26 @@ func TestNewBlockTemplateWitnessIncludesCommitment(t *testing.T) {
 	h.generator.reapIndex = nil
 
 	fee := int64(10_000)
-	witnessTx := buildWitnessSpendTx(h.spendable[100], h.values[100], fee, 0)
+	parent := buildSpendTxWithOutputScript(h.spendable[100], h.values[100], fee, buildP2WSHOpTrueScript(t))
+	witnessTx := buildP2WSHOpTrueWitnessSpend(wire.OutPoint{Hash: *parent.Hash()}, h.values[100]-fee, fee)
 
 	h.generator.policy.BlockMaxWeight = 1_000_000
 	h.generator.policy.BlockPrioritySize = 0
 	h.generator.policy.BlockMinWeight = 0
 	h.generator.policy.TxMinFreeFee = 0
-	h.generator.txSource = newStaticTxSource([]*TxDesc{makeTxDesc(witnessTx, fee, 10_000)})
+	h.generator.txSource = newStaticTxSource([]*TxDesc{
+		makeTxDesc(parent, fee, 10_000), makeTxDesc(witnessTx, fee, 10_000),
+	})
 
 	tmpl, err := h.generator.NewBlockTemplate(nil)
 	if err != nil {
 		t.Fatalf("NewBlockTemplate failed: %v", err)
 	}
-	if len(tmpl.WitnessCommitment) == 0 {
-		t.Fatalf("expected witness commitment to be present when witness tx is seen during assembly")
+	if !templateContainsTx(tmpl, witnessTx.Hash()) || len(tmpl.WitnessCommitment) == 0 {
+		t.Fatal("expected the witness spend and its coinbase commitment")
+	}
+	if err := blockchain.ValidateWitnessCommitment(btcutil.NewBlock(tmpl.Block)); err != nil {
+		t.Fatalf("invalid witness commitment: %v", err)
 	}
 }
 

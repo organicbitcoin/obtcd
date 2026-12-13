@@ -294,6 +294,10 @@ func initialTemplateWeight(t *testing.T, params *chaincfg.Params, nextBlockHeigh
 		t.Fatalf("coinbase tx: %v", err)
 	}
 
+	if ep := chaincfg.GetExpiryParams(params); ep != nil && nextBlockHeight >= ep.ExpiryCommitmentEnableAtHeight {
+		AddExpiryCommitment(coinbaseTx, [expiryindex.AccumulatorDigestSize]byte{})
+	}
+
 	return uint32((blockHeaderOverhead * blockchain.WitnessScaleFactor) +
 		blockchain.GetTransactionWeight(coinbaseTx))
 }
