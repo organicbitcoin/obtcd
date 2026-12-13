@@ -584,8 +584,9 @@ func (view *UtxoViewpoint) findInputsToFetch(block *btcutil.Block) []wire.OutPoi
 	// Build a map of in-flight transactions because some of the inputs in
 	// this block could be referencing other transactions earlier in this
 	// block which are not yet in the chain.
-	txInFlight := map[chainhash.Hash]int{}
+	const outputsAdded = -1
 	transactions := block.Transactions()
+	txInFlight := make(map[chainhash.Hash]int, len(transactions))
 	for i, tx := range transactions {
 		txInFlight[*tx.Hash()] = i
 	}
@@ -611,8 +612,13 @@ func (view *UtxoViewpoint) findInputsToFetch(block *btcutil.Block) []wire.OutPoi
 			if inFlightIndex, ok := txInFlight[*originHash]; ok &&
 				i >= inFlightIndex {
 
-				originTx := transactions[inFlightIndex]
-				view.AddTxOuts(originTx, block.Height())
+				// We scan in block order. Once a parent is behind us, all
+				// later references can reuse its outputs without rescanning
+				// the entire parent for each input.
+				if inFlightIndex != outputsAdded {
+					view.AddTxOuts(transactions[inFlightIndex], block.Height())
+					txInFlight[*originHash] = outputsAdded
+				}
 				continue
 			}
 
