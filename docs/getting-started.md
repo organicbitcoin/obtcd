@@ -45,5 +45,5 @@ go install -v . ./cmd/...
 
 Choose a [local regtest lab](../RUN_LOCAL_DEMO.md) or
 [public testnet configuration](testnet-join.md). The testnet guide includes
-explicit peers. Use the [OBTC handbook](index.md) for wallet pairing, service
+explicit peers and [node troubleshooting](testnet-join.md#node-troubleshooting). Use the [OBTC handbook](index.md) for wallet pairing, service
 maintenance and incident response.

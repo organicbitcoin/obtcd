@@ -78,30 +78,15 @@ Then pass the same RPC port to `btcctl` or `scripts/status-obtc-demo.sh`.
 
 ## Expiry Index Disabled
 
-Symptom:
-
-- `getexpiryindexstats.disabled` is `true`;
-- `listexpiring` reports the expiry index is disabled;
-- `getreapplan` says `expiry index disabled`.
-
-Fix:
-
-- Start the node with `--expiryindex`.
-- For review runs, also use `--txindex` unless you have a reason not to.
-- If enabling the index on an existing data directory, allow it to catch up or
-  rebuild from a clean demo directory.
+Enable `--expiryindex` and restart to expose the monitoring RPCs.
+`--txindex` is independent. Check the [observed responses](NODE_OPERATOR_RUNBOOK.md#reproduce-an-expiry-and-reap-sample)
+before deciding whether recovery is necessary.
 
 ## Expiry Indexed Tip Lags
 
-Symptom:
-
-- node height is ahead of `getexpiryindexstats.tip_height`.
-
-Fix:
-
-- Wait for indexing to catch up.
-- Check logs for index errors.
-- On a disposable demo, run the script with `RESET=1`.
+Compare the index and chain on a stable tip. Check [node troubleshooting](docs/testnet-join.md#node-troubleshooting)
+and [backup and recovery](NODE_OPERATOR_RUNBOOK.md#backup-and-recovery)
+before rebuilding. Keep the stopped original intact.
 
 ## No Expiring UTXOs
 

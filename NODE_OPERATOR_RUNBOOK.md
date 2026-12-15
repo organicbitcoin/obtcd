@@ -76,6 +76,10 @@ rotates its own files. Do not have a second rotator truncate a live log.
 
 ## Daily checks
 
+See [testnet troubleshooting](docs/testnet-join.md#node-troubleshooting)
+for peer, RPC and index problems, and the [regtest RPC sample](#reproduce-an-expiry-and-reap-sample)
+for a local check without public peers.
+
 Use a private `btcctl` config containing the matching `rpcuser` and `rpcpass`.
 These commands assume the loopback testnet configuration and run from the
 node build directory. Use the same binary revision as the service.
@@ -111,6 +115,82 @@ For a status UI, see [local lab](RUN_LOCAL_DEMO.md). A status page can be
 stale. Use direct RPC evidence for a handover. Record UTC time, role, commit,
 height, hash, peer count, index tip, root and exceptions. Redact peer
 addresses and credentials before sharing.
+
+### Reproduce an expiry and REAP sample
+
+This **isolated OBTC regtest** sample uses a synthetic payout script. The
+node has zero peers. Its heights, counts and amounts describe only this run.
+Neither an external miner nor a transaction index is needed. The monitoring
+RPCs use `--expiryindex`. OBTC still maintains the commitment state when
+those RPCs are disabled.
+
+Build `./btcd` and `./btcctl` in the same checkout. In a private directory
+create a mode-0600 `rpc.conf` containing only `rpcuser` and `rpcpass` with
+fresh, local-only values. Set `lab` in both terminals to the absolute path
+of that directory, using fresh data. Set `port` to the same unused loopback
+port in both terminals. The capture used a free port selected at runtime.
+
+```bash
+./btcd --obtcregtest --configfile="$lab/rpc.conf" --notls \
+  --datadir="$lab/data" --logdir="$lab/logs" --nolisten --nodnsseed \
+  --rpclisten="127.0.0.1:$port" \
+  --miningaddr=nu61BTGTraXLpWSMC84VFJWofCzLE8U1Y7 --expiryindex
+```
+
+From the second terminal confirm `chain=obtcregtest`, zero peers and height
+zero before generating blocks. Use this address only for disposable tests.
+
+```bash
+obtc_reg_ctl() {
+  ./btcctl --obtcregtest --configfile="$lab/rpc.conf" --notls \
+    --rpcserver="127.0.0.1:$port" "$@"
+}
+obtc_reg_ctl getblockchaininfo
+obtc_reg_ctl getconnectioncount
+obtc_reg_ctl getblockcount
+obtc_reg_ctl generate 144
+obtc_reg_ctl getexpiryindexstats
+obtc_reg_ctl getreapplan
+obtc_reg_ctl stop
+```
+
+The two responses in order, with unrelated logs and identifiers omitted,
+were
+
+```json
+{
+  "disabled": false, "tip_height": 144,
+  "total_expiry_keys": 144, "total_utxos": 144,
+  "network_params": {
+    "enable_at_height": 110, "list_batch_limit": 1000,
+    "start_scan_height": 0, "window_blocks": 144
+  }
+}
+```
+
+```json
+{
+  "enabled": true, "active": true, "height": 145, "picked": 1,
+  "tax_total": 1500000000, "refund_total": 3500000000,
+  "est_weight": 496,
+  "marker_hash": "addf596cd8ddf6bd00f32df6339c2f9eb80107b15fcce6113886c2eb95f6e40e"
+}
+```
+
+`tip_height` describes the indexed block. Counts are live outputs and
+distinct expiry keys. The network fields give the enable and scan start
+heights, maximum page size and expiry window. An enabled, active plan
+previews the **next** height. Here one input reaches expiry. The tax and
+refund total 5,000,000,000 satoshis. Weight is in weight units.
+`marker_hash` identifies the selected inputs and can differ on another run.
+Zero picks can be normal when no output qualifies.
+
+In this lab the best hash, both responses and the peer count matched after
+one restart with `--reindex-expiry` and a second without it. The next block
+also connected. Without `--expiryindex`, the statistics reported
+`disabled=true` and the plan returned `enabled=false` with a reason.
+Share only the relevant fields. Remove credentials, filesystem paths, peer
+addresses and personal identifiers from reports.
 
 ## Backup and recovery
 
