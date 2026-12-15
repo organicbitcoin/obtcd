@@ -49,12 +49,18 @@
         {
           "repo": "obtc-website",
           "path": "mainnet-candidate.html",
-          "regex": "Candidate fork height</td><td><code>(?P<value>[0-9_]+)</code>"
+          "regex": "provisional fork height of <strong>(?P<value>[0-9][0-9_,]*)</strong>\\.\\s+Replay protection would start one block later\\.",
+          "label": "fork height and replay protection one block later"
         },
         {
           "repo": "obtc-control-plane",
           "path": "docs/release/mainnet_candidate_release_notes.md",
           "regex": "\\| Fork height \\| `(?P<value>[0-9_]+)` \\|"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "docs.html",
+          "regex": "Fork anchor</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code>"
         }
       ]
     },
@@ -100,8 +106,8 @@
         },
         {
           "repo": "obtc-website",
-          "path": "mainnet-candidate.html",
-          "regex": "Replay protection</td><td><code>(?P<value>[0-9_]+)</code>"
+          "path": "docs.html",
+          "regex": "Replay protection</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code>"
         }
       ]
     },
@@ -148,12 +154,17 @@
         {
           "repo": "obtc-website",
           "path": "mainnet-candidate.html",
-          "regex": "Expiry enforcement</td><td><code>(?P<value>[0-9_]+)</code>"
+          "regex": "Expiry enforcement, REAP validation and mandatory expiry commitments would begin at block <strong>(?P<value>[0-9][0-9_,]*)</strong>"
         },
         {
           "repo": "obtc-control-plane",
           "path": "docs/release/mainnet_candidate_release_notes.md",
           "regex": "\\| Activation height \\| `(?P<value>[0-9_]+)` \\|"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "docs.html",
+          "regex": "Lifecycle activation</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code>"
         }
       ]
     },
@@ -180,7 +191,12 @@
         {
           "repo": "obtc-website",
           "path": "mainnet-candidate.html",
-          "regex": "Expiry commitment mandatory</td><td><code>(?P<value>[0-9_]+)</code>"
+          "regex": "Expiry enforcement, REAP validation and mandatory expiry commitments would begin at block <strong>(?P<value>[0-9][0-9_,]*)</strong>"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "docs.html",
+          "regex": "Lifecycle activation</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code>"
         }
       ]
     },
@@ -207,7 +223,12 @@
         {
           "repo": "obtc-website",
           "path": "mainnet-candidate.html",
-          "regex": "REAP consensus / hardening</td><td><code>(?P<value>[0-9_]+)</code>"
+          "regex": "Expiry enforcement, REAP validation and mandatory expiry commitments would begin at block <strong>(?P<value>[0-9][0-9_,]*)</strong>"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "docs.html",
+          "regex": "Lifecycle activation</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code>"
         }
       ]
     },
@@ -396,12 +417,12 @@
         {
           "repo": "obtc-website",
           "path": "mainnet-candidate.html",
-          "regex": "Expiry window</td><td><code>(?P<value>[0-9_,]+)</code> blocks"
+          "regex": "proposed expiry window is (?P<value>[0-9][0-9_,]*) blocks"
         },
         {
           "repo": "obtc-website",
           "path": "docs.html",
-          "regex": "Expiry window</td><td><code>(?P<value>[0-9_,]+)</code>"
+          "regex": "Expiry window</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code> blocks"
         },
         {
           "repo": "obtc-control-plane",
@@ -481,7 +502,7 @@
         {
           "repo": "obtc-website",
           "path": "docs.html",
-          "regex": "(?P<value>30%) security budget"
+          "regex": "REAP split</td>\\s*<td>[0-9]+%\\s*/\\s*(?P<value>[0-9]+%)</td>"
         },
         {
           "repo": "obtc-website",
@@ -492,6 +513,11 @@
           "repo": "obtc-website",
           "path": "content/whitepaper-v1.md",
           "regex": "\\| \\*\\*(?P<value>30%)\\*\\* \\| \\*\\*70%\\*\\* \\|"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "mainnet-candidate.html",
+          "regex": "allocate (?P<value>[0-9]+%) to the security budget"
         }
       ]
     },
@@ -534,7 +560,7 @@
         {
           "repo": "obtc-website",
           "path": "docs.html",
-          "regex": "(?P<value>70%) refund"
+          "regex": "REAP split</td>\\s*<td>(?P<value>[0-9]+%)\\s*/\\s*[0-9]+%</td>"
         },
         {
           "repo": "obtc-website",
@@ -545,6 +571,11 @@
           "repo": "obtc-website",
           "path": "content/whitepaper-v1.md",
           "regex": "\\| \\*\\*30%\\*\\* \\| \\*\\*(?P<value>70%)\\*\\* \\|"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "mainnet-candidate.html",
+          "regex": "REAP would normally return (?P<value>[0-9]+%) to the original script"
         }
       ]
     },
@@ -587,12 +618,12 @@
         {
           "repo": "obtc-website",
           "path": "mainnet-candidate.html",
-          "regex": "REAP dust threshold</td><td><code>(?P<value>[0-9_,]+) sat</code>"
+          "regex": "Inputs below (?P<value>[0-9][0-9_,]*) satoshis"
         },
         {
           "repo": "obtc-website",
           "path": "docs.html",
-          "regex": "dust threshold <code>(?P<value>[0-9_,]+) sat</code>"
+          "regex": "Dust threshold</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code> sat"
         },
         {
           "repo": "obtc-website",
@@ -635,6 +666,11 @@
           "repo": "obtc-website",
           "path": "content/whitepaper-v1.md",
           "regex": "normal inputs \\(`v >= 720`\\): at most `(?P<value>[0-9_,]+)`"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "docs.html",
+          "regex": "REAP input limits</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code> regular"
         }
       ]
     },
@@ -697,6 +733,11 @@
           "repo": "obtc-website",
           "path": "content/whitepaper-v1.md",
           "regex": "refundless dust inputs \\(`0 < v < 720`\\): at most `(?P<value>[0-9_,]+)`"
+        },
+        {
+          "repo": "obtc-website",
+          "path": "docs.html",
+          "regex": "REAP input limits</td>\\s*<td><code>[0-9_,]+</code> regular or <code>(?P<value>[0-9][0-9_,]*)</code> dust"
         }
       ]
     },
@@ -765,12 +806,12 @@
         {
           "repo": "obtc-website",
           "path": "mainnet-candidate.html",
-          "regex": "REAP max weight</td><td><code>(?P<value>[0-9_,]+)</code>"
+          "regex": "Each REAP transaction is limited to (?P<value>[0-9][0-9_,]*) weight units"
         },
         {
           "repo": "obtc-website",
           "path": "docs.html",
-          "regex": "max weight <code>(?P<value>[0-9_,]+)</code>"
+          "regex": "REAP weight limit</td>\\s*<td><code>(?P<value>[0-9][0-9_,]*)</code> weight units"
         },
         {
           "repo": "obtc-website",

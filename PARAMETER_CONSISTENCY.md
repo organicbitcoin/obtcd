@@ -77,6 +77,16 @@ cross-repo mismatches too:
 python3 scripts/check_obtc_parameters.py --strict-optional
 ```
 
+Check the individual rows for `skipped` as well. A missing sibling file
+is skipped even with `--strict-optional`. A parameter can match the node and
+still have a missing or conflicting optional website reference.
+
+The website check reads the numeric replay height from the parameter table
+in `docs.html`. The candidate page describes replay protection relative to
+the fork. Its fork reference checks both the height and the one-block offset.
+Expiry enforcement, mandatory commitments and REAP share a lifecycle height
+on both pages. The checker compares that value to each rule separately.
+
 ## Failure Policy
 
 The checker returns non-zero for required `missing`, `mismatch`, `ambiguous`, or
