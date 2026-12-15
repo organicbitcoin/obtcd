@@ -13,7 +13,7 @@ import (
 
 // Database bucket names for expiry index
 //
-// The expiry index uses three buckets to maintain bidirectional mappings
+// The expiry index uses five buckets to maintain bidirectional mappings
 // and metadata for efficient UTXO expiry tracking:
 //
 // 1. bktExpiryMeta: Stores index metadata (version, tip height, etc.)

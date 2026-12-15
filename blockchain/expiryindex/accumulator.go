@@ -36,7 +36,13 @@ func dbGetAccumulatorState(dbTx database.Tx) (*MuHash, error) {
 
 	mh := NewMuHash()
 	if data == nil {
-		return mh, nil // identity state
+		// Identity is valid for an empty, uninitialized index. Returning
+		// it for a live set would silently discard every earlier output.
+		bucket := dbTx.Metadata().Bucket(bktOutpoint2Expiry)
+		if bucket != nil && bucket.Cursor().First() {
+			return nil, fmt.Errorf("missing accumulator state for nonempty expiry index")
+		}
+		return mh, nil
 	}
 
 	if err := mh.Deserialize(data); err != nil {

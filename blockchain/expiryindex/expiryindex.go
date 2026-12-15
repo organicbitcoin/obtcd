@@ -377,7 +377,7 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 			for _, txIn := range msgTx.TxIn {
 				op := &txIn.PreviousOutPoint
 
-				if err := idx.removeIndexedOutput(dbTx, op, mh, nil); err != nil {
+				if err := idx.removeIndexedOutput(dbTx, op, mh, nil, nil); err != nil {
 					return fmt.Errorf("failed to disconnect txout %v: %v",
 						txIn.PreviousOutPoint, err)
 				}
@@ -478,22 +478,21 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 		}
 	}
 
-	// Process all transactions in the block.
-	//
-	// The stxos slice is a flat list ordered by transaction order (excluding
-	// the coinbase) then by input order within each transaction. We build a
-	// per-transaction offset map in forward order so we can look up the
-	// correct stxo for each input regardless of processing direction.
+	// The journal is in forward transaction and input order. Check its
+	// size before undo, then walk transaction boundaries backwards without
+	// allocating a per-transaction offset table.
 	transactions := block.Transactions()
-
-	// Build stxo offset map: txIdx -> starting offset into stxos.
-	stxoOffsets := make([]int, len(transactions))
 	offset := 0
-	for txIdx, tx := range transactions {
-		stxoOffsets[txIdx] = offset
-		if txIdx != 0 { // skip coinbase
+	for i, tx := range transactions {
+		if i != 0 {
 			offset += len(tx.MsgTx().TxIn)
 		}
+	}
+	if len(stxos) < offset {
+		return fmt.Errorf("stxo index %d out of range (expected %d inputs)", len(stxos), offset)
+	}
+	if len(stxos) > offset {
+		return fmt.Errorf("unexpected spent journal length: got %d, want %d", len(stxos), offset)
 	}
 
 	for txIdx := len(transactions) - 1; txIdx >= 0; txIdx-- {
@@ -514,7 +513,7 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 				Index: uint32(voutIdx),
 			}
 
-			if err := idx.removeIndexedOutput(dbTx, outpoint, mh, block); err != nil {
+			if err := idx.removeIndexedOutput(dbTx, outpoint, mh, block, msgTx.TxOut[voutIdx]); err != nil {
 				return fmt.Errorf("failed to disconnect txout %v: %v", outpoint, err)
 			}
 		}
@@ -522,14 +521,13 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 		// Restore spent UTXOs (re-add to index, reverse of Remove).
 		// Skip coinbase (txIdx 0) as it doesn't spend existing UTXOs.
 		if txIdx != 0 {
-			baseOffset := stxoOffsets[txIdx]
+			offset -= len(msgTx.TxIn)
 			for vinIdx, txIn := range msgTx.TxIn {
-				stxoIdx := baseOffset + vinIdx
-				if stxoIdx >= len(stxos) {
-					return fmt.Errorf("stxo index %d out of range (len=%d) for tx %d input %d",
-						stxoIdx, len(stxos), txIdx, vinIdx)
+				stxo := stxos[offset+vinIdx]
+				// Genesis replay may use the uninitialized height (-1).
+				if stxo.Height > blockHeight || (stxo.Height < 0 && blockHeight > 0) {
+					return fmt.Errorf("invalid spent output height %d at block %d", stxo.Height, blockHeight)
 				}
-				stxo := stxos[stxoIdx]
 				if !idx.shouldIndexCreateHeight(stxo.Height) {
 					continue
 				}
@@ -642,6 +640,9 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		if existingReapKey == nil || reapBucket.Get(existingReapKey) == nil {
 			return fmt.Errorf("inconsistent index: REAP mapping for outpoint %s is missing", outpoint)
 		}
+		if _, err := checkedReapAmount(existingReapKey, outpoint, oldExpiryKey); err != nil {
+			return err
+		}
 		existingReapKey = append([]byte(nil), existingReapKey...)
 		if bytes.Equal(existing, encodedExpiryKey) &&
 			bytes.Equal(existingReapKey, reapKey) {
@@ -688,7 +689,7 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 	if err := reapBucket.Put(reapKey, emptyIndexValue); err != nil {
 		return fmt.Errorf("failed to store REAP strict mapping: %v", err)
 	}
-	if err := reapOutpointBucket.Put(encodeOutPoint(outpoint), reapKey); err != nil {
+	if err := reapOutpointBucket.Put(encodedOutpoint, reapKey); err != nil {
 		return fmt.Errorf("failed to store outpoint REAP strict mapping: %v", err)
 	}
 
@@ -731,14 +732,15 @@ func (idx *ExpiryIndex) shouldIndexCreateHeight(createHeight int32) bool {
 
 // disconnectTxOut removes a UTXO from the expiry index
 func (idx *ExpiryIndex) disconnectTxOut(dbTx database.Tx, outpoint *wire.OutPoint) error {
-	return idx.removeIndexedOutput(dbTx, outpoint, nil, nil)
+	return idx.removeIndexedOutput(dbTx, outpoint, nil, nil, nil)
 }
 
 // removeIndexedOutput removes an indexed output. For a spend, createdIn is
 // nil because the input may predate indexing. During rollback, the caller
 // passes the block that created the output so we can verify its mapping.
 func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.OutPoint,
-	mh *MuHash, createdIn *btcutil.Block) error {
+	mh *MuHash, createdIn *btcutil.Block, output *wire.TxOut) error {
+
 	encodedOutpoint := encodeOutPoint(outpoint)
 
 	// Get the expiry key for this outpoint
@@ -793,6 +795,13 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 	reapKey := reapOutpointBucket.Get(encodedOutpoint)
 	if reapKey == nil {
 		return fmt.Errorf("inconsistent index: REAP strict key for outpoint %s not found", outpoint)
+	}
+	amount, err := checkedReapAmount(reapKey, outpoint, expiryKey)
+	if err != nil {
+		return err
+	}
+	if output != nil && amount != output.Value {
+		return fmt.Errorf("inconsistent REAP amount for %s: got %d, want %d", outpoint, amount, output.Value)
 	}
 	reapKey = append([]byte(nil), reapKey...)
 	if existingValue := reapBucket.Get(reapKey); existingValue == nil {
@@ -1015,6 +1024,10 @@ func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]block
 	if bucket == nil {
 		return nil, fmt.Errorf("REAP strict candidate bucket does not exist")
 	}
+	reverse := tx.Metadata().Bucket(bktOutpoint2ReapStrict)
+	if reverse == nil {
+		return nil, fmt.Errorf("outpoint-to-REAP-strict bucket does not exist")
+	}
 	var results []blockchain.ReapPrefixCandidate
 	cursor := bucket.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
@@ -1028,6 +1041,9 @@ func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]block
 		}
 		if expiryKey > uint64(blockHeight) {
 			break
+		}
+		if !bytes.Equal(reverse.Get(encodeOutPoint(op)), key) {
+			return nil, fmt.Errorf("inconsistent REAP mapping for %s", op)
 		}
 		results = append(results, blockchain.ReapPrefixCandidate{
 			OutPoint: *op, ExpiryKey: expiryKey, Amount: amount,
@@ -1234,6 +1250,9 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 			return fmt.Errorf("expiry index stats mismatch: persisted=(utxos=%d expiry_keys=%d) scanned=(utxos=%d expiry_keys=%d)",
 				persisted.totalUTXOs, persisted.totalExpiryKeys,
 				scanned.totalUTXOs, scanned.totalExpiryKeys)
+		}
+		if err := auditStrictMappings(dbTx, scanned.totalUTXOs); err != nil {
+			return err
 		}
 		audited, err = makeExpiryIndexStats(tipHeight, scanned)
 		return err
