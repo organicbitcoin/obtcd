@@ -16,6 +16,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -236,19 +237,26 @@ func checkReapGlobalPrefix(block *btcutil.Block, blockHeight int32,
 			"reap prefix source is not configured")
 	}
 
-	tipHeight, err := source.ReapPrefixTipHeight()
-	if err != nil {
-		return err
-	}
 	parentHeight := blockHeight - 1
-	if tipHeight != parentHeight {
-		logOBTCDevf(chainParams,
-			"REAP global prefix check failed tx=%s reason=tip-mismatch sourceTip=%d parentHeight=%d",
-			txHash, tipHeight, parentHeight)
-		return ruleError(ErrBadReapPrefix, fmt.Sprintf(
-			"reap prefix source tip %d does not match parent height %d",
-			tipHeight, parentHeight,
-		))
+	// Both live and staged indexes can verify the exact parent. Never
+	// invalidate a branch because the local index is on a different tip.
+	if indexed, ok := source.(interface {
+		CheckReapParent(chainhash.Hash, int32) error
+	}); ok {
+		if err := indexed.CheckReapParent(block.MsgBlock().Header.PrevBlock, parentHeight); err != nil {
+			return err
+		}
+	} else {
+		tipHeight, err := source.ReapPrefixTipHeight()
+		if err != nil {
+			return err
+		}
+		if tipHeight != parentHeight {
+			return ruleError(ErrBadReapPrefix, fmt.Sprintf(
+				"reap prefix source tip %d does not match parent height %d",
+				tipHeight, parentHeight,
+			))
+		}
 	}
 
 	if inputCount == 0 {

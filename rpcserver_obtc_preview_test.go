@@ -88,7 +88,7 @@ func newPreviewRPC(t testing.TB, height int32, outputs int) *rpcServer {
 		}
 	}
 	return &rpcServer{cfg: rpcserverConfig{
-		Chain: chain, ChainParams: &params, ExpiryIndex: idx, Generator: generator, TimeSource: clock,
+		DB: db, Chain: chain, ChainParams: &params, ExpiryIndex: idx, Generator: generator, TimeSource: clock,
 	}}
 }
 

@@ -1,0 +1,87 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package indexers
+
+import (
+	"testing"
+
+	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+	"github.com/stretchr/testify/require"
+)
+
+func TestManagerRejectsDamagedIndexTips(t *testing.T) {
+	db := createIndexersTestDB(t, &chaincfg.ObtcRegTestParams)
+	key := []byte("example")
+	read := func(tx database.Tx) error {
+		_, _, err := dbFetchIndexerTip(tx, key)
+		return err
+	}
+	for name, row := range map[string][]byte{
+		"missing":           nil,
+		"truncated":         make([]byte, 35),
+		"trailing":          make([]byte, 37),
+		"negative":          append(make([]byte, 32), 0xfe, 0xff, 0xff, 0xff),
+		"nonempty sentinel": append(append([]byte{1}, make([]byte, 31)...), 0xff, 0xff, 0xff, 0xff),
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := createIndexersTestDB(t, &chaincfg.ObtcRegTestParams)
+			err := db.Update(func(tx database.Tx) error {
+				b, err := tx.Metadata().CreateBucketIfNotExists(indexTipsBucketName)
+				if err != nil {
+					return err
+				}
+				if row != nil {
+					if err := b.Put(key, row); err != nil {
+						return err
+					}
+				}
+				return read(tx)
+			})
+			var dbErr database.Error
+			require.ErrorAs(t, err, &dbErr)
+			require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		})
+	}
+	t.Run("bucket missing", func(t *testing.T) {
+		require.Error(t, db.View(read))
+	})
+}
+
+func TestManagerRejectsSkippedIndexHeights(t *testing.T) {
+	db := createIndexersTestDB(t, &chaincfg.ObtcRegTestParams)
+	idx := &testTipSourceIndexer{}
+	parent := chainhash.Hash{0x85}
+	initIndexesAtTip(t, db, &parent, 4, idx)
+	block := makeTestBlock(parent, 1, 6, makeCoinbaseTx(6, []byte{0x51}, 33))
+	connect := func(tx database.Tx) error { return dbIndexConnectBlock(tx, idx, block, nil) }
+	disconnect := func(tx database.Tx) error { return dbIndexDisconnectBlock(tx, idx, block, nil) }
+	require.Error(t, db.Update(connect))
+	assertIndexerTip(t, db, idx, &parent, 4)
+	block.SetHeight(5)
+	require.NoError(t, db.Update(connect))
+	block.SetHeight(6)
+	require.Error(t, db.Update(disconnect))
+	assertIndexerTip(t, db, idx, block.Hash(), 5)
+	block.SetHeight(5)
+	require.NoError(t, db.Update(disconnect))
+	assertIndexerTip(t, db, idx, &parent, 4)
+}
+
+func TestManagerRequiresActiveTipAtStoredHeight(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	db := createIndexersTestDB(t, params)
+	chain, err := blockchain.New(&blockchain.Config{
+		DB: db, ChainParams: params, TimeSource: blockchain.NewMedianTime(), UtxoCacheMaxSize: 8 << 20,
+	})
+	require.NoError(t, err)
+	source := &testTipSourceIndexer{hash: params.GenesisHash, height: 1}
+	manager := NewManager(db, []Indexer{source})
+	require.Error(t, manager.Init(chain, nil))
+	source.height = 0
+	require.NoError(t, manager.Init(chain, nil))
+	assertIndexerTip(t, db, source, source.hash, 0)
+}
