@@ -1953,21 +1953,13 @@ func (db *db) Begin(writable bool) (database.Tx, error) {
 	return db.begin(writable)
 }
 
-// rollbackOnPanic rolls the passed transaction back if the code in the calling
-// function panics.  This is needed since the mutex on a transaction must be
-// released and a panic in called code would prevent that from happening.
-//
-// NOTE: This can only be handled manually for managed transactions since they
-// control the life-cycle of the transaction.  As the documentation on Begin
-// calls out, callers opting to use manual transactions will have to ensure the
-// transaction is rolled back on panic if it desires that functionality as well
-// or the database will fail to close since the read-lock will never be
-// released.
-func rollbackOnPanic(tx *transaction) {
-	if err := recover(); err != nil {
+// rollbackIfOpen releases a managed transaction if the callback exits
+// without returning. A deferred cleanup handles both panic and runtime.Goexit
+// without intercepting a panic or closing an already finalized transaction.
+func (tx *transaction) rollbackIfOpen() {
+	if !tx.closed {
 		tx.managed = false
 		_ = tx.Rollback()
-		panic(err)
 	}
 }
 
@@ -1983,11 +1975,7 @@ func (db *db) View(fn func(database.Tx) error) error {
 		return err
 	}
 
-	// Since the user-provided function might panic, ensure the transaction
-	// releases all mutexes and resources.  There is no guarantee the caller
-	// won't use recover and keep going.  Thus, the database must still be
-	// in a usable state on panics due to caller issues.
-	defer rollbackOnPanic(tx)
+	defer tx.rollbackIfOpen()
 
 	tx.managed = true
 	err = fn(tx)
@@ -2017,11 +2005,7 @@ func (db *db) Update(fn func(database.Tx) error) error {
 		return err
 	}
 
-	// Since the user-provided function might panic, ensure the transaction
-	// releases all mutexes and resources.  There is no guarantee the caller
-	// won't use recover and keep going.  Thus, the database must still be
-	// in a usable state on panics due to caller issues.
-	defer rollbackOnPanic(tx)
+	defer tx.rollbackIfOpen()
 
 	tx.managed = true
 	err = fn(tx)
