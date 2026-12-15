@@ -5,9 +5,11 @@
 package indexers
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -637,7 +639,8 @@ type AddrIndex struct {
 	// This allows fairly efficient updates when transactions are removed
 	// once they are included into a block.
 	unconfirmedLock sync.RWMutex
-	txnsByAddr      map[[addrKeySize]byte]map[chainhash.Hash]*btcutil.Tx
+	lastArrival     uint64
+	txnsByAddr      map[[addrKeySize]byte]map[chainhash.Hash]*unconfirmedAddressTx
 	addrsByTx       map[chainhash.Hash]map[[addrKeySize]byte]struct{}
 }
 
@@ -878,73 +881,51 @@ func (idx *AddrIndex) TxRegionsForAddress(dbTx database.Tx, addr btcutil.Address
 	return regions, skipped, err
 }
 
-// indexUnconfirmedAddresses modifies the unconfirmed (memory-only) address
-// index to include mappings for the addresses encoded by the passed public key
-// script to the transaction.
-//
-// This function is safe for concurrent access.
-func (idx *AddrIndex) indexUnconfirmedAddresses(pkScript []byte, tx *btcutil.Tx) {
-	// The error is ignored here since the only reason it can fail is if the
-	// script fails to parse and it was already validated before being
-	// admitted to the mempool.
-	_, addresses, _, _ := txscript.ExtractPkScriptAddrs(pkScript,
-		idx.chainParams)
-	for _, addr := range addresses {
-		// Ignore unsupported address types.
-		addrKey, err := addrToKey(addr)
-		if err != nil {
-			continue
-		}
-
-		// Add a mapping from the address to the transaction.
-		idx.unconfirmedLock.Lock()
-		addrIndexEntry := idx.txnsByAddr[addrKey]
-		if addrIndexEntry == nil {
-			addrIndexEntry = make(map[chainhash.Hash]*btcutil.Tx)
-			idx.txnsByAddr[addrKey] = addrIndexEntry
-		}
-		addrIndexEntry[*tx.Hash()] = tx
-
-		// Add a mapping from the transaction to the address.
-		addrsByTxEntry := idx.addrsByTx[*tx.Hash()]
-		if addrsByTxEntry == nil {
-			addrsByTxEntry = make(map[[addrKeySize]byte]struct{})
-			idx.addrsByTx[*tx.Hash()] = addrsByTxEntry
-		}
-		addrsByTxEntry[addrKey] = struct{}{}
-		idx.unconfirmedLock.Unlock()
-	}
+type unconfirmedAddressTx struct {
+	tx      *btcutil.Tx
+	arrival uint64
 }
 
-// AddUnconfirmedTx adds all addresses related to the transaction to the
-// unconfirmed (memory-only) address index.
-//
-// NOTE: This transaction MUST have already been validated by the memory pool
-// before calling this function with it and have all of the inputs available in
-// the provided utxo view.  Failure to do so could result in some or all
-// addresses not being indexed.
-//
-// This function is safe for concurrent access.
+// AddUnconfirmedTx records all the addresses for a mempool transaction
+// together. Resolve scripts before acquiring the index lock. A second
+// notification for the same transaction keeps its original position.
 func (idx *AddrIndex) AddUnconfirmedTx(tx *btcutil.Tx, utxoView *blockchain.UtxoViewpoint) {
-	// Index addresses of all referenced previous transaction outputs.
-	//
-	// The existence checks are elided since this is only called after the
-	// transaction has already been validated and thus all inputs are
-	// already known to exist.
-	for _, txIn := range tx.MsgTx().TxIn {
-		entry := utxoView.LookupEntry(txIn.PreviousOutPoint)
-		if entry == nil {
-			// Ignore missing entries.  This should never happen
-			// in practice since the function comments specifically
-			// call out all inputs must be available.
-			continue
+	keys := make(map[[addrKeySize]byte]struct{})
+	collect := func(script []byte) {
+		_, addrs, _, _ := txscript.ExtractPkScriptAddrs(script, idx.chainParams)
+		for _, addr := range addrs {
+			if key, err := addrToKey(addr); err == nil {
+				keys[key] = struct{}{}
+			}
 		}
-		idx.indexUnconfirmedAddresses(entry.PkScript(), tx)
+	}
+	for _, in := range tx.MsgTx().TxIn {
+		if entry := utxoView.LookupEntry(in.PreviousOutPoint); entry != nil {
+			collect(entry.PkScript())
+		}
+	}
+	for _, out := range tx.MsgTx().TxOut {
+		collect(out.PkScript)
+	}
+	if len(keys) == 0 {
+		return
 	}
 
-	// Index addresses of all created outputs.
-	for _, txOut := range tx.MsgTx().TxOut {
-		idx.indexUnconfirmedAddresses(txOut.PkScript, tx)
+	hash := *tx.Hash()
+	idx.unconfirmedLock.Lock()
+	defer idx.unconfirmedLock.Unlock()
+	if _, exists := idx.addrsByTx[hash]; exists {
+		return
+	}
+
+	idx.lastArrival++
+	entry := &unconfirmedAddressTx{tx: tx, arrival: idx.lastArrival}
+	idx.addrsByTx[hash] = keys
+	for key := range keys {
+		if idx.txnsByAddr[key] == nil {
+			idx.txnsByAddr[key] = make(map[chainhash.Hash]*unconfirmedAddressTx)
+		}
+		idx.txnsByAddr[key][hash] = entry
 	}
 }
 
@@ -971,7 +952,8 @@ func (idx *AddrIndex) RemoveUnconfirmedTx(hash *chainhash.Hash) {
 }
 
 // UnconfirmedTxnsForAddress returns all transactions currently in the
-// unconfirmed (memory-only) address index that involve the passed address.
+// unconfirmed (memory-only) address index that involve the passed address, in local
+// admission order.
 // Unsupported address types are ignored and will result in no results.
 //
 // This function is safe for concurrent access.
@@ -982,21 +964,27 @@ func (idx *AddrIndex) UnconfirmedTxnsForAddress(addr btcutil.Address) []*btcutil
 		return nil
 	}
 
-	// Protect concurrent access.
+	// Keep immutable records while sorting outside the index lock.
+	// Iterating a map directly gives unrelated orders on successive pages.
 	idx.unconfirmedLock.RLock()
-	defer idx.unconfirmedLock.RUnlock()
-
-	// Return a new slice with the results if there are any.  This ensures
-	// safe concurrency.
-	if txns, exists := idx.txnsByAddr[addrKey]; exists {
-		addressTxns := make([]*btcutil.Tx, 0, len(txns))
-		for _, tx := range txns {
-			addressTxns = append(addressTxns, tx)
-		}
-		return addressTxns
+	records := idx.txnsByAddr[addrKey]
+	if len(records) == 0 {
+		idx.unconfirmedLock.RUnlock()
+		return nil
 	}
-
-	return nil
+	page := make([]*unconfirmedAddressTx, 0, len(records))
+	for _, entry := range records {
+		page = append(page, entry)
+	}
+	idx.unconfirmedLock.RUnlock()
+	slices.SortFunc(page, func(a, b *unconfirmedAddressTx) int {
+		return cmp.Compare(a.arrival, b.arrival)
+	})
+	result := make([]*btcutil.Tx, len(page))
+	for i, entry := range page {
+		result[i] = entry.tx
+	}
+	return result
 }
 
 // NewAddrIndex returns a new instance of an indexer that is used to create a
@@ -1010,7 +998,7 @@ func NewAddrIndex(db database.DB, chainParams *chaincfg.Params) *AddrIndex {
 	return &AddrIndex{
 		db:          db,
 		chainParams: chainParams,
-		txnsByAddr:  make(map[[addrKeySize]byte]map[chainhash.Hash]*btcutil.Tx),
+		txnsByAddr:  make(map[[addrKeySize]byte]map[chainhash.Hash]*unconfirmedAddressTx),
 		addrsByTx:   make(map[chainhash.Hash]map[[addrKeySize]byte]struct{}),
 	}
 }

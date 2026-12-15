@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"math/rand"
 	"net"
@@ -3156,7 +3157,7 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 // fetchMempoolTxnsForAddress queries the address index for all unconfirmed
 // transactions that involve the provided address.  The results will be limited
 // by the number to skip and the number requested.
-func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, numRequested uint32) ([]*btcutil.Tx, uint32) {
+func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, numRequested uint32, reverse bool) ([]*btcutil.Tx, uint32) {
 	// There are no entries to return when there are less available than the
 	// number being skipped.
 	mpTxns := s.cfg.AddrIndex.UnconfirmedTxnsForAddress(addr)
@@ -3167,10 +3168,10 @@ func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, n
 
 	// Filter the available entries based on the number to skip and number
 	// requested.
-	rangeEnd := numToSkip + numRequested
-	if rangeEnd > numAvailable {
-		rangeEnd = numAvailable
+	if reverse {
+		slices.Reverse(mpTxns)
 	}
+	rangeEnd := numToSkip + min(numRequested, numAvailable-numToSkip)
 	return mpTxns[numToSkip:rangeEnd], numToSkip
 }
 
@@ -3254,6 +3255,15 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		}
 	}
 
+	// The index paging API uses unsigned 32-bit counts. Avoid narrowing
+	// unrepresentable values or reserving memory for unreturned rows.
+	if uint64(numRequested) > math.MaxUint32 || uint64(numToSkip) > math.MaxUint32 {
+		return nil, &btcjson.RPCError{
+			Code:    btcjson.ErrRPCInvalidParameter,
+			Message: "skip and count must fit in an unsigned 32-bit integer",
+		}
+	}
+
 	// Override the reverse flag if needed.
 	var reverse bool
 	if c.Reverse != nil {
@@ -3268,13 +3278,13 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 	// to do in the future for the client's convenience, or leave it to the
 	// client.
 	numSkipped := uint32(0)
-	addressTxns := make([]retrievedTx, 0, numRequested)
+	addressTxns := make([]retrievedTx, 0, min(numRequested, 100))
 	if reverse {
 		// Transactions in the mempool are not in a block header yet,
 		// so the block header field in the retrieved transaction struct
 		// is left nil.
 		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
-			uint32(numToSkip), uint32(numRequested))
+			uint32(numToSkip), uint32(numRequested), true)
 		numSkipped += mpSkipped
 		for _, tx := range mpTxns {
 			addressTxns = append(addressTxns, retrievedTx{tx: tx})
@@ -3329,7 +3339,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		// is left nil.
 		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
 			uint32(numToSkip)-numSkipped, uint32(numRequested-
-				len(addressTxns)))
+				len(addressTxns)), false)
 		numSkipped += mpSkipped
 		for _, tx := range mpTxns {
 			addressTxns = append(addressTxns, retrievedTx{tx: tx})
