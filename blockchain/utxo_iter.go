@@ -82,7 +82,7 @@ func BestSnapshotFromDB(db database.DB) (*DBBestSnapshot, error) {
 			TotalTxns: state.totalTxns,
 		}
 		utxoStateHashBytes := dbFetchUtxoStateConsistency(dbTx)
-		if len(utxoStateHashBytes) > 0 {
+		if utxoStateHashBytes != nil {
 			if len(utxoStateHashBytes) != chainhash.HashSize {
 				return database.Error{
 					ErrorCode: database.ErrCorruption,

@@ -120,3 +120,117 @@ func TestUtxoCacheInitialMarkerAbort(t *testing.T) {
 	require.NoError(t, chain.InitConsistentState(tip, nil))
 	require.Equal(t, tip.hash, cache.lastFlushHash)
 }
+
+type replayBlockDB struct {
+	database.DB
+	at, replacement chainhash.Hash
+	reads           int
+	onRead          func(int)
+}
+
+func (db *replayBlockDB) View(fn func(database.Tx) error) error {
+	return db.DB.View(func(tx database.Tx) error {
+		return fn(replayBlockTx{tx, db})
+	})
+}
+
+type replayBlockTx struct {
+	database.Tx
+	db *replayBlockDB
+}
+
+func (tx replayBlockTx) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
+	tx.db.reads++
+	if tx.db.onRead != nil {
+		tx.db.onRead(tx.db.reads)
+	}
+	if *hash == tx.db.at {
+		return tx.Tx.FetchBlock(&tx.db.replacement)
+	}
+	return tx.Tx.FetchBlock(hash)
+}
+
+func TestUtxoCacheReplayChecksBeforeWriting(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 12, 1)
+	require.NoError(t, assertConsistencyState(chain, p.GenesisHash))
+	tip := chain.bestChain.Tip()
+
+	for _, tc := range []string{"interrupt", "interrupted during read", "mismatched block"} {
+		t.Run(tc, func(t *testing.T) {
+			db := &replayBlockDB{DB: chain.db}
+			interrupt := make(chan struct{})
+			switch tc {
+			case "interrupt":
+				close(interrupt)
+			case "interrupted during read":
+				db.onRead = func(int) { close(interrupt) }
+			default:
+				db.at = *blocks[0].Hash()
+				db.replacement = *blocks[1].Hash()
+			}
+			chain.utxoCache = newUtxoCache(db, 1<<20)
+			chain.utxoCache.maxTotalMemoryUsage = 1
+			err := chain.InitConsistentState(tip, interrupt)
+			switch tc {
+			case "interrupt":
+				require.ErrorIs(t, err, errInterruptRequested)
+				require.Zero(t, db.reads)
+			case "interrupted during read":
+				require.ErrorIs(t, err, errInterruptRequested)
+				require.Equal(t, 1, db.reads)
+			default:
+				require.ErrorContains(t, err, "hash")
+				require.Equal(t, 1, db.reads)
+			}
+			require.Zero(t, chain.utxoCache.totalEntryMemory)
+			require.NoError(t, assertConsistencyState(chain, p.GenesisHash))
+		})
+	}
+	cacheDB := &replayBlockDB{DB: chain.db}
+	chain.utxoCache = newUtxoCache(cacheDB, 1<<20)
+	require.NoError(t, chain.InitConsistentState(tip, nil))
+	require.Equal(t, len(blocks), cacheDB.reads)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	require.NoError(t, assertConsistencyState(chain, &tip.hash))
+	require.NoError(t, assertNbEntriesOnDisk(chain, len(blocks)))
+}
+
+func TestRecoveryEmptyConsistencyRecord(t *testing.T) {
+	chain, _, done := utxoCacheTestChain(t.Name())
+	defer done()
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Put(utxoStateConsistencyKeyName, []byte{})
+	}))
+	_, err := BestSnapshotFromDB(chain.db)
+	require.Error(t, err)
+	require.Error(t, chain.InitConsistentState(chain.bestChain.Tip(), nil))
+}
+
+func TestUtxoCacheReplayResumesFromPartialFlush(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 16, 1)
+	tip := chain.bestChain.Tip()
+	interrupt := make(chan struct{})
+	db := &replayBlockDB{DB: chain.db, onRead: func(n int) {
+		if n == 7 {
+			close(interrupt)
+		}
+	}}
+	chain.utxoCache = newUtxoCache(db, 1<<20)
+	chain.utxoCache.maxTotalMemoryUsage = 1
+	require.ErrorIs(t, chain.InitConsistentState(tip, interrupt), errInterruptRequested)
+	require.Equal(t, 7, db.reads)
+	require.NoError(t, assertConsistencyState(chain, blocks[5].Hash()))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 6))
+
+	retry := &replayBlockDB{DB: chain.db}
+	chain.utxoCache = newUtxoCache(retry, 1<<20)
+	require.NoError(t, chain.InitConsistentState(tip, nil))
+	require.Equal(t, len(blocks)-6, retry.reads)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	require.NoError(t, assertConsistencyState(chain, &tip.hash))
+	require.NoError(t, assertNbEntriesOnDisk(chain, len(blocks)))
+}
