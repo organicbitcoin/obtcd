@@ -4,12 +4,15 @@
 package main
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -19,13 +22,20 @@ import (
 // generator supplies commitments and REAPs from the actual side-branch state.
 func expiryFork(t *testing.T, height int32) (*rpcServer, *rpcServer) {
 	t.Helper()
-	main, fork := newPreviewRPC(t, height, 4), newPreviewRPC(t, 0, 0)
+	main := newPreviewRPC(t, height, 4)
+	return main, mirrorExpiryChain(t, main)
+}
+
+func mirrorExpiryChain(t *testing.T, main *rpcServer) *rpcServer {
+	t.Helper()
+	fork := newPreviewRPC(t, 0, 0)
+	height := main.cfg.Chain.BestSnapshot().Height
 	for h := int32(1); h <= height; h++ {
 		block, err := main.cfg.Chain.BlockByHeight(h)
 		require.NoError(t, err)
 		processExpiryBlock(t, fork, block.MsgBlock(), true)
 	}
-	return main, fork
+	return fork
 }
 
 func processExpiryBlock(t *testing.T, s *rpcServer, msg *wire.MsgBlock, best bool) {
@@ -212,4 +222,90 @@ func TestExpiryReorgInterruptedInvalidation(t *testing.T) {
 	require.EqualValues(t, 109, readExpiryForkState(t, s).Snapshot.TipHeight)
 	require.NoError(t, s.cfg.Chain.ReconsiderBlock(root.Hash()))
 	require.Equal(t, before, readExpiryForkState(t, s))
+}
+
+func expiryPages(t *testing.T, s *rpcServer, from, to uint64) []expiryindex.ExpiringAmount {
+	t.Helper()
+	index := s.cfg.ExpiryIndex
+	best := s.cfg.Chain.BestSnapshot()
+	var rows []expiryindex.ExpiringAmount
+	var after *wire.OutPoint
+	for {
+		page, more, err := index.ScanExpiringUTXOsWithAmounts(from, to, 7, after, best.Hash)
+		require.NoError(t, err)
+		rows = append(rows, page...)
+		require.LessOrEqual(t, len(rows), 1000, "fixture must make forward progress")
+		if !more {
+			return rows
+		}
+		require.NotEmpty(t, page)
+		last := &page[len(page)-1]
+		from, after = last.ExpiryKey, &last.OutPoint
+	}
+}
+
+// Exercise the same reset and startup calls as --reindex-expiry, on a
+// closed node. Compare each page and both sides of the expiry boundary
+// against a node that never saw the abandoned branch.
+func TestExpiryReorgRestartAndExplicitRebuild(t *testing.T) {
+	for _, flush := range []bool{false, true} {
+		name := "replay"
+		if flush {
+			name = "flushed"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "restart")
+			net := chaincfg.ObtcRegTestParams.Net
+			db, err := database.Create("ffldb", path, net)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				if db != nil {
+					require.NoError(t, db.Close())
+				}
+			})
+			s := newPreviewOnDB(t, db, 140, 12)
+			fork := mirrorExpiryChain(t, s)
+			for i := 0; i < 8; i++ {
+				extendExpiryBranch(t, s, 30)
+			}
+			for i := 0; i <= 8; i++ {
+				processExpiryBlock(t, s, extendExpiryBranch(t, fork, 31), i == 8)
+			}
+			want := readExpiryForkState(t, fork)
+			height := uint64(want.Snapshot.TipHeight)
+			// At the next block another group is eligible for REAP.
+			expired := expiryPages(t, fork, 0, height+1)
+			active := expiryPages(t, fork, height+2, ^uint64(0))
+			require.NotEmpty(t, expired)
+			require.NotEmpty(t, active)
+			require.Equal(t, want.Stats.TotalUTXOs, len(expired)+len(active))
+			check := func(node *rpcServer) {
+				t.Helper()
+				require.Equal(t, want, readExpiryForkState(t, node))
+				require.Equal(t, expired, expiryPages(t, node, 0, height+1))
+				require.Equal(t, active, expiryPages(t, node, height+2, ^uint64(0)))
+			}
+			check(s)
+			if flush {
+				require.NoError(t, s.cfg.Chain.FlushUtxoCache(blockchain.FlushRequired))
+			}
+			before, err := blockchain.BestSnapshotFromDB(db)
+			require.NoError(t, err)
+			require.NotNil(t, before.UTXOStateHash)
+			require.Equal(t, flush, *before.UTXOStateHash == before.Hash)
+			for _, reset := range []bool{true, false} {
+				require.NoError(t, db.Close())
+				db, err = database.Open("ffldb", path, net)
+				require.NoError(t, err)
+				if reset {
+					require.NoError(t, expiryindex.ReindexExpiryIndex(db))
+				}
+				s = newPreviewOnDB(t, db, 0, 0)
+				check(s)
+			}
+			msg := extendExpiryBranch(t, fork, 32)
+			processExpiryBlock(t, s, msg, true)
+			require.Equal(t, readExpiryForkState(t, fork), readExpiryForkState(t, s))
+		})
+	}
 }

@@ -42,6 +42,12 @@ func newPreviewRPC(t testing.TB, height int32, outputs int) *rpcServer {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	return newPreviewOnDB(t, db, height, outputs)
+}
+
+func newPreviewOnDB(t testing.TB, db database.DB, height int32, outputs int) *rpcServer {
+	t.Helper()
+	params := chaincfg.ObtcRegTestParams
 	idx, err := expiryindex.NewExpiryIndex(db, &params)
 	if err != nil {
 		t.Fatal(err)
