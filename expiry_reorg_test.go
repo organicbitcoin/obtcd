@@ -196,3 +196,20 @@ func TestExpiryReorgValidForkMatchesIndependentChain(t *testing.T) {
 	require.NoError(t, s.cfg.Chain.ReconsiderBlock(&first))
 	require.Equal(t, readExpiryForkState(t, fork), readExpiryForkState(t, s))
 }
+
+func TestExpiryReorgInterruptedInvalidation(t *testing.T) {
+	s := newPreviewRPC(t, 145, 0)
+	before := readExpiryForkState(t, s)
+	root, err := s.cfg.Chain.BlockByHeight(110)
+	require.NoError(t, err)
+	stop := make(chan struct{})
+	close(stop)
+	s.cfg.ExpiryIndex.SetInterrupt(stop)
+	require.ErrorContains(t, s.cfg.Chain.InvalidateBlock(root.Hash()), "interrupted")
+	s.cfg.ExpiryIndex.SetInterrupt(nil)
+	require.Equal(t, before, readExpiryForkState(t, s))
+	require.NoError(t, s.cfg.Chain.InvalidateBlock(root.Hash()))
+	require.EqualValues(t, 109, readExpiryForkState(t, s).Snapshot.TipHeight)
+	require.NoError(t, s.cfg.Chain.ReconsiderBlock(root.Hash()))
+	require.Equal(t, before, readExpiryForkState(t, s))
+}

@@ -1,0 +1,204 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package blockchain
+
+import (
+	"container/list"
+	"fmt"
+
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+)
+
+// branchUpdates holds proposed block statuses under the chain write lock.
+// A failed write must never make the active chain appear invalid.
+type branchUpdates map[*blockNode]blockStatus
+
+func (updates branchUpdates) store(tx database.Tx) error {
+	for node, status := range updates {
+		row := *node
+		row.status = status
+		if err := dbStoreBlockNode(tx, &row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (updates branchUpdates) publish(index *blockIndex) {
+	if len(updates) == 0 {
+		return
+	}
+	index.Lock()
+	defer index.Unlock()
+	for node, status := range updates {
+		node.status = status
+		delete(index.dirty, node)
+	}
+}
+
+// commitBranchUpdates persists an operator action that needs no detach.
+// For an active branch the last detach writes the updates in its transaction.
+func (b *BlockChain) commitBranchUpdates(updates branchUpdates) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	if err := b.db.Update(updates.store); err != nil {
+		return err
+	}
+	updates.publish(b.index)
+	return nil
+}
+
+// branchStatuses propagates invalidity from root through all its forks.
+// A separate failure below root survives reconsideration of root, as does
+// a failed parent when a child alone is reconsidered. Only ordinary block
+// verification can set statusValid again.
+func (b *BlockChain) branchStatuses(root *blockNode, tips []*blockNode, invalidate bool) branchUpdates {
+	status := b.index.NodeStatus(root) &^ (statusValidateFailed | statusInvalidAncestor)
+	if invalidate {
+		status |= statusValidateFailed
+	}
+	if root.parent != nil && b.index.NodeStatus(root.parent).KnownInvalid() {
+		status |= statusInvalidAncestor
+	}
+	if status.KnownInvalid() {
+		status &^= statusValid
+	}
+	updates := branchUpdates{root: status}
+	var path []*blockNode
+	for _, tip := range tips {
+		if !tip.IsAncestor(root) {
+			continue
+		}
+		// Stop at the first shared ancestor already visited. Propagate
+		// the result in parent-first order along the remaining path.
+		path = path[:0]
+		for n := tip; n != nil; n = n.parent {
+			if _, seen := updates[n]; seen {
+				break
+			}
+			path = append(path, n)
+		}
+		for i := len(path) - 1; i >= 0; i-- {
+			n := path[i]
+			next := b.index.NodeStatus(n) &^ statusInvalidAncestor
+			if updates[n.parent].KnownInvalid() {
+				next |= statusInvalidAncestor
+			}
+			if next.KnownInvalid() {
+				next &^= statusValid
+			}
+			updates[n] = next
+		}
+	}
+	for node, status := range updates {
+		if b.index.NodeStatus(node) == status {
+			delete(updates, node)
+		}
+	}
+	return updates
+}
+
+// activateBestBranch considers the highest-work eligible prefix of each
+// candidate branch. Keep the current tip on equal work. A branch rejected
+// by validation may have an eligible sibling or parent. Storage errors
+// must reach the operator instead of being treated as invalid blocks.
+func (b *BlockChain) activateBestBranch(tips []*blockNode) error {
+	for {
+		current := b.bestChain.Tip()
+		best := current
+		for _, tip := range tips {
+			for tip != nil && tip.workSum.Cmp(best.workSum) > 0 {
+				if !b.index.NodeStatus(tip).KnownInvalid() {
+					best = tip
+					break
+				}
+				tip = tip.parent
+			}
+		}
+		if best == current {
+			return nil
+		}
+
+		detach, attach := b.getReorganizeNodes(best)
+		oldBlocks, newBlocks, spent, err := b.verifyReorganizationValidity(detach, attach)
+		if writeErr := b.index.flushToDB(); writeErr != nil {
+			return fmt.Errorf("flush reconsidered branch: %w", writeErr)
+		}
+		if err != nil {
+			if _, invalid := err.(RuleError); invalid && b.index.NodeStatus(best).KnownInvalid() {
+				continue
+			}
+			return err
+		}
+		// getReorganizeNodes also marks newly discovered invalid
+		// descendants and returns empty lists in that case.
+		if b.index.NodeStatus(best).KnownInvalid() {
+			continue
+		}
+		return b.applyReorganization(detach, attach, oldBlocks, newBlocks, spent, nil)
+	}
+}
+
+// InvalidateBlock invalidates the block and its descendants. When the block
+// is active, detach to its parent and check the remaining branches for a
+// higher-work alternative. This function is safe for concurrent access.
+func (b *BlockChain) InvalidateBlock(hash *chainhash.Hash) error {
+	b.chainLock.Lock()
+	defer b.chainLock.Unlock()
+
+	node := b.index.LookupNode(hash)
+	if node == nil {
+		return fmt.Errorf("cannot invalidate unknown block %s", hash)
+	}
+	if node.height == 0 {
+		return fmt.Errorf("cannot invalidate genesis block %s", hash)
+	}
+	if b.index.NodeStatus(node).KnownInvalid() {
+		return nil
+	}
+
+	if !b.bestChain.Contains(node) {
+		tips := b.index.InactiveTips(b.bestChain)
+		return b.commitBranchUpdates(b.branchStatuses(node, tips, true))
+	}
+
+	detach := list.New()
+	for n := b.bestChain.Tip(); n != node.parent; n = n.parent {
+		detach.PushBack(n)
+	}
+	if err := b.reorganizeChain(detach, list.New(), node); err != nil {
+		return err
+	}
+	return b.activateBestBranch(b.index.InactiveTips(b.bestChain))
+}
+
+// ReconsiderBlock clears the requested failure, then checks every branch
+// descending from it. This function is safe for concurrent access.
+func (b *BlockChain) ReconsiderBlock(hash *chainhash.Hash) error {
+	b.chainLock.Lock()
+	defer b.chainLock.Unlock()
+
+	node := b.index.LookupNode(hash)
+	if node == nil {
+		return fmt.Errorf("cannot reconsider unknown block %s", hash)
+	}
+	if b.bestChain.Contains(node) {
+		return nil
+	}
+
+	tips := b.index.InactiveTips(b.bestChain)
+	candidates := tips[:0]
+	for _, tip := range tips {
+		if tip == node || tip.IsAncestor(node) {
+			candidates = append(candidates, tip)
+		}
+	}
+	updates := b.branchStatuses(node, candidates, false)
+	if err := b.commitBranchUpdates(updates); err != nil {
+		return err
+	}
+	return b.activateBestBranch(candidates)
+}

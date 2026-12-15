@@ -48,7 +48,7 @@ func (b *BlockChain) verifyExpiryReorg(detach, attach []*btcutil.Block,
 	spent [][]SpentTxOut, nodes *list.List) (err error) {
 
 	source, ok := b.reapPrefixSource.(expiryReorgSource)
-	if !ok || len(attach) == 0 {
+	if !ok || (len(detach) == 0 && len(attach) == 0) {
 		return nil
 	}
 
