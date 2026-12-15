@@ -99,7 +99,12 @@ func migrateBlockIndex(db database.DB) error {
 		}
 
 		// Find blocks on the main chain with the block graph and current tip.
-		determineMainChainBlocks(blocksMap, tip)
+		if err := determineMainChainBlocks(blocksMap, tip); err != nil {
+			return err
+		}
+		if blocksMap[*tip].height != int32(state.height) {
+			return corruptBlockIndex("legacy block index disagrees with best height %d", state.height)
+		}
 
 		// Now that we have heights for all blocks, scan the old block index
 		// bucket and insert all rows into the new one.
@@ -152,9 +157,12 @@ func migrateBlockIndex(db database.DB) error {
 // mainChain fields of the returned blockChainContext values.
 func readBlockTree(v1BlockIdxBucket database.Bucket) (map[chainhash.Hash]*blockChainContext, error) {
 	blocksMap := make(map[chainhash.Hash]*blockChainContext)
-	err := v1BlockIdxBucket.ForEach(func(_, blockRow []byte) error {
+	err := v1BlockIdxBucket.ForEach(func(key, blockRow []byte) error {
 		var header wire.BlockHeader
 		endOffset := blockHdrOffset + blockHdrSize
+		if len(key) != chainhash.HashSize || len(blockRow) != endOffset {
+			return corruptBlockIndex("invalid legacy block index key or row length (%d, %d)", len(key), len(blockRow))
+		}
 		headerBytes := blockRow[blockHdrOffset:endOffset:endOffset]
 		err := header.Deserialize(bytes.NewReader(headerBytes))
 		if err != nil {
@@ -162,6 +170,9 @@ func readBlockTree(v1BlockIdxBucket database.Bucket) (map[chainhash.Hash]*blockC
 		}
 
 		blockHash := header.BlockHash()
+		if !bytes.Equal(key, blockHash[:]) {
+			return corruptBlockIndex("legacy block index key disagrees with header %s", blockHash)
+		}
 		prevHash := header.PrevBlock
 
 		if blocksMap[blockHash] == nil {
@@ -191,8 +202,8 @@ func determineBlockHeights(blocksMap map[chainhash.Hash]*blockChainContext) erro
 	// The genesis block is included in blocksMap as a child of the zero hash
 	// because that is the value of the PrevBlock field in the genesis header.
 	preGenesisContext, exists := blocksMap[zeroHash]
-	if !exists || len(preGenesisContext.children) == 0 {
-		return fmt.Errorf("Unable to find genesis block")
+	if !exists || len(preGenesisContext.children) != 1 {
+		return corruptBlockIndex("expected one legacy genesis block")
 	}
 
 	for _, genesisHash := range preGenesisContext.children {
@@ -219,10 +230,18 @@ func determineBlockHeights(blocksMap map[chainhash.Hash]*blockChainContext) erro
 // determineMainChainBlocks traverses the block graph down from the tip to
 // determine which block hashes that are part of the main chain. This function
 // modifies the mainChain field on the blocksMap entries.
-func determineMainChainBlocks(blocksMap map[chainhash.Hash]*blockChainContext, tip *chainhash.Hash) {
-	for nextHash := tip; *nextHash != zeroHash; nextHash = blocksMap[*nextHash].parent {
-		blocksMap[*nextHash].mainChain = true
+func determineMainChainBlocks(blocksMap map[chainhash.Hash]*blockChainContext, tip *chainhash.Hash) error {
+	if tip == nil || *tip == zeroHash {
+		return corruptBlockIndex("missing legacy chain tip")
 	}
+	for nextHash := tip; *nextHash != zeroHash; nextHash = blocksMap[*nextHash].parent {
+		node := blocksMap[*nextHash]
+		if node == nil || node.parent == nil || node.height < 0 || node.mainChain {
+			return corruptBlockIndex("incomplete legacy chain at %s", nextHash)
+		}
+		node.mainChain = true
+	}
+	return nil
 }
 
 // deserializeUtxoEntryV0 decodes a utxo entry from the passed serialized byte

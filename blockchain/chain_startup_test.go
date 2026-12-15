@@ -1,0 +1,221 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package blockchain
+
+import (
+	"bytes"
+	"math/big"
+	"testing"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+	"github.com/stretchr/testify/require"
+)
+
+// Reload the index without touching the original in-memory block tree.
+func reloadChainIndex(chain *BlockChain, db database.DB) (*BlockChain, error) {
+	b := &BlockChain{
+		db:          db,
+		chainParams: chain.chainParams,
+		index:       newBlockIndex(db, chain.chainParams),
+		bestChain:   newChainView(nil),
+	}
+	return b, b.initChainState()
+}
+
+type failMigrationDB struct{ database.DB }
+
+func (failMigrationDB) Update(func(database.Tx) error) error {
+	return errTestIndexAbort
+}
+
+func TestStartupReportsFailedMigration(t *testing.T) {
+	chain, _, done := utxoCacheTestChain(t.Name())
+	defer done()
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		return tx.Metadata().DeleteBucket(blockIndexBucketName)
+	}))
+	_, err := reloadChainIndex(chain, failMigrationDB{chain.db})
+	require.ErrorIs(t, err, errTestIndexAbort)
+}
+
+func TestStartupLegacyBlockIndex(t *testing.T) {
+	for _, fault := range []string{"none", "short location", "wrong key", "missing tip", "incomplete header"} {
+		t.Run(fault, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			genesis := btcutil.NewBlock(p.GenesisBlock)
+			blocks := branchBlocks(t, chain, genesis, 5, 1)
+			side := branchBlocks(t, chain, blocks[0], 2, 2)
+			all := append([]*btcutil.Block{genesis}, blocks...)
+			all = append(all, side...)
+			legacyName := []byte("ffldb-blockidx")
+			require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+				meta := tx.Metadata()
+				old := meta.Bucket(legacyName)
+				for _, block := range all {
+					hash := block.Hash()
+					location := old.Get(hash[:])
+					require.Len(t, location, blockHdrOffset)
+					var buf bytes.Buffer
+					buf.Write(location)
+					if err := block.MsgBlock().Header.Serialize(&buf); err != nil {
+						return err
+					}
+					row := buf.Bytes()
+					key := *hash
+					if block == blocks[4] {
+						switch fault {
+						case "short location":
+							row = row[:blockHdrOffset-1]
+						case "incomplete header":
+							row = row[:len(row)-1]
+						case "wrong key":
+							key[0] ^= 1
+							if err := old.Delete(hash[:]); err != nil {
+								return err
+							}
+						case "missing tip":
+							if err := old.Delete(hash[:]); err != nil {
+								return err
+							}
+							continue
+						}
+					}
+					if err := old.Put(key[:], row); err != nil {
+						return err
+					}
+				}
+				return meta.DeleteBucket(blockIndexBucketName)
+			}))
+
+			var reloaded *BlockChain
+			var err error
+			require.NotPanics(t, func() {
+				reloaded, err = reloadChainIndex(chain, chain.db)
+			})
+			if fault == "none" {
+				require.NoError(t, err)
+				assertBestRecord(t, reloaded)
+				for _, block := range blocks {
+					require.True(t, diskBranchStatus(t, reloaded, block).KnownValid())
+				}
+				for _, block := range side {
+					require.False(t, diskBranchStatus(t, reloaded, block).KnownValid())
+				}
+			} else {
+				require.Error(t, err)
+			}
+			require.NoError(t, chain.db.View(func(tx database.Tx) error {
+				old := tx.Metadata().Bucket(legacyName)
+				row := old.Get(genesis.Hash()[:])
+				if fault == "none" {
+					require.Len(t, row, blockHdrOffset)
+				} else {
+					require.Nil(t, tx.Metadata().Bucket(blockIndexBucketName))
+					require.Len(t, row, blockHdrOffset+blockHdrSize)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestStartupBestRecordConsistency(t *testing.T) {
+	for _, fault := range []string{
+		"wrong height", "wrong index height", "mismatched header key",
+		"short hash", "long hash", "short height", "height overflow",
+		"wrong indexed hash", "wrong reverse height",
+		"trailing header data", "missing height bucket", "missing hash bucket",
+		"invalid active block", "wrong work", "unexplained work",
+	} {
+		t.Run(fault, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+			tip := blocks[3]
+			if fault == "wrong work" {
+				child := branchBlocks(t, chain, tip, 1, 2)[0]
+				require.NoError(t, chain.InvalidateBlock(child.Hash()))
+			}
+			require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+				meta := tx.Metadata()
+				hash := tip.Hash()
+				key := blockIndexKey(hash, uint32(tip.Height()))
+				headers := meta.Bucket(blockIndexBucketName)
+				data := bytes.Clone(headers.Get(key))
+				heights := meta.Bucket(heightIndexBucketName)
+				hashes := meta.Bucket(hashIndexBucketName)
+				var h [4]byte
+				byteOrder.PutUint32(h[:], uint32(tip.Height()))
+				switch fault {
+				case "wrong height", "wrong work", "unexplained work":
+					state, err := deserializeBestChainState(meta.Get(chainStateKeyName))
+					if err != nil {
+						return err
+					}
+					if fault == "wrong height" {
+						state.height++
+					} else {
+						// Legacy disconnects wrote the detached child's work.
+						state.workSum.Add(state.workSum, big.NewInt(2))
+					}
+					return meta.Put(chainStateKeyName, serializeBestChainState(state))
+				case "short hash":
+					return heights.Put(h[:], hash[:chainhash.HashSize-1])
+				case "long hash":
+					return heights.Put(h[:], append(hash[:], 0))
+				case "short height":
+					return hashes.Put(hash[:], h[:3])
+				case "height overflow":
+					return hashes.Put(hash[:], []byte{0xff, 0xff, 0xff, 0xff})
+				case "wrong indexed hash":
+					return heights.Put(h[:], blocks[1].Hash()[:])
+				case "wrong reverse height":
+					return hashes.Put(hash[:], []byte{1, 0, 0, 0})
+				case "missing height bucket":
+					return meta.DeleteBucket(heightIndexBucketName)
+				case "missing hash bucket":
+					return meta.DeleteBucket(hashIndexBucketName)
+				case "trailing header data":
+					return headers.Put(key, append(data, 0))
+				case "wrong index height", "mismatched header key":
+					if err := headers.Delete(key); err != nil {
+						return err
+					}
+					if fault == "wrong index height" {
+						key[3]++
+					} else {
+						key[4] ^= 1
+					}
+					return headers.Put(key, data)
+				case "invalid active block":
+					data[blockHdrSize] = byte(statusDataStored | statusValidateFailed)
+					return headers.Put(key, data)
+				}
+				return nil
+			}))
+			var reopened *BlockChain
+			var err error
+			if fault == "wrong work" {
+				_, err = reloadChainIndex(chain, abortCacheDB{chain.db})
+				require.ErrorIs(t, err, errTestIndexAbort)
+			}
+			require.NotPanics(t, func() {
+				reopened, err = reloadChainIndex(chain, chain.db)
+			})
+			if fault == "wrong work" {
+				require.NoError(t, err)
+				assertBestRecord(t, reopened)
+				require.Equal(t, chain.BestSnapshot(), reopened.BestSnapshot())
+				// Loading a second time must need no further correction.
+				_, err = reloadChainIndex(chain, abortCacheDB{chain.db})
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+		})
+	}
+}

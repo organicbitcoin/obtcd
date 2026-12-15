@@ -142,6 +142,22 @@ Older databases can require a one-time full counter scan. See [index
 storage](blockchain/expiryindex/README.md) before classifying a slow first
 start as a stalled process.
 
+### Block index consistency after a restart
+
+The node checks header keys, the stored best block and both directions of
+the tip's height mapping on startup. Older builds could store a detached
+child's cumulative work alongside the parent's hash and height. When those
+checks agree and a known direct child accounts for the stored work, the node
+recomputes the parent's work from the header chain and logs
+`Repaired legacy disconnect work`. The chosen tip stays the same.
+
+If migration fails, an active block is marked invalid, or the work mismatch
+is unexplained, preserve the original database and the first error. Follow
+the [backup and recovery procedure](#backup-and-recovery). Do not use
+`--reindex-expiry` to repair the block index. After an interrupted manual
+invalidation, check the current best hash and `getchaintips` before retrying.
+Earlier disconnects can already have committed.
+
 ### Interrupted index rebuild or delayed pruning
 
 If startup reports `failed to clear expiry index for rebuild`, preserve
