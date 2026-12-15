@@ -100,7 +100,9 @@ witness data, sigop costs or a change of tip can affect the final template.
    mode before doing proof of work. A valid proposal returns JSON `null`.
    Check for `bad-expiry-commitment-missing`, `-duplicate`, `-format` or
    `-mismatch` on a rejected commitment. Refresh the template if the parent
-   changes.
+   changes. Supply exactly one serialized block per call to proposal mode or
+   `submitblock`. A `prev-blk-not-found` reply means the node lacks the parent
+   and has not accepted the submitted block into the chain.
 
 ## Coinbase Accounting
 
