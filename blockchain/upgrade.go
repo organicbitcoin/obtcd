@@ -9,6 +9,7 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -335,21 +336,21 @@ func deserializeUtxoEntryV0(serialized []byte) (map[uint32]*UtxoEntry, error) {
 	// NOTE: Ignore version since it is no longer used in the new format.
 	_, bytesRead := deserializeVLQ(serialized)
 	offset := bytesRead
-	if offset >= len(serialized) {
+	if bytesRead == 0 || offset >= len(serialized) {
 		return nil, errDeserialize("unexpected end of data after version")
 	}
 
 	// Deserialize the block height.
 	blockHeight, bytesRead := deserializeVLQ(serialized[offset:])
 	offset += bytesRead
-	if offset >= len(serialized) {
+	if bytesRead == 0 || blockHeight > math.MaxInt32 || offset >= len(serialized) {
 		return nil, errDeserialize("unexpected end of data after height")
 	}
 
 	// Deserialize the header code.
 	code, bytesRead := deserializeVLQ(serialized[offset:])
 	offset += bytesRead
-	if offset >= len(serialized) {
+	if bytesRead == 0 || offset >= len(serialized) {
 		return nil, errDeserialize("unexpected end of data after header")
 	}
 
@@ -431,6 +432,9 @@ func deserializeUtxoEntryV0(serialized []byte) (map[uint32]*UtxoEntry, error) {
 		}
 	}
 
+	if offset != len(serialized) {
+		return nil, errDeserialize("trailing data after legacy unspent outputs")
+	}
 	return entries, nil
 }
 

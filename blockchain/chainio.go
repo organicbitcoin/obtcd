@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/big"
 	"sync"
 	"time"
@@ -336,7 +337,7 @@ func decodeSpentTxOut(serialized []byte, stxo *SpentTxOut) (int, error) {
 
 	// Deserialize the header code.
 	code, offset := deserializeVLQ(serialized)
-	if offset >= len(serialized) {
+	if offset == 0 || code > math.MaxUint32 || offset >= len(serialized) {
 		return offset, errDeserialize("unexpected end of data after " +
 			"header code")
 	}
@@ -353,7 +354,7 @@ func decodeSpentTxOut(serialized []byte, stxo *SpentTxOut) (int, error) {
 		// so this is required for backwards compat.
 		_, bytesRead := deserializeVLQ(serialized[offset:])
 		offset += bytesRead
-		if offset >= len(serialized) {
+		if bytesRead == 0 || offset >= len(serialized) {
 			return offset, errDeserialize("unexpected end of data " +
 				"after reserved")
 		}
@@ -424,6 +425,9 @@ func deserializeSpendJournalEntry(serialized []byte, txns []*wire.MsgTx) ([]Spen
 		}
 	}
 
+	if offset != len(serialized) {
+		return nil, errDeserialize("trailing data after spent outputs")
+	}
 	return stxos, nil
 }
 
@@ -680,7 +684,7 @@ func serializeUtxoEntry(entry *UtxoEntry) ([]byte, error) {
 func deserializeUtxoEntry(serialized []byte) (*UtxoEntry, error) {
 	// Deserialize the header code.
 	code, offset := deserializeVLQ(serialized)
-	if offset >= len(serialized) {
+	if offset == 0 || code > math.MaxUint32 || offset >= len(serialized) {
 		return nil, errDeserialize("unexpected end of data after header")
 	}
 
@@ -692,10 +696,14 @@ func deserializeUtxoEntry(serialized []byte) (*UtxoEntry, error) {
 	blockHeight := int32(code >> 1)
 
 	// Decode the compressed unspent transaction output.
-	amount, pkScript, _, err := decodeCompressedTxOut(serialized[offset:])
+	amount, pkScript, n, err := decodeCompressedTxOut(serialized[offset:])
 	if err != nil {
 		return nil, errDeserialize(fmt.Sprintf("unable to decode "+
 			"utxo: %v", err))
+	}
+
+	if offset+n != len(serialized) {
+		return nil, errDeserialize("trailing data after unspent output")
 	}
 
 	entry := &UtxoEntry{
@@ -1017,15 +1025,15 @@ func deserializeBestChainState(serializedData []byte) (bestChainState, error) {
 	workSumBytesLen := byteOrder.Uint32(serializedData[offset : offset+4])
 	offset += 4
 
-	// Ensure the serialized data has enough bytes to deserialize the work
-	// sum.
-	if uint32(len(serializedData[offset:])) < workSumBytesLen {
+	// The height must fit the node representation and this is a single
+	// record, so the declared work sum must end exactly at the boundary.
+	if state.height > math.MaxInt32 || uint64(len(serializedData[offset:])) != uint64(workSumBytesLen) {
 		return bestChainState{}, database.Error{
 			ErrorCode:   database.ErrCorruption,
 			Description: "corrupt best chain state",
 		}
 	}
-	workSumBytes := serializedData[offset : offset+workSumBytesLen]
+	workSumBytes := serializedData[offset:]
 	state.workSum = new(big.Int).SetBytes(workSumBytes)
 
 	return state, nil
