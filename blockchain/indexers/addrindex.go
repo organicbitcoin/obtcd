@@ -7,6 +7,7 @@ package indexers
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -187,6 +188,27 @@ func keyForLevel(addrKey [addrKeySize]byte, level uint8) [levelKeySize]byte {
 	return key
 }
 
+// readAddressLevel checks the stored layout before a scan or merge.
+// Level zero holds one to eight entries. Higher levels are half or full.
+func readAddressLevel(bucket internalBucket, addrKey [addrKeySize]byte, level uint8) ([]byte, error) {
+	if bucket == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing address index bucket"}
+	}
+	k := keyForLevel(addrKey, level)
+	data := bucket.Get(k[:])
+	if data == nil {
+		return nil, nil
+	}
+	limit := uint64(level0MaxEntries*txEntrySize) << level
+	n := uint64(len(data))
+	if limit == 0 || limit > math.MaxInt || n == 0 || n%txEntrySize != 0 ||
+		n > limit || (level > 0 && n != limit && n != limit/2) {
+		return nil, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid address index level %d length %d", level, n)}
+	}
+	return data, nil
+}
+
 // dbPutAddrIndexEntry updates the address index to include the provided entry
 // according to the level-based scheme described in detail above.
 func dbPutAddrIndexEntry(bucket internalBucket, addrKey [addrKeySize]byte,
@@ -200,7 +222,10 @@ func dbPutAddrIndexEntry(bucket internalBucket, addrKey [addrKeySize]byte,
 	// fit.  This is the most common path.
 	newData := serializeAddrIndexEntry(blockID, txLoc)
 	level0Key := keyForLevel(addrKey, 0)
-	level0Data := bucket.Get(level0Key[:])
+	level0Data, err := readAddressLevel(bucket, addrKey, 0)
+	if err != nil {
+		return err
+	}
 	if len(level0Data)+len(newData) <= maxLevelBytes {
 		mergedData := newData
 		if len(level0Data) > 0 {
@@ -221,7 +246,10 @@ func dbPutAddrIndexEntry(bucket internalBucket, addrKey [addrKeySize]byte,
 
 		// Move to the next level as long as the current level is full.
 		curLevelKey := keyForLevel(addrKey, curLevel)
-		curLevelData := bucket.Get(curLevelKey[:])
+		curLevelData, err := readAddressLevel(bucket, addrKey, curLevel)
+		if err != nil {
+			return err
+		}
 		if len(curLevelData) == maxLevelBytes {
 			prevLevelData = curLevelData
 			continue
@@ -236,7 +264,7 @@ func dbPutAddrIndexEntry(bucket internalBucket, addrKey [addrKeySize]byte,
 			copy(mergedData, curLevelData)
 			copy(mergedData[len(curLevelData):], prevLevelData)
 		}
-		err := bucket.Put(curLevelKey[:], mergedData)
+		err = bucket.Put(curLevelKey[:], mergedData)
 		if err != nil {
 			return err
 		}
@@ -266,81 +294,63 @@ func dbFetchAddrIndexEntries(bucket internalBucket, addrKey [addrKeySize]byte,
 	numToSkip, numRequested uint32, reverse bool,
 	fetchBlockHash fetchBlockHashFunc) ([]database.BlockRegion, uint32, error) {
 
-	// When the reverse flag is not set, all levels need to be fetched
-	// because numToSkip and numRequested are counted from the oldest
-	// transactions (highest level) and thus the total count is needed.
-	// However, when the reverse flag is set, only enough records to satisfy
-	// the requested amount are needed.
-	var level uint8
-	var serialized []byte
-	for !reverse || len(serialized) < int(numToSkip+numRequested)*txEntrySize {
-		curLevelKey := keyForLevel(addrKey, level)
-		levelData := bucket.Get(curLevelKey[:])
-		if levelData == nil {
-			// Stop when there are no more levels.
-			break
-		}
-
-		// Higher levels contain older transactions, so prepend them.
-		prepended := make([]byte, len(serialized)+len(levelData))
-		copy(prepended, levelData)
-		copy(prepended[len(levelData):], serialized)
-		serialized = prepended
-		level++
-	}
-
-	// When the requested number of entries to skip is larger than the
-	// number available, skip them all and return now with the actual number
-	// skipped.
-	numEntries := uint32(len(serialized) / txEntrySize)
-	if numToSkip >= numEntries {
-		return nil, numEntries, nil
-	}
-
-	// Nothing more to do when there are no requested entries.
-	if numRequested == 0 {
-		return nil, numToSkip, nil
-	}
-
-	// Limit the number to load based on the number of available entries,
-	// the number to skip, and the number requested.
-	numToLoad := numEntries - numToSkip
-	if numToLoad > numRequested {
-		numToLoad = numRequested
-	}
-
-	// Start the offset after all skipped entries and load the calculated
-	// number.
-	results := make([]database.BlockRegion, numToLoad)
-	for i := uint32(0); i < numToLoad; i++ {
-		// Calculate the read offset according to the reverse flag.
-		var offset uint32
-		if reverse {
-			offset = (numEntries - numToSkip - i - 1) * txEntrySize
-		} else {
-			offset = (numToSkip + i) * txEntrySize
-		}
-
-		// Deserialize and populate the result.
-		err := deserializeAddrIndexEntry(serialized[offset:],
-			&results[i], fetchBlockHash)
+	// The transaction owns the level data until the caller returns.
+	// Keep slices into it instead of repeatedly copying the entire history
+	// to return a short page. Level zero holds the newest transactions.
+	levels := make([][]byte, 0, 16)
+	var available uint64
+	skip, want := uint64(numToSkip), uint64(numRequested)
+	for level := uint8(0); !reverse || available < skip+want; level++ {
+		data, err := readAddressLevel(bucket, addrKey, level)
 		if err != nil {
-			// Ensure any deserialization errors are returned as
-			// database corruption errors.
-			if isDeserializeErr(err) {
-				err = database.Error{
-					ErrorCode: database.ErrCorruption,
-					Description: fmt.Sprintf("failed to "+
-						"deserialized address index "+
-						"for key %x: %v", addrKey, err),
-				}
-			}
-
 			return nil, 0, err
 		}
+		if data == nil {
+			break
+		}
+		levels = append(levels, data)
+		available += uint64(len(data) / txEntrySize)
+	}
+	if skip >= available || want == 0 {
+		return nil, uint32(min(skip, available)), nil
 	}
 
-	return results, numToSkip, nil
+	count := min(want, available-skip)
+	results := make([]database.BlockRegion, 0, min(count, 1024))
+	for i := range levels {
+		index := len(levels) - 1 - i
+		if reverse {
+			index = i
+		}
+		data := levels[index]
+		n := len(data) / txEntrySize
+		if skip >= uint64(n) {
+			skip -= uint64(n)
+			continue
+		}
+		for j := int(skip); j < n; j++ {
+			pos := j
+			if reverse {
+				pos = n - 1 - j
+			}
+			offset := pos * txEntrySize
+			var region database.BlockRegion
+			err := deserializeAddrIndexEntry(data[offset:offset+txEntrySize], &region, fetchBlockHash)
+			if err != nil {
+				if isDeserializeErr(err) {
+					err = database.Error{ErrorCode: database.ErrCorruption,
+						Description: fmt.Sprintf("invalid address index entry for %x: %v", addrKey, err)}
+				}
+				return nil, 0, err
+			}
+			results = append(results, region)
+			if uint64(len(results)) == count {
+				return results, numToSkip, nil
+			}
+		}
+		skip = 0
+	}
+	return nil, 0, AssertError("address index page ended before its declared length")
 }
 
 // minEntriesToReachLevel returns the minimum number of entries that are
@@ -406,8 +416,10 @@ func dbRemoveAddrIndexEntries(bucket internalBucket, addrKey [addrKeySize]byte,
 	numRemaining := count
 	for level := uint8(0); numRemaining > 0; level++ {
 		// Load the data for the level from the database.
-		curLevelKey := keyForLevel(addrKey, level)
-		curLevelData := bucket.Get(curLevelKey[:])
+		curLevelData, err := readAddressLevel(bucket, addrKey, level)
+		if err != nil {
+			return err
+		}
 		if len(curLevelData) == 0 && numRemaining > 0 {
 			return AssertError(fmt.Sprintf("dbRemoveAddrIndexEntries "+
 				"not enough entries for address key %x to "+
@@ -497,8 +509,10 @@ func dbRemoveAddrIndexEntries(bucket internalBucket, addrKey [addrKeySize]byte,
 		// Otherwise, populate the pending updates map with the newly
 		// loaded data and update the highest loaded level accordingly.
 		level := highestLoadedLevel + 1
-		curLevelKey := keyForLevel(addrKey, level)
-		levelData := bucket.Get(curLevelKey[:])
+		levelData, err := readAddressLevel(bucket, addrKey, level)
+		if err != nil {
+			return err
+		}
 		if len(levelData) == 0 {
 			break
 		}
@@ -717,7 +731,7 @@ func (idx *AddrIndex) indexPkScript(data writeIndexData, pkScript []byte, txIdx 
 // in the passed block and maps each of them to the associated transaction using
 // the passed map.
 func (idx *AddrIndex) indexBlock(data writeIndexData, block *btcutil.Block,
-	stxos []blockchain.SpentTxOut) {
+	stxos []blockchain.SpentTxOut) error {
 
 	stxoIndex := 0
 	for txIdx, tx := range block.Transactions() {
@@ -730,6 +744,9 @@ func (idx *AddrIndex) indexBlock(data writeIndexData, block *btcutil.Block,
 				// We'll access the slice of all the
 				// transactions spent in this block properly
 				// ordered to fetch the previous input script.
+				if stxoIndex >= len(stxos) {
+					return fmt.Errorf("incomplete address index spend journal for %v", block.Hash())
+				}
 				pkScript := stxos[stxoIndex].PkScript
 				idx.indexPkScript(data, pkScript, txIdx)
 
@@ -743,6 +760,10 @@ func (idx *AddrIndex) indexBlock(data writeIndexData, block *btcutil.Block,
 			idx.indexPkScript(data, txOut.PkScript, txIdx)
 		}
 	}
+	if stxoIndex != len(stxos) {
+		return fmt.Errorf("trailing address index spend journal entries for %v", block.Hash())
+	}
+	return nil
 }
 
 // ConnectBlock is invoked by the index manager when a new block has been
@@ -768,7 +789,9 @@ func (idx *AddrIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 
 	// Build all of the address to transaction mappings in a local map.
 	addrsToTxns := make(writeIndexData)
-	idx.indexBlock(addrsToTxns, block, stxos)
+	if err := idx.indexBlock(addrsToTxns, block, stxos); err != nil {
+		return err
+	}
 
 	// Add all of the index entries for each address.
 	addrIdxBucket := dbTx.Metadata().Bucket(addrIndexKey)
@@ -795,7 +818,9 @@ func (idx *AddrIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 
 	// Build all of the address to transaction mappings in a local map.
 	addrsToTxns := make(writeIndexData)
-	idx.indexBlock(addrsToTxns, block, stxos)
+	if err := idx.indexBlock(addrsToTxns, block, stxos); err != nil {
+		return err
+	}
 
 	// Remove all of the index entries for each address.
 	bucket := dbTx.Metadata().Bucket(addrIndexKey)
@@ -830,7 +855,7 @@ func (idx *AddrIndex) TxRegionsForAddress(dbTx database.Tx, addr btcutil.Address
 
 	var regions []database.BlockRegion
 	var skipped uint32
-	err = idx.db.View(func(dbTx database.Tx) error {
+	read := func(dbTx database.Tx) error {
 		// Create closure to lookup the block hash given the ID using
 		// the database transaction.
 		fetchBlockHash := func(id []byte) (*chainhash.Hash, error) {
@@ -844,8 +869,12 @@ func (idx *AddrIndex) TxRegionsForAddress(dbTx database.Tx, addr btcutil.Address
 			addrKey, numToSkip, numRequested, reverse,
 			fetchBlockHash)
 		return err
-	})
-
+	}
+	if dbTx != nil {
+		err = read(dbTx)
+	} else {
+		err = idx.db.View(read)
+	}
 	return regions, skipped, err
 }
 
