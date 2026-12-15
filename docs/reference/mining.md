@@ -1,40 +1,29 @@
 # Mining
 
-btcd supports the `getblocktemplate` RPC.
-The limited user cannot access this RPC.
+Start with the [OBTC miner operator guide](../../MINER_OPERATOR_REAP_NOTES.md)
+for REAP selection, custom coinbases, template validation and handover.
+See the [node RPC reference](json-rpc-api.md#obtc-node-methods) for the
+related calls.
 
-## Add the payment addresses with the `miningaddr` option
+## Preparing the node
 
-```bash
-[Application Options]
-rpcuser=myuser
-rpcpass=SomeDecentp4ssw0rd
-miningaddr=12c6DSiU4Rq3P4ZxziKxzrL5LmMBrzjrJX
-miningaddr=1M83ju3EChKYyysmM2FXtLNftbacagd8FR
-```
+- Use an isolated `--obtcregtest` node for local checks. A standalone regtest
+  node can serve `getblocktemplate` without any peers.
+- Use an authenticated, private RPC connection. Keep TLS certificate
+  verification enabled and configure the client to trust the node's
+  certificate. The limited RPC user cannot call `getblocktemplate`.
+- For `coinbasetxn` configure at least one `--miningaddr` for the selected
+  network. For `coinbasevalue`, follow the
+  [custom coinbase instructions](../../MINER_OPERATOR_REAP_NOTES.md#building-a-custom-coinbase).
+- Set `--expiryindex` for REAP selection and index monitoring. The node still
+  supplies and verifies required expiry commitments when this flag is absent.
 
-For OBTC networks, use an address for the selected OBTC network, for example an
-`obtc1...` mainnet address or an `obtct1...` testnet address.
+## Checking templates
 
-## Add btcd's RPC TLS certificate to system Certificate Authority list
+Request each capability separately. Check that the previous block hash and
+height match the work you intend to build. Submit the final serialization in
+`proposal` mode to check your coinbase and selected transactions. With a
+different parent, refresh the work and repeat the check.
 
-`cgminer` uses [curl](http://curl.haxx.se/) to fetch data from the RPC server.
-Since curl validates the certificate by default, we must install the `btcd` RPC
-certificate into the default system Certificate Authority list.
-
-## Ubuntu
-
-1. Copy rpc.cert to /usr/share/ca-certificates: `cp /home/user/.btcd/rpc.cert /usr/share/ca-certificates/btcd.crt`
-2. Add btcd.crt to /etc/ca-certificates.conf: `echo btcd.crt >> /etc/ca-certificates.conf`
-3. Update the CA certificate list: `update-ca-certificates`
-
-## Set your mining software url to use https
-
-For OBTC testnet:
-
-```bash
-cgminer -o https://127.0.0.1:19528 -u rpcuser -p rpcpassword
-```
-
-For OBTC mainnet-candidate, use port `9528` unless the node was started with a
-custom `--rpclisten`.
+See the [mining review checklist](../mining-review-checklist.md) for additional
+tests before operating a pool.
