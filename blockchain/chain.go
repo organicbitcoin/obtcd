@@ -704,6 +704,13 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		b.utxoCache.applyBlockView(block, view)
 	}
 
+	// The expiry index can reject a block during the database update.
+	// Publish validity only after all indexes have accepted it, before
+	// dropping the chain lock to notify subscribers.
+	if !b.index.NodeStatus(node).KnownValid() {
+		b.index.SetStatusFlags(node, statusValid)
+	}
+
 	// This node is now the end of the best chain.
 	b.bestChain.SetTip(node)
 
@@ -894,6 +901,16 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		return err
 	}
 
+	return b.applyReorganization(detachNodes, attachNodes, detachBlocks,
+		attachBlocks, detachSpentTxOuts)
+}
+
+// applyReorganization consumes the blocks and journals just verified under
+// the chain write lock. ReconsiderBlock also uses this path to distinguish
+// validation failures from errors applying an already verified branch.
+func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
+	detachBlocks, attachBlocks []*btcutil.Block, detachSpentTxOuts [][]SpentTxOut) error {
+
 	// Track the old and new best chains heads.
 	tip := b.bestChain.Tip()
 	oldBest := tip
@@ -944,10 +961,7 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		forkNode = newBest
 	}
 
-	// Connect the new best chain blocks using the utxocache directly.  It's more
-	// efficient and since we already checked that the blocks are correct and that
-	// the transactions connect properly, it's ok to access the cache.  If we suddenly
-	// crash here, we are able to recover as well.
+	// Apply the verified attachments one block at a time.
 	for i, e := 0, attachNodes.Front(); e != nil; i, e = i+1, e.Next() {
 		n := e.Value.(*blockNode)
 		block := attachBlocks[i]
@@ -955,10 +969,7 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		// Isolate each attachment until the index and chain writes commit.
 		if err := checkReapGlobalPrefix(block, n.height,
 			b.reapPrefixSource, b.chainParams); err != nil {
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(n, statusValidateFailed)
-			}
-			return err
+			return b.rejectReorg(e, err)
 		}
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
 		pending := NewUtxoViewpoint()
@@ -967,9 +978,8 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		}
 
 		// Update the database and chain state.
-		err = b.connectBlock(n, block, pending, stxos)
-		if err != nil {
-			return err
+		if err := b.connectBlock(n, block, pending, stxos); err != nil {
+			return b.rejectReorg(e, err)
 		}
 
 		newBest = n
@@ -1144,16 +1154,20 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		// descendants as having an invalid ancestor.
 		err = b.checkConnectBlock(n, block, view, nil)
 		if err != nil {
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(n, statusValidateFailed)
-				for de := e.Next(); de != nil; de = de.Next() {
-					dn := de.Value.(*blockNode)
-					b.index.SetStatusFlags(dn, statusInvalidAncestor)
-				}
-			}
-			return nil, nil, nil, err
+			return nil, nil, nil, b.rejectReorg(e, err)
 		}
-		b.index.SetStatusFlags(n, statusValid)
+	}
+
+	// UTXO checks alone cannot validate a side branch's parent commitment
+	// or canonical REAP prefix. These checks must precede the first detach.
+	if err := b.verifyExpiryReorg(detachBlocks, attachBlocks, detachSpentTxOuts, attachNodes); err != nil {
+		return nil, nil, nil, err
+	}
+	for e := attachNodes.Front(); e != nil; e = e.Next() {
+		n := e.Value.(*blockNode)
+		if !b.index.NodeStatus(n).KnownValid() {
+			b.index.SetStatusFlags(n, statusValid)
+		}
 	}
 
 	return detachBlocks, attachBlocks, detachSpentTxOuts, nil
@@ -1200,60 +1214,28 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		view := NewUtxoViewpoint()
 		view.SetBestHash(parentHash)
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
-		if !fastAdd {
-			err := b.checkConnectBlock(node, block, view, &stxos)
-			if err == nil {
-				b.index.SetStatusFlags(node, statusValid)
-			} else if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(node, statusValidateFailed)
-			} else {
-				return false, err
-			}
-
-			flushIndexState()
-
-			if err != nil {
-				return false, err
-			}
-		}
-
-		if err := checkReapGlobalPrefix(block, node.height,
-			b.reapPrefixSource, b.chainParams); err != nil {
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(node, statusValidateFailed)
-				flushIndexState()
-			}
-			return false, err
-		}
+		// Normal validation already checks the global prefix against this
+		// parent. Fast-add still needs that check and a private UTXO view.
+		var err error
 		if fastAdd {
-			if err := view.stageBlock(b.utxoCache, block, &stxos); err != nil {
-				return false, err
+			err = checkReapGlobalPrefix(block, node.height,
+				b.reapPrefixSource, b.chainParams)
+			if err == nil {
+				err = view.stageBlock(b.utxoCache, block, &stxos)
 			}
+		} else {
+			err = b.checkConnectBlock(node, block, view, &stxos)
 		}
-
-		// Connect the block to the main chain.
-		err := b.connectBlock(node, block, view, stxos)
+		if err == nil {
+			err = b.connectBlock(node, block, view, stxos)
+		}
+		if _, invalid := err.(RuleError); invalid {
+			b.index.UnsetStatusFlags(node, statusValid)
+			b.index.SetStatusFlags(node, statusValidateFailed)
+		}
+		flushIndexState()
 		if err != nil {
-			// If we got hit with a rule error, then we'll mark
-			// that status of the block as invalid and flush the
-			// index state to disk before returning with the error.
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(
-					node, statusValidateFailed,
-				)
-			}
-
-			flushIndexState()
-
 			return false, err
-		}
-
-		// If this is fast add, or this block node isn't yet marked as
-		// valid, then we'll update its status and flush the state to
-		// disk again.
-		if fastAdd || !b.index.NodeStatus(node).KnownValid() {
-			b.index.SetStatusFlags(node, statusValid)
-			flushIndexState()
 		}
 
 		return true, nil
@@ -2035,25 +2017,22 @@ func (b *BlockChain) ReconsiderBlock(hash *chainhash.Hash) error {
 	// to it after checking the validity of the nodes.
 	detachNodes, attachNodes := b.getReorganizeNodes(reconsiderTip)
 
-	// We're checking if the reorganization that'll happen is actually valid.
-	// While this is called in reorganizeChain, we call it beforehand as the error
-	// returned from reorganizeChain doesn't differentiate between actual disconnect/
-	// connect errors or whether the branch we're trying to fork to is invalid.
-	//
-	// The block status changes here without being flushed so we immediately flush
-	// the blockindex after we call this function.
-	_, _, _, err := b.verifyReorganizationValidity(detachNodes, attachNodes)
+	detachBlocks, attachBlocks, spent, err :=
+		b.verifyReorganizationValidity(detachNodes, attachNodes)
 	if writeErr := b.index.flushToDB(); writeErr != nil {
 		log.Warnf("Error flushing block index changes to disk: %v", writeErr)
 	}
 	if err != nil {
-		// If we errored out during the verification of the reorg branch,
-		// it's ok to return nil as we reconsidered the block and determined
-		// that it's invalid.
-		return nil
+		// An invalid branch was successfully reconsidered. A local
+		// verification failure must be visible to the caller.
+		if _, invalid := err.(RuleError); invalid {
+			return nil
+		}
+		return err
 	}
 
-	return b.reorganizeChain(detachNodes, attachNodes)
+	return b.applyReorganization(detachNodes, attachNodes, detachBlocks,
+		attachBlocks, spent)
 }
 
 // IndexManager provides a generic interface that the is called when blocks are

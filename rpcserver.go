@@ -2114,6 +2114,14 @@ func chainErrToGBTErrString(err error) string {
 		return "bad-witness-nonce-size"
 	case blockchain.ErrWitnessCommitmentMismatch:
 		return "bad-witness-merkle-match"
+	case blockchain.ErrBadExpiryCommitmentMissing:
+		return "bad-expiry-commitment-missing"
+	case blockchain.ErrBadExpiryCommitmentDuplicate:
+		return "bad-expiry-commitment-duplicate"
+	case blockchain.ErrBadExpiryCommitmentFormat:
+		return "bad-expiry-commitment-format"
+	case blockchain.ErrBadExpiryCommitmentMismatch:
+		return "bad-expiry-commitment-mismatch"
 	case blockchain.ErrPreviousBlockUnknown:
 		return "prev-blk-not-found"
 	case blockchain.ErrInvalidAncestorBlock:

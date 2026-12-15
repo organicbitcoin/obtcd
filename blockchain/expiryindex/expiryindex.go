@@ -847,6 +847,25 @@ func (idx *ExpiryIndex) isCommitmentActive(height int32) bool {
 	return h > 0 && height >= h
 }
 
+// CheckTemplateCommitment validates a proposal against a single parent
+// snapshot. The caller has checked the coinbase and derived the height
+// from the chain tip. A serialized proposal carries no btcutil height.
+func (idx *ExpiryIndex) CheckTemplateCommitment(block *btcutil.Block, height int32) error {
+	if !idx.isCommitmentActive(height) {
+		return nil
+	}
+	snapshot, err := idx.GetAccumulatorSnapshot()
+	if err != nil {
+		return err
+	}
+	parent := block.MsgBlock().Header.PrevBlock
+	if snapshot.TipHeight != height-1 || snapshot.TipHash != parent {
+		return fmt.Errorf("expiry index at %d/%v does not match proposal parent %d/%v",
+			snapshot.TipHeight, snapshot.TipHash, height-1, parent)
+	}
+	return checkCoinbaseCommitment(block.Transactions()[0], height, snapshot.Root)
+}
+
 // validateExpiryCommitment checks the expiry commitment in the coinbase
 // transaction against the expected pre-state root.
 //
@@ -860,7 +879,11 @@ func (idx *ExpiryIndex) validateExpiryCommitment(
 		return nil
 	}
 
-	coinbaseTx := block.Transactions()[0]
+	return checkCoinbaseCommitment(block.Transactions()[0], blockHeight, expectedRoot)
+}
+
+func checkCoinbaseCommitment(coinbaseTx *btcutil.Tx, blockHeight int32,
+	expectedRoot [AccumulatorDigestSize]byte) error {
 
 	// Check for duplicate commitments.
 	if CountExpiryCommitments(coinbaseTx) > 1 {
@@ -965,54 +988,55 @@ func (idx *ExpiryIndex) ReapPrefixCandidates(blockHeight int32,
 	if idx.disabled {
 		return nil, fmt.Errorf("expiry index is disabled")
 	}
-	if limit <= 0 {
-		return nil, nil
-	}
-	if blockHeight < 0 {
+	if limit <= 0 || blockHeight < 0 {
 		return nil, nil
 	}
 
 	var results []blockchain.ReapPrefixCandidate
-	toKey := uint64(blockHeight)
 	err := idx.db.View(func(dbTx database.Tx) error {
-		reapBucket := dbTx.Metadata().Bucket(bktReapStrictCandidates)
-		if reapBucket == nil {
-			return fmt.Errorf("REAP strict candidate bucket does not exist")
-		}
-
-		cursor := reapBucket.Cursor()
-		for found := cursor.First(); found; found = cursor.Next() {
-			key := cursor.Key()
-			if key == nil {
-				break
-			}
-
-			expiryKey, amount, outpoint, err := decodeReapStrictCompositeKey(key)
-			if err != nil {
-				return fmt.Errorf("failed to decode REAP strict composite key: %v", err)
-			}
-			if expiryKey > toKey {
-				break
-			}
-
-			results = append(results, blockchain.ReapPrefixCandidate{
-				OutPoint:  *outpoint,
-				ExpiryKey: expiryKey,
-				Amount:    amount,
-			})
-			if len(results) >= limit {
-				break
-			}
-		}
-
-		return nil
+		var err error
+		results, err = reapPrefixCandidates(dbTx, blockHeight, limit)
+		return err
 	})
-
 	if err == nil {
 		idx.devLogf("ExpiryIndex REAP prefix height=%d limit=%d results=%d",
 			blockHeight, limit, len(results))
 	}
 	return results, err
+}
+
+// Read through the caller's transaction so a reorg can check the global
+// prefix of the proposed parent instead of the current committed chain.
+func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]blockchain.ReapPrefixCandidate, error) {
+	if limit <= 0 || blockHeight < 0 {
+		return nil, nil
+	}
+	bucket := tx.Metadata().Bucket(bktReapStrictCandidates)
+	if bucket == nil {
+		return nil, fmt.Errorf("REAP strict candidate bucket does not exist")
+	}
+	var results []blockchain.ReapPrefixCandidate
+	cursor := bucket.Cursor()
+	for ok := cursor.First(); ok; ok = cursor.Next() {
+		key := cursor.Key()
+		if key == nil {
+			break
+		}
+		expiryKey, amount, op, err := decodeReapStrictCompositeKey(key)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode REAP strict composite key: %w", err)
+		}
+		if expiryKey > uint64(blockHeight) {
+			break
+		}
+		results = append(results, blockchain.ReapPrefixCandidate{
+			OutPoint: *op, ExpiryKey: expiryKey, Amount: amount,
+		})
+		if len(results) == limit {
+			break
+		}
+	}
+	return results, nil
 }
 
 // ScanExpiringUTXOs scans for UTXOs expiring within the specified range.
