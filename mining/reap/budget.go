@@ -23,43 +23,49 @@ func BuildBudgetedBlueprint(plan REAPPlan, view *blockchain.UtxoViewpoint,
 		return nil, plan, 0, nil
 	}
 
-	for {
-		normalized, err := normalizePlan(plan, view, p)
+	// Adding an input always adds its serialized outpoint and sequence.
+	// Refunds either merge into an existing fixed-width amount or add an
+	// output, and the marker length never decreases. Thus prefix weight
+	// increases strictly. Try the full plan first (also checks every UTXO),
+	// then binary search using actual serialized weights.
+	low, high := 0, len(plan.Inputs)
+	size := high
+	var best *btcutil.Tx
+	var selected REAPPlan
+	var weight int64
+	for low < high {
+		prefix := plan
+		prefix.Inputs = plan.Inputs[:size]
+		normalized, err := normalizePlan(prefix, view, p)
 		if err != nil {
-			return nil, plan, 0, err
+			return nil, prefix, 0, err
 		}
-
 		msgTx, err := BuildBlueprint(normalized, view, p)
 		if err != nil {
-			return nil, plan, 0, err
+			return nil, prefix, 0, err
 		}
 
 		tx := btcutil.NewTx(msgTx)
-		txWeight := blockchain.GetTransactionWeight(tx)
-		hardOver := maxTxWeight > 0 && txWeight >= maxTxWeight
-		softOver := p.WeightBudget > 0 && txWeight > p.WeightBudget
-
-		if hardOver {
-			if len(plan.Inputs) == 1 {
-				return nil, normalized, txWeight, fmt.Errorf(
-					"single-input REAP transaction weight %d exceeds hard limit %d",
-					txWeight, maxTxWeight)
-			}
-			plan.Inputs = plan.Inputs[:len(plan.Inputs)-1]
-			continue
+		w := blockchain.GetTransactionWeight(tx)
+		hardOver := maxTxWeight > 0 && w >= maxTxWeight
+		softOver := p.WeightBudget > 0 && w > p.WeightBudget
+		switch {
+		case !hardOver && !softOver:
+			normalized.Stats.EstWeight = w
+			best, selected, weight = tx, normalized, w
+			low = size
+		case size == 1 && hardOver:
+			return nil, normalized, w, fmt.Errorf(
+				"single-input REAP transaction weight %d exceeds hard limit %d",
+				w, maxTxWeight)
+		case size == 1:
+			return nil, normalized, w, nil
+		default:
+			high = size - 1
 		}
-
-		if softOver {
-			if len(plan.Inputs) == 1 {
-				return nil, normalized, txWeight, nil
-			}
-			plan.Inputs = plan.Inputs[:len(plan.Inputs)-1]
-			continue
-		}
-
-		normalized.Stats.EstWeight = txWeight
-		return tx, normalized, txWeight, nil
+		size = low + (high-low+1)/2
 	}
+	return best, selected, weight, nil
 }
 
 func normalizePlan(plan REAPPlan, view *blockchain.UtxoViewpoint,

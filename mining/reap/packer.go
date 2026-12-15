@@ -30,7 +30,10 @@ func BuildBlueprint(plan REAPPlan, view *blockchain.UtxoViewpoint, p REAPParams)
 	p.debugLogf("REAP blueprint build start height=%d inputs=%d expectedRefund=%d expectedTax=%d",
 		plan.Height, len(plan.Inputs), plan.RefundTotal, plan.TaxTotal)
 
-	tx := wire.NewMsgTx(reapTxVersion)
+	tx := &wire.MsgTx{
+		Version: reapTxVersion,
+		TxIn:    make([]*wire.TxIn, 0, len(plan.Inputs)),
+	}
 	// Keep the tx final for inclusion at plan.Height while preserving a
 	// height-tied locktime hint.
 	if plan.Height > 0 {
@@ -77,6 +80,7 @@ func BuildBlueprint(plan REAPPlan, view *blockchain.UtxoViewpoint, p REAPParams)
 		return bytes.Compare(a.pkScript, b.pkScript)
 	})
 
+	tx.TxOut = make([]*wire.TxOut, 0, len(refundOutputs)+1)
 	refundTotal := int64(0)
 	for _, out := range refundOutputs {
 		refundTotal += out.value
@@ -100,9 +104,13 @@ func BuildBlueprint(plan REAPPlan, view *blockchain.UtxoViewpoint, p REAPParams)
 		return nil, fmt.Errorf("input/output invariant broken")
 	}
 
-	p.debugLogf("REAP blueprint build done height=%d txid=%s inputs=%d refundOutputs=%d refund=%d tax=%d marker=%s",
-		plan.Height, tx.TxHash(), len(tx.TxIn), len(refundOutputs), refundTotal, taxTotal,
-		MarkerDigest(plan.Inputs))
+	// Avoid hashing both the transaction and the input list for log
+	// arguments on every budget probe when diagnostics are disabled.
+	if p.DebugEnabled {
+		p.debugLogf("REAP blueprint build done height=%d txid=%s inputs=%d refundOutputs=%d refund=%d tax=%d marker=%s",
+			plan.Height, tx.TxHash(), len(tx.TxIn), len(refundOutputs), refundTotal, taxTotal,
+			MarkerDigest(plan.Inputs))
+	}
 
 	return tx, nil
 }
