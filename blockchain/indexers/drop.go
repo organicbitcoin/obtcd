@@ -1,0 +1,166 @@
+// Copyright (c) 2013-2016 The btcsuite developers
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package indexers
+
+import (
+	"bytes"
+	"fmt"
+
+	"github.com/btcsuite/btcd/database"
+)
+
+// Limit pending deletes per write, including the two block ID mappings.
+const indexDropBatchSize = 50_000
+
+// dropPaths returns children before their parent. A previous attempt may
+// already have finished entire trees. Both cursor keys and their containing
+// slices must remain valid after this read transaction closes.
+func dropPaths(tx database.Tx, roots [][]byte, interrupt <-chan struct{}) ([][][]byte, error) {
+	var paths [][][]byte
+	var visit func(database.Bucket, [][]byte, []byte) error
+	visit = func(parent database.Bucket, path [][]byte, key []byte) error {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
+		bucket := parent.Bucket(key)
+		if bucket == nil {
+			if len(path) == 0 {
+				return nil
+			}
+			return fmt.Errorf("missing index sub-bucket %q", key)
+		}
+		path = append(path[:len(path):len(path)], bytes.Clone(key))
+		err := bucket.ForEachBucket(func(child []byte) error {
+			return visit(bucket, path, child)
+		})
+		if err != nil {
+			return err
+		}
+		paths = append(paths, path)
+		return nil
+	}
+	for _, root := range roots {
+		if err := visit(tx.Metadata(), nil, root); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+func dropIndexBucket(db database.DB, path [][]byte, batchSize int, interrupt <-chan struct{}) error {
+	for {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
+		deleted := 0
+		err := db.Update(func(tx database.Tx) error {
+			parent := tx.Metadata()
+			for _, name := range path[:len(path)-1] {
+				parent = parent.Bucket(name)
+				if parent == nil {
+					return fmt.Errorf("missing parent during index drop %q", path)
+				}
+			}
+			key := path[len(path)-1]
+			bucket := parent.Bucket(key)
+			if bucket == nil {
+				return fmt.Errorf("missing bucket during index drop %q", path)
+			}
+			cursor := bucket.Cursor()
+			for ok := cursor.First(); ok; ok = cursor.Next() {
+				if err := cursor.Delete(); err != nil {
+					return err
+				}
+				deleted++
+				if deleted == batchSize {
+					return nil
+				}
+			}
+			return parent.DeleteBucket(key)
+		})
+		if err != nil {
+			return err
+		}
+		if deleted < batchSize {
+			return nil
+		}
+		log.Infof("Deleted %d entries from index bucket %q", deleted, path)
+	}
+}
+
+// dropIndex drops an optional index in resumable batches. The tip and drop
+// marker remain together until all primary and auxiliary buckets are gone.
+func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+	marker := indexDropKey(key)
+	var dropping bool
+	err := db.Update(func(tx database.Tx) error {
+		tips := tx.Metadata().Bucket(indexTipsBucketName)
+		if tips == nil {
+			return nil
+		}
+		if pending := tips.Get(marker); pending != nil {
+			if !bytes.Equal(pending, key) {
+				return database.Error{ErrorCode: database.ErrCorruption,
+					Description: fmt.Sprintf("invalid drop marker for %s", name)}
+			}
+			dropping = true
+			return nil
+		}
+		if tips.Get(key) == nil {
+			return nil
+		}
+		dropping = true
+		return tips.Put(marker, key)
+	})
+	if err != nil || !dropping {
+		return err
+	}
+	log.Infof("Dropping all %s entries. This might take a while...", name)
+	roots := [][]byte{key}
+	if bytes.Equal(key, txIndexKey) {
+		roots = append(roots, idByHashIndexBucketName, hashByIDIndexBucketName)
+	}
+	var paths [][][]byte
+	err = db.View(func(tx database.Tx) error {
+		var err error
+		paths, err = dropPaths(tx, roots, interrupt)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if err := dropIndexBucket(db, path, indexDropBatchSize, interrupt); err != nil {
+			return err
+		}
+	}
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+	err = db.Update(func(tx database.Tx) error {
+		meta := tx.Metadata()
+		for _, root := range roots {
+			if meta.Bucket(root) != nil {
+				return fmt.Errorf("incomplete drop of %s bucket %q", name, root)
+			}
+		}
+		tips := meta.Bucket(indexTipsBucketName)
+		if tips == nil || !bytes.Equal(tips.Get(marker), key) {
+			return fmt.Errorf("missing drop marker for %s", name)
+		}
+		if err := tips.Delete(key); err != nil {
+			return err
+		}
+		return tips.Delete(marker)
+	})
+	if err != nil {
+		return err
+	}
+	log.Infof("Dropped %s", name)
+	return nil
+}
