@@ -101,8 +101,10 @@ witness data, sigop costs or a change of tip can affect the final template.
    Check for `bad-expiry-commitment-missing`, `-duplicate`, `-format` or
    `-mismatch` on a rejected commitment. Refresh the template if the parent
    changes. Supply exactly one serialized block per call to proposal mode or
-   `submitblock`. A `prev-blk-not-found` reply means the node lacks the parent
-   and has not accepted the submitted block into the chain.
+   `submitblock`. A `null` submission result means the node received the
+   block. An orphan may be queued until its parent arrives. Check the
+   submitted hash and confirmations before recording it as mined on the
+   active chain.
 
 ## Coinbase Accounting
 

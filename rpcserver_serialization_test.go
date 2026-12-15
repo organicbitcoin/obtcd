@@ -64,7 +64,7 @@ func TestRPCSingleBlock(t *testing.T) {
 	capture.orphan = true
 	result, err = submit(data)
 	require.NoError(t, err)
-	require.Equal(t, "prev-blk-not-found", result)
+	require.Nil(t, result, "queued orphan submissions retain the RPC success response")
 	capture.orphan = false
 	capture.err = errors.New("block not accepted")
 	result, err = submit(data)

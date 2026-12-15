@@ -151,10 +151,10 @@ func (b *BlockChain) InvalidateBlock(hash *chainhash.Hash) error {
 
 	node := b.index.LookupNode(hash)
 	if node == nil {
-		return fmt.Errorf("cannot invalidate unknown block %s", hash)
+		return fmt.Errorf("requested block hash of %s is not found and thus cannot be invalidated", hash)
 	}
 	if node.height == 0 {
-		return fmt.Errorf("cannot invalidate genesis block %s", hash)
+		return fmt.Errorf("genesis block %s cannot be invalidated", hash)
 	}
 	if b.index.NodeStatus(node).KnownInvalid() {
 		return nil
@@ -183,7 +183,7 @@ func (b *BlockChain) ReconsiderBlock(hash *chainhash.Hash) error {
 
 	node := b.index.LookupNode(hash)
 	if node == nil {
-		return fmt.Errorf("cannot reconsider unknown block %s", hash)
+		return fmt.Errorf("requested block hash of %s is not found and thus cannot be reconsidered", hash)
 	}
 	if b.bestChain.Contains(node) {
 		return nil

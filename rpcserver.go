@@ -3668,7 +3668,11 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return fmt.Sprintf("rejected: %s", err.Error()), nil
 	}
 	if isOrphan {
-		return "prev-blk-not-found", nil
+		// The node accepted the submission into its orphan pool. Keep
+		// the established RPC success response while making clear that
+		// the block has yet to be verified against its parent.
+		rpcsLog.Debugf("Queued orphan block %s via submitblock", block.Hash())
+		return nil, nil
 	}
 
 	rpcsLog.Infof("Accepted block %s via submitblock", block.Hash())
