@@ -389,8 +389,9 @@ type Tx interface {
 	// implementations.
 	FetchBlockRegions(regions []BlockRegion) ([][]byte, error)
 
-	// PruneBlocks deletes the block files until it reaches the target size
-	// (specified in bytes).
+	// PruneBlocks stages removal of old blocks to reach the target size
+	// in bytes and returns their hashes. After commit, older snapshots
+	// may still need the files. Disk reclamation can be deferred.
 	//
 	// The interface contract guarantees at least the following errors will
 	// be returned (other implementation-specific errors are possible):

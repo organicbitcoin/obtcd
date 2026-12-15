@@ -26,6 +26,7 @@ const (
 )
 
 var errRebuildInterrupted = errors.New("expiry index rebuild interrupted")
+var errRebuildReset = errors.New("failed to clear expiry index for rebuild")
 var errIndexClearing = errors.New("expiry index stats unavailable during batched clear")
 
 // ChainAccessor provides read-only access to blockchain state needed by the
@@ -1398,7 +1399,9 @@ func (idx *ExpiryIndex) tryFastRebuildOrFallback(chainTipHeight int32) error {
 		log.Infof("ExpiryIndex: Fast rebuild completed successfully")
 		return nil
 	}
-	if errors.Is(err, errRebuildInterrupted) {
+	// A tip of -1 can coexist with committed batches from a partial build.
+	// Never replay over those mappings if clearing the index failed.
+	if errors.Is(err, errRebuildInterrupted) || errors.Is(err, errRebuildReset) {
 		return err
 	}
 
@@ -1411,7 +1414,7 @@ func (idx *ExpiryIndex) tryFastRebuildOrFallback(chainTipHeight int32) error {
 
 	// Log the fast rebuild failure and fall back
 	log.Warnf("ExpiryIndex: Fast rebuild failed (%v), falling back to incremental", err)
-	return idx.incrementalCatchUp(idx.curTipHeight, chainTipHeight)
+	return idx.incrementalCatchUp(-1, chainTipHeight)
 }
 
 // fastRebuildFromUTXO rebuilds the index by iterating the current UTXO set
@@ -1430,7 +1433,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 
 	log.Infof("ExpiryIndex: Starting fast rebuild from UTXO set")
 
-	resetToEmpty := func(logPrefix string, cause error) {
+	resetToEmpty := func(logPrefix string, cause error) error {
 		log.Warnf("%s: %v", logPrefix, cause)
 		var clearErr error
 		if errors.Is(cause, errRebuildInterrupted) {
@@ -1439,9 +1442,9 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			clearErr = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
 		}
 		if clearErr != nil {
-			log.Errorf("ExpiryIndex: failed to reset index after fast rebuild failure: %v", clearErr)
+			return fmt.Errorf("%w: %w (original rebuild error: %w)", errRebuildReset, clearErr, cause)
 		}
-		idx.curTipHeight = -1
+		return cause
 	}
 
 	// Clear existing index data then repopulate from the UTXO set.
@@ -1450,7 +1453,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// partially-populated index that looks valid.
 	err := clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
 	if err != nil {
-		return fmt.Errorf("failed to clear index buckets: %w", err)
+		return fmt.Errorf("%w: %w", errRebuildReset, err)
 	}
 	idx.curTipHeight = -1
 
@@ -1476,7 +1479,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 				entry := batch[i]
 				if err := putTxOutMappingWithoutStats(dbTx, &entry.outpoint, entry.expiryKey,
 					entry.amount); err != nil {
-					return fmt.Errorf("failed to add UTXO %v: %v", entry.outpoint, err)
+					return fmt.Errorf("failed to add UTXO %v: %w", entry.outpoint, err)
 				}
 			}
 			return dbPutIndexStats(dbTx, persistedIndexStats{
@@ -1537,48 +1540,49 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	if populateErr != nil {
 		// Re-clear so the index is in a clean empty state rather than
 		// partially populated; the next start will retry from scratch.
-		resetToEmpty(
+		return resetToEmpty(
 			fmt.Sprintf("ExpiryIndex: fast rebuild failed after %d UTXOs, re-clearing index", processed),
 			populateErr,
 		)
-		return populateErr
 	}
 
 	// Mark index as complete and store the accumulator.
 	err = idx.db.Update(func(dbTx database.Tx) error {
 		if err := dbPutAccumulatorState(dbTx, mh); err != nil {
-			return fmt.Errorf("failed to store accumulator: %v", err)
+			return fmt.Errorf("failed to store accumulator: %w", err)
 		}
 		if chainTipHeight >= 0 {
 			block, err := idx.getBlockByHeight(chainTipHeight)
 			if err != nil {
-				return fmt.Errorf("failed to get block hash for height %d: %v", chainTipHeight, err)
+				return fmt.Errorf("failed to get block hash for height %d: %w", chainTipHeight, err)
+			}
+			if block == nil || block.Height() != chainTipHeight {
+				return fmt.Errorf("unexpected expiry rebuild block for height %d", chainTipHeight)
 			}
 			if err := dbPutAccumulatorTipHash(dbTx, block.Hash()); err != nil {
-				return fmt.Errorf("failed to store accumulator tip hash: %v", err)
+				return fmt.Errorf("failed to store accumulator tip hash: %w", err)
 			}
 		} else {
 			var zero chainhash.Hash
 			if err := dbPutAccumulatorTipHash(dbTx, &zero); err != nil {
-				return fmt.Errorf("failed to reset accumulator tip hash: %v", err)
+				return fmt.Errorf("failed to reset accumulator tip hash: %w", err)
 			}
 		}
 		if err := dbPutTipHeightIndexed(dbTx, chainTipHeight); err != nil {
-			return fmt.Errorf("failed to update tip height: %v", err)
+			return fmt.Errorf("failed to update tip height: %w", err)
 		}
-		idx.curTipHeight = chainTipHeight
 		if idx.params.Net == wire.ObtcMainNet {
 			return dbPutBIP30Stage(dbTx, chainTipHeight)
 		}
 		return nil
 	})
 	if err != nil {
-		resetToEmpty(
+		return resetToEmpty(
 			fmt.Sprintf("ExpiryIndex: fast rebuild finalization failed after %d UTXOs, re-clearing index", processed),
 			err,
 		)
-		return err
 	}
+	idx.curTipHeight = chainTipHeight
 
 	elapsed := time.Since(startTime)
 	log.Infof("ExpiryIndex: Fast rebuild completed - %d UTXOs in %.2fs (%.0f/s)",
