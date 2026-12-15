@@ -2650,6 +2650,33 @@ func handleGetRawMempool(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 	return hashStrings, nil
 }
 
+// fetchRPCTransaction returns an owned transaction. An unconfirmed entry
+// has no associated block. Resolve the location and bytes together when
+// consulting the disk index.
+func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chainhash.Hash, error) {
+	if tx, err := s.cfg.TxMemPool.FetchTransaction(hash); err == nil {
+		return tx, nil, nil
+	}
+	if s.cfg.TxIndex == nil {
+		return nil, nil, &btcjson.RPCError{
+			Code:    btcjson.ErrRPCNoTxInfo,
+			Message: "The transaction index must be enabled to query the blockchain (specify --txindex)",
+		}
+	}
+	tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
+	if err != nil {
+		var dbErr database.Error
+		if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrBlockNotFound {
+			return nil, nil, rpcNoTxInfoError(hash)
+		}
+		return nil, nil, internalRPCError(err.Error(), "Failed to retrieve indexed transaction")
+	}
+	if tx == nil {
+		return nil, nil, rpcNoTxInfoError(hash)
+	}
+	return tx, block, nil
+}
+
 // handleGetRawTransaction implements the getrawtransaction command.
 func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetRawTransactionCmd)
@@ -2665,83 +2692,24 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 		verbose = *c.Verbose != 0
 	}
 
-	// Try to fetch the transaction from the memory pool and if that fails,
-	// try the block database.
-	var mtx *wire.MsgTx
-	var blkHash *chainhash.Hash
-	var blkHeight int32
-	tx, err := s.cfg.TxMemPool.FetchTransaction(txHash)
+	tx, blkHash, err := fetchRPCTransaction(s, txHash)
 	if err != nil {
-		if s.cfg.TxIndex == nil {
-			return nil, &btcjson.RPCError{
-				Code: btcjson.ErrRPCNoTxInfo,
-				Message: "The transaction index must be " +
-					"enabled to query the blockchain " +
-					"(specify --txindex)",
-			}
-		}
-
-		// Look up the location of the transaction.
-		blockRegion, err := s.cfg.TxIndex.TxBlockRegion(txHash)
+		return nil, err
+	}
+	mtx := tx.MsgTx()
+	if !verbose {
+		raw, err := messageToHex(mtx)
 		if err != nil {
-			context := "Failed to retrieve transaction location"
-			return nil, internalRPCError(err.Error(), context)
+			return nil, err
 		}
-		if blockRegion == nil {
-			return nil, rpcNoTxInfoError(txHash)
-		}
-
-		// Load the raw transaction bytes from the database.
-		var txBytes []byte
-		err = s.cfg.DB.View(func(dbTx database.Tx) error {
-			var err error
-			txBytes, err = dbTx.FetchBlockRegion(blockRegion)
-			return err
-		})
-		if err != nil {
-			return nil, rpcNoTxInfoError(txHash)
-		}
-
-		// When the verbose flag isn't set, simply return the serialized
-		// transaction as a hex-encoded string.  This is done here to
-		// avoid deserializing it only to reserialize it again later.
-		if !verbose {
-			return hex.EncodeToString(txBytes), nil
-		}
-
-		// Grab the block height.
-		blkHash = blockRegion.Hash
+		return raw, nil
+	}
+	var blkHeight int32
+	if blkHash != nil {
 		blkHeight, err = s.cfg.Chain.BlockHeightByHash(blkHash)
 		if err != nil {
-			context := "Failed to retrieve block height"
-			return nil, internalRPCError(err.Error(), context)
+			return nil, internalRPCError(err.Error(), "Failed to retrieve block height")
 		}
-
-		// Deserialize the transaction
-		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(txBytes))
-		if err != nil {
-			context := "Failed to deserialize transaction"
-			return nil, internalRPCError(err.Error(), context)
-		}
-		mtx = &msgTx
-	} else {
-		// When the verbose flag isn't set, simply return the
-		// network-serialized transaction as a hex-encoded string.
-		if !verbose {
-			// Note that this is intentionally not directly
-			// returning because the first return value is a
-			// string and it would result in returning an empty
-			// string to the client instead of nothing (nil) in the
-			// case of an error.
-			mtxHex, err := messageToHex(tx.MsgTx())
-			if err != nil {
-				return nil, err
-			}
-			return mtxHex, nil
-		}
-
-		mtx = tx.MsgTx()
 	}
 
 	// The verbose flag is set, so generate the JSON object and return it.
@@ -2971,65 +2939,28 @@ type retrievedTx struct {
 // inputs to the passed transaction by checking the transaction mempool first
 // then the transaction index for those already mined into blocks.
 func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut, error) {
-	mp := s.cfg.TxMemPool
-	originOutputs := make(map[wire.OutPoint]wire.TxOut)
-	for txInIndex, txIn := range tx.TxIn {
-		// Attempt to fetch and use the referenced transaction from the
-		// memory pool.
-		origin := &txIn.PreviousOutPoint
-		originTx, err := mp.FetchTransaction(&origin.Hash)
-		if err == nil {
-			txOuts := originTx.MsgTx().TxOut
-			if origin.Index >= uint32(len(txOuts)) {
-				errStr := fmt.Sprintf("unable to find output "+
-					"%v referenced from transaction %s:%d",
-					origin, tx.TxHash(), txInIndex)
-				return nil, internalRPCError(errStr, "")
-			}
-
-			originOutputs[*origin] = *txOuts[origin.Index]
-			continue
-		}
-
-		// Look up the location of the transaction.
-		blockRegion, err := s.cfg.TxIndex.TxBlockRegion(&origin.Hash)
-		if err != nil {
-			context := "Failed to retrieve transaction location"
-			return nil, internalRPCError(err.Error(), context)
-		}
-		if blockRegion == nil {
-			return nil, rpcNoTxInfoError(&origin.Hash)
-		}
-
-		// Load the raw transaction bytes from the database.
-		var txBytes []byte
-		err = s.cfg.DB.View(func(dbTx database.Tx) error {
+	originOutputs := make(map[wire.OutPoint]wire.TxOut, len(tx.TxIn))
+	// Consecutive inputs often spend different outputs of one parent.
+	// Keep only the most recent parent so memory use stays bounded.
+	var parent *btcutil.Tx
+	var lastHash chainhash.Hash
+	for i, in := range tx.TxIn {
+		origin := in.PreviousOutPoint
+		if parent == nil || lastHash != origin.Hash {
 			var err error
-			txBytes, err = dbTx.FetchBlockRegion(blockRegion)
-			return err
-		})
-		if err != nil {
-			return nil, rpcNoTxInfoError(&origin.Hash)
+			parent, _, err = fetchRPCTransaction(s, &origin.Hash)
+			if err != nil {
+				return nil, err
+			}
+			lastHash = origin.Hash
 		}
-
-		// Deserialize the transaction
-		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(txBytes))
-		if err != nil {
-			context := "Failed to deserialize transaction"
-			return nil, internalRPCError(err.Error(), context)
+		outs := parent.MsgTx().TxOut
+		if origin.Index >= uint32(len(outs)) {
+			str := fmt.Sprintf("unable to find output %v referenced from transaction %s:%d", origin, tx.TxHash(), i)
+			return nil, internalRPCError(str, "")
 		}
-
-		// Add the referenced output to the map.
-		if origin.Index >= uint32(len(msgTx.TxOut)) {
-			errStr := fmt.Sprintf("unable to find output %v "+
-				"referenced from transaction %s:%d", origin,
-				tx.TxHash(), txInIndex)
-			return nil, internalRPCError(errStr, "")
-		}
-		originOutputs[*origin] = *msgTx.TxOut[origin.Index]
+		originOutputs[origin] = *outs[origin.Index]
 	}
-
 	return originOutputs, nil
 }
 
@@ -3316,7 +3247,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 			// later.
 			for i, serializedTx := range serializedTxns {
 				addressTxns = append(addressTxns, retrievedTx{
-					txBytes: serializedTx,
+					txBytes: bytes.Clone(serializedTx),
 					blkHash: regions[i].Hash,
 				})
 			}

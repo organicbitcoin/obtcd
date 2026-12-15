@@ -5,6 +5,7 @@
 package indexers
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -126,6 +127,9 @@ func dbRemoveBlockIDIndexEntry(dbTx database.Tx, hash *chainhash.Hash) error {
 // block id for the provided hash from the index.
 func dbFetchBlockIDByHash(dbTx database.Tx, hash *chainhash.Hash) (uint32, error) {
 	hashIndex := dbTx.Metadata().Bucket(idByHashIndexBucketName)
+	if hashIndex == nil {
+		return 0, database.Error{ErrorCode: database.ErrCorruption, Description: "missing block ID index bucket"}
+	}
 	serializedID := hashIndex.Get(hash[:])
 	if serializedID == nil {
 		return 0, errNoBlockIDEntry
@@ -144,6 +148,9 @@ func dbFetchBlockIDByHash(dbTx database.Tx, hash *chainhash.Hash) (uint32, error
 // retrieve the hash for the provided serialized block id from the index.
 func dbFetchBlockHashBySerializedID(dbTx database.Tx, serializedID []byte) (*chainhash.Hash, error) {
 	idIndex := dbTx.Metadata().Bucket(hashByIDIndexBucketName)
+	if idIndex == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing block hash index bucket"}
+	}
 	hashBytes := idIndex.Get(serializedID)
 	if hashBytes == nil {
 		return nil, errNoBlockIDEntry
@@ -213,13 +220,16 @@ func dbPutTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash, serializedData 
 func dbFetchTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash) (*database.BlockRegion, error) {
 	// Load the record from the database and return now if it doesn't exist.
 	txIndex := dbTx.Metadata().Bucket(txIndexKey)
+	if txIndex == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing transaction index bucket"}
+	}
 	serializedData := txIndex.Get(txHash[:])
-	if len(serializedData) == 0 {
+	if serializedData == nil {
 		return nil, nil
 	}
 
 	// Ensure the serialized data has enough bytes to properly deserialize.
-	if len(serializedData) < 12 {
+	if len(serializedData) != txEntrySize {
 		return nil, database.Error{
 			ErrorCode: database.ErrCorruption,
 			Description: fmt.Sprintf("corrupt transaction index "+
@@ -228,7 +238,7 @@ func dbFetchTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash) (*database.Bl
 	}
 
 	// Load the block hash associated with the block ID.
-	hash, err := dbFetchBlockHashBySerializedID(dbTx, serializedData[0:4])
+	hash, err := dbRegionBlockHash(dbTx, serializedData[0:4])
 	if err != nil {
 		return nil, database.Error{
 			ErrorCode: database.ErrCorruption,
@@ -238,10 +248,12 @@ func dbFetchTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash) (*database.Bl
 	}
 
 	// Deserialize the final entry.
-	region := database.BlockRegion{Hash: &chainhash.Hash{}}
-	copy(region.Hash[:], hash[:])
+	region := database.BlockRegion{Hash: hash}
 	region.Offset = byteOrder.Uint32(serializedData[4:8])
 	region.Len = byteOrder.Uint32(serializedData[8:12])
+	if region.Len == 0 || uint64(region.Offset)+uint64(region.Len) > wire.MaxBlockPayload {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: fmt.Sprintf("invalid transaction index bounds for %v", txHash)}
+	}
 
 	return &region, nil
 }
@@ -457,6 +469,50 @@ func (idx *TxIndex) TxBlockRegion(hash *chainhash.Hash) (*database.BlockRegion, 
 		return err
 	})
 	return region, err
+}
+
+// FetchTransaction resolves a transaction and its containing block in one
+// read snapshot. Region buffers belong to the database transaction. Decode
+// and verify them before it ends. An unknown transaction returns nil values.
+func (idx *TxIndex) FetchTransaction(hash *chainhash.Hash) (*btcutil.Tx, *chainhash.Hash, error) {
+	var result *btcutil.Tx
+	var blockHash *chainhash.Hash
+	err := idx.db.View(func(tx database.Tx) error {
+		region, err := dbFetchTxIndexEntry(tx, hash)
+		if err != nil || region == nil {
+			return err
+		}
+		data, err := tx.FetchBlockRegion(region)
+		if err != nil {
+			return err
+		}
+		reader := bytes.NewReader(data)
+		decoded, err := btcutil.NewTxFromReader(reader)
+		if err != nil || reader.Len() != 0 || *decoded.Hash() != *hash {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("invalid transaction region for %v in block %v", hash, region.Hash), Err: err}
+		}
+		result, blockHash = decoded, region.Hash
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return result, blockHash, nil
+}
+
+// Confirm that a region points at a block that maps back to this ID.
+func dbRegionBlockHash(tx database.Tx, id []byte) (*chainhash.Hash, error) {
+	hash, err := dbFetchBlockHashBySerializedID(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	reverse, err := dbFetchBlockIDByHash(tx, hash)
+	if err != nil || reverse != byteOrder.Uint32(id) {
+		return nil, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("inconsistent block ID for indexed region in %s", hash), Err: err}
+	}
+	return hash, nil
 }
 
 // NewTxIndex returns a new instance of an indexer that is used to create a

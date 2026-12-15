@@ -19,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -166,4 +167,91 @@ func TestAddressRPCMempoolParallelReads(t *testing.T) {
 	}
 	wg.Wait()
 	require.Len(t, idx.UnconfirmedTxnsForAddress(addr), len(all)-3)
+}
+
+// Region bytes are borrowed until View returns. Simulate a backend that
+// immediately reuses those buffers after a read transaction.
+type borrowedDB struct{ database.DB }
+
+type borrowedTx struct {
+	database.Tx
+	data [][]byte
+}
+
+func (db borrowedDB) View(fn func(database.Tx) error) error {
+	return db.DB.View(func(tx database.Tx) error {
+		b := &borrowedTx{Tx: tx}
+		err := fn(b)
+		for _, buf := range b.data {
+			clear(buf)
+		}
+		return err
+	})
+}
+func (b *borrowedTx) FetchBlockRegion(r *database.BlockRegion) ([]byte, error) {
+	data, err := b.Tx.FetchBlockRegion(r)
+	buf := bytes.Clone(data)
+	b.data = append(b.data, buf)
+	return buf, err
+}
+func (b *borrowedTx) FetchBlockRegions(rs []database.BlockRegion) ([][]byte, error) {
+	var result [][]byte
+	for i := range rs {
+		buf, err := b.FetchBlockRegion(&rs[i])
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, buf)
+	}
+	return result, nil
+}
+
+func TestAddressRPCBorrowsOnlyDuringRead(t *testing.T) {
+	s, addr, all := addressRPCFixture(t)
+	db := borrowedDB{s.cfg.DB}
+	s.cfg.DB = db
+	s.cfg.TxIndex = indexers.NewTxIndex(db)
+	s.cfg.TxMemPool = &mempool.TxPool{}
+	zero := 0
+	id := all[1].Hash()
+	want, err := messageToHex(all[1].MsgTx())
+	require.NoError(t, err)
+	t.Run("raw transaction", func(t *testing.T) {
+		got, err := handleGetRawTransaction(s, &btcjson.GetRawTransactionCmd{Txid: id.String()}, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	})
+	t.Run("history", func(t *testing.T) {
+		res, err := handleSearchRawTransactions(s, &btcjson.SearchRawTransactionsCmd{Address: addr.String(), Verbose: &zero}, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, res.([]string)[1])
+	})
+	t.Run("previous outputs", func(t *testing.T) {
+		msg := wire.NewMsgTx(1)
+		for i := uint32(0); i < 2; i++ {
+			msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *id, Index: i}, nil, nil))
+		}
+		rows, err := fetchInputTxos(s, msg)
+		require.NoError(t, err)
+		for i, in := range msg.TxIn {
+			require.Equal(t, *all[1].MsgTx().TxOut[i], rows[in.PreviousOutPoint])
+		}
+	})
+}
+
+func TestAddressRPCRejectsMisdirectedLocation(t *testing.T) {
+	s, _, all := addressRPCFixture(t)
+	s.cfg.TxMemPool = &mempool.TxPool{}
+	id := all[0].Hash()
+	require.NoError(t, s.cfg.DB.Update(func(tx database.Tx) error {
+		b := tx.Metadata().Bucket([]byte("txbyhashidx"))
+		return b.Put(id[:], bytes.Clone(b.Get(all[1].Hash()[:])))
+	}))
+	got, err := handleGetRawTransaction(s, &btcjson.GetRawTransactionCmd{Txid: id.String()}, nil)
+	require.Error(t, err)
+	require.Nil(t, got)
+	msg := wire.NewMsgTx(1)
+	msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *id}, nil, nil))
+	_, err = fetchInputTxos(s, msg)
+	require.Error(t, err)
 }
