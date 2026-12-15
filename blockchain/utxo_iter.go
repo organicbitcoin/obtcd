@@ -61,6 +61,15 @@ func (b *BlockChain) ForEachUTXOWithAmount(fn func(outpoint wire.OutPoint,
 	})
 }
 
+// HasChainState reports whether a database contains node chain data.
+// Offline index writers must also keep away from incomplete node databases.
+func HasChainState(tx database.Tx) bool {
+	meta := tx.Metadata()
+	return meta.Get(chainStateKeyName) != nil ||
+		meta.Bucket(blockIndexBucketName) != nil ||
+		meta.Bucket(utxoSetBucketName) != nil
+}
+
 // BestSnapshotFromDB returns the best chain state directly from the database.
 func BestSnapshotFromDB(db database.DB) (*DBBestSnapshot, error) {
 	var snapshot *DBBestSnapshot

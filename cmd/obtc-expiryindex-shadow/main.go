@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,7 +82,7 @@ func main() {
 	}
 	body = append(body, '\n')
 	if cfg.OutPath != "" {
-		if err := os.WriteFile(filepath.Clean(cfg.OutPath), body, 0600); err != nil {
+		if err := writeReport(filepath.Clean(cfg.OutPath), body); err != nil {
 			fmt.Fprintf(os.Stderr, "write result: %v\n", err)
 			os.Exit(1)
 		}
@@ -108,7 +109,7 @@ func parseConfig(args []string) (*config, error) {
 	fs.StringVar(&cfg.ForkHash, "fork-hash", "", "BTC fork anchor hash")
 	fs.IntVar(&cfg.BatchSize, "batch-size", cfg.BatchSize, "index write batch size")
 	fs.Int64Var(&cfg.ProgressEvery, "progress-every", cfg.ProgressEvery, "stderr progress interval in seen UTXOs; 0 disables")
-	fs.BoolVar(&cfg.ResetIndex, "reset-index", false, "delete --index-dbpath before building")
+	fs.BoolVar(&cfg.ResetIndex, "reset-index", false, "rebuild the expiry buckets of an existing shadow database")
 	fs.StringVar(&cfg.OutPath, "out", "", "optional JSON result path")
 	fs.IntVar(&cfg.ReapLimit, "reap-limit", cfg.ReapLimit, "REAP strict prefix benchmark limit")
 	fs.IntVar(&cfg.ListLimit, "list-limit", cfg.ListLimit, "expiry range scan benchmark limit")
@@ -125,6 +126,10 @@ func parseConfig(args []string) (*config, error) {
 	if cfg.ForkHeight < 0 {
 		return nil, errors.New("--fork-height is required")
 	}
+	if cfg.ForkHeight > math.MaxInt32 || cfg.BenchmarkHeight < 0 || cfg.BenchmarkHeight > math.MaxInt32 ||
+		(cfg.BenchmarkHeight == 0 && cfg.ForkHeight > math.MaxInt32-2016) {
+		return nil, errors.New("fork or benchmark height out of range")
+	}
 	if strings.TrimSpace(cfg.ForkHash) == "" {
 		return nil, errors.New("--fork-hash is required")
 	}
@@ -137,7 +142,10 @@ func parseConfig(args []string) (*config, error) {
 	return cfg, nil
 }
 
-func run(cfg *config) (*result, error) {
+func run(cfg *config) (report *result, err error) {
+	if err := validateStorage(cfg); err != nil {
+		return nil, err
+	}
 	dbNet, err := resolveDBNet(cfg.DBNet)
 	if err != nil {
 		return nil, err
@@ -147,7 +155,12 @@ func run(cfg *config) (*result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open source db: %w", err)
 	}
-	defer sourceDB.Close()
+	defer func() {
+		if closeErr := sourceDB.Close(); closeErr != nil {
+			report = nil
+			err = errors.Join(err, fmt.Errorf("close source db: %w", closeErr))
+		}
+	}()
 
 	expectedHash, err := chainhash.NewHashFromStr(strings.TrimSpace(cfg.ForkHash))
 	if err != nil {
@@ -166,20 +179,28 @@ func run(cfg *config) (*result, error) {
 		return nil, fmt.Errorf("read source best snapshot: %w", err)
 	}
 
+	if snapshot.UTXOStateHash == nil || *snapshot.UTXOStateHash != snapshot.Hash {
+		return nil, fmt.Errorf("source UTXO checkpoint does not match best block %s, use a cleanly stopped copy", snapshot.Hash)
+	}
+	tip, err := blockchain.HashByHeightFromDB(sourceDB, snapshot.Height)
+	if err != nil {
+		return nil, fmt.Errorf("read source tip mapping: %w", err)
+	}
+	if int32(cfg.ForkHeight) > snapshot.Height || *tip != snapshot.Hash {
+		return nil, errors.New("source snapshot disagrees with the main chain height index")
+	}
+
 	indexPath := filepath.Clean(cfg.IndexDBPath)
-	if cfg.ResetIndex {
-		if err := os.RemoveAll(indexPath); err != nil {
-			return nil, fmt.Errorf("reset index db: %w", err)
-		}
-	}
-	if err := os.MkdirAll(indexPath, 0700); err != nil {
-		return nil, err
-	}
-	indexDB, err := openOrCreateDB(cfg.DBType, indexPath, dbNet)
+	indexDB, err := openShadowDB(cfg.DBType, indexPath, dbNet, cfg.ResetIndex)
 	if err != nil {
 		return nil, fmt.Errorf("open index db: %w", err)
 	}
-	defer indexDB.Close()
+	defer func() {
+		if closeErr := indexDB.Close(); closeErr != nil {
+			report = nil
+			err = errors.Join(err, fmt.Errorf("close shadow db: %w", closeErr))
+		}
+	}()
 
 	buildStats, err := expiryindex.BuildShadowIndexFromUTXO(indexDB, &chaincfg.ObtcMainNetParams,
 		func(fn func(expiryindex.ShadowUTXO) error) error {
@@ -281,14 +302,6 @@ func rate(n int, d time.Duration) float64 {
 		return 0
 	}
 	return float64(n) / d.Seconds()
-}
-
-func openOrCreateDB(dbType, path string, net wire.BitcoinNet) (database.DB, error) {
-	db, err := database.Open(dbType, path, net)
-	if err == nil {
-		return db, nil
-	}
-	return database.Create(dbType, path, net)
 }
 
 func resolveDBNet(network string) (wire.BitcoinNet, error) {

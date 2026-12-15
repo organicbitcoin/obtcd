@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -93,6 +94,9 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 	}
 
 	err := db.Update(func(dbTx database.Tx) error {
+		if blockchain.HasChainState(dbTx) {
+			return fmt.Errorf("refusing to build a shadow index in a node database")
+		}
 		if err := createExpiryIndexBuckets(dbTx); err != nil {
 			return err
 		}
