@@ -5,6 +5,7 @@ package blockchain
 
 import (
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -59,6 +60,22 @@ func IsBIP30Original(block *btcutil.Block, op wire.OutPoint) bool {
 			block.Hash().IsEqual(block91722Hash)
 	}
 	return false
+}
+
+// BIP30OriginalBlockHash identifies the historical transaction location
+// shadowed by a repeated coinbase. This is for transaction index undo only.
+func BIP30OriginalBlockHash(repeat *btcutil.Block) (chainhash.Hash, bool) {
+	_, height, ok := BIP30Overwrite(repeat)
+	if !ok {
+		return chainhash.Hash{}, false
+	}
+	switch height {
+	case bip30Replacements[0].OriginalHeight:
+		return *block91812Hash, true
+	case bip30Replacements[1].OriginalHeight:
+		return *block91722Hash, true
+	}
+	return chainhash.Hash{}, false
 }
 
 // BIP30Overwrite reports the outpoint and original creation height only for

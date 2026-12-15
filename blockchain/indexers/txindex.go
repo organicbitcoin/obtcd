@@ -52,13 +52,8 @@ var (
 // hash of each block to the unique ID and the third maps that ID back to the
 // block hash.
 //
-// NOTE: Although it is technically possible for multiple transactions to have
-// the same hash as long as the previous transaction with the same hash is fully
-// spent, this code only stores the most recent one because doing otherwise
-// would add a non-trivial amount of space and overhead for something that will
-// realistically never happen per the probability and even if it did, the old
-// one must be fully spent and so the most likely transaction a caller would
-// want for a given hash is the most recent one anyways.
+// Each hash points to its most recent occurrence. Undo of the two historical
+// BIP30 overwrites restores the earlier location from the original block.
 //
 // The serialized format for keys and values in the block hash to ID bucket is:
 //   <hash> = <ID>
@@ -392,6 +387,43 @@ func (idx *TxIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	return dbPutBlockIDIndexEntry(dbTx, block.Hash(), id)
 }
 
+// dbRestoreBIP30Location restores only a transaction lookup, never a coin.
+// TxIndex requires unpruned blocks. Reading the original coinbase location
+// works for pre-existing databases without new undo records or a rescan.
+func dbRestoreBIP30Location(tx database.Tx, repeat *btcutil.Block) error {
+	hash, ok := blockchain.BIP30OriginalBlockHash(repeat)
+	if !ok {
+		return nil
+	}
+	id, err := dbVerifiedBlockID(tx, &hash)
+	if err != nil {
+		return err
+	}
+	data, err := tx.FetchBlock(&hash)
+	if err != nil {
+		return err
+	}
+	original, err := btcutil.NewBlockFromBytes(data)
+	if err != nil {
+		return err
+	}
+	coinbase := repeat.Transactions()[0].Hash()
+	if *original.Hash() != hash || len(original.Transactions()) == 0 ||
+		*original.Transactions()[0].Hash() != *coinbase {
+		return database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("unexpected original coinbase block for %v", coinbase),
+		}
+	}
+	locations, err := original.TxLoc()
+	if err != nil {
+		return err
+	}
+	var entry [txEntrySize]byte
+	putTxIndexEntry(entry[:], id, locations[0])
+	return dbPutTxIndexEntry(tx, coinbase, entry[:])
+}
+
 // DisconnectBlock is invoked by the index manager when a block has been
 // disconnected from the main chain.  This indexer removes the
 // hash-to-transaction mapping for every transaction in the block.
@@ -405,6 +437,9 @@ func (idx *TxIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 		return err
 	}
 
+	if err := dbRestoreBIP30Location(dbTx, block); err != nil {
+		return err
+	}
 	return dbRemoveBlockIDIndexEntry(dbTx, block.Hash())
 }
 
