@@ -234,3 +234,35 @@ func TestUtxoCacheReplayResumesFromPartialFlush(t *testing.T) {
 	require.NoError(t, assertConsistencyState(chain, &tip.hash))
 	require.NoError(t, assertNbEntriesOnDisk(chain, len(blocks)))
 }
+
+func TestExpirySnapshotPinsFlushedChain(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 9, 1)
+	source := NewExpiryChainAccessor(chain)
+	seen := map[wire.OutPoint]int64{}
+	visit := func(op wire.OutPoint, h int32, amount int64) error {
+		require.Greater(t, h, int32(0))
+		seen[op] = amount
+		return nil
+	}
+	_, err := source.ForEachUTXOAtTip(9, visit)
+	require.ErrorContains(t, err, "checkpoint")
+	require.Empty(t, seen)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	_, err = source.ForEachUTXOAtTip(8, visit)
+	require.Error(t, err)
+	require.Empty(t, seen)
+	hash, err := source.ForEachUTXOAtTip(9, visit)
+	require.NoError(t, err)
+	require.Equal(t, *blocks[8].Hash(), hash)
+	require.Len(t, seen, len(blocks))
+	for _, block := range blocks {
+		cb := block.MsgBlock().Transactions[0]
+		require.Equal(t, cb.TxOut[0].Value, seen[wire.OutPoint{Hash: cb.TxHash()}])
+	}
+	require.NoError(t, chain.InvalidateBlock(blocks[8].Hash()))
+	require.Error(t, chain.db.View(func(tx database.Tx) error {
+		return VerifyUTXOCheckpoint(tx, 9, hash)
+	}))
+}

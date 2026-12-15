@@ -5,6 +5,7 @@
 package expiryindex
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -78,6 +79,10 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 	if source == nil {
 		return nil, fmt.Errorf("UTXO source is nil")
 	}
+	if opts.ChainTipHeight < 0 || opts.ChainTipHash == nil || *opts.ChainTipHash == (chainhash.Hash{}) {
+		return nil, fmt.Errorf("shadow index requires a valid snapshot height and tip hash")
+	}
+	tipHash := *opts.ChainTipHash
 	batchSize := opts.BatchSize
 	if batchSize <= 0 {
 		batchSize = DefaultBatchSize
@@ -89,9 +94,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		BatchSize:      batchSize,
 		StartedAt:      startedAt,
 	}
-	if opts.ChainTipHash != nil {
-		stats.ChainTipHash = opts.ChainTipHash.String()
-	}
+	stats.ChainTipHash = tipHash.String()
 
 	err := db.Update(func(dbTx database.Tx) error {
 		if blockchain.HasChainState(dbTx) {
@@ -116,7 +119,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		expiryKey uint64
 		amount    int64
 	}
-	batch := make([]batchEntry, 0, batchSize)
+	batch := make([]batchEntry, 0, min(batchSize, DefaultBatchSize))
 	flush := func() error {
 		if len(batch) == 0 {
 			return nil
@@ -143,7 +146,10 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 
 	process := func(utxo ShadowUTXO) error {
 		stats.SeenUTXOs++
-		if utxo.CreateHeight <= 0 {
+		if err := checkSnapshotUTXO(utxo.CreateHeight, opts.ChainTipHeight, utxo.Amount); err != nil {
+			return err
+		}
+		if utxo.CreateHeight == 0 {
 			stats.SkippedGenesisCreated++
 			return nil
 		}
@@ -186,24 +192,24 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		return nil
 	}
 
+	abort := func(cause error) error {
+		if err := resetShadowIndex(db); err != nil {
+			return errors.Join(cause, fmt.Errorf("reset incomplete shadow index: %w", err))
+		}
+		return cause
+	}
 	if err := source(process); err != nil {
-		_ = resetShadowIndex(db)
-		return nil, err
+		return nil, abort(err)
 	}
 	if err := flush(); err != nil {
-		_ = resetShadowIndex(db)
-		return nil, err
+		return nil, abort(err)
 	}
 
 	err = db.Update(func(dbTx database.Tx) error {
 		if err := dbPutAccumulatorState(dbTx, mh); err != nil {
 			return err
 		}
-		hash := opts.ChainTipHash
-		if hash == nil {
-			hash = &chainhash.Hash{}
-		}
-		if err := dbPutAccumulatorTipHash(dbTx, hash); err != nil {
+		if err := dbPutAccumulatorTipHash(dbTx, &tipHash); err != nil {
 			return err
 		}
 		if err := dbPutTipHeightIndexed(dbTx, opts.ChainTipHeight); err != nil {
@@ -218,8 +224,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		return dbPutIndexVersion(dbTx, CurrentIndexVersion)
 	})
 	if err != nil {
-		_ = resetShadowIndex(db)
-		return nil, err
+		return nil, abort(err)
 	}
 
 	finishedAt := time.Now().UTC()

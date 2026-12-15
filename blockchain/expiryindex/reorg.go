@@ -21,7 +21,7 @@ type reorgView struct {
 // The caller owns tx and always rolls it back. A stale local index is an
 // operational error, not evidence that a replacement block is invalid.
 func (idx *ExpiryIndex) NewReorgView(tx database.Tx, hash chainhash.Hash, height int32) (blockchain.ExpiryReorgView, error) {
-	indexed, err := dbGetTipHeightIndexed(tx)
+	indexed, err := checkedTipHeight(tx)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +52,7 @@ func (v *reorgView) Attach(block *btcutil.Block) error {
 }
 
 func (v *reorgView) ReapPrefixTipHeight() (int32, error) {
-	return dbGetTipHeightIndexed(v.tx)
+	return checkedTipHeight(v.tx)
 }
 
 func (v *reorgView) ReapPrefixCandidates(height int32, limit int) ([]blockchain.ReapPrefixCandidate, error) {

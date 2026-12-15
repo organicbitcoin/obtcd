@@ -71,6 +71,16 @@ func dbGetAccumulatorTipHash(dbTx database.Tx) (chainhash.Hash, error) {
 		return hash, fmt.Errorf("failed to read accumulator tip hash: %v", err)
 	}
 	if data == nil {
+		height, err := checkedTipHeight(dbTx)
+		if err != nil {
+			return hash, err
+		}
+		if height >= 0 {
+			return hash, database.Error{
+				ErrorCode:   database.ErrCorruption,
+				Description: fmt.Sprintf("missing expiry accumulator tip hash at height %d", height),
+			}
+		}
 		return hash, nil
 	}
 	if len(data) != chainhash.HashSize {
