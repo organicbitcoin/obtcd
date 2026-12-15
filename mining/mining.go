@@ -616,20 +616,9 @@ mempoolLoop:
 	log.Tracef("Priority queue len %d, dependers len %d",
 		priorityQueue.Len(), len(dependers))
 
-	// The starting block size is the size of the block header plus the max
-	// possible transaction count size, plus the size of the coinbase
-	// transaction.
-	blockWeight := uint32((blockHeaderOverhead * blockchain.WitnessScaleFactor) +
-		blockchain.GetTransactionWeight(coinbaseTx))
-	// Reserve the expiry output before selecting transactions. The actual
-	// root is read later and appended after any witness commitment. With
-	// at most three coinbase outputs, the output count stays one byte.
 	ep := chaincfg.GetExpiryParams(g.chainParams)
 	expiryActive := ep != nil && nextBlockHeight >= ep.ExpiryCommitmentEnableAtHeight
-	if expiryActive {
-		out := wire.TxOut{PkScript: make([]byte, expiryindex.ExpiryCommitmentScriptLen)}
-		blockWeight += uint32(out.SerializeSize()) * blockchain.WitnessScaleFactor
-	}
+	blockWeight := templateBaseWeight(coinbaseTx, expiryActive)
 	blockSigOpCost := coinbaseSigOpCost
 	totalFees := int64(0)
 
@@ -646,28 +635,19 @@ mempoolLoop:
 	witnessIncluded := false
 	var witnessWeight uint32
 
-	var plannedREAPTx *btcutil.Tx
-	var plannedREAPFee int64
-	reapIncluded := false
-	if reapTx, reapFee, err := g.maybeBuildREAPTx(nextBlockHeight); err != nil {
+	prepared, err := g.prepareREAP(nextBlockHeight, blockWeight)
+	if err != nil {
 		log.Warnf("Skipping REAP tx due to build error: %v", err)
-	} else {
-		plannedREAPTx = reapTx
-		plannedREAPFee = reapFee
 	}
-
-	// Choose which transactions make it into the block.
+	reapIncluded := false
 	var plannedREAPWeight uint32
-	if plannedREAPTx != nil {
-		plannedREAPWeight = uint32(blockchain.GetTransactionWeight(plannedREAPTx))
+	if prepared != nil {
+		plannedREAPWeight = prepared.weight
 	}
-	normalTxWeightLimit := g.normalTxWeightLimit(
-		nextBlockHeight, plannedREAPTx != nil, plannedREAPWeight,
-	)
+	normalTxWeightLimit := g.normalTxWeightLimit(nextBlockHeight, prepared != nil, plannedREAPWeight)
 	logOBTCDevf(g.chainParams,
-		"template planning height=%d plannedReap=%t plannedReapFee=%d plannedReapWeight=%d normalTxWeightLimit=%d blockMaxWeight=%d",
-		nextBlockHeight, plannedREAPTx != nil, plannedREAPFee,
-		plannedREAPWeight, normalTxWeightLimit, g.policy.BlockMaxWeight)
+		"template planning height=%d plannedReapWeight=%d normalTxWeightLimit=%d blockMaxWeight=%d",
+		nextBlockHeight, plannedREAPWeight, normalTxWeightLimit, g.policy.BlockMaxWeight)
 	for priorityQueue.Len() > 0 {
 		// Grab the highest priority (or highest fee per kilobyte
 		// depending on the sort order) transaction.
@@ -834,70 +814,43 @@ mempoolLoop:
 		}
 	}
 
-	// Try to include an internal REAP system transaction for expired UTXOs.
-	if plannedREAPTx != nil {
-		txWeight := uint32(blockchain.GetTransactionWeight(plannedREAPTx))
-		blockPlusTxWeight := blockWeight + txWeight
-		if blockPlusTxWeight < blockWeight || blockPlusTxWeight >= g.policy.BlockMaxWeight {
-			log.Tracef("Skipping REAP tx because it would exceed max block weight")
-			logOBTCDevf(g.chainParams,
-				"template skipped REAP tx=%s reason=max-block-weight blockWeight=%d reapWeight=%d maxWeight=%d",
-				plannedREAPTx.Hash(), blockWeight, txWeight, g.policy.BlockMaxWeight)
-		} else {
-			reapSigOpCostFn := g.reapSigOpCostFn
-			if reapSigOpCostFn == nil {
-				reapSigOpCostFn = func(tx *btcutil.Tx, utxoView *blockchain.UtxoViewpoint, segwit bool) (int, error) {
-					return blockchain.GetSigOpCost(tx, false, utxoView, true, segwit)
-				}
+	// Load the selected scripts before computing sigops. Never overwrite
+	// an in-template spend with an earlier unspent copy from the plan.
+	if prepared != nil {
+		tx := prepared.tx
+		mergeUtxoEntriesIfMissing(blockUtxos, prepared.view)
+		costFn := g.reapSigOpCostFn
+		if costFn == nil {
+			costFn = func(tx *btcutil.Tx, view *blockchain.UtxoViewpoint, segwit bool) (int, error) {
+				return blockchain.GetSigOpCost(tx, false, view, true, segwit)
 			}
-			sigOpCost, err := reapSigOpCostFn(plannedREAPTx, blockUtxos, segwitActive)
+		}
+		sigOps, costErr := costFn(tx, blockUtxos, segwitActive)
+		switch {
+		case prepared.weight >= g.policy.BlockMaxWeight || blockWeight >= g.policy.BlockMaxWeight-prepared.weight:
+			log.Tracef("Skipping REAP tx because it would exceed max block weight")
+		case costErr != nil:
+			log.Warnf("Skipping REAP tx due to sigop calc error: %v", costErr)
+		case sigOps < 0 || int64(sigOps) > blockchain.MaxBlockSigOpsCost-blockSigOpCost:
+			log.Tracef("Skipping REAP tx because it would exceed max block sigops")
+		default:
+			fee, err := blockchain.CheckTransactionInputs(tx, nextBlockHeight, blockUtxos, g.chainParams)
 			if err != nil {
-				log.Warnf("Skipping REAP tx due to sigop calc error: %v", err)
-				logOBTCDevf(g.chainParams,
-					"template skipped REAP tx=%s reason=sigop-calc err=%v",
-					plannedREAPTx.Hash(), err)
-			} else if blockSigOpCost+int64(sigOpCost) < blockSigOpCost ||
-				blockSigOpCost+int64(sigOpCost) > blockchain.MaxBlockSigOpsCost {
-				log.Tracef("Skipping REAP tx because it would exceed max block sigops")
-				logOBTCDevf(g.chainParams,
-					"template skipped REAP tx=%s reason=max-sigops blockSigOps=%d reapSigOps=%d maxSigOps=%d",
-					plannedREAPTx.Hash(), blockSigOpCost, sigOpCost, blockchain.MaxBlockSigOpsCost)
+				log.Warnf("Skipping REAP tx due to input checks: %v", err)
+			} else if fee != prepared.plan.TaxTotal {
+				log.Warnf("Skipping REAP tx because checked fee %d differs from plan %d", fee, prepared.plan.TaxTotal)
 			} else {
-				// Reuse canonical input checks against the current in-block utxo view.
-				// blockUtxos only contains entries fetched during template assembly,
-				// so prime missing/nil entries for REAP inputs before validation.
-				reapFetchInputViewFn := g.reapFetchInputViewFn
-				if reapFetchInputViewFn == nil {
-					reapFetchInputViewFn = g.chain.FetchUtxoView
-				}
-				reapInputView, err := reapFetchInputViewFn(plannedREAPTx)
-				if err != nil {
-					log.Warnf("Skipping REAP tx due to input fetch error: %v", err)
-					logOBTCDevf(g.chainParams,
-						"template skipped REAP tx=%s reason=fetch-input-view err=%v",
-						plannedREAPTx.Hash(), err)
-				} else {
-					mergeUtxoEntriesIfMissing(blockUtxos, reapInputView)
-					if _, err := blockchain.CheckTransactionInputs(plannedREAPTx, nextBlockHeight, blockUtxos, g.chainParams); err != nil {
-						log.Warnf("Skipping REAP tx due to input checks: %v", err)
-						logOBTCDevf(g.chainParams,
-							"template skipped REAP tx=%s reason=input-check err=%v",
-							plannedREAPTx.Hash(), err)
-					} else {
-						spendTransaction(blockUtxos, plannedREAPTx, nextBlockHeight)
-						blockTxns = append(blockTxns, plannedREAPTx)
-						blockWeight += txWeight
-						blockSigOpCost += int64(sigOpCost)
-						totalFees += plannedREAPFee
-						txFees = append(txFees, plannedREAPFee)
-						txSigOpCosts = append(txSigOpCosts, int64(sigOpCost))
-						reapIncluded = true
-						log.Tracef("Added REAP tx %s (fee=%d)", plannedREAPTx.Hash(), plannedREAPFee)
-						logOBTCDevf(g.chainParams,
-							"template appended REAP tx=%s fee=%d sigOps=%d weight=%d blockWeight=%d",
-							plannedREAPTx.Hash(), plannedREAPFee, sigOpCost, txWeight, blockWeight)
-					}
-				}
+				spendTransaction(blockUtxos, tx, nextBlockHeight)
+				blockTxns = append(blockTxns, tx)
+				blockWeight += prepared.weight
+				blockSigOpCost += int64(sigOps)
+				totalFees += fee
+				txFees = append(txFees, fee)
+				txSigOpCosts = append(txSigOpCosts, int64(sigOps))
+				reapIncluded = true
+				logOBTCDevf(g.chainParams,
+					"template appended REAP tx=%s fee=%d sigOps=%d weight=%d blockWeight=%d",
+					tx.Hash(), fee, sigOps, prepared.weight, blockWeight)
 			}
 		}
 	}
@@ -986,11 +939,11 @@ mempoolLoop:
 	logOBTCDevf(g.chainParams,
 		"template ready height=%d txs=%d totalFees=%d weight=%d sigOps=%d plannedReap=%t witness=%t",
 		nextBlockHeight, len(msgBlock.Transactions), totalFees, blockWeight,
-		blockSigOpCost, plannedREAPTx != nil, witnessIncluded)
-	if reapIncluded {
+		blockSigOpCost, prepared != nil, witnessIncluded)
+	if reapIncluded && isOBTCDevLogNet(g.chainParams) {
 		logOBTCDevf(g.chainParams,
 			"template REAP tx structure height=%d %s",
-			nextBlockHeight, formatREAPTxForLog(plannedREAPTx))
+			nextBlockHeight, formatREAPTxForLog(prepared.tx))
 	}
 
 	return &BlockTemplate{

@@ -5,11 +5,16 @@
 package reap
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 )
+
+// ErrWeightLimit means the first canonical input alone exceeds the
+// remaining space. A template can omit REAP in this case.
+var ErrWeightLimit = errors.New("single-input REAP transaction weight")
 
 // BuildBudgetedBlueprint builds a REAP blueprint and trims trailing inputs
 // until the actual transaction weight fits the configured budget.  When
@@ -56,8 +61,7 @@ func BuildBudgetedBlueprint(plan REAPPlan, view *blockchain.UtxoViewpoint,
 			low = size
 		case size == 1 && hardOver:
 			return nil, normalized, w, fmt.Errorf(
-				"single-input REAP transaction weight %d exceeds hard limit %d",
-				w, maxTxWeight)
+				"%w %d exceeds hard limit %d", ErrWeightLimit, w, maxTxWeight)
 		case size == 1:
 			return nil, normalized, w, nil
 		default:

@@ -510,3 +510,12 @@ func TestMergeUtxoEntriesIfMissingReplacesNilPlaceholder(t *testing.T) {
 		t.Fatalf("expected nil placeholder to be replaced")
 	}
 }
+
+// Inspect the standalone transaction before a template reserves its coinbase.
+func (g *BlkTmplGenerator) maybeBuildREAPTx(height int32) (*btcutil.Tx, int64, error) {
+	prepared, err := g.prepareREAP(height, 0)
+	if err != nil || prepared == nil {
+		return nil, 0, err
+	}
+	return prepared.tx, prepared.plan.TaxTotal, nil
+}

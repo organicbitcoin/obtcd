@@ -8,7 +8,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -40,7 +39,6 @@ import (
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/mining"
 	"github.com/btcsuite/btcd/mining/cpuminer"
-	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/peer"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -4279,22 +4277,13 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		}, nil
 	}
 
-	// Build REAP params and collect candidates.
-	p := reap.DefaultREAPParamsForNet(s.cfg.ChainParams, reap.SortModeStrict)
-	if err := p.Validate(); err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: fmt.Sprintf("invalid REAP params: %v", err),
-		}
+	// Use the template generator so selection, the coinbase reservation
+	// and the node's actual weight policy stay identical.
+	if s.cfg.Generator == nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+			"REAP preview requires a template generator")
 	}
-
-	// Match the configured template policy, including its exclusive weight
-	// limit. The RPC only previews the REAP portion of a template.
-	var maxWeight int64
-	if cfg != nil {
-		maxWeight = int64(cfg.BlockMaxWeight)
-	}
-	result, err := previewREAP(s, nextHeight, p, maxWeight)
+	summary, err := s.cfg.Generator.PreviewREAP(nextHeight)
 	if err != nil {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			fmt.Sprintf("REAP preview failed: %v", err))
@@ -4311,59 +4300,12 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			"chain or expiry index tip changed, retry the REAP preview")
 	}
-	return result, nil
-}
-
-// previewREAP uses the same bounded strict prefix and serialized weight checks
-// as maybeBuildREAPTx. An outpoint-ordered page is not a valid substitute for
-// the amount-ordered prefix when many entries share an expiry height.
-func previewREAP(s *rpcServer, nextHeight int32, p reap.REAPParams,
-	maxWeight int64) (*btcjson.GetReapPlanResult, error) {
-
-	result := &btcjson.GetReapPlanResult{
+	return &btcjson.GetReapPlanResult{
 		Height: nextHeight, Enabled: true, Active: true,
-	}
-	candidates, err := s.cfg.ExpiryIndex.ReapPrefixCandidates(nextHeight, p.PrefixCandidateLimit())
-	if err != nil {
-		return nil, err
-	}
-	plan, err := reap.SelectPrefixCandidates(context.Background(), nextHeight, candidates, p)
-	if err != nil {
-		return nil, err
-	}
-	if len(plan.Inputs) == 0 {
-		return result, nil
-	}
-
-	// Only the selected inputs need scripts to build the actual blueprint.
-	dummy := wire.NewMsgTx(1)
-	for _, op := range plan.Inputs {
-		dummy.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
-	}
-	view, err := s.cfg.Chain.FetchUtxoView(btcutil.NewTx(dummy))
-	if err != nil {
-		return nil, err
-	}
-	tx, plan, _, err := reap.BuildBudgetedBlueprint(plan, view, p, maxWeight)
-	if err != nil {
-		return nil, err
-	}
-	if tx == nil {
-		return result, nil
-	}
-
-	// Preserve the RPC's model estimate for the final (possibly trimmed)
-	// prefix. The budget decision above uses actual serialized weight.
-	summary, err := reap.BuildDryRunSummary(plan, view, p)
-	if err != nil {
-		return nil, err
-	}
-	result.Picked = summary.Picked
-	result.TaxTotal = summary.TaxTotal
-	result.RefundTotal = summary.RefundTotal
-	result.EstWeight = summary.EstWeight
-	result.MarkerHash = summary.MarkerHash
-	return result, nil
+		Picked: summary.Picked, TaxTotal: summary.TaxTotal,
+		RefundTotal: summary.RefundTotal, EstWeight: summary.EstWeight,
+		MarkerHash: summary.MarkerHash,
+	}, nil
 }
 
 // handleGetExpiryCommitment implements the getexpirycommitment command.
