@@ -2385,6 +2385,13 @@ func handleGetHeaders(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) 
 	return hexBlockHeaders, nil
 }
 
+// isTestNet reports the public test networks identified by the legacy
+// testnet field. Regression, simulation and rehearsal chains are separate.
+func (s *rpcServer) isTestNet() bool {
+	net := s.cfg.ChainParams.Net
+	return net == wire.ObtcTestNet || net == wire.TestNet3 || net == wire.TestNet4
+}
+
 // handleGetInfo implements the getinfo command. We only return the fields
 // that are not related to wallet functionality.
 func handleGetInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
@@ -2397,7 +2404,7 @@ func handleGetInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (in
 		Connections:     s.cfg.ConnMgr.ConnectedCount(),
 		Proxy:           cfg.Proxy,
 		Difficulty:      getDifficultyRatio(best.Bits, s.cfg.ChainParams),
-		TestNet:         cfg.TestNet3 || cfg.TestNet4,
+		TestNet:         s.isTestNet(),
 		RelayFee:        cfg.minRelayTxFee.ToBTC(),
 	}
 
@@ -2452,7 +2459,7 @@ func handleGetMiningInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 		HashesPerSec:       s.cfg.CPUMiner.HashesPerSecond(),
 		NetworkHashPS:      networkHashesPerSec,
 		PooledTx:           uint64(s.cfg.TxMemPool.Count()),
-		TestNet:            cfg.TestNet3 || cfg.TestNet4,
+		TestNet:            s.isTestNet(),
 	}
 	return &result, nil
 }
