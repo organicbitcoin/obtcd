@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -958,19 +959,18 @@ func handleGenerate(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		}
 	}
 
-	// Create a reply
-	reply := make([]string, c.NumBlocks)
-
-	blockHashes, err := s.cfg.CPUMiner.GenerateNBlocks(c.NumBlocks)
+	blockHashes, err := s.cfg.CPUMiner.GenerateNBlocksWithCancel(c.NumBlocks, closeChan)
+	if errors.Is(err, context.Canceled) {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
-			Message: err.Error(),
+			Message: fmt.Sprintf("Generated %d of %d blocks: %v", len(blockHashes), c.NumBlocks, err),
 		}
 	}
 
-	// Mine the correct number of blocks, assigning the hex representation of the
-	// hash of each one to its place in the reply.
+	reply := make([]string, len(blockHashes))
 	for i, hash := range blockHashes {
 		reply[i] = hash.String()
 	}
