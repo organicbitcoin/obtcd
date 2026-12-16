@@ -157,7 +157,9 @@ func (b *BlockChain) InvalidateBlock(hash *chainhash.Hash) error {
 		return fmt.Errorf("genesis block %s cannot be invalidated", hash)
 	}
 	if b.index.NodeStatus(node).KnownInvalid() {
-		return nil
+		// The final detach can commit before an alternative branch
+		// finishes connecting. Retry that selection after a write error.
+		return b.activateBestBranch(b.index.InactiveTips(b.bestChain))
 	}
 
 	if !b.bestChain.Contains(node) {
@@ -185,10 +187,6 @@ func (b *BlockChain) ReconsiderBlock(hash *chainhash.Hash) error {
 	if node == nil {
 		return fmt.Errorf("requested block hash of %s is not found and thus cannot be reconsidered", hash)
 	}
-	if b.bestChain.Contains(node) {
-		return nil
-	}
-
 	tips := b.index.InactiveTips(b.bestChain)
 	candidates := tips[:0]
 	for _, tip := range tips {
@@ -196,9 +194,14 @@ func (b *BlockChain) ReconsiderBlock(hash *chainhash.Hash) error {
 			candidates = append(candidates, tip)
 		}
 	}
-	updates := b.branchStatuses(node, candidates, false)
-	if err := b.commitBranchUpdates(updates); err != nil {
-		return err
+	// A failed attach can leave the requested block active while a
+	// higher-work descendant is still waiting to be connected. Do not
+	// clear any further failures when retrying that selection.
+	if !b.bestChain.Contains(node) {
+		updates := b.branchStatuses(node, candidates, false)
+		if err := b.commitBranchUpdates(updates); err != nil {
+			return err
+		}
 	}
 	return b.activateBestBranch(candidates)
 }

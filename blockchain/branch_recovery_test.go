@@ -4,6 +4,7 @@
 package blockchain
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -197,6 +198,63 @@ func TestInvalidateBlockRetryFinalDetach(t *testing.T) {
 	chain.indexManager = nil
 	require.NoError(t, chain.ReconsiderBlock(root.Hash()))
 	require.Equal(t, *blocks[6].Hash(), chain.BestSnapshot().Hash)
+	assertBestRecord(t, chain)
+}
+
+type abortBranchAttach struct {
+	IndexManager
+	height int32
+}
+
+func (m abortBranchAttach) DisconnectBlock(database.Tx, *btcutil.Block, []SpentTxOut) error {
+	return nil
+}
+
+func (m abortBranchAttach) ConnectBlock(_ database.Tx, block *btcutil.Block, _ []SpentTxOut) error {
+	if block.Height() == m.height {
+		return errTestIndexAbort
+	}
+	return nil
+}
+
+func TestInvalidateBlockRetryAlternative(t *testing.T) {
+	for _, height := range []int32{2, 4, 6} {
+		t.Run(strconv.Itoa(int(height)), func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 8, 1)
+			alt := branchBlocks(t, chain, active[0], 5, 2)
+			root := active[1]
+			chain.indexManager = abortBranchAttach{height: height}
+			require.ErrorIs(t, chain.InvalidateBlock(root.Hash()), errTestIndexAbort)
+			require.Equal(t, height-1, chain.BestSnapshot().Height)
+			assertBranchStatus(t, chain, root, true)
+			assertBestRecord(t, chain)
+
+			chain.indexManager = nil
+			require.NoError(t, chain.InvalidateBlock(root.Hash()))
+			require.Equal(t, *alt[4].Hash(), chain.BestSnapshot().Hash)
+			assertBranchStatus(t, chain, root, true)
+			assertBestRecord(t, chain)
+		})
+	}
+}
+
+func TestReconsiderBlockRetryActiveRoot(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 8, 1)
+	root := blocks[1]
+	require.NoError(t, chain.InvalidateBlock(root.Hash()))
+	chain.indexManager = abortBranchAttach{height: 4}
+	require.ErrorIs(t, chain.ReconsiderBlock(root.Hash()), errTestIndexAbort)
+	require.Equal(t, *blocks[2].Hash(), chain.BestSnapshot().Hash)
+	require.True(t, chain.MainChainHasBlock(root.Hash()))
+	assertBestRecord(t, chain)
+
+	chain.indexManager = nil
+	require.NoError(t, chain.ReconsiderBlock(root.Hash()))
+	require.Equal(t, *blocks[7].Hash(), chain.BestSnapshot().Hash)
 	assertBestRecord(t, chain)
 }
 
