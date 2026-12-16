@@ -207,6 +207,42 @@ func checkReapBlockHardening(block *btcutil.Block, blockHeight int32,
 	return nil
 }
 
+// Read the parent and candidate list together when the index supports it.
+// Other sources may provide only a height and an ordered set of candidates.
+func reapBlockPrefix(source ReapPrefixSource, parent chainhash.Hash, height int32,
+	inputs []*wire.TxIn) ([]ReapPrefixCandidate, error) {
+
+	if indexed, ok := source.(interface {
+		ReapPrefixForBlock(chainhash.Hash, int32, []*wire.TxIn) ([]ReapPrefixCandidate, error)
+	}); ok {
+		return indexed.ReapPrefixForBlock(parent, height, inputs)
+	}
+
+	parentHeight := height - 1
+	if indexed, ok := source.(interface {
+		CheckReapParent(chainhash.Hash, int32) error
+	}); ok {
+		if err := indexed.CheckReapParent(parent, parentHeight); err != nil {
+			return nil, err
+		}
+	} else {
+		tipHeight, err := source.ReapPrefixTipHeight()
+		if err != nil {
+			return nil, err
+		}
+		if tipHeight != parentHeight {
+			return nil, ruleError(ErrBadReapPrefix, fmt.Sprintf(
+				"reap prefix source tip %d does not match parent height %d",
+				tipHeight, parentHeight,
+			))
+		}
+	}
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	return source.ReapPrefixCandidates(height, len(inputs))
+}
+
 func checkReapGlobalPrefix(block *btcutil.Block, blockHeight int32,
 	source ReapPrefixSource, chainParams *chaincfg.Params) error {
 
@@ -237,33 +273,8 @@ func checkReapGlobalPrefix(block *btcutil.Block, blockHeight int32,
 			"reap prefix source is not configured")
 	}
 
-	parentHeight := blockHeight - 1
-	// Both live and staged indexes can verify the exact parent. Never
-	// invalidate a branch because the local index is on a different tip.
-	if indexed, ok := source.(interface {
-		CheckReapParent(chainhash.Hash, int32) error
-	}); ok {
-		if err := indexed.CheckReapParent(block.MsgBlock().Header.PrevBlock, parentHeight); err != nil {
-			return err
-		}
-	} else {
-		tipHeight, err := source.ReapPrefixTipHeight()
-		if err != nil {
-			return err
-		}
-		if tipHeight != parentHeight {
-			return ruleError(ErrBadReapPrefix, fmt.Sprintf(
-				"reap prefix source tip %d does not match parent height %d",
-				tipHeight, parentHeight,
-			))
-		}
-	}
-
-	if inputCount == 0 {
-		return nil
-	}
-
-	expected, err := source.ReapPrefixCandidates(blockHeight, inputCount)
+	expected, err := reapBlockPrefix(source, block.MsgBlock().Header.PrevBlock,
+		blockHeight, reapTx.TxIn)
 	if err != nil {
 		return err
 	}

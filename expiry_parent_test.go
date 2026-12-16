@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,6 +34,90 @@ func changeExpiryTip(t *testing.T, s *rpcServer, key string, value []byte) func(
 	require.NoError(t, put(value))
 	require.NotEmpty(t, old)
 	return func() { require.NoError(t, put(old)) }
+}
+
+// Remove a single ordered row, leaving the reverse and both expiry
+// mappings intact. The normal scan cannot see the missing row.
+func removeOrderedCandidate(t *testing.T, s *rpcServer, pos int) func() {
+	t.Helper()
+	name := []byte("reap-strict-candidates")
+	var key, value []byte
+	require.NoError(t, s.cfg.DB.Update(func(tx database.Tx) error {
+		bucket := tx.Metadata().Bucket(name)
+		cursor := bucket.Cursor()
+		require.True(t, cursor.First())
+		for i := 0; i < pos; i++ {
+			require.True(t, cursor.Next())
+		}
+		key, value = bytes.Clone(cursor.Key()), bytes.Clone(cursor.Value())
+		return bucket.Delete(key)
+	}))
+	return func() {
+		require.NoError(t, s.cfg.DB.Update(func(tx database.Tx) error {
+			return tx.Metadata().Bucket(name).Put(key, value)
+		}))
+	}
+}
+
+func TestMissingOrderedReapCandidateIsLocal(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		pos   int
+		flags blockchain.BehaviorFlags
+		reorg bool
+	}{
+		{"first", 0, 0, false},
+		{"last", 3, 0, false},
+		{"fast add", 1, blockchain.BFFastAdd, false},
+		{"staged reorg", 0, 0, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var s *rpcServer
+			var msg *wire.MsgBlock
+			if test.reorg {
+				var fork *rpcServer
+				s, fork = expiryFork(t, 142)
+				for i := uint64(1); i <= 2; i++ {
+					extendExpiryBranch(t, s, i)
+					processExpiryBlock(t, s, extendExpiryBranch(t, fork, 100+i), false)
+				}
+				msg = extendExpiryBranch(t, fork, 103)
+			} else {
+				s = newPreviewRPC(t, 144, 4)
+				tmpl, err := s.cfg.Generator.NewBlockTemplate(nil)
+				require.NoError(t, err)
+				msg = tmpl.Block
+				require.NoError(t, s.cfg.Chain.CheckConnectBlockTemplate(btcutil.NewBlock(msg)))
+			}
+			require.Len(t, msg.Transactions, 2)
+			require.Len(t, msg.Transactions[1].TxIn, 4)
+			before := readExpiryForkState(t, s)
+			restore := removeOrderedCandidate(t, s, test.pos)
+			if !test.reorg && test.pos == 0 {
+				// For this shorter prefix the scan still returns enough rows.
+				// A mismatched first row must also be treated as local damage.
+				_, err := s.cfg.ExpiryIndex.ReapPrefixForBlock(msg.Header.PrevBlock,
+					145, msg.Transactions[1].TxIn[:2])
+				require.ErrorContains(t, err, "missing ordered REAP candidate")
+			}
+			block := btcutil.NewBlock(msg)
+			accepted, orphan, err := s.cfg.Chain.ProcessBlock(block, blockchain.BFNoPoWCheck|test.flags)
+			require.ErrorContains(t, err, "missing ordered REAP candidate")
+			var rule blockchain.RuleError
+			require.False(t, errors.As(err, &rule))
+			require.False(t, accepted)
+			require.False(t, orphan)
+			for _, tip := range s.cfg.Chain.ChainTips() {
+				if tip.BlockHash == *block.Hash() {
+					require.NotEqual(t, blockchain.StatusInvalid, tip.Status)
+				}
+			}
+			restore()
+			require.Equal(t, before, readExpiryForkState(t, s))
+			require.NoError(t, s.cfg.Chain.ReconsiderBlock(block.Hash()))
+			require.Equal(t, *block.Hash(), readExpiryForkState(t, s).Snapshot.TipHash)
+		})
+	}
 }
 
 func TestExpiryParentDriftIsLocal(t *testing.T) {

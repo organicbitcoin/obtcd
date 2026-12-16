@@ -12,6 +12,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDisputedReapMapping(t *testing.T) {
+	db, _, cleanup := newStatsTestIndex(t)
+	defer cleanup()
+	op := statsTestOutPoint("indexed", 2)
+	unknown := statsTestOutPoint("unindexed", 3)
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return putTxOutMapping(tx, &op, 120, 10)
+	}))
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		// Neither an unknown input nor a genuine out-of-order input
+		// establishes local damage. Consensus can reject both as usual.
+		require.NoError(t, checkDisputedMapping(tx, &unknown))
+		return checkDisputedMapping(tx, &op)
+	}))
+	for _, name := range [][]byte{
+		bktReapStrictCandidates, bktOutpoint2ReapStrict, bktExpiry2Outpoints, bktOutpoint2Expiry,
+	} {
+		t.Run(string(name), func(t *testing.T) {
+			tx, err := db.Begin(true)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			bucket := tx.Metadata().Bucket(name)
+			c := bucket.Cursor()
+			require.True(t, c.First())
+			require.NoError(t, bucket.Delete(c.Key()))
+			require.Error(t, checkDisputedMapping(tx, &op))
+			require.NoError(t, tx.Metadata().DeleteBucket(name))
+			require.Error(t, checkDisputedMapping(tx, &op))
+		})
+	}
+}
+
 func TestStrictReverseMappingIntegrity(t *testing.T) {
 	for _, action := range []string{"audit", "remove", "replace", "prefix", "extra reverse", "extra candidate", "wrong expiry"} {
 		t.Run(action, func(t *testing.T) {
