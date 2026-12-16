@@ -2765,16 +2765,19 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	if c.IncludeMempool != nil {
 		includeMempool = *c.IncludeMempool
 	}
-	// TODO: This is racy.  It should attempt to fetch it directly and check
-	// the error.
-	if includeMempool && s.cfg.TxMemPool.HaveTransaction(txHash) {
-		tx, err := s.cfg.TxMemPool.FetchTransaction(txHash)
-		if err != nil {
-			return nil, rpcNoTxInfoError(txHash)
+	var tx *btcutil.Tx
+	if includeMempool {
+		// A pending spend hides both confirmed and unconfirmed outputs.
+		// Only the main pool contributes new outputs. A miss (including
+		// an orphan) falls through to the chain UTXO set.
+		if s.cfg.TxMemPool.CheckSpend(wire.OutPoint{Hash: *txHash, Index: c.Vout}) != nil {
+			return nil, nil
 		}
-
+		tx, _ = s.cfg.TxMemPool.FetchTransaction(txHash)
+	}
+	if tx != nil {
 		mtx := tx.MsgTx()
-		if c.Vout > uint32(len(mtx.TxOut)-1) {
+		if uint64(c.Vout) >= uint64(len(mtx.TxOut)) {
 			return nil, &btcjson.RPCError{
 				Code: btcjson.ErrRPCInvalidTxVout,
 				Message: "Output index number (vout) does not " +
@@ -2787,6 +2790,9 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			errStr := fmt.Sprintf("Output index: %d for txid: %s "+
 				"does not exist", c.Vout, txHash)
 			return nil, internalRPCError(errStr, "")
+		}
+		if txscript.IsUnspendable(txOut.PkScript) {
+			return nil, nil
 		}
 
 		best := s.cfg.Chain.BestSnapshot()
@@ -2802,11 +2808,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			return nil, rpcNoTxInfoError(txHash)
 		}
 
-		// To match the behavior of the reference client, return nil
-		// (JSON null) if the transaction output is spent by another
-		// transaction already in the main chain.  Mined transactions
-		// that are spent by a mempool transaction are not affected by
-		// this.
+		// Spent or unknown outputs are represented as JSON null.
 		if entry == nil || entry.IsSpent() {
 			return nil, nil
 		}
