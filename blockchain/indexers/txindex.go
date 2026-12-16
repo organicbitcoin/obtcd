@@ -324,10 +324,24 @@ type TxIndex struct {
 // Ensure the TxIndex type implements the Indexer interface.
 var _ Indexer = (*TxIndex)(nil)
 
-// Init implements Indexer. Block IDs are derived from the indexed parent
-// inside the writer transaction, so startup needs no scan or cached cursor.
-func (idx *TxIndex) Init() error {
+// A persisted tip prevents the manager from creating the index again. Check
+// all three buckets at startup and before changing any of them in a writer.
+func checkTxIndexBuckets(tx database.Tx) error {
+	meta := tx.Metadata()
+	for _, name := range [][]byte{txIndexKey, idByHashIndexBucketName, hashByIDIndexBucketName} {
+		if meta.Bucket(name) == nil {
+			return database.Error{
+				ErrorCode:   database.ErrCorruption,
+				Description: fmt.Sprintf("missing transaction index bucket %q", name),
+			}
+		}
+	}
 	return nil
+}
+
+// Init implements Indexer. No block ID scan or cached cursor is needed.
+func (idx *TxIndex) Init() error {
+	return idx.db.View(checkTxIndexBuckets)
 }
 
 // Key returns the database key to use for the index as a byte slice.
@@ -368,6 +382,10 @@ func (idx *TxIndex) Create(dbTx database.Tx) error {
 // This is part of the Indexer interface.
 func (idx *TxIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
+
+	if err := checkTxIndexBuckets(dbTx); err != nil {
+		return err
+	}
 
 	// Another index may fail after this callback returns. Derive the
 	// next ID from the same transaction so an aborted attach or detach
@@ -443,6 +461,10 @@ func dbRestoreBIP30Location(tx database.Tx, repeat *btcutil.Block) error {
 // This is part of the Indexer interface.
 func (idx *TxIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
+
+	if err := checkTxIndexBuckets(dbTx); err != nil {
+		return err
+	}
 
 	// Remove all of the transactions in the block from the index.
 	if err := dbRemoveTxIndexEntries(dbTx, block); err != nil {

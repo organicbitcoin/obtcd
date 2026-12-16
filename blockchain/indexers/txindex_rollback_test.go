@@ -14,6 +14,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTxIndexMissingBuckets(t *testing.T) {
+	for _, name := range [][]byte{txIndexKey, idByHashIndexBucketName, hashByIDIndexBucketName} {
+		t.Run(string(name), func(t *testing.T) {
+			db := createIndexersTestDB(t, &chaincfg.ObtcRegTestParams)
+			idx := NewTxIndex(db)
+			manager := NewManager(db, []Indexer{idx})
+			initIndexesAtTip(t, db, &chainhash.Hash{}, -1, idx)
+			first := makeTestBlock(chainhash.Hash{}, 21, 0, makeCoinbaseTx(0, []byte{0x51}, 10))
+			next := makeTestBlock(*first.Hash(), 22, 1, makeCoinbaseTx(1, []byte{0x51}, 11))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return manager.ConnectBlock(tx, first, nil)
+			}))
+
+			// Leave the tip intact so startup cannot treat this as a new index.
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().DeleteBucket(name)
+			}))
+			require.NoError(t, db.Update(manager.maybeCreateIndexes))
+			checkCorruption := func(err error) {
+				t.Helper()
+				var bad database.Error
+				require.ErrorAs(t, err, &bad)
+				require.Equal(t, database.ErrCorruption, bad.ErrorCode)
+				require.Contains(t, bad.Description, string(name))
+			}
+			checkCorruption(NewTxIndex(db).Init())
+			checkCorruption(db.Update(func(tx database.Tx) error {
+				return manager.ConnectBlock(tx, next, nil)
+			}))
+			checkCorruption(db.Update(func(tx database.Tx) error {
+				return manager.DisconnectBlock(tx, first, nil)
+			}))
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				hash, height, err := dbFetchIndexerTip(tx, idx.Key())
+				require.NoError(t, err)
+				require.Equal(t, first.Hash(), hash)
+				require.Equal(t, first.Height(), height)
+				require.Nil(t, tx.Metadata().Bucket(name))
+				return nil
+			}))
+		})
+	}
+}
+
 func TestTxIndexRollbackAndRestart(t *testing.T) {
 	for _, step := range []string{"connect", "disconnect", "first block", "batch"} {
 		t.Run(step, func(t *testing.T) {
