@@ -55,7 +55,9 @@ addpeer=seed3.testnet.organicbitcoin.org:19527
 
 Leave the process running. Compare its best block with an independent testnet
 observer. Check that the expiry index is enabled and caught up. Stop here
-if the chain, peer list or checkpoint is uncertain.
+if the chain, peer list or checkpoint is uncertain. Use the
+[node troubleshooting table](testnet-join.md#node-troubleshooting)
+to check peers, RPC access and expiry state.
 
 ## Create And Start A Wallet
 

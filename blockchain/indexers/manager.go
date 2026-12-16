@@ -5,14 +5,12 @@
 package indexers
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
-	"github.com/btcsuite/btcd/wire"
 )
 
 var (
@@ -37,11 +35,17 @@ var (
 // dbPutIndexerTip uses an existing database transaction to update or add the
 // current tip for the given index to the provided values.
 func dbPutIndexerTip(dbTx database.Tx, idxKey []byte, hash *chainhash.Hash, height int32) error {
+	if hash == nil || height < -1 || (height == -1 && *hash != (chainhash.Hash{})) {
+		return AssertError(fmt.Sprintf("inconsistent tip for index %q at height %d", idxKey, height))
+	}
 	serialized := make([]byte, chainhash.HashSize+4)
 	copy(serialized, hash[:])
 	byteOrder.PutUint32(serialized[chainhash.HashSize:], uint32(height))
 
 	indexesBucket := dbTx.Metadata().Bucket(indexTipsBucketName)
+	if indexesBucket == nil {
+		return database.Error{ErrorCode: database.ErrCorruption, Description: "missing index tips bucket"}
+	}
 	return indexesBucket.Put(idxKey, serialized)
 }
 
@@ -49,19 +53,33 @@ func dbPutIndexerTip(dbTx database.Tx, idxKey []byte, hash *chainhash.Hash, heig
 // hash and height of the current tip for the provided index.
 func dbFetchIndexerTip(dbTx database.Tx, idxKey []byte) (*chainhash.Hash, int32, error) {
 	indexesBucket := dbTx.Metadata().Bucket(indexTipsBucketName)
+	if indexesBucket == nil {
+		return nil, 0, database.Error{ErrorCode: database.ErrCorruption, Description: "missing index tips bucket"}
+	}
 	serialized := indexesBucket.Get(idxKey)
-	if len(serialized) < chainhash.HashSize+4 {
+	if len(serialized) != chainhash.HashSize+4 {
 		return nil, 0, database.Error{
-			ErrorCode: database.ErrCorruption,
-			Description: fmt.Sprintf("unexpected end of data for "+
-				"index %q tip", string(idxKey)),
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("invalid index %q tip length %d", idxKey, len(serialized)),
 		}
 	}
 
 	var hash chainhash.Hash
 	copy(hash[:], serialized[:chainhash.HashSize])
 	height := int32(byteOrder.Uint32(serialized[chainhash.HashSize:]))
+	if height < -1 || (height == -1 && hash != (chainhash.Hash{})) {
+		return nil, 0, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("invalid tip for index %q at height %d", idxKey, height),
+		}
+	}
 	return &hash, height, nil
+}
+
+// An index with its own durable tip can verify that the manager and index
+// agree in the same transaction, before interpreting any block data.
+type indexTipChecker interface {
+	CheckIndexTip(database.Tx, chainhash.Hash, int32) error
 }
 
 // dbIndexConnectBlock adds all of the index entries associated with the
@@ -74,15 +92,24 @@ func dbIndexConnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Block
 	// Assert that the block being connected properly connects to the
 	// current tip of the index.
 	idxKey := indexer.Key()
-	curTipHash, _, err := dbFetchIndexerTip(dbTx, idxKey)
+	curTipHash, height, err := dbFetchIndexerTip(dbTx, idxKey)
 	if err != nil {
 		return err
+	}
+	if block.Height() < 0 || block.Height()-1 != height {
+		return AssertError(fmt.Sprintf("cannot connect height %d to %s at height %d", block.Height(), indexer.Name(), height))
 	}
 	if !curTipHash.IsEqual(&block.MsgBlock().Header.PrevBlock) {
 		return AssertError(fmt.Sprintf("dbIndexConnectBlock must be "+
 			"called with a block that extends the current index "+
 			"tip (%s, tip %s, block %s)", indexer.Name(),
 			curTipHash, block.Hash()))
+	}
+
+	if checker, ok := indexer.(indexTipChecker); ok {
+		if err := checker.CheckIndexTip(dbTx, *curTipHash, height); err != nil {
+			return err
+		}
 	}
 
 	// Notify the indexer with the connected block so it can index it.
@@ -104,15 +131,24 @@ func dbIndexDisconnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Bl
 	// Assert that the block being disconnected is the current tip of the
 	// index.
 	idxKey := indexer.Key()
-	curTipHash, _, err := dbFetchIndexerTip(dbTx, idxKey)
+	curTipHash, height, err := dbFetchIndexerTip(dbTx, idxKey)
 	if err != nil {
 		return err
+	}
+	if height < 0 || block.Height() != height {
+		return AssertError(fmt.Sprintf("cannot disconnect height %d from %s at height %d", block.Height(), indexer.Name(), height))
 	}
 	if !curTipHash.IsEqual(block.Hash()) {
 		return AssertError(fmt.Sprintf("dbIndexDisconnectBlock must "+
 			"be called with the block at the current index tip "+
 			"(%s, tip %s, block %s)", indexer.Name(),
 			curTipHash, block.Hash()))
+	}
+
+	if checker, ok := indexer.(indexTipChecker); ok {
+		if err := checker.CheckIndexTip(dbTx, *curTipHash, height); err != nil {
+			return err
+		}
 	}
 
 	// Notify the indexer with the disconnected block so it can remove all
@@ -390,6 +426,17 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 			}
 		}
 
+		activeHeight, err := chain.BlockHeightByHash(hash)
+		if err != nil {
+			return err
+		}
+		if activeHeight != height {
+			return database.Error{
+				ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("%s tip %v at height %d belongs to active height %d",
+					indexer.Name(), hash, height, activeHeight),
+			}
+		}
 		if initialHeight != height {
 			log.Infof("Removed %d orphaned blocks from %s "+
 				"(heights %d to %d)", initialHeight-height,
@@ -438,7 +485,8 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	// each block that needs to be indexed.
 	log.Infof("Catching up indexes from height %d to %d", lowestHeight,
 		bestHeight)
-	for height := lowestHeight + 1; height <= bestHeight; height++ {
+	for height := lowestHeight; height < bestHeight; {
+		height++
 		// Load the block for the height since it is required to index
 		// it.
 		block, err := chain.BlockByHeight(height)
@@ -502,34 +550,6 @@ func indexNeedsInputs(index Indexer) bool {
 	return false
 }
 
-// dbFetchTx looks up the passed transaction hash in the transaction index and
-// loads it from the database.
-func dbFetchTx(dbTx database.Tx, hash *chainhash.Hash) (*wire.MsgTx, error) {
-	// Look up the location of the transaction.
-	blockRegion, err := dbFetchTxIndexEntry(dbTx, hash)
-	if err != nil {
-		return nil, err
-	}
-	if blockRegion == nil {
-		return nil, fmt.Errorf("transaction %v not found", hash)
-	}
-
-	// Load the raw transaction bytes from the database.
-	txBytes, err := dbTx.FetchBlockRegion(blockRegion)
-	if err != nil {
-		return nil, err
-	}
-
-	// Deserialize the transaction.
-	var msgTx wire.MsgTx
-	err = msgTx.Deserialize(bytes.NewReader(txBytes))
-	if err != nil {
-		return nil, err
-	}
-
-	return &msgTx, nil
-}
-
 // ConnectBlock must be invoked when a block is extending the main chain.  It
 // keeps track of the state of each index it is managing, performs some sanity
 // checks, and invokes each indexer.
@@ -578,156 +598,4 @@ func NewManager(db database.DB, enabledIndexes []Indexer) *Manager {
 		db:             db,
 		enabledIndexes: enabledIndexes,
 	}
-}
-
-// dropIndex drops the passed index from the database.  Since indexes can be
-// massive, it deletes the index in multiple database transactions in order to
-// keep memory usage to reasonable levels.  It also marks the drop in progress
-// so the drop can be resumed if it is stopped before it is done before the
-// index can be used again.
-func dropIndex(db database.DB, idxKey []byte, idxName string, interrupt <-chan struct{}) error {
-	// Nothing to do if the index doesn't already exist.
-	var needsDelete bool
-	err := db.View(func(dbTx database.Tx) error {
-		indexesBucket := dbTx.Metadata().Bucket(indexTipsBucketName)
-		if indexesBucket != nil && indexesBucket.Get(idxKey) != nil {
-			needsDelete = true
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if !needsDelete {
-		log.Infof("Not dropping %s because it does not exist", idxName)
-		return nil
-	}
-
-	// Mark that the index is in the process of being dropped so that it
-	// can be resumed on the next start if interrupted before the process is
-	// complete.
-	log.Infof("Dropping all %s entries.  This might take a while...",
-		idxName)
-	err = db.Update(func(dbTx database.Tx) error {
-		indexesBucket := dbTx.Metadata().Bucket(indexTipsBucketName)
-		return indexesBucket.Put(indexDropKey(idxKey), idxKey)
-	})
-	if err != nil {
-		return err
-	}
-
-	// Since the indexes can be so large, attempting to simply delete
-	// the bucket in a single database transaction would result in massive
-	// memory usage and likely crash many systems due to ulimits.  In order
-	// to avoid this, use a cursor to delete a maximum number of entries out
-	// of the bucket at a time. Recurse buckets depth-first to delete any
-	// sub-buckets.
-	const maxDeletions = 2000000
-	var totalDeleted uint64
-
-	// Recurse through all buckets in the index, cataloging each for
-	// later deletion.
-	var subBuckets [][][]byte
-	var subBucketClosure func(database.Tx, []byte, [][]byte) error
-	subBucketClosure = func(dbTx database.Tx,
-		subBucket []byte, tlBucket [][]byte) error {
-		// Get full bucket name and append to subBuckets for later
-		// deletion.
-		var bucketName [][]byte
-		if (tlBucket == nil) || (len(tlBucket) == 0) {
-			bucketName = append(bucketName, subBucket)
-		} else {
-			bucketName = append(tlBucket, subBucket)
-		}
-		subBuckets = append(subBuckets, bucketName)
-		// Recurse sub-buckets to append to subBuckets slice.
-		bucket := dbTx.Metadata()
-		for _, subBucketName := range bucketName {
-			bucket = bucket.Bucket(subBucketName)
-		}
-		return bucket.ForEachBucket(func(k []byte) error {
-			return subBucketClosure(dbTx, k, bucketName)
-		})
-	}
-
-	// Call subBucketClosure with top-level bucket.
-	err = db.View(func(dbTx database.Tx) error {
-		return subBucketClosure(dbTx, idxKey, nil)
-	})
-	if err != nil {
-		return nil
-	}
-
-	// Iterate through each sub-bucket in reverse, deepest-first, deleting
-	// all keys inside them and then dropping the buckets themselves.
-	for i := range subBuckets {
-		bucketName := subBuckets[len(subBuckets)-1-i]
-		// Delete maxDeletions key/value pairs at a time.
-		for numDeleted := maxDeletions; numDeleted == maxDeletions; {
-			numDeleted = 0
-			err := db.Update(func(dbTx database.Tx) error {
-				subBucket := dbTx.Metadata()
-				for _, subBucketName := range bucketName {
-					subBucket = subBucket.Bucket(subBucketName)
-				}
-				cursor := subBucket.Cursor()
-				for ok := cursor.First(); ok; ok = cursor.Next() &&
-					numDeleted < maxDeletions {
-
-					if err := cursor.Delete(); err != nil {
-						return err
-					}
-					numDeleted++
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-
-			if numDeleted > 0 {
-				totalDeleted += uint64(numDeleted)
-				log.Infof("Deleted %d keys (%d total) from %s",
-					numDeleted, totalDeleted, idxName)
-			}
-		}
-
-		if interruptRequested(interrupt) {
-			return errInterruptRequested
-		}
-
-		// Drop the bucket itself.
-		err = db.Update(func(dbTx database.Tx) error {
-			bucket := dbTx.Metadata()
-			for j := 0; j < len(bucketName)-1; j++ {
-				bucket = bucket.Bucket(bucketName[j])
-			}
-			return bucket.DeleteBucket(bucketName[len(bucketName)-1])
-		})
-	}
-
-	// Call extra index specific deinitialization for the transaction index.
-	if idxName == txIndexName {
-		if err := dropBlockIDIndex(db); err != nil {
-			return err
-		}
-	}
-
-	// Remove the index tip, index bucket, and in-progress drop flag now
-	// that all index entries have been removed.
-	err = db.Update(func(dbTx database.Tx) error {
-		meta := dbTx.Metadata()
-		indexesBucket := meta.Bucket(indexTipsBucketName)
-		if err := indexesBucket.Delete(idxKey); err != nil {
-			return err
-		}
-
-		return indexesBucket.Delete(indexDropKey(idxKey))
-	})
-	if err != nil {
-		return err
-	}
-
-	log.Infof("Dropped %s", idxName)
-	return nil
 }

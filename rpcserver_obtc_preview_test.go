@@ -42,6 +42,12 @@ func newPreviewRPC(t testing.TB, height int32, outputs int) *rpcServer {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	return newPreviewOnDB(t, db, height, outputs)
+}
+
+func newPreviewOnDB(t testing.TB, db database.DB, height int32, outputs int) *rpcServer {
+	t.Helper()
+	params := chaincfg.ObtcRegTestParams
 	idx, err := expiryindex.NewExpiryIndex(db, &params)
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +94,7 @@ func newPreviewRPC(t testing.TB, height int32, outputs int) *rpcServer {
 		}
 	}
 	return &rpcServer{cfg: rpcserverConfig{
-		Chain: chain, ChainParams: &params, ExpiryIndex: idx, Generator: generator, TimeSource: clock,
+		DB: db, Chain: chain, ChainParams: &params, ExpiryIndex: idx, Generator: generator, TimeSource: clock,
 	}}
 }
 
@@ -120,11 +126,28 @@ func TestREAPPreviewMatchesTemplate(t *testing.T) {
 		got.RefundTotal != 140_000 || got.EstWeight <= 0 {
 		t.Fatalf("preview %+v differs from strict template with %d inputs", got, len(inputs))
 	}
-	// A hard cap equal to the full transaction weight is exclusive.
-	p := reap.DefaultREAPParamsForNet(s.cfg.ChainParams, reap.SortModeStrict)
-	trimmed, err := previewREAP(s, 145, p, blockchain.GetTransactionWeight(btcutil.NewTx(tx)))
+	// The generator reserves a maximum-sized block transaction count.
+	// An exclusive limit exactly at the untrimmed plan must trim one.
+	limit := uint32(blockchain.GetBlockWeight(btcutil.NewBlock(template.Block)) +
+		(wire.MaxVarIntPayload-1)*blockchain.WitnessScaleFactor)
+	generator := mining.NewBlkTmplGenerator(&mining.Policy{BlockMaxWeight: limit},
+		s.cfg.ChainParams, emptyRPCTxSource{}, s.cfg.Chain, s.cfg.TimeSource,
+		txscript.NewSigCache(1000), txscript.NewHashCache(1000))
+	generator.SetExpiryCommitmentSource(s.cfg.ExpiryIndex)
+	generator.SetREAPIndex(s.cfg.ExpiryIndex)
+	s.cfg.Generator = generator
+	preview, err := handleGetReapPlan(s, btcjson.NewGetReapPlanCmd(), nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	trimmed := preview.(*btcjson.GetReapPlanResult)
+	tmpl, err := generator.NewBlockTemplate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tmpl.Block.Transactions) != 2 || len(tmpl.Block.Transactions[1].TxIn) != trimmed.Picked ||
+		tmpl.Fees[1] != trimmed.TaxTotal {
+		t.Fatalf("trimmed template differs from preview: %+v", trimmed)
 	}
 	if trimmed.Picked != len(inputs)-1 || trimmed.MarkerHash != reap.MarkerDigest(inputs[:len(inputs)-1]) ||
 		trimmed.TaxTotal != 59_701 || trimmed.RefundTotal != 139_300 {

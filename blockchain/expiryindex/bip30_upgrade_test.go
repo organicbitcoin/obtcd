@@ -301,6 +301,9 @@ func TestBIP30UpgradeAfterBothSpends(t *testing.T) {
 		if err := dbPutAccumulatorState(tx, mh); err != nil {
 			return err
 		}
+		if err := dbPutAccumulatorTipHash(tx, createTestBlock(t, 92001).Hash()); err != nil {
+			return err
+		}
 		return dbPutTipHeightIndexed(tx, 92001)
 	}))
 	idx, err := NewExpiryIndex(db, &chaincfg.ObtcMainNetParams)

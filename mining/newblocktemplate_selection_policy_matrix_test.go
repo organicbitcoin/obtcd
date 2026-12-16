@@ -189,7 +189,7 @@ func TestNewBlockTemplateREAPAppendExceptionBranches(t *testing.T) {
 		}
 	})
 
-	t.Run("input-fetch-error-after-sigop-success", func(t *testing.T) {
+	t.Run("input-fetch-error-before-sigops", func(t *testing.T) {
 		h.generator.reapSigOpCostFn = func(tx *btcutil.Tx, _ *blockchain.UtxoViewpoint, _ bool) (int, error) {
 			if tx == nil {
 				t.Fatalf("expected non-nil planned REAP tx")

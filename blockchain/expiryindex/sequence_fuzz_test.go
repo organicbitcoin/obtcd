@@ -39,13 +39,13 @@ func TestConnectDisconnectLongSequenceRollback(t *testing.T) {
 	// Seed one spendable outpoint in the index and accumulator.
 	seedOut := makeOutPoint(200, 0)
 	seedHeight := int32(110)
+	const seedAmount = int64(100_000_000)
 	if err := db.Update(func(dbTx database.Tx) error {
-		if err := idx.connectTxOut(dbTx, &seedOut, seedHeight); err != nil {
-			return err
-		}
-		// Update accumulator to include the seeded UTXO.
 		mh, err := dbGetAccumulatorState(dbTx)
 		if err != nil {
+			return err
+		}
+		if err := idx.connectTxOut(dbTx, &seedOut, seedHeight, seedAmount); err != nil {
 			return err
 		}
 		expiryKey := idx.expiryParams.CalculateExpiryKey(seedHeight)
@@ -72,6 +72,7 @@ func TestConnectDisconnectLongSequenceRollback(t *testing.T) {
 	var seq []item
 	prevOut := seedOut
 	prevCreateHeight := seedHeight
+	prevAmount := seedAmount
 	expectedUTXOs := 1
 
 	for h := int32(120); h < 145; h++ {
@@ -89,7 +90,7 @@ func TestConnectDisconnectLongSequenceRollback(t *testing.T) {
 			commitRoot = &r
 		}
 		b, newOut := buildSpendBlock(h, prevOut, commitRoot)
-		stxos := []blockchain.SpentTxOut{{Height: prevCreateHeight}}
+		stxos := []blockchain.SpentTxOut{{Height: prevCreateHeight, Amount: prevAmount}}
 
 		err := db.Update(func(dbTx database.Tx) error {
 			return idx.ConnectBlock(dbTx, b, stxos)
@@ -113,6 +114,7 @@ func TestConnectDisconnectLongSequenceRollback(t *testing.T) {
 		seq = append(seq, item{block: b, stxos: stxos, newOut: newOut, height: h})
 		prevOut = newOut
 		prevCreateHeight = h
+		prevAmount = b.MsgBlock().Transactions[1].TxOut[newOut.Index].Value
 	}
 
 	for i := len(seq) - 1; i >= 0; i-- {
@@ -140,6 +142,10 @@ func TestConnectDisconnectLongSequenceRollback(t *testing.T) {
 	}
 	if finalStats.TotalUTXOs != 1 || finalStats.TipHeight != 119 {
 		t.Fatalf("final state mismatch: %+v", finalStats)
+	}
+	rows, err := idx.ReapPrefixCandidates(1000, 2)
+	if err != nil || len(rows) != 1 || rows[0].OutPoint != seedOut || rows[0].Amount != seedAmount {
+		t.Fatalf("restored REAP row: %+v, %v", rows, err)
 	}
 }
 

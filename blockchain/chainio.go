@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/big"
 	"sync"
 	"time"
@@ -336,7 +337,7 @@ func decodeSpentTxOut(serialized []byte, stxo *SpentTxOut) (int, error) {
 
 	// Deserialize the header code.
 	code, offset := deserializeVLQ(serialized)
-	if offset >= len(serialized) {
+	if offset == 0 || code > math.MaxUint32 || offset >= len(serialized) {
 		return offset, errDeserialize("unexpected end of data after " +
 			"header code")
 	}
@@ -353,7 +354,7 @@ func decodeSpentTxOut(serialized []byte, stxo *SpentTxOut) (int, error) {
 		// so this is required for backwards compat.
 		_, bytesRead := deserializeVLQ(serialized[offset:])
 		offset += bytesRead
-		if offset >= len(serialized) {
+		if bytesRead == 0 || offset >= len(serialized) {
 			return offset, errDeserialize("unexpected end of data " +
 				"after reserved")
 		}
@@ -424,6 +425,9 @@ func deserializeSpendJournalEntry(serialized []byte, txns []*wire.MsgTx) ([]Spen
 		}
 	}
 
+	if offset != len(serialized) {
+		return nil, errDeserialize("trailing data after spent outputs")
+	}
 	return stxos, nil
 }
 
@@ -680,7 +684,7 @@ func serializeUtxoEntry(entry *UtxoEntry) ([]byte, error) {
 func deserializeUtxoEntry(serialized []byte) (*UtxoEntry, error) {
 	// Deserialize the header code.
 	code, offset := deserializeVLQ(serialized)
-	if offset >= len(serialized) {
+	if offset == 0 || code > math.MaxUint32 || offset >= len(serialized) {
 		return nil, errDeserialize("unexpected end of data after header")
 	}
 
@@ -692,10 +696,14 @@ func deserializeUtxoEntry(serialized []byte) (*UtxoEntry, error) {
 	blockHeight := int32(code >> 1)
 
 	// Decode the compressed unspent transaction output.
-	amount, pkScript, _, err := decodeCompressedTxOut(serialized[offset:])
+	amount, pkScript, n, err := decodeCompressedTxOut(serialized[offset:])
 	if err != nil {
 		return nil, errDeserialize(fmt.Sprintf("unable to decode "+
 			"utxo: %v", err))
+	}
+
+	if offset+n != len(serialized) {
+		return nil, errDeserialize("trailing data after unspent output")
 	}
 
 	entry := &UtxoEntry{
@@ -912,17 +920,30 @@ func dbRemoveBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) er
 	return heightIndex.Delete(serializedHeight[:])
 }
 
+func corruptBlockIndex(format string, args ...interface{}) error {
+	return database.Error{
+		ErrorCode:   database.ErrCorruption,
+		Description: fmt.Sprintf(format, args...),
+	}
+}
+
 // dbFetchHeightByHash uses an existing database transaction to retrieve the
 // height for the provided hash from the index.
 func dbFetchHeightByHash(dbTx database.Tx, hash *chainhash.Hash) (int32, error) {
 	meta := dbTx.Metadata()
 	hashIndex := meta.Bucket(hashIndexBucketName)
+	if hashIndex == nil {
+		return 0, corruptBlockIndex("missing block hash index")
+	}
 	serializedHeight := hashIndex.Get(hash[:])
 	if serializedHeight == nil {
 		str := fmt.Sprintf("block %s is not in the main chain", hash)
 		return 0, errNotInMainChain(str)
 	}
 
+	if len(serializedHeight) != 4 || byteOrder.Uint32(serializedHeight) > math.MaxInt32 {
+		return 0, corruptBlockIndex("invalid height for block %s", hash)
+	}
 	return int32(byteOrder.Uint32(serializedHeight)), nil
 }
 
@@ -934,12 +955,18 @@ func dbFetchHashByHeight(dbTx database.Tx, height int32) (*chainhash.Hash, error
 
 	meta := dbTx.Metadata()
 	heightIndex := meta.Bucket(heightIndexBucketName)
+	if heightIndex == nil {
+		return nil, corruptBlockIndex("missing block height index")
+	}
 	hashBytes := heightIndex.Get(serializedHeight[:])
 	if hashBytes == nil {
 		str := fmt.Sprintf("no block at height %d exists", height)
 		return nil, errNotInMainChain(str)
 	}
 
+	if len(hashBytes) != chainhash.HashSize {
+		return nil, corruptBlockIndex("invalid block hash at height %d", height)
+	}
 	var hash chainhash.Hash
 	copy(hash[:], hashBytes)
 	return &hash, nil
@@ -1017,15 +1044,15 @@ func deserializeBestChainState(serializedData []byte) (bestChainState, error) {
 	workSumBytesLen := byteOrder.Uint32(serializedData[offset : offset+4])
 	offset += 4
 
-	// Ensure the serialized data has enough bytes to deserialize the work
-	// sum.
-	if uint32(len(serializedData[offset:])) < workSumBytesLen {
+	// The height must fit the node representation and this is a single
+	// record, so the declared work sum must end exactly at the boundary.
+	if state.height > math.MaxInt32 || uint64(len(serializedData[offset:])) != uint64(workSumBytesLen) {
 		return bestChainState{}, database.Error{
 			ErrorCode:   database.ErrCorruption,
 			Description: "corrupt best chain state",
 		}
 	}
-	workSumBytes := serializedData[offset : offset+workSumBytesLen]
+	workSumBytes := serializedData[offset:]
 	state.workSum = new(big.Int).SetBytes(workSumBytes)
 
 	return state, nil
@@ -1192,11 +1219,12 @@ func (b *BlockChain) initChainState() error {
 	if !hasBlockIndex {
 		err := migrateBlockIndex(b.db)
 		if err != nil {
-			return nil
+			return fmt.Errorf("migrate block index: %w", err)
 		}
 	}
 
 	// Attempt to load the chain state from the database.
+	var repairWork bool
 	err = b.db.View(func(dbTx database.Tx) error {
 		// Fetch the stored chain state from the database metadata.
 		// When it doesn't exist, it means the database hasn't been
@@ -1209,16 +1237,14 @@ func (b *BlockChain) initChainState() error {
 			return err
 		}
 
-		// Load all of the headers from the data for the known best
-		// chain and construct the block index accordingly.  Since the
-		// number of nodes are already known, perform a single alloc
-		// for them versus a whole bunch of little ones to reduce
-		// pressure on the GC.
+		// Reconstruct the block index in height order.
 		log.Infof("Loading block index...")
 
 		blockIndexBucket := dbTx.Metadata().Bucket(blockIndexBucketName)
 
-		var i int32
+		if blockIndexBucket == nil {
+			return corruptBlockIndex("missing block header index")
+		}
 		var lastNode *blockNode
 		cursor := blockIndexBucket.Cursor()
 		for ok := cursor.First(); ok; ok = cursor.Next() {
@@ -1255,11 +1281,16 @@ func (b *BlockChain) initChainState() error {
 			// and add it to the block index.
 			node := new(blockNode)
 			initBlockNode(node, header, parent)
+			key := cursor.Key()
+			if len(key) != 4+chainhash.HashSize ||
+				binary.BigEndian.Uint32(key) != uint32(node.height) ||
+				!bytes.Equal(key[4:], node.hash[:]) {
+				return corruptBlockIndex("block header index key disagrees with block %s at height %d", node.hash, node.height)
+			}
 			node.status = status
 			b.index.addNode(node)
 
 			lastNode = node
-			i++
 		}
 
 		// Set the best chain view to the stored best state.
@@ -1268,7 +1299,33 @@ func (b *BlockChain) initChainState() error {
 			return AssertError(fmt.Sprintf("initChainState: cannot find "+
 				"chain tip %s in block index", state.hash))
 		}
-		b.bestChain.SetTip(tip)
+		if state.height != uint32(tip.height) || state.totalTxns < uint64(tip.height)+1 {
+			return corruptBlockIndex("best chain record disagrees with indexed tip %s", tip.hash)
+		}
+		indexedHeight, err := dbFetchHeightByHash(dbTx, &tip.hash)
+		if err != nil {
+			return fmt.Errorf("read best block height: %w", err)
+		}
+		indexedHash, err := dbFetchHashByHeight(dbTx, tip.height)
+		if err != nil {
+			return fmt.Errorf("read best block hash: %w", err)
+		}
+		if indexedHeight != tip.height || *indexedHash != tip.hash {
+			return corruptBlockIndex("best block mappings disagree at height %d", tip.height)
+		}
+		if state.workSum.Cmp(tip.workSum) != 0 {
+			// Earlier versions stored the work of the child being
+			// disconnected. Only repair that specific legacy record.
+			for _, child := range b.index.index {
+				if child.parent == tip && child.workSum.Cmp(state.workSum) == 0 {
+					repairWork = true
+					break
+				}
+			}
+			if !repairWork {
+				return corruptBlockIndex("unexpected cumulative work at height %d", tip.height)
+			}
+		}
 
 		// Load the raw block bytes for the best block.
 		blockBytes, err := dbTx.FetchBlock(&state.hash)
@@ -1280,6 +1337,10 @@ func (b *BlockChain) initChainState() error {
 		if err != nil {
 			return err
 		}
+		if block.BlockHash() != tip.hash {
+			return corruptBlockIndex("best block header disagrees with stored tip %s", tip.hash)
+		}
+		b.bestChain.SetTip(tip)
 
 		// As a final consistency check, we'll run through all the
 		// nodes which are ancestors of the current chain tip, and mark
@@ -1287,6 +1348,9 @@ func (b *BlockChain) initChainState() error {
 		// is a safe assumption as all the block before the current tip
 		// are valid by definition.
 		for iterNode := tip; iterNode != nil; iterNode = iterNode.parent {
+			if iterNode.status.KnownInvalid() {
+				return corruptBlockIndex("active block %s at height %d is marked invalid", iterNode.hash, iterNode.height)
+			}
 			// If this isn't already marked as valid in the index, then
 			// we'll mark it as valid now to ensure consistency once
 			// we're up and running.
@@ -1313,6 +1377,16 @@ func (b *BlockChain) initChainState() error {
 		return err
 	}
 
+	if repairWork {
+		err := b.db.Update(func(tx database.Tx) error {
+			return dbPutBestState(tx, b.stateSnapshot, b.bestChain.Tip().workSum)
+		})
+		if err != nil {
+			return fmt.Errorf("repair legacy disconnect work: %w", err)
+		}
+		log.Infof("Repaired legacy disconnect work at height %d", b.stateSnapshot.Height)
+	}
+
 	// As we might have updated the index after it was loaded, we'll
 	// attempt to flush the index to the DB. This will only result in a
 	// write if the elements are dirty, so it'll usually be a noop.
@@ -1322,6 +1396,9 @@ func (b *BlockChain) initChainState() error {
 // deserializeBlockRow parses a value in the block index bucket into a block
 // header and block status bitfield.
 func deserializeBlockRow(blockRow []byte) (*wire.BlockHeader, blockStatus, error) {
+	if len(blockRow) != blockHdrSize+1 {
+		return nil, statusNone, corruptBlockIndex("invalid block header row length %d", len(blockRow))
+	}
 	buffer := bytes.NewReader(blockRow)
 
 	var header wire.BlockHeader

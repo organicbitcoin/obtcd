@@ -5,6 +5,7 @@
 package indexers
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -52,13 +53,8 @@ var (
 // hash of each block to the unique ID and the third maps that ID back to the
 // block hash.
 //
-// NOTE: Although it is technically possible for multiple transactions to have
-// the same hash as long as the previous transaction with the same hash is fully
-// spent, this code only stores the most recent one because doing otherwise
-// would add a non-trivial amount of space and overhead for something that will
-// realistically never happen per the probability and even if it did, the old
-// one must be fully spent and so the most likely transaction a caller would
-// want for a given hash is the most recent one anyways.
+// Each hash points to its most recent occurrence. Undo of the two historical
+// BIP30 overwrites restores the earlier location from the original block.
 //
 // The serialized format for keys and values in the block hash to ID bucket is:
 //   <hash> = <ID>
@@ -114,31 +110,37 @@ func dbPutBlockIDIndexEntry(dbTx database.Tx, hash *chainhash.Hash, id uint32) e
 // dbRemoveBlockIDIndexEntry uses an existing database transaction remove index
 // entries from the hash to id and id to hash mappings for the provided hash.
 func dbRemoveBlockIDIndexEntry(dbTx database.Tx, hash *chainhash.Hash) error {
-	// Remove the block hash to ID mapping.
-	meta := dbTx.Metadata()
-	hashIndex := meta.Bucket(idByHashIndexBucketName)
-	serializedID := hashIndex.Get(hash[:])
-	if serializedID == nil {
-		return nil
-	}
-	if err := hashIndex.Delete(hash[:]); err != nil {
+	id, err := dbVerifiedBlockID(dbTx, hash)
+	if err != nil {
 		return err
 	}
-
-	// Remove the block ID to hash mapping.
-	idIndex := meta.Bucket(hashByIDIndexBucketName)
-	return idIndex.Delete(serializedID)
+	meta := dbTx.Metadata()
+	if err := meta.Bucket(idByHashIndexBucketName).Delete(hash[:]); err != nil {
+		return err
+	}
+	var serializedID [4]byte
+	byteOrder.PutUint32(serializedID[:], id)
+	return meta.Bucket(hashByIDIndexBucketName).Delete(serializedID[:])
 }
 
 // dbFetchBlockIDByHash uses an existing database transaction to retrieve the
 // block id for the provided hash from the index.
 func dbFetchBlockIDByHash(dbTx database.Tx, hash *chainhash.Hash) (uint32, error) {
 	hashIndex := dbTx.Metadata().Bucket(idByHashIndexBucketName)
+	if hashIndex == nil {
+		return 0, database.Error{ErrorCode: database.ErrCorruption, Description: "missing block ID index bucket"}
+	}
 	serializedID := hashIndex.Get(hash[:])
 	if serializedID == nil {
 		return 0, errNoBlockIDEntry
 	}
 
+	if len(serializedID) != 4 || byteOrder.Uint32(serializedID) == 0 {
+		return 0, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("invalid transaction index block ID for %v", hash),
+		}
+	}
 	return byteOrder.Uint32(serializedID), nil
 }
 
@@ -146,11 +148,20 @@ func dbFetchBlockIDByHash(dbTx database.Tx, hash *chainhash.Hash) (uint32, error
 // retrieve the hash for the provided serialized block id from the index.
 func dbFetchBlockHashBySerializedID(dbTx database.Tx, serializedID []byte) (*chainhash.Hash, error) {
 	idIndex := dbTx.Metadata().Bucket(hashByIDIndexBucketName)
+	if idIndex == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing block hash index bucket"}
+	}
 	hashBytes := idIndex.Get(serializedID)
 	if hashBytes == nil {
 		return nil, errNoBlockIDEntry
 	}
 
+	if len(hashBytes) != chainhash.HashSize {
+		return nil, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("invalid transaction index block hash length %d", len(hashBytes)),
+		}
+	}
 	var hash chainhash.Hash
 	copy(hash[:], hashBytes)
 	return &hash, nil
@@ -162,6 +173,26 @@ func dbFetchBlockHashByID(dbTx database.Tx, id uint32) (*chainhash.Hash, error) 
 	var serializedID [4]byte
 	byteOrder.PutUint32(serializedID[:], id)
 	return dbFetchBlockHashBySerializedID(dbTx, serializedID[:])
+}
+
+// dbVerifiedBlockID checks both directions before extending or removing
+// an existing mapping. A damaged index must not redirect other transactions.
+func dbVerifiedBlockID(tx database.Tx, hash *chainhash.Hash) (uint32, error) {
+	id, err := dbFetchBlockIDByHash(tx, hash)
+	if err != nil {
+		return 0, err
+	}
+	mapped, err := dbFetchBlockHashByID(tx, id)
+	if err != nil {
+		return 0, err
+	}
+	if *mapped != *hash {
+		return 0, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("transaction index block ID %d maps to %v, expected %v", id, mapped, hash),
+		}
+	}
+	return id, nil
 }
 
 // putTxIndexEntry serializes the provided values according to the format
@@ -189,13 +220,16 @@ func dbPutTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash, serializedData 
 func dbFetchTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash) (*database.BlockRegion, error) {
 	// Load the record from the database and return now if it doesn't exist.
 	txIndex := dbTx.Metadata().Bucket(txIndexKey)
+	if txIndex == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing transaction index bucket"}
+	}
 	serializedData := txIndex.Get(txHash[:])
-	if len(serializedData) == 0 {
+	if serializedData == nil {
 		return nil, nil
 	}
 
 	// Ensure the serialized data has enough bytes to properly deserialize.
-	if len(serializedData) < 12 {
+	if len(serializedData) != txEntrySize {
 		return nil, database.Error{
 			ErrorCode: database.ErrCorruption,
 			Description: fmt.Sprintf("corrupt transaction index "+
@@ -204,7 +238,7 @@ func dbFetchTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash) (*database.Bl
 	}
 
 	// Load the block hash associated with the block ID.
-	hash, err := dbFetchBlockHashBySerializedID(dbTx, serializedData[0:4])
+	hash, err := dbRegionBlockHash(dbTx, serializedData[0:4])
 	if err != nil {
 		return nil, database.Error{
 			ErrorCode: database.ErrCorruption,
@@ -214,10 +248,12 @@ func dbFetchTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash) (*database.Bl
 	}
 
 	// Deserialize the final entry.
-	region := database.BlockRegion{Hash: &chainhash.Hash{}}
-	copy(region.Hash[:], hash[:])
+	region := database.BlockRegion{Hash: hash}
 	region.Offset = byteOrder.Uint32(serializedData[4:8])
 	region.Len = byteOrder.Uint32(serializedData[8:12])
+	if region.Len == 0 || uint64(region.Offset)+uint64(region.Len) > wire.MaxBlockPayload {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: fmt.Sprintf("invalid transaction index bounds for %v", txHash)}
+	}
 
 	return &region, nil
 }
@@ -282,74 +318,30 @@ func dbRemoveTxIndexEntries(dbTx database.Tx, block *btcutil.Block) error {
 // TxIndex implements a transaction by hash index.  That is to say, it supports
 // querying all transactions by their hash.
 type TxIndex struct {
-	db         database.DB
-	curBlockID uint32
+	db database.DB
 }
 
 // Ensure the TxIndex type implements the Indexer interface.
 var _ Indexer = (*TxIndex)(nil)
 
-// Init initializes the hash-based transaction index.  In particular, it finds
-// the highest used block ID and stores it for later use when connecting or
-// disconnecting blocks.
-//
-// This is part of the Indexer interface.
-func (idx *TxIndex) Init() error {
-	// Find the latest known block id field for the internal block id
-	// index and initialize it.  This is done because it's a lot more
-	// efficient to do a single search at initialize time than it is to
-	// write another value to the database on every update.
-	err := idx.db.View(func(dbTx database.Tx) error {
-		// Scan forward in large gaps to find a block id that doesn't
-		// exist yet to serve as an upper bound for the binary search
-		// below.
-		var highestKnown, nextUnknown uint32
-		testBlockID := uint32(1)
-		increment := uint32(100000)
-		for {
-			_, err := dbFetchBlockHashByID(dbTx, testBlockID)
-			if err != nil {
-				nextUnknown = testBlockID
-				break
-			}
-
-			highestKnown = testBlockID
-			testBlockID += increment
-		}
-		log.Tracef("Forward scan (highest known %d, next unknown %d)",
-			highestKnown, nextUnknown)
-
-		// No used block IDs due to new database.
-		if nextUnknown == 1 {
-			return nil
-		}
-
-		// Use a binary search to find the final highest used block id.
-		// This will take at most ceil(log_2(increment)) attempts.
-		for {
-			testBlockID = (highestKnown + nextUnknown) / 2
-			_, err := dbFetchBlockHashByID(dbTx, testBlockID)
-			if err != nil {
-				nextUnknown = testBlockID
-			} else {
-				highestKnown = testBlockID
-			}
-			log.Tracef("Binary scan (highest known %d, next "+
-				"unknown %d)", highestKnown, nextUnknown)
-			if highestKnown+1 == nextUnknown {
-				break
+// A persisted tip prevents the manager from creating the index again. Check
+// all three buckets at startup and before changing any of them in a writer.
+func checkTxIndexBuckets(tx database.Tx) error {
+	meta := tx.Metadata()
+	for _, name := range [][]byte{txIndexKey, idByHashIndexBucketName, hashByIDIndexBucketName} {
+		if meta.Bucket(name) == nil {
+			return database.Error{
+				ErrorCode:   database.ErrCorruption,
+				Description: fmt.Sprintf("missing transaction index bucket %q", name),
 			}
 		}
-
-		idx.curBlockID = highestKnown
-		return nil
-	})
-	if err != nil {
-		return err
 	}
-
-	log.Debugf("Current internal block ID: %d", idx.curBlockID)
 	return nil
+}
+
+// Init implements Indexer. No block ID scan or cached cursor is needed.
+func (idx *TxIndex) Init() error {
+	return idx.db.View(checkTxIndexBuckets)
 }
 
 // Key returns the database key to use for the index as a byte slice.
@@ -391,21 +383,75 @@ func (idx *TxIndex) Create(dbTx database.Tx) error {
 func (idx *TxIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
 
-	// Increment the internal block ID to use for the block being connected
-	// and add all of the transactions in the block to the index.
-	newBlockID := idx.curBlockID + 1
-	if err := dbAddTxIndexEntries(dbTx, block, newBlockID); err != nil {
+	if err := checkTxIndexBuckets(dbTx); err != nil {
 		return err
 	}
 
-	// Add the new block ID index entry for the block being connected and
-	// update the current internal block ID accordingly.
-	err := dbPutBlockIDIndexEntry(dbTx, block.Hash(), newBlockID)
+	// Another index may fail after this callback returns. Derive the
+	// next ID from the same transaction so an aborted attach or detach
+	// cannot move it. Older databases can have gaps, so block height
+	// alone does not determine the next unused ID.
+	var parentID uint32
+	parent := &block.MsgBlock().Header.PrevBlock
+	if *parent != (chainhash.Hash{}) {
+		var err error
+		parentID, err = dbVerifiedBlockID(dbTx, parent)
+		if err != nil {
+			return err
+		}
+	}
+	id := parentID + 1
+	_, err := dbFetchBlockHashByID(dbTx, id)
+	if id == 0 || err == nil {
+		return database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("transaction index block ID %d unavailable", id),
+		}
+	}
+	if err != errNoBlockIDEntry {
+		return err
+	}
+	if err := dbAddTxIndexEntries(dbTx, block, id); err != nil {
+		return err
+	}
+	return dbPutBlockIDIndexEntry(dbTx, block.Hash(), id)
+}
+
+// dbRestoreBIP30Location restores only a transaction lookup, never a coin.
+// TxIndex requires unpruned blocks. Reading the original coinbase location
+// works for pre-existing databases without new undo records or a rescan.
+func dbRestoreBIP30Location(tx database.Tx, repeat *btcutil.Block) error {
+	hash, ok := blockchain.BIP30OriginalBlockHash(repeat)
+	if !ok {
+		return nil
+	}
+	id, err := dbVerifiedBlockID(tx, &hash)
 	if err != nil {
 		return err
 	}
-	idx.curBlockID = newBlockID
-	return nil
+	data, err := tx.FetchBlock(&hash)
+	if err != nil {
+		return err
+	}
+	original, err := btcutil.NewBlockFromBytes(data)
+	if err != nil {
+		return err
+	}
+	coinbase := repeat.Transactions()[0].Hash()
+	if *original.Hash() != hash || len(original.Transactions()) == 0 ||
+		*original.Transactions()[0].Hash() != *coinbase {
+		return database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("unexpected original coinbase block for %v", coinbase),
+		}
+	}
+	locations, err := original.TxLoc()
+	if err != nil {
+		return err
+	}
+	var entry [txEntrySize]byte
+	putTxIndexEntry(entry[:], id, locations[0])
+	return dbPutTxIndexEntry(tx, coinbase, entry[:])
 }
 
 // DisconnectBlock is invoked by the index manager when a block has been
@@ -416,18 +462,19 @@ func (idx *TxIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 func (idx *TxIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
 
+	if err := checkTxIndexBuckets(dbTx); err != nil {
+		return err
+	}
+
 	// Remove all of the transactions in the block from the index.
 	if err := dbRemoveTxIndexEntries(dbTx, block); err != nil {
 		return err
 	}
 
-	// Remove the block ID index entry for the block being disconnected and
-	// decrement the current internal block ID to account for it.
-	if err := dbRemoveBlockIDIndexEntry(dbTx, block.Hash()); err != nil {
+	if err := dbRestoreBIP30Location(dbTx, block); err != nil {
 		return err
 	}
-	idx.curBlockID--
-	return nil
+	return dbRemoveBlockIDIndexEntry(dbTx, block.Hash())
 }
 
 // TxBlockRegion returns the block region for the provided transaction hash
@@ -446,6 +493,50 @@ func (idx *TxIndex) TxBlockRegion(hash *chainhash.Hash) (*database.BlockRegion, 
 	return region, err
 }
 
+// FetchTransaction resolves a transaction and its containing block in one
+// read snapshot. Region buffers belong to the database transaction. Decode
+// and verify them before it ends. An unknown transaction returns nil values.
+func (idx *TxIndex) FetchTransaction(hash *chainhash.Hash) (*btcutil.Tx, *chainhash.Hash, error) {
+	var result *btcutil.Tx
+	var blockHash *chainhash.Hash
+	err := idx.db.View(func(tx database.Tx) error {
+		region, err := dbFetchTxIndexEntry(tx, hash)
+		if err != nil || region == nil {
+			return err
+		}
+		data, err := tx.FetchBlockRegion(region)
+		if err != nil {
+			return err
+		}
+		reader := bytes.NewReader(data)
+		decoded, err := btcutil.NewTxFromReader(reader)
+		if err != nil || reader.Len() != 0 || *decoded.Hash() != *hash {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("invalid transaction region for %v in block %v", hash, region.Hash), Err: err}
+		}
+		result, blockHash = decoded, region.Hash
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return result, blockHash, nil
+}
+
+// Confirm that a region points at a block that maps back to this ID.
+func dbRegionBlockHash(tx database.Tx, id []byte) (*chainhash.Hash, error) {
+	hash, err := dbFetchBlockHashBySerializedID(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	reverse, err := dbFetchBlockIDByHash(tx, hash)
+	if err != nil || reverse != byteOrder.Uint32(id) {
+		return nil, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("inconsistent block ID for indexed region in %s", hash), Err: err}
+	}
+	return hash, nil
+}
+
 // NewTxIndex returns a new instance of an indexer that is used to create a
 // mapping of the hashes of all transactions in the blockchain to the respective
 // block, location within the block, and size of the transaction.
@@ -455,19 +546,6 @@ func (idx *TxIndex) TxBlockRegion(hash *chainhash.Hash) (*database.BlockRegion, 
 // seamlessly maintained along with the chain.
 func NewTxIndex(db database.DB) *TxIndex {
 	return &TxIndex{db: db}
-}
-
-// dropBlockIDIndex drops the internal block id index.
-func dropBlockIDIndex(db database.DB) error {
-	return db.Update(func(dbTx database.Tx) error {
-		meta := dbTx.Metadata()
-		err := meta.DeleteBucket(idByHashIndexBucketName)
-		if err != nil {
-			return err
-		}
-
-		return meta.DeleteBucket(hashByIDIndexBucketName)
-	})
 }
 
 // DropTxIndex drops the transaction index from the provided database if it

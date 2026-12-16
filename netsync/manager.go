@@ -6,6 +6,7 @@ package netsync
 
 import (
 	"container/list"
+	"errors"
 	"math/rand"
 	"net"
 	"sync"
@@ -187,6 +188,8 @@ type SyncManager struct {
 	chainParams    *chaincfg.Params
 	progressLogger *blockProgressLogger
 	msgChan        chan interface{}
+	sendMu         sync.RWMutex // serializes queue closure with sends and Start
+	stopOnce       sync.Once
 	wg             sync.WaitGroup
 	quit           chan struct{}
 
@@ -1356,13 +1359,21 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 // important because the sync manager controls which blocks are needed and how
 // the fetching should proceed.
 func (sm *SyncManager) blockHandler() {
+	defer sm.wg.Done()
 	stallTicker := time.NewTicker(stallSampleInterval)
 	defer stallTicker.Stop()
 
 out:
 	for {
 		select {
-		case m := <-sm.msgChan:
+		case m, ok := <-sm.msgChan:
+			if !ok {
+				break out
+			}
+			if atomic.LoadInt32(&sm.shutdown) != 0 {
+				cancelQueued(m)
+				break out
+			}
 			switch msg := m.(type) {
 			case *newPeerMsg:
 				sm.handleNewPeerMsg(msg.peer)
@@ -1397,16 +1408,9 @@ out:
 			case processBlockMsg:
 				_, isOrphan, err := sm.chain.ProcessBlock(
 					msg.block, msg.flags)
-				if err != nil {
-					msg.reply <- processBlockResponse{
-						isOrphan: false,
-						err:      err,
-					}
-				}
-
 				msg.reply <- processBlockResponse{
 					isOrphan: isOrphan,
-					err:      nil,
+					err:      err,
 				}
 
 			case isCurrentMsg:
@@ -1414,7 +1418,11 @@ out:
 
 			case pauseMsg:
 				// Wait until the sender unpauses the manager.
-				<-msg.unpause
+				select {
+				case <-msg.unpause:
+				case <-sm.quit:
+					break out
+				}
 
 			default:
 				log.Warnf("Invalid message type in block "+
@@ -1434,7 +1442,6 @@ out:
 		log.Errorf("Error while flushing blockchain caches: %v", err)
 	}
 
-	sm.wg.Done()
 	log.Trace("Block handler done")
 }
 
@@ -1535,90 +1542,90 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 	}
 }
 
+// ErrShutdown reports that a block could not be processed before shutdown.
+var ErrShutdown = errors.New("sync manager shutting down")
+
+// cancelQueued completes requests which will never reach the handler.
+// Only the receiver of a queued message owns its reply.
+func cancelQueued(m interface{}) {
+	switch msg := m.(type) {
+	case *txMsg:
+		msg.reply <- struct{}{}
+	case *blockMsg:
+		msg.reply <- struct{}{}
+	case getSyncPeerMsg:
+		msg.reply <- 0
+	case processBlockMsg:
+		msg.reply <- processBlockResponse{err: ErrShutdown}
+	case isCurrentMsg:
+		msg.reply <- false
+	}
+}
+
+// enqueue hands a request to the handler or completes it locally during
+// shutdown. Stop closes quit before waiting for a full queue to unblock.
+func (sm *SyncManager) enqueue(m interface{}) {
+	sm.sendMu.RLock()
+	if atomic.LoadInt32(&sm.shutdown) == 0 {
+		select {
+		case sm.msgChan <- m:
+			sm.sendMu.RUnlock()
+			return
+		case <-sm.quit:
+		}
+	}
+	sm.sendMu.RUnlock()
+	cancelQueued(m)
+}
+
 // NewPeer informs the sync manager of a newly active peer.
 func (sm *SyncManager) NewPeer(peer *peerpkg.Peer) {
-	// Ignore if we are shutting down.
-	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		return
-	}
-	sm.msgChan <- &newPeerMsg{peer: peer}
+	sm.enqueue(&newPeerMsg{peer: peer})
 }
 
 // QueueTx adds the passed transaction message and peer to the block handling
 // queue. Responds to the done channel argument after the tx message is
-// processed.
+// processed. Supply a buffered done channel or a waiting receiver so
+// completion can also be delivered immediately during shutdown.
 func (sm *SyncManager) QueueTx(tx *btcutil.Tx, peer *peerpkg.Peer, done chan struct{}) {
-	// Don't accept more transactions if we're shutting down.
-	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		done <- struct{}{}
-		return
-	}
-
-	sm.msgChan <- &txMsg{tx: tx, peer: peer, reply: done}
+	sm.enqueue(&txMsg{tx: tx, peer: peer, reply: done})
 }
 
 // QueueBlock adds the passed block message and peer to the block handling
 // queue. Responds to the done channel argument after the block message is
-// processed.
+// processed. Supply a buffered done channel or a waiting receiver so
+// completion can also be delivered immediately during shutdown.
 func (sm *SyncManager) QueueBlock(block *btcutil.Block, peer *peerpkg.Peer, done chan struct{}) {
-	// Don't accept more blocks if we're shutting down.
-	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		done <- struct{}{}
-		return
-	}
-
-	sm.msgChan <- &blockMsg{block: block, peer: peer, reply: done}
+	sm.enqueue(&blockMsg{block: block, peer: peer, reply: done})
 }
 
 // QueueInv adds the passed inv message and peer to the block handling queue.
 func (sm *SyncManager) QueueInv(inv *wire.MsgInv, peer *peerpkg.Peer) {
-	// No channel handling here because peers do not need to block on inv
-	// messages.
-	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		return
-	}
-
-	sm.msgChan <- &invMsg{inv: inv, peer: peer}
+	sm.enqueue(&invMsg{inv: inv, peer: peer})
 }
 
 // QueueHeaders adds the passed headers message and peer to the block handling
 // queue.
 func (sm *SyncManager) QueueHeaders(headers *wire.MsgHeaders, peer *peerpkg.Peer) {
-	// No channel handling here because peers do not need to block on
-	// headers messages.
-	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		return
-	}
-
-	sm.msgChan <- &headersMsg{headers: headers, peer: peer}
+	sm.enqueue(&headersMsg{headers: headers, peer: peer})
 }
 
 // QueueNotFound adds the passed notfound message and peer to the block handling
 // queue.
 func (sm *SyncManager) QueueNotFound(notFound *wire.MsgNotFound, peer *peerpkg.Peer) {
-	// No channel handling here because peers do not need to block on
-	// reject messages.
-	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		return
-	}
-
-	sm.msgChan <- &notFoundMsg{notFound: notFound, peer: peer}
+	sm.enqueue(&notFoundMsg{notFound: notFound, peer: peer})
 }
 
 // DonePeer informs the blockmanager that a peer has disconnected.
 func (sm *SyncManager) DonePeer(peer *peerpkg.Peer) {
-	// Ignore if we are shutting down.
-	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		return
-	}
-
-	sm.msgChan <- &donePeerMsg{peer: peer}
+	sm.enqueue(&donePeerMsg{peer: peer})
 }
 
 // Start begins the core block handler which processes block and inv messages.
 func (sm *SyncManager) Start() {
-	// Already started?
-	if atomic.AddInt32(&sm.started, 1) != 1 {
+	sm.sendMu.RLock()
+	defer sm.sendMu.RUnlock()
+	if atomic.LoadInt32(&sm.shutdown) != 0 || !atomic.CompareAndSwapInt32(&sm.started, 0, 1) {
 		return
 	}
 
@@ -1630,22 +1637,28 @@ func (sm *SyncManager) Start() {
 // Stop gracefully shuts down the sync manager by stopping all asynchronous
 // handlers and waiting for them to finish.
 func (sm *SyncManager) Stop() error {
-	if atomic.AddInt32(&sm.shutdown, 1) != 1 {
-		log.Warnf("Sync manager is already in the process of " +
-			"shutting down")
-		return nil
-	}
-
-	log.Infof("Sync manager shutting down")
-	close(sm.quit)
-	sm.wg.Wait()
+	sm.stopOnce.Do(func() {
+		atomic.StoreInt32(&sm.shutdown, 1)
+		log.Infof("Sync manager shutting down")
+		close(sm.quit)
+		// All in-flight senders can now finish, including requests blocked
+		// behind a paused handler. Complete requests left in the queue even
+		// when Stop raced with Start.
+		sm.sendMu.Lock()
+		close(sm.msgChan)
+		sm.sendMu.Unlock()
+		for m := range sm.msgChan {
+			cancelQueued(m)
+		}
+		sm.wg.Wait()
+	})
 	return nil
 }
 
 // SyncPeerID returns the ID of the current sync peer, or 0 if there is none.
 func (sm *SyncManager) SyncPeerID() int32 {
-	reply := make(chan int32)
-	sm.msgChan <- getSyncPeerMsg{reply: reply}
+	reply := make(chan int32, 1)
+	sm.enqueue(getSyncPeerMsg{reply: reply})
 	return <-reply
 }
 
@@ -1653,7 +1666,7 @@ func (sm *SyncManager) SyncPeerID() int32 {
 // chain.
 func (sm *SyncManager) ProcessBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (bool, error) {
 	reply := make(chan processBlockResponse, 1)
-	sm.msgChan <- processBlockMsg{block: block, flags: flags, reply: reply}
+	sm.enqueue(processBlockMsg{block: block, flags: flags, reply: reply})
 	response := <-reply
 	return response.isOrphan, response.err
 }
@@ -1661,8 +1674,8 @@ func (sm *SyncManager) ProcessBlock(block *btcutil.Block, flags blockchain.Behav
 // IsCurrent returns whether or not the sync manager believes it is synced with
 // the connected peers.
 func (sm *SyncManager) IsCurrent() bool {
-	reply := make(chan bool)
-	sm.msgChan <- isCurrentMsg{reply: reply}
+	reply := make(chan bool, 1)
+	sm.enqueue(isCurrentMsg{reply: reply})
 	return <-reply
 }
 
@@ -1672,7 +1685,7 @@ func (sm *SyncManager) IsCurrent() bool {
 // message sender should avoid pausing the sync manager for long durations.
 func (sm *SyncManager) Pause() chan<- struct{} {
 	c := make(chan struct{})
-	sm.msgChan <- pauseMsg{c}
+	sm.enqueue(pauseMsg{c})
 	return c
 }
 

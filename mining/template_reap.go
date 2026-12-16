@@ -6,20 +6,66 @@ package mining
 
 import (
 	"context"
+	"errors"
 
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/wire"
 )
 
-func (g *BlkTmplGenerator) maybeBuildREAPTx(nextBlockHeight int32) (*btcutil.Tx, int64, error) {
+// A prepared REAP holds the exact inputs used for budgeting. Carry the
+// view through to sigop accounting instead of fetching the inputs twice.
+type preparedREAP struct {
+	tx     *btcutil.Tx
+	plan   reap.REAPPlan
+	params reap.REAPParams
+	view   *blockchain.UtxoViewpoint
+	weight uint32
+}
+
+// templateBaseWeight reserves the header, largest transaction count,
+// payout and, when active, the actual serialized size of the expiry output.
+// The first witness transaction separately pays for its commitment.
+func templateBaseWeight(coinbase *btcutil.Tx, expiryActive bool) uint32 {
+	weight := uint32(blockHeaderOverhead*blockchain.WitnessScaleFactor +
+		blockchain.GetTransactionWeight(coinbase))
+	if expiryActive {
+		out := wire.TxOut{PkScript: make([]byte, expiryindex.ExpiryCommitmentScriptLen)}
+		weight += uint32(out.SerializeSize()) * blockchain.WitnessScaleFactor
+	}
+	return weight
+}
+
+// PreviewREAP returns the plan for the same minimal coinbase used in a
+// coinbasevalue template. A specific payout script can require more space.
+func (g *BlkTmplGenerator) PreviewREAP(height int32) (reap.DryRunSummary, error) {
+	var empty reap.DryRunSummary
+	script, err := standardCoinbaseScript(height, 0)
+	if err != nil {
+		return empty, err
+	}
+	coinbase, err := createCoinbaseTx(g.chainParams, script, height, nil)
+	if err != nil {
+		return empty, err
+	}
+	ep := chaincfg.GetExpiryParams(g.chainParams)
+	reserve := templateBaseWeight(coinbase, ep != nil && height >= ep.ExpiryCommitmentEnableAtHeight)
+	prepared, err := g.prepareREAP(height, reserve)
+	if err != nil || prepared == nil {
+		return empty, err
+	}
+	return reap.BuildDryRunSummary(prepared.plan, prepared.view, prepared.params)
+}
+
+func (g *BlkTmplGenerator) prepareREAP(nextBlockHeight int32, reserved uint32) (*preparedREAP, error) {
 	if g.reapIndex == nil || !chaincfg.IsOBTC(g.chainParams) {
 		logOBTCDevf(g.chainParams,
 			"REAP build skipped nextHeight=%d reason=index-or-network reapIndex=%t isOBTC=%t",
 			nextBlockHeight, g.reapIndex != nil, chaincfg.IsOBTC(g.chainParams))
-		return nil, 0, nil
+		return nil, nil
 	}
 	expiryParams := chaincfg.GetExpiryParams(g.chainParams)
 	if expiryParams == nil || nextBlockHeight < expiryParams.EnableAtHeight {
@@ -30,14 +76,14 @@ func (g *BlkTmplGenerator) maybeBuildREAPTx(nextBlockHeight int32) (*btcutil.Tx,
 		logOBTCDevf(g.chainParams,
 			"REAP build skipped nextHeight=%d reason=before-activation activationHeight=%d",
 			nextBlockHeight, activationHeight)
-		return nil, 0, nil
+		return nil, nil
 	}
 
 	p := reap.DefaultREAPParamsForNet(g.chainParams, reap.SortModeStrict)
 	if err := p.Validate(); err != nil {
 		logOBTCDevf(g.chainParams,
 			"REAP build failed nextHeight=%d reason=invalid-params err=%v", nextBlockHeight, err)
-		return nil, 0, err
+		return nil, err
 	}
 	logOBTCDevf(g.chainParams,
 		"REAP build start nextHeight=%d maxInputs=%d dustMaxInputs=%d weightBudget=%d scanBatch=%d",
@@ -47,37 +93,41 @@ func (g *BlkTmplGenerator) maybeBuildREAPTx(nextBlockHeight int32) (*btcutil.Tx,
 	if err != nil {
 		logOBTCDevf(g.chainParams,
 			"REAP build failed nextHeight=%d reason=prefix-candidates err=%v", nextBlockHeight, err)
-		return nil, 0, err
+		return nil, err
 	}
 	if len(candidates) == 0 {
 		logOBTCDevf(g.chainParams,
 			"REAP build skipped nextHeight=%d reason=no-expired-outpoints", nextBlockHeight)
-		return nil, 0, nil
+		return nil, nil
 	}
 
 	plan, err := reap.SelectPrefixCandidates(context.Background(), nextBlockHeight, candidates, p)
 	if err != nil {
 		logOBTCDevf(g.chainParams,
 			"REAP build failed nextHeight=%d reason=select-prefix err=%v", nextBlockHeight, err)
-		return nil, 0, err
+		return nil, err
 	}
 	if len(plan.Inputs) == 0 {
 		logOBTCDevf(g.chainParams,
 			"REAP build skipped nextHeight=%d reason=empty-plan candidates=%d",
 			nextBlockHeight, plan.Stats.Candidates)
-		return nil, 0, nil
+		return nil, nil
 	}
 
 	dummy := wire.NewMsgTx(1)
 	for _, op := range plan.Inputs {
 		dummy.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
 	}
-	view, err := g.chain.FetchUtxoView(btcutil.NewTx(dummy))
+	fetch := g.reapFetchInputViewFn
+	if fetch == nil {
+		fetch = g.chain.FetchUtxoView
+	}
+	view, err := fetch(btcutil.NewTx(dummy))
 	if err != nil {
 		logOBTCDevf(g.chainParams,
 			"REAP build failed nextHeight=%d reason=fetch-view err=%v candidateOutpoints=%d",
 			nextBlockHeight, err, len(plan.Inputs))
-		return nil, 0, err
+		return nil, err
 	}
 	logOBTCDevf(g.chainParams,
 		"REAP build fetched utxo view nextHeight=%d candidateOutpoints=%d",
@@ -88,27 +138,35 @@ func (g *BlkTmplGenerator) maybeBuildREAPTx(nextBlockHeight int32) (*btcutil.Tx,
 		plan.RefundTotal, plan.TaxTotal, plan.Stats.EstWeight)
 
 	maxTxWeight := int64(0)
-	if g.policy != nil {
-		maxTxWeight = int64(g.policy.BlockMaxWeight)
+	if g.policy != nil && g.policy.BlockMaxWeight > 0 {
+		if reserved >= g.policy.BlockMaxWeight {
+			return nil, nil
+		}
+		maxTxWeight = int64(g.policy.BlockMaxWeight - reserved)
 	}
 
 	tx, plan, actualWeight, err := reap.BuildBudgetedBlueprint(plan, view, p, maxTxWeight)
+	if errors.Is(err, reap.ErrWeightLimit) {
+		// Even the first candidate cannot fit in this template.
+		return nil, nil
+	}
 	if err != nil {
 		logOBTCDevf(g.chainParams,
 			"REAP build failed nextHeight=%d reason=blueprint err=%v", nextBlockHeight, err)
-		return nil, 0, err
+		return nil, err
 	}
 	if tx == nil {
 		logOBTCDevf(g.chainParams,
 			"REAP build skipped nextHeight=%d reason=no-budgeted-blueprint", nextBlockHeight)
-		return nil, 0, nil
+		return nil, nil
 	}
-	builtTx := tx
 	logOBTCDevf(g.chainParams,
 		"REAP build done nextHeight=%d tx=%s inputs=%d outputs=%d fee=%d weight=%d",
-		nextBlockHeight, builtTx.Hash(), len(tx.MsgTx().TxIn), len(tx.MsgTx().TxOut),
+		nextBlockHeight, tx.Hash(), len(tx.MsgTx().TxIn), len(tx.MsgTx().TxOut),
 		plan.TaxTotal, actualWeight)
-	return builtTx, plan.TaxTotal, nil
+	return &preparedREAP{
+		tx: tx, plan: plan, params: p, view: view, weight: uint32(actualWeight),
+	}, nil
 }
 
 // normalTxWeightLimit returns the weight cap used while selecting regular

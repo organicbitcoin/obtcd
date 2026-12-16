@@ -8,7 +8,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -17,11 +16,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"math/rand"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +41,6 @@ import (
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/mining"
 	"github.com/btcsuite/btcd/mining/cpuminer"
-	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/peer"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -336,6 +336,33 @@ func rpcDecodeHexError(gotHex string) *btcjson.RPCError {
 	return btcjson.NewRPCError(btcjson.ErrRPCDecodeHexString,
 		fmt.Sprintf("Argument must be hexadecimal string (not %q)",
 			gotHex))
+}
+
+// RPC arguments contain a single object. The wire decoders also support
+// streams, so explicitly check for unconsumed bytes before caching or
+// forwarding the decoded object.
+func decodeRPCBlock(data []byte) (*btcutil.Block, error) {
+	r := bytes.NewReader(data)
+	var msg wire.MsgBlock
+	if err := msg.Deserialize(r); err != nil {
+		return nil, err
+	}
+	if r.Len() != 0 {
+		return nil, errors.New("trailing data after block")
+	}
+	return btcutil.NewBlockFromBlockAndBytes(&msg, data), nil
+}
+
+func decodeRPCTransaction(data []byte) (*btcutil.Tx, error) {
+	r := bytes.NewReader(data)
+	tx, err := btcutil.NewTxFromReader(r)
+	if err != nil {
+		return nil, err
+	}
+	if r.Len() != 0 {
+		return nil, errors.New("trailing data after transaction")
+	}
+	return tx, nil
 }
 
 // rpcNoTxInfoError is a convenience function for returning a nicely formatted
@@ -800,8 +827,7 @@ func handleDecodeRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 	if err != nil {
 		return nil, rpcDecodeHexError(hexStr)
 	}
-	var mtx wire.MsgTx
-	err = mtx.Deserialize(bytes.NewReader(serializedTx))
+	tx, err := decodeRPCTransaction(serializedTx)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
@@ -810,12 +836,13 @@ func handleDecodeRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 	}
 
 	// Create and return the result.
+	mtx := tx.MsgTx()
 	txReply := btcjson.TxRawDecodeResult{
 		Txid:     mtx.TxHash().String(),
 		Version:  mtx.Version,
 		Locktime: mtx.LockTime,
-		Vin:      createVinList(&mtx),
-		Vout:     createVoutList(&mtx, s.cfg.ChainParams, nil),
+		Vin:      createVinList(mtx),
+		Vout:     createVoutList(mtx, s.cfg.ChainParams, nil),
 	}
 	return txReply, nil
 }
@@ -1419,20 +1446,16 @@ func handleGetBlockHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct
 	return blockHeaderReply, nil
 }
 
-// encodeTemplateID encodes the passed details into an ID that can be used to
-// uniquely identify a block template.
-func encodeTemplateID(prevHash *chainhash.Hash, lastGenerated time.Time) string {
-	return fmt.Sprintf("%s-%d", prevHash.String(), lastGenerated.Unix())
+// The two payout modes can produce different transaction lists on the same
+// parent. A long poll for one must never wait on work from the other.
+func encodeTemplateID(prevHash *chainhash.Hash, lastGenerated time.Time, useCoinbaseValue bool) string {
+	return fmt.Sprintf("%s-%d-%t", prevHash.String(), lastGenerated.UnixNano(), useCoinbaseValue)
 }
 
-// decodeTemplateID decodes an ID that is used to uniquely identify a block
-// template.  This is mainly used as a mechanism to track when to update clients
-// that are using long polling for block templates.  The ID consists of the
-// previous block hash for the associated template and the time the associated
-// template was generated.
-func decodeTemplateID(templateID string) (*chainhash.Hash, int64, error) {
+// An old or different-mode ID makes the caller return fresh work immediately.
+func decodeTemplateID(templateID string, useCoinbaseValue bool) (*chainhash.Hash, int64, error) {
 	fields := strings.Split(templateID, "-")
-	if len(fields) != 2 {
+	if len(fields) != 3 || fields[2] != strconv.FormatBool(useCoinbaseValue) {
 		return nil, 0, errors.New("invalid longpollid format")
 	}
 
@@ -1481,7 +1504,7 @@ func (state *gbtWorkState) notifyLongPollers(latestHash *chainhash.Hash, lastGen
 	// Notify anything that is waiting for a block template update from a
 	// block template generated before the most recently generated block
 	// template.
-	lastGeneratedUnix := lastGenerated.Unix()
+	lastGeneratedUnix := lastGenerated.UnixNano()
 	for lastGen, c := range channels {
 		if lastGen < lastGeneratedUnix {
 			close(c)
@@ -1560,15 +1583,9 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 }
 
 // updateBlockTemplate creates or updates a block template for the work state.
-// A new block template will be generated when the current best block has
-// changed or the transactions in the memory pool have been updated and it has
-// been long enough since the last template was generated.  Otherwise, the
-// timestamp for the existing block template is updated (and possibly the
-// difficulty on testnet per the consesus rules).  Finally, if the
-// useCoinbaseValue flag is false and the existing block template does not
-// already contain a valid payment address, the block template will be updated
-// with a randomly selected payment address from the list of configured
-// addresses.
+// Rebuild on tip changes, stale mempool contents or a change of payout
+// mode. A different payout script affects both the transaction budget and
+// the signature operation count.
 //
 // This function MUST be called with the state locked.
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
@@ -1586,7 +1603,9 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 	var targetDifficulty string
 	latestHash := &s.cfg.Chain.BestSnapshot().Hash
 	template := state.template
+	wantPayAddress := !useCoinbaseValue
 	if template == nil || state.prevHash == nil ||
+		template.ValidPayAddress != wantPayAddress ||
 		!state.prevHash.IsEqual(latestHash) ||
 		(state.lastTxUpdate != lastTxUpdate &&
 			time.Now().After(state.lastGenerated.Add(time.Second*
@@ -1601,15 +1620,11 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// full coinbase as opposed to only the pertinent details needed
 		// to create their own coinbase.
 		var payAddr btcutil.Address
-		if !useCoinbaseValue {
+		if wantPayAddress {
 			payAddr = cfg.miningAddrs[rand.Intn(len(cfg.miningAddrs))]
 		}
 
-		// Create a new block template that has a coinbase which anyone
-		// can redeem.  This is only acceptable because the returned
-		// block template doesn't include the coinbase, so the caller
-		// will ultimately create their own coinbase which pays to the
-		// appropriate address(es).
+		// In value mode the caller replaces the minimal payout.
 		blkTemplate, err := generator.NewBlockTemplate(payAddr)
 		if err != nil {
 			return internalRPCError("Failed to create new block "+
@@ -1624,6 +1639,10 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// median timestamp of the last several blocks per the chain
 		// consensus rules.
 		best := s.cfg.Chain.BestSnapshot()
+		if best.Hash != msgBlock.Header.PrevBlock || best.Height+1 != template.Height {
+			return internalRPCError("Chain tip changed while preparing block template, retry", "")
+		}
+		latestHash = &best.Hash
 		minTimestamp := mining.MinimumMedianTime(best)
 
 		// Update work state to ensure another block template isn't
@@ -1641,39 +1660,13 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 
 		// Notify any clients that are long polling about the new
 		// template.
-		state.notifyLongPollers(latestHash, lastTxUpdate)
+		state.notifyLongPollers(latestHash, state.lastGenerated)
 	} else {
 		// At this point, there is a saved block template and another
 		// request for a template was made, but either the available
 		// transactions haven't change or it hasn't been long enough to
 		// trigger a new block template to be generated.  So, update the
 		// existing block template.
-
-		// When the caller requires a full coinbase as opposed to only
-		// the pertinent details needed to create their own coinbase,
-		// add a payment address to the output of the coinbase of the
-		// template if it doesn't already have one.  Since this requires
-		// mining addresses to be specified via the config, an error is
-		// returned if none have been specified.
-		if !useCoinbaseValue && !template.ValidPayAddress {
-			// Choose a payment address at random.
-			payToAddr := cfg.miningAddrs[rand.Intn(len(cfg.miningAddrs))]
-
-			// Update the block coinbase output of the template to
-			// pay to the randomly selected payment address.
-			pkScript, err := txscript.PayToAddrScript(payToAddr)
-			if err != nil {
-				context := "Failed to create pay-to-addr script"
-				return internalRPCError(err.Error(), context)
-			}
-			template.Block.Transactions[0].TxOut[0].PkScript = pkScript
-			template.ValidPayAddress = true
-
-			// Update the merkle root.
-			block := btcutil.NewBlock(template.Block)
-			merkleRoot := blockchain.CalcMerkleRoot(block.Transactions(), false)
-			template.Block.Header.MerkleRoot = merkleRoot
-		}
 
 		// Set locals for convenience.
 		msgBlock = template.Block
@@ -1683,7 +1676,10 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// Update the time of the block template to the current time
 		// while accounting for the median time of the past several
 		// blocks per the chain consensus rules.
-		generator.UpdateBlockTime(msgBlock)
+		if err := generator.UpdateBlockTime(msgBlock); err != nil {
+			state.prevHash = nil
+			return internalRPCError("Failed to refresh block template: "+err.Error(), "")
+		}
 		msgBlock.Header.Nonce = 0
 
 		rpcsLog.Debugf("Updated block template (timestamp %v, "+
@@ -1750,6 +1746,7 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 		for idx := range dependsMap {
 			depends = append(depends, idx)
 		}
+		slices.Sort(depends)
 
 		// Serialize the transaction for later conversion to hex.
 		txBuf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
@@ -1776,7 +1773,7 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 	//  Including MinTime -> time/decrement
 	//  Omitting CoinbaseTxn -> coinbase, generation
 	targetDifficulty := fmt.Sprintf("%064x", blockchain.CompactToBig(header.Bits))
-	templateID := encodeTemplateID(state.prevHash, state.lastGenerated)
+	templateID := encodeTemplateID(state.prevHash, state.lastGenerated, useCoinbaseValue)
 	reply := btcjson.GetBlockTemplateResult{
 		Bits:         strconv.FormatInt(int64(header.Bits), 16),
 		CurTime:      header.Timestamp.Unix(),
@@ -1800,6 +1797,15 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 	// data, then include the witness commitment in the GBT result.
 	if template.WitnessCommitment != nil {
 		reply.DefaultWitnessCommitment = hex.EncodeToString(template.WitnessCommitment)
+	}
+
+	// Derive the script from this exact template, even if a new tip is
+	// published while the client is building its own coinbase. The
+	// optional index monitoring RPCs need not be enabled.
+	coinbase := btcutil.NewTx(msgBlock.Transactions[0])
+	if version, root, found := expiryindex.ExtractExpiryCommitment(coinbase); found &&
+		version == expiryindex.ExpiryCommitmentVersion {
+		reply.DefaultExpiryCommitment = hex.EncodeToString(expiryindex.BuildExpiryCommitmentScript(root))
 	}
 
 	if useCoinbaseValue {
@@ -1828,16 +1834,27 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 
 		resultTx := btcjson.GetBlockTemplateResultTx{
 			Data:    hex.EncodeToString(txBuf.Bytes()),
-			Hash:    tx.TxHash().String(),
+			TxID:    tx.TxHash().String(),
+			Hash:    tx.WitnessHash().String(),
 			Depends: []int64{},
 			Fee:     template.Fees[0],
 			SigOps:  template.SigOpCosts[0],
+			Weight:  blockchain.GetTransactionWeight(coinbase),
 		}
 
 		reply.CoinbaseTxn = &resultTx
 	}
 
 	return &reply, nil
+}
+
+// Keep both templates and their waiters independent so alternating requests
+// do not evict each other's work or trigger unnecessary long poll replies.
+func (s *rpcServer) templateState(useCoinbaseValue bool) *gbtWorkState {
+	if useCoinbaseValue {
+		return s.gbtValueState
+	}
+	return s.gbtTxnState
 }
 
 // handleGetBlockTemplateLongPoll is a helper for handleGetBlockTemplateRequest
@@ -1851,7 +1868,7 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 //
 // See https://en.bitcoin.it/wiki/BIP_0022 for more details.
 func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbaseValue bool, closeChan <-chan struct{}) (interface{}, error) {
-	state := s.gbtWorkState
+	state := s.templateState(useCoinbaseValue)
 	state.Lock()
 	// The state unlock is intentionally not deferred here since it needs to
 	// be manually unlocked before waiting for a notification about block
@@ -1864,7 +1881,7 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 
 	// Just return the current block template if the long poll ID provided by
 	// the caller is invalid.
-	prevHash, lastGenerated, err := decodeTemplateID(longPollID)
+	prevHash, lastGenerated, err := decodeTemplateID(longPollID, useCoinbaseValue)
 	if err != nil {
 		result, err := state.blockTemplateResult(useCoinbaseValue, nil)
 		if err != nil {
@@ -1881,7 +1898,7 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 	// template as this means the provided template is stale.
 	prevTemplateHash := &state.template.Block.Header.PrevBlock
 	if !prevHash.IsEqual(prevTemplateHash) ||
-		lastGenerated != state.lastGenerated.Unix() {
+		lastGenerated != state.lastGenerated.UnixNano() {
 
 		// Include whether or not it is valid to submit work against the
 		// old block template depending on whether or not a solution has
@@ -1979,7 +1996,7 @@ func handleGetBlockTemplateRequest(s *rpcServer, request *btcjson.TemplateReques
 	// way to relay a found block or receive transactions to work on.
 	// However, allow this state when running in the regression test or
 	// simulation test mode.
-	if !(cfg.RegressionTest || cfg.SimNet) &&
+	if !(cfg.RegressionTest || cfg.ObtcRegTest || cfg.SimNet) &&
 		s.cfg.ConnMgr.ConnectedCount() == 0 {
 
 		return nil, &btcjson.RPCError{
@@ -2006,7 +2023,7 @@ func handleGetBlockTemplateRequest(s *rpcServer, request *btcjson.TemplateReques
 	}
 
 	// Protect concurrent access when updating block templates.
-	state := s.gbtWorkState
+	state := s.templateState(useCoinbaseValue)
 	state.Lock()
 	defer state.Unlock()
 
@@ -2114,6 +2131,14 @@ func chainErrToGBTErrString(err error) string {
 		return "bad-witness-nonce-size"
 	case blockchain.ErrWitnessCommitmentMismatch:
 		return "bad-witness-merkle-match"
+	case blockchain.ErrBadExpiryCommitmentMissing:
+		return "bad-expiry-commitment-missing"
+	case blockchain.ErrBadExpiryCommitmentDuplicate:
+		return "bad-expiry-commitment-duplicate"
+	case blockchain.ErrBadExpiryCommitmentFormat:
+		return "bad-expiry-commitment-format"
+	case blockchain.ErrBadExpiryCommitmentMismatch:
+		return "bad-expiry-commitment-mismatch"
 	case blockchain.ErrPreviousBlockUnknown:
 		return "prev-blk-not-found"
 	case blockchain.ErrInvalidAncestorBlock:
@@ -2152,14 +2177,13 @@ func handleGetBlockTemplateProposal(s *rpcServer, request *btcjson.TemplateReque
 				"hexadecimal string (not %q)", hexData),
 		}
 	}
-	var msgBlock wire.MsgBlock
-	if err := msgBlock.Deserialize(bytes.NewReader(dataBytes)); err != nil {
+	block, err := decodeRPCBlock(dataBytes)
+	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
 			Message: "Block decode failed: " + err.Error(),
 		}
 	}
-	block := btcutil.NewBlock(&msgBlock)
 
 	// Ensure the block is building from the expected previous block.
 	expectedPrevHash := s.cfg.Chain.BestSnapshot().Hash
@@ -2632,6 +2656,33 @@ func handleGetRawMempool(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 	return hashStrings, nil
 }
 
+// fetchRPCTransaction returns an owned transaction. An unconfirmed entry
+// has no associated block. Resolve the location and bytes together when
+// consulting the disk index.
+func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chainhash.Hash, error) {
+	if tx, err := s.cfg.TxMemPool.FetchTransaction(hash); err == nil {
+		return tx, nil, nil
+	}
+	if s.cfg.TxIndex == nil {
+		return nil, nil, &btcjson.RPCError{
+			Code:    btcjson.ErrRPCNoTxInfo,
+			Message: "The transaction index must be enabled to query the blockchain (specify --txindex)",
+		}
+	}
+	tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
+	if err != nil {
+		var dbErr database.Error
+		if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrBlockNotFound {
+			return nil, nil, rpcNoTxInfoError(hash)
+		}
+		return nil, nil, internalRPCError(err.Error(), "Failed to retrieve indexed transaction")
+	}
+	if tx == nil {
+		return nil, nil, rpcNoTxInfoError(hash)
+	}
+	return tx, block, nil
+}
+
 // handleGetRawTransaction implements the getrawtransaction command.
 func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetRawTransactionCmd)
@@ -2647,83 +2698,24 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 		verbose = *c.Verbose != 0
 	}
 
-	// Try to fetch the transaction from the memory pool and if that fails,
-	// try the block database.
-	var mtx *wire.MsgTx
-	var blkHash *chainhash.Hash
-	var blkHeight int32
-	tx, err := s.cfg.TxMemPool.FetchTransaction(txHash)
+	tx, blkHash, err := fetchRPCTransaction(s, txHash)
 	if err != nil {
-		if s.cfg.TxIndex == nil {
-			return nil, &btcjson.RPCError{
-				Code: btcjson.ErrRPCNoTxInfo,
-				Message: "The transaction index must be " +
-					"enabled to query the blockchain " +
-					"(specify --txindex)",
-			}
-		}
-
-		// Look up the location of the transaction.
-		blockRegion, err := s.cfg.TxIndex.TxBlockRegion(txHash)
+		return nil, err
+	}
+	mtx := tx.MsgTx()
+	if !verbose {
+		raw, err := messageToHex(mtx)
 		if err != nil {
-			context := "Failed to retrieve transaction location"
-			return nil, internalRPCError(err.Error(), context)
+			return nil, err
 		}
-		if blockRegion == nil {
-			return nil, rpcNoTxInfoError(txHash)
-		}
-
-		// Load the raw transaction bytes from the database.
-		var txBytes []byte
-		err = s.cfg.DB.View(func(dbTx database.Tx) error {
-			var err error
-			txBytes, err = dbTx.FetchBlockRegion(blockRegion)
-			return err
-		})
-		if err != nil {
-			return nil, rpcNoTxInfoError(txHash)
-		}
-
-		// When the verbose flag isn't set, simply return the serialized
-		// transaction as a hex-encoded string.  This is done here to
-		// avoid deserializing it only to reserialize it again later.
-		if !verbose {
-			return hex.EncodeToString(txBytes), nil
-		}
-
-		// Grab the block height.
-		blkHash = blockRegion.Hash
+		return raw, nil
+	}
+	var blkHeight int32
+	if blkHash != nil {
 		blkHeight, err = s.cfg.Chain.BlockHeightByHash(blkHash)
 		if err != nil {
-			context := "Failed to retrieve block height"
-			return nil, internalRPCError(err.Error(), context)
+			return nil, internalRPCError(err.Error(), "Failed to retrieve block height")
 		}
-
-		// Deserialize the transaction
-		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(txBytes))
-		if err != nil {
-			context := "Failed to deserialize transaction"
-			return nil, internalRPCError(err.Error(), context)
-		}
-		mtx = &msgTx
-	} else {
-		// When the verbose flag isn't set, simply return the
-		// network-serialized transaction as a hex-encoded string.
-		if !verbose {
-			// Note that this is intentionally not directly
-			// returning because the first return value is a
-			// string and it would result in returning an empty
-			// string to the client instead of nothing (nil) in the
-			// case of an error.
-			mtxHex, err := messageToHex(tx.MsgTx())
-			if err != nil {
-				return nil, err
-			}
-			return mtxHex, nil
-		}
-
-		mtx = tx.MsgTx()
 	}
 
 	// The verbose flag is set, so generate the JSON object and return it.
@@ -2953,65 +2945,28 @@ type retrievedTx struct {
 // inputs to the passed transaction by checking the transaction mempool first
 // then the transaction index for those already mined into blocks.
 func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut, error) {
-	mp := s.cfg.TxMemPool
-	originOutputs := make(map[wire.OutPoint]wire.TxOut)
-	for txInIndex, txIn := range tx.TxIn {
-		// Attempt to fetch and use the referenced transaction from the
-		// memory pool.
-		origin := &txIn.PreviousOutPoint
-		originTx, err := mp.FetchTransaction(&origin.Hash)
-		if err == nil {
-			txOuts := originTx.MsgTx().TxOut
-			if origin.Index >= uint32(len(txOuts)) {
-				errStr := fmt.Sprintf("unable to find output "+
-					"%v referenced from transaction %s:%d",
-					origin, tx.TxHash(), txInIndex)
-				return nil, internalRPCError(errStr, "")
-			}
-
-			originOutputs[*origin] = *txOuts[origin.Index]
-			continue
-		}
-
-		// Look up the location of the transaction.
-		blockRegion, err := s.cfg.TxIndex.TxBlockRegion(&origin.Hash)
-		if err != nil {
-			context := "Failed to retrieve transaction location"
-			return nil, internalRPCError(err.Error(), context)
-		}
-		if blockRegion == nil {
-			return nil, rpcNoTxInfoError(&origin.Hash)
-		}
-
-		// Load the raw transaction bytes from the database.
-		var txBytes []byte
-		err = s.cfg.DB.View(func(dbTx database.Tx) error {
+	originOutputs := make(map[wire.OutPoint]wire.TxOut, len(tx.TxIn))
+	// Consecutive inputs often spend different outputs of one parent.
+	// Keep only the most recent parent so memory use stays bounded.
+	var parent *btcutil.Tx
+	var lastHash chainhash.Hash
+	for i, in := range tx.TxIn {
+		origin := in.PreviousOutPoint
+		if parent == nil || lastHash != origin.Hash {
 			var err error
-			txBytes, err = dbTx.FetchBlockRegion(blockRegion)
-			return err
-		})
-		if err != nil {
-			return nil, rpcNoTxInfoError(&origin.Hash)
+			parent, _, err = fetchRPCTransaction(s, &origin.Hash)
+			if err != nil {
+				return nil, err
+			}
+			lastHash = origin.Hash
 		}
-
-		// Deserialize the transaction
-		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(txBytes))
-		if err != nil {
-			context := "Failed to deserialize transaction"
-			return nil, internalRPCError(err.Error(), context)
+		outs := parent.MsgTx().TxOut
+		if origin.Index >= uint32(len(outs)) {
+			str := fmt.Sprintf("unable to find output %v referenced from transaction %s:%d", origin, tx.TxHash(), i)
+			return nil, internalRPCError(str, "")
 		}
-
-		// Add the referenced output to the map.
-		if origin.Index >= uint32(len(msgTx.TxOut)) {
-			errStr := fmt.Sprintf("unable to find output %v "+
-				"referenced from transaction %s:%d", origin,
-				tx.TxHash(), txInIndex)
-			return nil, internalRPCError(errStr, "")
-		}
-		originOutputs[*origin] = *msgTx.TxOut[origin.Index]
+		originOutputs[origin] = *outs[origin.Index]
 	}
-
 	return originOutputs, nil
 }
 
@@ -3139,7 +3094,7 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 // fetchMempoolTxnsForAddress queries the address index for all unconfirmed
 // transactions that involve the provided address.  The results will be limited
 // by the number to skip and the number requested.
-func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, numRequested uint32) ([]*btcutil.Tx, uint32) {
+func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, numRequested uint32, reverse bool) ([]*btcutil.Tx, uint32) {
 	// There are no entries to return when there are less available than the
 	// number being skipped.
 	mpTxns := s.cfg.AddrIndex.UnconfirmedTxnsForAddress(addr)
@@ -3150,10 +3105,10 @@ func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, n
 
 	// Filter the available entries based on the number to skip and number
 	// requested.
-	rangeEnd := numToSkip + numRequested
-	if rangeEnd > numAvailable {
-		rangeEnd = numAvailable
+	if reverse {
+		slices.Reverse(mpTxns)
 	}
+	rangeEnd := numToSkip + min(numRequested, numAvailable-numToSkip)
 	return mpTxns[numToSkip:rangeEnd], numToSkip
 }
 
@@ -3237,6 +3192,15 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		}
 	}
 
+	// The index paging API uses unsigned 32-bit counts. Avoid narrowing
+	// unrepresentable values or reserving memory for unreturned rows.
+	if uint64(numRequested) > math.MaxUint32 || uint64(numToSkip) > math.MaxUint32 {
+		return nil, &btcjson.RPCError{
+			Code:    btcjson.ErrRPCInvalidParameter,
+			Message: "skip and count must fit in an unsigned 32-bit integer",
+		}
+	}
+
 	// Override the reverse flag if needed.
 	var reverse bool
 	if c.Reverse != nil {
@@ -3251,13 +3215,13 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 	// to do in the future for the client's convenience, or leave it to the
 	// client.
 	numSkipped := uint32(0)
-	addressTxns := make([]retrievedTx, 0, numRequested)
+	addressTxns := make([]retrievedTx, 0, min(numRequested, 100))
 	if reverse {
 		// Transactions in the mempool are not in a block header yet,
 		// so the block header field in the retrieved transaction struct
 		// is left nil.
 		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
-			uint32(numToSkip), uint32(numRequested))
+			uint32(numToSkip), uint32(numRequested), true)
 		numSkipped += mpSkipped
 		for _, tx := range mpTxns {
 			addressTxns = append(addressTxns, retrievedTx{tx: tx})
@@ -3289,7 +3253,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 			// later.
 			for i, serializedTx := range serializedTxns {
 				addressTxns = append(addressTxns, retrievedTx{
-					txBytes: serializedTx,
+					txBytes: bytes.Clone(serializedTx),
 					blkHash: regions[i].Hash,
 				})
 			}
@@ -3312,7 +3276,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		// is left nil.
 		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
 			uint32(numToSkip)-numSkipped, uint32(numRequested-
-				len(addressTxns)))
+				len(addressTxns)), false)
 		numSkipped += mpSkipped
 		for _, tx := range mpTxns {
 			addressTxns = append(addressTxns, retrievedTx{tx: tx})
@@ -3450,8 +3414,7 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	if err != nil {
 		return nil, rpcDecodeHexError(hexStr)
 	}
-	var msgTx wire.MsgTx
-	err = msgTx.Deserialize(bytes.NewReader(serializedTx))
+	tx, err := decodeRPCTransaction(serializedTx)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
@@ -3460,7 +3423,6 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	}
 
 	// Use 0 for the tag to represent local node.
-	tx := btcutil.NewTx(&msgTx)
 	acceptedTxs, err := s.cfg.TxMemPool.ProcessTransaction(tx, false, false, 0)
 	if err != nil {
 		// When the error is a rule error, it means the transaction was
@@ -3638,7 +3600,7 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, rpcDecodeHexError(hexStr)
 	}
 
-	block, err := btcutil.NewBlockFromBytes(serializedBlock)
+	block, err := decodeRPCBlock(serializedBlock)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
@@ -3648,9 +3610,16 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 
 	// Process this block using the same rules as blocks coming from other
 	// nodes.  This will in turn relay it to the network like normal.
-	_, err = s.cfg.SyncMgr.SubmitBlock(block, blockchain.BFNone)
+	isOrphan, err := s.cfg.SyncMgr.SubmitBlock(block, blockchain.BFNone)
 	if err != nil {
 		return fmt.Sprintf("rejected: %s", err.Error()), nil
+	}
+	if isOrphan {
+		// The node accepted the submission into its orphan pool. Keep
+		// the established RPC success response while making clear that
+		// the block has yet to be verified against its parent.
+		rpcsLog.Debugf("Queued orphan block %s via submitblock", block.Hash())
+		return nil, nil
 	}
 
 	rpcsLog.Infof("Accepted block %s via submitblock", block.Hash())
@@ -3855,7 +3824,7 @@ func handleTestMempoolAccept(s *rpcServer, cmd interface{},
 			return nil, rpcDecodeHexError(rawTx)
 		}
 
-		tx, err := btcutil.NewTxFromBytes(rawBytes)
+		tx, err := decodeRPCTransaction(rawBytes)
 		if err != nil {
 			return nil, &btcjson.RPCError{
 				Code:    btcjson.ErrRPCDeserialization,
@@ -4271,22 +4240,13 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		}, nil
 	}
 
-	// Build REAP params and collect candidates.
-	p := reap.DefaultREAPParamsForNet(s.cfg.ChainParams, reap.SortModeStrict)
-	if err := p.Validate(); err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: fmt.Sprintf("invalid REAP params: %v", err),
-		}
+	// Use the template generator so selection, the coinbase reservation
+	// and the node's actual weight policy stay identical.
+	if s.cfg.Generator == nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+			"REAP preview requires a template generator")
 	}
-
-	// Match the configured template policy, including its exclusive weight
-	// limit. The RPC only previews the REAP portion of a template.
-	var maxWeight int64
-	if cfg != nil {
-		maxWeight = int64(cfg.BlockMaxWeight)
-	}
-	result, err := previewREAP(s, nextHeight, p, maxWeight)
+	summary, err := s.cfg.Generator.PreviewREAP(nextHeight)
 	if err != nil {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			fmt.Sprintf("REAP preview failed: %v", err))
@@ -4303,59 +4263,12 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			"chain or expiry index tip changed, retry the REAP preview")
 	}
-	return result, nil
-}
-
-// previewREAP uses the same bounded strict prefix and serialized weight checks
-// as maybeBuildREAPTx. An outpoint-ordered page is not a valid substitute for
-// the amount-ordered prefix when many entries share an expiry height.
-func previewREAP(s *rpcServer, nextHeight int32, p reap.REAPParams,
-	maxWeight int64) (*btcjson.GetReapPlanResult, error) {
-
-	result := &btcjson.GetReapPlanResult{
+	return &btcjson.GetReapPlanResult{
 		Height: nextHeight, Enabled: true, Active: true,
-	}
-	candidates, err := s.cfg.ExpiryIndex.ReapPrefixCandidates(nextHeight, p.PrefixCandidateLimit())
-	if err != nil {
-		return nil, err
-	}
-	plan, err := reap.SelectPrefixCandidates(context.Background(), nextHeight, candidates, p)
-	if err != nil {
-		return nil, err
-	}
-	if len(plan.Inputs) == 0 {
-		return result, nil
-	}
-
-	// Only the selected inputs need scripts to build the actual blueprint.
-	dummy := wire.NewMsgTx(1)
-	for _, op := range plan.Inputs {
-		dummy.AddTxIn(&wire.TxIn{PreviousOutPoint: op})
-	}
-	view, err := s.cfg.Chain.FetchUtxoView(btcutil.NewTx(dummy))
-	if err != nil {
-		return nil, err
-	}
-	tx, plan, _, err := reap.BuildBudgetedBlueprint(plan, view, p, maxWeight)
-	if err != nil {
-		return nil, err
-	}
-	if tx == nil {
-		return result, nil
-	}
-
-	// Preserve the RPC's model estimate for the final (possibly trimmed)
-	// prefix. The budget decision above uses actual serialized weight.
-	summary, err := reap.BuildDryRunSummary(plan, view, p)
-	if err != nil {
-		return nil, err
-	}
-	result.Picked = summary.Picked
-	result.TaxTotal = summary.TaxTotal
-	result.RefundTotal = summary.RefundTotal
-	result.EstWeight = summary.EstWeight
-	result.MarkerHash = summary.MarkerHash
-	return result, nil
+		Picked: summary.Picked, TaxTotal: summary.TaxTotal,
+		RefundTotal: summary.RefundTotal, EstWeight: summary.EstWeight,
+		MarkerHash: summary.MarkerHash,
+	}, nil
 }
 
 // handleGetExpiryCommitment implements the getexpirycommitment command.
@@ -4407,7 +4320,8 @@ type rpcServer struct {
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
 	wg                     sync.WaitGroup
-	gbtWorkState           *gbtWorkState
+	gbtValueState          *gbtWorkState
+	gbtTxnState            *gbtWorkState
 	helpCacher             *helpCacher
 	requestProcessShutdown chan struct{}
 	quit                   chan int
@@ -4504,10 +4418,12 @@ func (s *rpcServer) NotifyNewTransactions(txns []*mempool.TxDesc) {
 	for _, txD := range txns {
 		// Notify websocket clients about mempool transactions.
 		s.ntfnMgr.NotifyMempoolTx(txD.Tx, true)
-
-		// Potentially notify any getblocktemplate long poll clients
-		// about stale block templates due to the new transaction.
-		s.gbtWorkState.NotifyMempoolTx(s.cfg.TxMemPool.LastUpdated())
+	}
+	// All transactions in this batch share the same pool update.
+	if len(txns) != 0 {
+		updated := s.cfg.TxMemPool.LastUpdated()
+		s.gbtValueState.NotifyMempoolTx(updated)
+		s.gbtTxnState.NotifyMempoolTx(updated)
 	}
 }
 
@@ -5176,7 +5092,7 @@ type rpcserverSyncManager interface {
 	IsCurrent() bool
 
 	// SubmitBlock submits the provided block to the network after
-	// processing it locally.
+	// processing it locally. The boolean reports an orphan block.
 	SubmitBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (bool, error)
 
 	// Pause pauses the sync manager until the returned channel is closed.
@@ -5249,7 +5165,8 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 	rpc := rpcServer{
 		cfg:                    *config,
 		statusLines:            make(map[int]string),
-		gbtWorkState:           newGbtWorkState(config.TimeSource),
+		gbtValueState:          newGbtWorkState(config.TimeSource),
+		gbtTxnState:            newGbtWorkState(config.TimeSource),
 		helpCacher:             newHelpCacher(),
 		requestProcessShutdown: make(chan struct{}),
 		quit:                   make(chan int),
@@ -5284,7 +5201,8 @@ func (s *rpcServer) handleBlockchainNotification(notification *blockchain.Notifi
 		// Allow any clients performing long polling via the
 		// getblocktemplate RPC to be notified when the new block causes
 		// their old block template to become stale.
-		s.gbtWorkState.NotifyBlockConnected(block.Hash())
+		s.gbtValueState.NotifyBlockConnected(block.Hash())
+		s.gbtTxnState.NotifyBlockConnected(block.Hash())
 
 	case blockchain.NTBlockConnected:
 		block, ok := notification.Data.(*btcutil.Block)

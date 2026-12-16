@@ -1155,9 +1155,9 @@ func (b *BlockChain) checkConnectBlock(node *blockNode, block *btcutil.Block, vi
 
 	// The REAP global prefix source tracks the current best chain state.
 	// Only run this pre-connect check when the candidate extends the
-	// current best tip.  Reorganization attach blocks are checked again
-	// immediately before they are connected, after the old fork has been
-	// detached and the prefix source represents their parent state.
+	// current best tip. Side branches are checked in a rollback-only
+	// expiry view before detaching, and again against the live parent
+	// immediately before connecting.
 	if node.parent == b.bestChain.Tip() {
 		if err := checkReapGlobalPrefix(block, node.height,
 			b.reapPrefixSource, b.chainParams); err != nil {
@@ -1378,6 +1378,12 @@ func (b *BlockChain) checkConnectBlock(node *blockNode, block *btcutil.Block, vi
 	return nil
 }
 
+// The node's expiry index also validates coinbase commitments. A proposal
+// never reaches the database transaction that enforces them on connection.
+type expiryTemplateChecker interface {
+	CheckTemplateCommitment(*btcutil.Block, int32) error
+}
+
 // CheckConnectBlockTemplate fully validates that connecting the passed block to
 // the main chain does not violate any consensus rules, aside from the proof of
 // work requirement. The block must connect to the current tip of the main chain.
@@ -1415,7 +1421,13 @@ func (b *BlockChain) CheckConnectBlockTemplate(block *btcutil.Block) error {
 	view := NewUtxoViewpoint()
 	view.SetBestHash(&tip.hash)
 	newNode := newBlockNode(&header, tip)
-	return b.checkConnectBlock(newNode, block, view, nil)
+	if err := b.checkConnectBlock(newNode, block, view, nil); err != nil {
+		return err
+	}
+	if checker, ok := b.reapPrefixSource.(expiryTemplateChecker); ok {
+		return checker.CheckTemplateCommitment(block, newNode.height)
+	}
+	return nil
 }
 
 // ChainParams returns the Blockchain's configured chaincfg.Params.

@@ -5,8 +5,11 @@
 package blockchain
 
 import (
+	"fmt"
+
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -55,4 +58,29 @@ func (a *ExpiryChainAccessor) ForEachUTXOWithAmount(fn func(outpoint wire.OutPoi
 	height int32, amount int64) error) error {
 
 	return a.chain.ForEachUTXOWithAmount(fn)
+}
+
+// ForEachUTXOAtTip pins an on-disk expiry rebuild to the same recovered
+// snapshot as the active node. Block connection holds the write lock, so
+// the checkpoint cannot move during iteration.
+func (a *ExpiryChainAccessor) ForEachUTXOAtTip(height int32,
+	fn func(wire.OutPoint, int32, int64) error) (chainhash.Hash, error) {
+
+	b := a.chain
+	b.chainLock.RLock()
+	defer b.chainLock.RUnlock()
+
+	best := b.BestSnapshot()
+	if best.Height != height {
+		return chainhash.Hash{}, fmt.Errorf("active height %d does not match requested UTXO snapshot %d", best.Height, height)
+	}
+	if err := b.db.View(func(tx database.Tx) error {
+		return VerifyUTXOCheckpoint(tx, height, best.Hash)
+	}); err != nil {
+		return chainhash.Hash{}, err
+	}
+	err := walkUTXOSet(b.db, func(op wire.OutPoint, entry *UtxoEntry) error {
+		return fn(op, entry.BlockHeight(), entry.Amount())
+	})
+	return best.Hash, err
 }

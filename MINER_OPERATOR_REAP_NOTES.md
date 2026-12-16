@@ -70,6 +70,42 @@ Regular mempool transactions are selected with REAP headroom reserved when a
 REAP transaction is planned, so REAP cannot grow without bound and ordinary
 transactions can still enter blocks unless the block is full.
 
+`getreapplan` previews a minimal payout script and reserves room for the
+header, transaction count and any required expiry output. The planner uses
+serialized transaction weight. Equality fits the REAP weight budget. Mining
+policy keeps the block below the configured maximum weight. A larger payout,
+witness data, sigop costs or a change of tip can affect the final template.
+
+## Building a custom coinbase
+
+1. Request `getblocktemplate` with `coinbasevalue`. Pin `previousblockhash`,
+   `height` and the transaction list together. The returned value already
+   includes the tax from any selected REAP transaction. Recalculate the bound
+   if you change the transactions.
+2. Before expiry commitment activation the node omits
+   `default_expiry_commitment`. From the first required height, hex-decode
+   this field and use the entire 39-byte script in **one** zero-value coinbase
+   output. The script already includes the OP_RETURN and push opcodes. Keep
+   the witness commitment separate. The node serves the expiry script even
+   without `--expiryindex`. Enable that flag for REAP selection and monitoring.
+3. If you request only `coinbasetxn`, configure a network-matching
+   `--miningaddr`. The returned coinbase already includes the required output.
+   Preserve it when editing the payout or extra nonce. The transaction fields
+   `txid` and `hash` identify the non-witness and witness hashes respectively.
+   Recheck weight, sigop cost and the merkle root after any edits.
+4. On an older node without the field, use the full coinbase or compare
+   `getexpirycommitment` with the template parent hash and height. Discard
+   stale work. A missing field alone cannot establish pre-activation.
+5. Test the final serialized block with `getblocktemplate` in `proposal`
+   mode before doing proof of work. A valid proposal returns JSON `null`.
+   Check for `bad-expiry-commitment-missing`, `-duplicate`, `-format` or
+   `-mismatch` on a rejected commitment. Refresh the template if the parent
+   changes. Supply exactly one serialized block per call to proposal mode or
+   `submitblock`. A `null` submission result means the node received the
+   block. An orphan may be queued until its parent arrives. Check the
+   submitted hash and confirmations before recording it as mined on the
+   active chain.
+
 ## Coinbase Accounting
 
 REAP tax is represented as the REAP transaction fee:
@@ -123,7 +159,7 @@ go test ./mempool -run 'REAP|FakeMarkers' -count=1
 go test ./blockchain ./blockchain/expiryindex -run 'REAP|ReapPrefix|CoinbaseOverclaim' -count=1
 ```
 
-For a live node, compare `getreapplan` before mining with the next mined block:
-the mined REAP inputs should be the same canonical prefix, the marker digest
-should match those inputs, refund outputs should match the source scripts, and
-coinbase should claim no more than subsidy plus ordinary fees plus REAP tax.
+On an isolated `--obtcregtest` node, compare `getreapplan` and the template at
+the same parent. Verify that every selected REAP input follows the canonical
+prefix, that the marker matches the selected inputs and that the refund scripts
+match their sources. Verify the coinbase bound against the actual block.

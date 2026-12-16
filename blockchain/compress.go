@@ -5,7 +5,10 @@
 package blockchain
 
 import (
+	"math"
+
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/txscript"
 )
 
@@ -89,20 +92,23 @@ func putVLQ(target []byte, n uint64) int {
 
 // deserializeVLQ deserializes the provided variable-length quantity according
 // to the format described above.  It also returns the number of bytes
-// deserialized.
+// deserialized. An unterminated or overflowing value consumes zero bytes.
 func deserializeVLQ(serialized []byte) (uint64, int) {
 	var n uint64
-	var size int
-	for _, val := range serialized {
-		size++
+	for i, val := range serialized {
+		if n > math.MaxUint64>>7 {
+			return 0, 0
+		}
 		n = (n << 7) | uint64(val&0x7f)
-		if val&0x80 != 0x80 {
-			break
+		if val&0x80 == 0 {
+			return n, i + 1
+		}
+		if n == math.MaxUint64 {
+			return 0, 0
 		}
 		n++
 	}
-
-	return n, size
+	return 0, 0
 }
 
 // -----------------------------------------------------------------------------
@@ -287,8 +293,10 @@ func decodeCompressedScriptSize(serialized []byte) int {
 	}
 
 	scriptSize -= numSpecialScripts
-	scriptSize += uint64(bytesRead)
-	return int(scriptSize)
+	if scriptSize > uint64(math.MaxInt-bytesRead) {
+		return 0
+	}
+	return int(scriptSize) + bytesRead
 }
 
 // putCompressedScript compresses the passed script according to the domain
@@ -519,8 +527,12 @@ func decompressTxOutAmount(amount uint64) uint64 {
 		n = amount + 1
 	}
 
-	// Apply the exponent.
+	// Saturate damaged stored values rather than wrapping around to a
+	// plausible amount. The decoder rejects out-of-range amounts below.
 	for ; exponent > 0; exponent-- {
+		if n > math.MaxUint64/10 {
+			return math.MaxUint64
+		}
 		n *= 10
 	}
 
@@ -566,7 +578,7 @@ func decodeCompressedTxOut(serialized []byte) (uint64, []byte, int, error) {
 	// Deserialize the compressed amount and ensure there are bytes
 	// remaining for the compressed script.
 	compressedAmount, bytesRead := deserializeVLQ(serialized)
-	if bytesRead >= len(serialized) {
+	if bytesRead == 0 || bytesRead >= len(serialized) {
 		return 0, nil, bytesRead, errDeserialize("unexpected end of " +
 			"data after compressed amount")
 	}
@@ -574,13 +586,19 @@ func decodeCompressedTxOut(serialized []byte) (uint64, []byte, int, error) {
 	// Decode the compressed script size and ensure there are enough bytes
 	// left in the slice for it.
 	scriptSize := decodeCompressedScriptSize(serialized[bytesRead:])
-	if len(serialized[bytesRead:]) < scriptSize {
+	if scriptSize == 0 || scriptSize > len(serialized)-bytesRead {
 		return 0, nil, bytesRead, errDeserialize("unexpected end of " +
 			"data after script size")
 	}
 
 	// Decompress and return the amount and script.
 	amount := decompressTxOutAmount(compressedAmount)
+	if amount > btcutil.MaxSatoshi {
+		return 0, nil, bytesRead, errDeserialize("invalid stored output amount")
+	}
 	script := decompressScript(serialized[bytesRead : bytesRead+scriptSize])
+	if script == nil {
+		return 0, nil, bytesRead, errDeserialize("invalid compressed output script")
+	}
 	return amount, script, bytesRead + scriptSize, nil
 }

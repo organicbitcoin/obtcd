@@ -38,12 +38,9 @@ func (idx *ExpiryIndex) ScanExpiringUTXOsWithAmounts(fromKey, toKey uint64,
 				rows = make([]ExpiringAmount, 0, min(maxResults, 1024))
 			}
 			key := amounts.Get(encodeOutPoint(&row.OutPoint))
-			expiry, amount, op, err := decodeReapStrictCompositeKey(key)
+			amount, err := checkedReapAmount(key, &row.OutPoint, row.ExpiryKey)
 			if err != nil {
-				return fmt.Errorf("invalid REAP mapping for %s: %w", row.OutPoint, err)
-			}
-			if expiry != row.ExpiryKey || *op != row.OutPoint {
-				return fmt.Errorf("inconsistent REAP mapping for %s", row.OutPoint)
+				return err
 			}
 			rows = append(rows, ExpiringAmount{ExpiringUTXO: row, Amount: amount})
 			return nil

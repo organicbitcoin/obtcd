@@ -518,6 +518,7 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 	// direct parent are checked below but this is a quick check before doing
 	// more unnecessary work.
 	if b.index.NodeStatus(node.parent).KnownInvalid() {
+		b.index.UnsetStatusFlags(node, statusValid)
 		b.index.SetStatusFlags(node, statusInvalidAncestor)
 		return detachNodes, attachNodes
 	}
@@ -543,6 +544,7 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 		for e := attachNodes.Front(); e != nil; e = next {
 			next = e.Next()
 			n := attachNodes.Remove(e).(*blockNode)
+			b.index.UnsetStatusFlags(n, statusValid)
 			b.index.SetStatusFlags(n, statusInvalidAncestor)
 		}
 		return detachNodes, attachNodes
@@ -704,6 +706,13 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		b.utxoCache.applyBlockView(block, view)
 	}
 
+	// The expiry index can reject a block during the database update.
+	// Publish validity only after all indexes have accepted it, before
+	// dropping the chain lock to notify subscribers.
+	if !b.index.NodeStatus(node).KnownValid() {
+		b.index.SetStatusFlags(node, statusValid)
+	}
+
 	// This node is now the end of the best chain.
 	b.bestChain.SetTip(node)
 
@@ -734,7 +743,8 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 // the main (best) chain.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view *UtxoViewpoint) error {
+func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
+	view *UtxoViewpoint, updates branchUpdates) error {
 	// Make sure the node being disconnected is the end of the best chain.
 	if !node.hash.IsEqual(&b.bestChain.Tip().hash) {
 		return AssertError("disconnectBlock must be called with the " +
@@ -773,7 +783,7 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 
 	err = b.db.Update(func(dbTx database.Tx) error {
 		// Update best block state.
-		err := dbPutBestState(dbTx, state, node.workSum)
+		err := dbPutBestState(dbTx, state, prevNode.workSum)
 		if err != nil {
 			return err
 		}
@@ -826,11 +836,12 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block, view
 			}
 		}
 
-		return nil
+		return updates.store(dbTx)
 	})
 	if err != nil {
 		return err
 	}
+	updates.publish(b.index)
 	b.utxoCache.finishFlush(state)
 
 	// Prune fully spent entries and mark all entries in the view unmodified
@@ -879,13 +890,15 @@ func countSpentOutputs(block *btcutil.Block) int {
 // the chain) and nodes the are being attached must be in forwards order
 // (think pushing them onto the end of the chain).
 //
-// This function may modify node statuses in the block index without flushing.
+// The optional invalidate node is the last detach of a manual invalidation.
+// Ordinary reorganizations leave it nil. This function may modify node
+// statuses in the block index without flushing.
 //
 // This function never leaves the utxo set in an inconsistent state for block
 // disconnects.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error {
+func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List, invalidate *blockNode) error {
 	// Check first that the detach and the attach nodes are valid and they
 	// pass verification.
 	detachBlocks, attachBlocks, detachSpentTxOuts,
@@ -893,6 +906,16 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 	if err != nil {
 		return err
 	}
+
+	return b.applyReorganization(detachNodes, attachNodes, detachBlocks,
+		attachBlocks, detachSpentTxOuts, invalidate)
+}
+
+// applyReorganization consumes the blocks and journals just verified under
+// the chain write lock. ReconsiderBlock also uses this path to distinguish
+// validation failures from errors applying an already verified branch.
+func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
+	detachBlocks, attachBlocks []*btcutil.Block, detachSpentTxOuts [][]SpentTxOut, invalidate *blockNode) error {
 
 	// Track the old and new best chains heads.
 	tip := b.bestChain.Tip()
@@ -927,9 +950,14 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 			return err
 		}
 
-		// Update the database and chain state. The cache will be flushed
-		// here before the utxoview modifications happen to the database.
-		err = b.disconnectBlock(n, block, view)
+		// Earlier notifications released the chain lock. Include any
+		// descendants that arrived while detaching, and publish their
+		// flags only when the invalidated block itself leaves the chain.
+		var updates branchUpdates
+		if n == invalidate {
+			updates = b.branchStatuses(n, b.index.InactiveTips(b.bestChain), true)
+		}
+		err = b.disconnectBlock(n, block, view, updates)
 		if err != nil {
 			return err
 		}
@@ -944,10 +972,7 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		forkNode = newBest
 	}
 
-	// Connect the new best chain blocks using the utxocache directly.  It's more
-	// efficient and since we already checked that the blocks are correct and that
-	// the transactions connect properly, it's ok to access the cache.  If we suddenly
-	// crash here, we are able to recover as well.
+	// Apply the verified attachments one block at a time.
 	for i, e := 0, attachNodes.Front(); e != nil; i, e = i+1, e.Next() {
 		n := e.Value.(*blockNode)
 		block := attachBlocks[i]
@@ -955,10 +980,7 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		// Isolate each attachment until the index and chain writes commit.
 		if err := checkReapGlobalPrefix(block, n.height,
 			b.reapPrefixSource, b.chainParams); err != nil {
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(n, statusValidateFailed)
-			}
-			return err
+			return b.rejectReorg(e, err)
 		}
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
 		pending := NewUtxoViewpoint()
@@ -967,9 +989,8 @@ func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List) error 
 		}
 
 		// Update the database and chain state.
-		err = b.connectBlock(n, block, pending, stxos)
-		if err != nil {
-			return err
+		if err := b.connectBlock(n, block, pending, stxos); err != nil {
+			return b.rejectReorg(e, err)
 		}
 
 		newBest = n
@@ -1144,16 +1165,20 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		// descendants as having an invalid ancestor.
 		err = b.checkConnectBlock(n, block, view, nil)
 		if err != nil {
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(n, statusValidateFailed)
-				for de := e.Next(); de != nil; de = de.Next() {
-					dn := de.Value.(*blockNode)
-					b.index.SetStatusFlags(dn, statusInvalidAncestor)
-				}
-			}
-			return nil, nil, nil, err
+			return nil, nil, nil, b.rejectReorg(e, err)
 		}
-		b.index.SetStatusFlags(n, statusValid)
+	}
+
+	// UTXO checks alone cannot validate a side branch's parent commitment
+	// or canonical REAP prefix. These checks must precede the first detach.
+	if err := b.verifyExpiryReorg(detachBlocks, attachBlocks, detachSpentTxOuts, attachNodes); err != nil {
+		return nil, nil, nil, err
+	}
+	for e := attachNodes.Front(); e != nil; e = e.Next() {
+		n := e.Value.(*blockNode)
+		if !b.index.NodeStatus(n).KnownValid() {
+			b.index.SetStatusFlags(n, statusValid)
+		}
 	}
 
 	return detachBlocks, attachBlocks, detachSpentTxOuts, nil
@@ -1200,60 +1225,28 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		view := NewUtxoViewpoint()
 		view.SetBestHash(parentHash)
 		stxos := make([]SpentTxOut, 0, countSpentOutputs(block))
-		if !fastAdd {
-			err := b.checkConnectBlock(node, block, view, &stxos)
-			if err == nil {
-				b.index.SetStatusFlags(node, statusValid)
-			} else if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(node, statusValidateFailed)
-			} else {
-				return false, err
-			}
-
-			flushIndexState()
-
-			if err != nil {
-				return false, err
-			}
-		}
-
-		if err := checkReapGlobalPrefix(block, node.height,
-			b.reapPrefixSource, b.chainParams); err != nil {
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(node, statusValidateFailed)
-				flushIndexState()
-			}
-			return false, err
-		}
+		// Normal validation already checks the global prefix against this
+		// parent. Fast-add still needs that check and a private UTXO view.
+		var err error
 		if fastAdd {
-			if err := view.stageBlock(b.utxoCache, block, &stxos); err != nil {
-				return false, err
+			err = checkReapGlobalPrefix(block, node.height,
+				b.reapPrefixSource, b.chainParams)
+			if err == nil {
+				err = view.stageBlock(b.utxoCache, block, &stxos)
 			}
+		} else {
+			err = b.checkConnectBlock(node, block, view, &stxos)
 		}
-
-		// Connect the block to the main chain.
-		err := b.connectBlock(node, block, view, stxos)
+		if err == nil {
+			err = b.connectBlock(node, block, view, stxos)
+		}
+		if _, invalid := err.(RuleError); invalid {
+			b.index.UnsetStatusFlags(node, statusValid)
+			b.index.SetStatusFlags(node, statusValidateFailed)
+		}
+		flushIndexState()
 		if err != nil {
-			// If we got hit with a rule error, then we'll mark
-			// that status of the block as invalid and flush the
-			// index state to disk before returning with the error.
-			if _, ok := err.(RuleError); ok {
-				b.index.SetStatusFlags(
-					node, statusValidateFailed,
-				)
-			}
-
-			flushIndexState()
-
 			return false, err
-		}
-
-		// If this is fast add, or this block node isn't yet marked as
-		// valid, then we'll update its status and flush the state to
-		// disk again.
-		if fastAdd || !b.index.NodeStatus(node).KnownValid() {
-			b.index.SetStatusFlags(node, statusValid)
-			flushIndexState()
 		}
 
 		return true, nil
@@ -1292,7 +1285,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 
 	// Reorganize the chain.
 	log.Infof("REORGANIZE: Block %v is causing a reorganize.", node.hash)
-	err := b.reorganizeChain(detachNodes, attachNodes)
+	err := b.reorganizeChain(detachNodes, attachNodes, nil)
 
 	// Either getReorganizeNodes or reorganizeChain could have made unsaved
 	// changes to the block index, so flush regardless of whether there was an
@@ -1826,234 +1819,6 @@ func (b *BlockChain) LocateHeaders(locator BlockLocator, hashStop *chainhash.Has
 	headers := b.locateHeaders(locator, hashStop, wire.MaxBlockHeadersPerMsg)
 	b.chainLock.RUnlock()
 	return headers
-}
-
-// InvalidateBlock invalidates the requested block and all its descedents.  If a block
-// in the best chain is invalidated, the active chain tip will be the parent of the
-// invalidated block.
-//
-// This function is safe for concurrent access.
-func (b *BlockChain) InvalidateBlock(hash *chainhash.Hash) error {
-	b.chainLock.Lock()
-	defer b.chainLock.Unlock()
-
-	node := b.index.LookupNode(hash)
-	if node == nil {
-		// Return an error if the block doesn't exist.
-		return fmt.Errorf("Requested block hash of %s is not found "+
-			"and thus cannot be invalidated.", hash)
-	}
-	if node.height == 0 {
-		return fmt.Errorf("Requested block hash of %s is a at height 0 "+
-			"and is thus a genesis block and cannot be invalidated.",
-			node.hash)
-	}
-
-	// Nothing to do if the given block is already invalid.
-	if node.status.KnownInvalid() {
-		return nil
-	}
-
-	// Set the status of the block being invalidated.
-	b.index.SetStatusFlags(node, statusValidateFailed)
-	b.index.UnsetStatusFlags(node, statusValid)
-
-	// If the block we're invalidating is not on the best chain, we simply
-	// mark the block and all its descendants as invalid and return.
-	if !b.bestChain.Contains(node) {
-		// Grab all the tips excluding the active tip.
-		tips := b.index.InactiveTips(b.bestChain)
-		for _, tip := range tips {
-			// Continue if the given inactive tip is not a descendant of the block
-			// being invalidated.
-			if !tip.IsAncestor(node) {
-				continue
-			}
-
-			// Keep going back until we get to the block being invalidated.
-			// For each of the parent, we'll unset valid status and set invalid
-			// ancestor status.
-			for n := tip; n != nil && n != node; n = n.parent {
-				// Continue if it's already invalid.
-				if n.status.KnownInvalid() {
-					continue
-				}
-				b.index.SetStatusFlags(n, statusInvalidAncestor)
-				b.index.UnsetStatusFlags(n, statusValid)
-			}
-		}
-
-		if writeErr := b.index.flushToDB(); writeErr != nil {
-			return fmt.Errorf("Error flushing block index "+
-				"changes to disk: %v", writeErr)
-		}
-
-		// Return since the block being invalidated is on a side branch.
-		// Nothing else left to do.
-		return nil
-	}
-
-	// If we're here, it means a block from the active chain tip is getting
-	// invalidated.
-	//
-	// Grab all the nodes to detach from the active chain.
-	detachNodes := list.New()
-	for n := b.bestChain.Tip(); n != nil && n != node; n = n.parent {
-		// Continue if it's already invalid.
-		if n.status.KnownInvalid() {
-			continue
-		}
-
-		// Change the status of the block node.
-		b.index.SetStatusFlags(n, statusInvalidAncestor)
-		b.index.UnsetStatusFlags(n, statusValid)
-		detachNodes.PushBack(n)
-	}
-
-	// Push back the block node being invalidated.
-	detachNodes.PushBack(node)
-
-	// Reorg back to the parent of the block being invalidated.
-	// Nothing to attach so just pass an empty list.
-	err := b.reorganizeChain(detachNodes, list.New())
-	if err != nil {
-		return err
-	}
-
-	if writeErr := b.index.flushToDB(); writeErr != nil {
-		log.Warnf("Error flushing block index changes to disk: %v", writeErr)
-	}
-
-	// Grab all the tips.
-	tips := b.index.InactiveTips(b.bestChain)
-	tips = append(tips, b.bestChain.Tip())
-
-	// Here we'll check if the invalidation of the block in the active tip
-	// changes the status of the chain tips.  If a side branch now has more
-	// worksum, it becomes the active chain tip.
-	var bestTip *blockNode
-	for _, tip := range tips {
-		// Skip invalid tips as they cannot become the active tip.
-		if tip.status.KnownInvalid() {
-			continue
-		}
-
-		// If we have no best tips, then set this tip as the best tip.
-		if bestTip == nil {
-			bestTip = tip
-		} else {
-			// If there is an existing best tip, then compare it
-			// against the current tip.
-			if tip.workSum.Cmp(bestTip.workSum) == 1 {
-				bestTip = tip
-			}
-		}
-	}
-
-	// Return if the best tip is the current tip.
-	if bestTip == b.bestChain.Tip() {
-		return nil
-	}
-
-	// Reorganize to the best tip if a side branch is now the most work tip.
-	detachNodes, attachNodes := b.getReorganizeNodes(bestTip)
-	err = b.reorganizeChain(detachNodes, attachNodes)
-
-	if writeErr := b.index.flushToDB(); writeErr != nil {
-		log.Warnf("Error flushing block index changes to disk: %v", writeErr)
-	}
-
-	return err
-}
-
-// ReconsiderBlock reconsiders the validity of the block with the given hash.
-//
-// This function is safe for concurrent access.
-func (b *BlockChain) ReconsiderBlock(hash *chainhash.Hash) error {
-	b.chainLock.Lock()
-	defer b.chainLock.Unlock()
-
-	log.Infof("Reconsidering block_hash=%v", hash[:])
-
-	reconsiderNode := b.index.LookupNode(hash)
-	if reconsiderNode == nil {
-		// Return an error if the block doesn't exist.
-		return fmt.Errorf("requested block hash of %s is not found "+
-			"and thus cannot be reconsidered", hash)
-	}
-
-	// Nothing to do if the given block is already valid.
-	if reconsiderNode.status.KnownValid() {
-		log.Infof("block_hash=%x is valid, nothing to reconsider", hash[:])
-		return nil
-	}
-
-	// Clear the status of the block being reconsidered.
-	b.index.UnsetStatusFlags(reconsiderNode, statusInvalidAncestor)
-	b.index.UnsetStatusFlags(reconsiderNode, statusValidateFailed)
-
-	// Grab all the tips.
-	tips := b.index.InactiveTips(b.bestChain)
-	tips = append(tips, b.bestChain.Tip())
-
-	log.Debugf("Examining %v inactive chain tips for reconsideration")
-
-	// Go through all the tips and unset the status for all the descendents of the
-	// block being reconsidered.
-	var reconsiderTip *blockNode
-	for _, tip := range tips {
-		// Continue if the given inactive tip is not a descendant of the block
-		// being invalidated.
-		if !tip.IsAncestor(reconsiderNode) {
-			// Set as the reconsider tip if the block node being reconsidered
-			// is a tip.
-			if tip == reconsiderNode {
-				reconsiderTip = reconsiderNode
-			}
-			continue
-		}
-
-		// Mark the current tip as the tip being reconsidered.
-		reconsiderTip = tip
-
-		// Unset the status of all the parents up until it reaches the block
-		// being reconsidered.
-		for n := tip; n != nil && n != reconsiderNode; n = n.parent {
-			b.index.UnsetStatusFlags(n, statusInvalidAncestor)
-		}
-	}
-
-	// Compare the cumulative work for the branch being reconsidered.
-	bestTipWork := b.bestChain.Tip().workSum
-	if reconsiderTip.workSum.Cmp(bestTipWork) <= 0 {
-		log.Debugf("Tip to reconsider has less cumulative work than current "+
-			"chain tip: %v vs %v", reconsiderTip.workSum, bestTipWork)
-		return nil
-	}
-
-	// If the reconsider tip has a higher cumulative work, then reorganize
-	// to it after checking the validity of the nodes.
-	detachNodes, attachNodes := b.getReorganizeNodes(reconsiderTip)
-
-	// We're checking if the reorganization that'll happen is actually valid.
-	// While this is called in reorganizeChain, we call it beforehand as the error
-	// returned from reorganizeChain doesn't differentiate between actual disconnect/
-	// connect errors or whether the branch we're trying to fork to is invalid.
-	//
-	// The block status changes here without being flushed so we immediately flush
-	// the blockindex after we call this function.
-	_, _, _, err := b.verifyReorganizationValidity(detachNodes, attachNodes)
-	if writeErr := b.index.flushToDB(); writeErr != nil {
-		log.Warnf("Error flushing block index changes to disk: %v", writeErr)
-	}
-	if err != nil {
-		// If we errored out during the verification of the reorg branch,
-		// it's ok to return nil as we reconsidered the block and determined
-		// that it's invalid.
-		return nil
-	}
-
-	return b.reorganizeChain(detachNodes, attachNodes)
 }
 
 // IndexManager provides a generic interface that the is called when blocks are

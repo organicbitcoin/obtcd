@@ -5,7 +5,6 @@
 package blockchain
 
 import (
-	"container/list"
 	"fmt"
 	"sync"
 	"time"
@@ -504,13 +503,14 @@ func (b *BlockChain) FlushUtxoCache(mode FlushMode) error {
 func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct{}) error {
 	s := b.utxoCache
 
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+
 	// Load the consistency status from the database.
 	var statusBytes []byte
 	if err := s.db.View(func(dbTx database.Tx) error {
-		if status := dbFetchUtxoStateConsistency(dbTx); status != nil {
-			statusBytes = make([]byte, len(status))
-			copy(statusBytes, status)
-		}
+		statusBytes = dbFetchUtxoStateConsistency(dbTx)
 		return nil
 	}); err != nil {
 		return fmt.Errorf("read UTXO recovery point: %w", err)
@@ -575,36 +575,34 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	s.lastFlushHash = *statusHash
 	s.lastFlushTime = time.Now()
 
-	// We never disconnect blocks as they cannot be inconsistent during a reorganization.
-	// This is because The cache is flushed before the reorganization begins and the utxo
-	// set at each block disconnect is written atomically to the database.
-	node := lastFlushNode
-
-	// We replay the blocks from the last consistent state up to the best
-	// state. Iterate forward from the consistent node to the tip of the best
-	// chain.
-	attachNodes := list.New()
-	for n := tip; n.height >= 0; n = n.parent {
-		if n == fork {
-			break
-		}
-		attachNodes.PushFront(n)
+	// Use the existing height-indexed chain view. Recovery needs no
+	// additional list proportional to the gap since the last flush.
+	if b.bestChain.Tip() != tip {
+		return AssertError("UTXO recovery tip does not match the active chain")
 	}
-
-	for e := attachNodes.Front(); e != nil; e = e.Next() {
-		node = e.Value.(*blockNode)
+	for node := lastFlushNode; node != tip; {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
+		node = b.bestChain.Next(node)
+		if node == nil {
+			return AssertError("missing active chain block during UTXO recovery")
+		}
 
 		var block *btcutil.Block
 		err := s.db.View(func(dbTx database.Tx) error {
+			var err error
 			block, err = dbFetchBlockByNode(dbTx, node)
-			if err != nil {
-				return err
-			}
-
 			return err
 		})
 		if err != nil {
 			return err
+		}
+		if *block.Hash() != node.hash {
+			return corruptBlockIndex("UTXO recovery block hash mismatch at height %d", node.height)
+		}
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
 		}
 
 		err = b.utxoCache.connectTransactions(block, nil)

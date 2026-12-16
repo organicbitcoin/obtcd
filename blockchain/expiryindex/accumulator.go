@@ -36,7 +36,13 @@ func dbGetAccumulatorState(dbTx database.Tx) (*MuHash, error) {
 
 	mh := NewMuHash()
 	if data == nil {
-		return mh, nil // identity state
+		// Identity is valid for an empty, uninitialized index. Returning
+		// it for a live set would silently discard every earlier output.
+		bucket := dbTx.Metadata().Bucket(bktOutpoint2Expiry)
+		if bucket != nil && bucket.Cursor().First() {
+			return nil, fmt.Errorf("missing accumulator state for nonempty expiry index")
+		}
+		return mh, nil
 	}
 
 	if err := mh.Deserialize(data); err != nil {
@@ -65,6 +71,16 @@ func dbGetAccumulatorTipHash(dbTx database.Tx) (chainhash.Hash, error) {
 		return hash, fmt.Errorf("failed to read accumulator tip hash: %v", err)
 	}
 	if data == nil {
+		height, err := checkedTipHeight(dbTx)
+		if err != nil {
+			return hash, err
+		}
+		if height >= 0 {
+			return hash, database.Error{
+				ErrorCode:   database.ErrCorruption,
+				Description: fmt.Sprintf("missing expiry accumulator tip hash at height %d", height),
+			}
+		}
 		return hash, nil
 	}
 	if len(data) != chainhash.HashSize {

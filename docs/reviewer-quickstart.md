@@ -105,31 +105,11 @@ go test ./mempool -run 'REAP|RejectREAPSystemTxFromMempool' -count=1
 go test ./mining -run 'REAP|Accounting|Witness' -count=1
 ```
 
-Start a testnet node:
-
-```bash
-./btcd \
-  --obtctestnet \
-  --datadir=$HOME/.obtcd-testnet \
-  --listen=0.0.0.0:19527 \
-  --rpclisten=127.0.0.1:19528 \
-  --txindex \
-  --expiryindex \
-  --notls \
-  --rpcuser=<rpc_user> \
-  --rpcpass=<rpc_pass> \
-  --addpeer=<peer1:19527>
-```
-
-Check basic node state:
-
-```bash
-./btcctl --obtctestnet --rpcserver=127.0.0.1:19528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getblockchaininfo
-
-./btcctl --obtctestnet --rpcserver=127.0.0.1:19528 \
-  --rpcuser=<rpc_user> --rpcpass=<rpc_pass> --notls getexpiryindexstats
-```
+For a public test node, follow the [testnet setup](testnet-join.md)
+and [daily checks](../NODE_OPERATOR_RUNBOOK.md#daily-checks).
+Keep credentials in private files. For an isolated example, reproduce the
+[expiry statistics and REAP plan](../NODE_OPERATOR_RUNBOOK.md#reproduce-an-expiry-and-reap-sample)
+on OBTC regtest.
 
 For mining review, continue with
 [Mining Review Checklist](mining-review-checklist.md).

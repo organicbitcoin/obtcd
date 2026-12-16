@@ -1078,3 +1078,55 @@ func buildListExpiringParamsFull(start, end *int32, max *int, cursor *string, mi
 	}
 	return params
 }
+
+// A single regression node must be able to serve a custom coinbase without
+// a peer or the optional expiry monitoring RPCs.
+func TestOBTCStandaloneGBT(t *testing.T) {
+	r, err := rpctest.New(&chaincfg.ObtcRegTestParams, nil, nil, "")
+	require.NoError(t, err)
+	require.NoError(t, r.SetUp(true, 8))
+	t.Cleanup(func() {
+		require.NoError(t, r.TearDown())
+	})
+
+	for h := int64(109); h <= 111; h++ {
+		tip, err := r.Client.GetBestBlockHash()
+		require.NoError(t, err)
+		value, err := r.Client.GetBlockTemplate(&btcjson.TemplateRequest{
+			Capabilities: []string{"coinbasevalue"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, h, value.Height)
+		require.Equal(t, tip.String(), value.PreviousHash)
+		require.NotNil(t, value.CoinbaseValue)
+		require.Nil(t, value.CoinbaseTxn)
+		full, err := r.Client.GetBlockTemplate(&btcjson.TemplateRequest{
+			Capabilities: []string{"coinbasetxn"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, h, full.Height)
+		require.Equal(t, value.PreviousHash, full.PreviousHash)
+		require.Nil(t, full.CoinbaseValue)
+		require.NotNil(t, full.CoinbaseTxn)
+		require.Equal(t, value.DefaultExpiryCommitment, full.DefaultExpiryCommitment)
+		data, err := hex.DecodeString(full.CoinbaseTxn.Data)
+		require.NoError(t, err)
+		cb, err := btcutil.NewTxFromBytes(data)
+		require.NoError(t, err)
+		require.Equal(t, cb.Hash().String(), full.CoinbaseTxn.TxID)
+		require.Equal(t, *value.CoinbaseValue, cb.MsgTx().TxOut[0].Value)
+		if h < 110 {
+			require.Empty(t, value.DefaultExpiryCommitment)
+		} else {
+			script, err := hex.DecodeString(value.DefaultExpiryCommitment)
+			require.NoError(t, err)
+			require.Len(t, script, 39)
+			require.Len(t, cb.MsgTx().TxOut, 2)
+			require.Equal(t, script, cb.MsgTx().TxOut[1].PkScript)
+			require.Zero(t, cb.MsgTx().TxOut[1].Value)
+		}
+		hashes, err := r.Client.Generate(1)
+		require.NoError(t, err)
+		require.Len(t, hashes, 1)
+	}
+}

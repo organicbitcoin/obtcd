@@ -21,6 +21,7 @@ import (
 )
 
 type rebuildMockChain struct {
+	amounts              map[wire.OutPoint]int64
 	bestHeight           int32
 	blocks               map[int32]*btcutil.Block
 	utxos                map[wire.OutPoint]int32
@@ -82,6 +83,12 @@ func (m *rebuildMockChain) ForEachUTXO(fn func(outpoint wire.OutPoint, height in
 		return m.forEachErr
 	}
 	return nil
+}
+
+func (m *rebuildMockChain) ForEachUTXOWithAmount(fn func(wire.OutPoint, int32, int64) error) error {
+	return m.ForEachUTXO(func(op wire.OutPoint, h int32) error {
+		return fn(op, h, m.amounts[op])
+	})
 }
 
 func TestFastRebuildHonorsPreexistingInterrupt(t *testing.T) {
@@ -388,15 +395,9 @@ func TestSmartRebuildChoosesExpectedStrategy(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create ExpiryIndex: %v", err)
 			}
-			if err := db.Update(func(dbTx database.Tx) error {
-				if err := idx.Create(dbTx); err != nil {
-					return err
-				}
-				return dbPutTipHeightIndexed(dbTx, test.indexTipHeight)
-			}); err != nil {
-				t.Fatalf("Failed to seed tip height: %v", err)
+			if err := db.Update(idx.Create); err != nil {
+				t.Fatalf("Failed to create index: %v", err)
 			}
-			idx.curTipHeight = test.indexTipHeight
 
 			mock := &rebuildMockChain{
 				bestHeight: test.chainTipHeight,
@@ -405,6 +406,11 @@ func TestSmartRebuildChoosesExpectedStrategy(t *testing.T) {
 			}
 			if test.chainTipHeight >= 0 {
 				mock.blocks[test.chainTipHeight] = createTestBlock(t, test.chainTipHeight)
+			}
+			if test.indexTipHeight >= 0 {
+				parent := createTestBlock(t, test.indexTipHeight)
+				mock.blocks[test.indexTipHeight] = parent
+				seedSafetyTip(t, db, idx, test.indexTipHeight, *parent.Hash())
 			}
 			for height := test.indexTipHeight + 1; height <= test.chainTipHeight; height++ {
 				if height >= 0 {

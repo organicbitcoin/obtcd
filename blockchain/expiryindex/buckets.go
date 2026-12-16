@@ -13,7 +13,7 @@ import (
 
 // Database bucket names for expiry index
 //
-// The expiry index uses three buckets to maintain bidirectional mappings
+// The expiry index uses five buckets to maintain bidirectional mappings
 // and metadata for efficient UTXO expiry tracking:
 //
 // 1. bktExpiryMeta: Stores index metadata (version, tip height, etc.)
@@ -125,6 +125,19 @@ func dbGetTipHeightIndexed(dbTx database.Tx) (int32, error) {
 	}
 	height := binary.LittleEndian.Uint32(heightBytes)
 	return int32(height), nil
+}
+
+// checkedTipHeight distinguishes the empty-index marker (-1) from
+// impossible negative heights in persisted metadata.
+func checkedTipHeight(tx database.Tx) (int32, error) {
+	height, err := dbGetTipHeightIndexed(tx)
+	if err == nil && height < -1 {
+		return 0, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("invalid expiry tip height %d", height),
+		}
+	}
+	return height, err
 }
 
 // dbPutIndexVersion stores the current index version

@@ -968,7 +968,9 @@ func TestNewBlockTemplateREAPBuildErrorFallsBackToNormal(t *testing.T) {
 }
 
 func TestNewBlockTemplateCoverageREAPSkippedAtBlockMaxBoundary(t *testing.T) {
-	h := setupBoundaryHarness(t)
+	// A single candidate cannot be shortened. Multi-input boundaries
+	// are exercised separately in TestTemplateREAPRemainingSpace.
+	h := setupBoundaryHarnessAtHeight(t, 144, nil)
 	defer h.cleanup()
 
 	nextHeight := h.chain.BestSnapshot().Height + 1

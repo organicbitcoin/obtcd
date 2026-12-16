@@ -61,45 +61,74 @@ func (b *BlockChain) ForEachUTXOWithAmount(fn func(outpoint wire.OutPoint,
 	})
 }
 
+// HasChainState reports whether a database contains node chain data.
+// Offline index writers must also keep away from incomplete node databases.
+func HasChainState(tx database.Tx) bool {
+	meta := tx.Metadata()
+	return meta.Get(chainStateKeyName) != nil ||
+		meta.Bucket(blockIndexBucketName) != nil ||
+		meta.Bucket(utxoSetBucketName) != nil
+}
+
 // BestSnapshotFromDB returns the best chain state directly from the database.
 func BestSnapshotFromDB(db database.DB) (*DBBestSnapshot, error) {
 	var snapshot *DBBestSnapshot
 	err := db.View(func(dbTx database.Tx) error {
-		serializedData := dbTx.Metadata().Get(chainStateKeyName)
-		if serializedData == nil {
-			return database.Error{
-				ErrorCode:   database.ErrCorruption,
-				Description: "missing best chain state",
-			}
-		}
-		state, err := deserializeBestChainState(serializedData)
-		if err != nil {
-			return err
-		}
-		snapshot = &DBBestSnapshot{
-			Hash:      state.hash,
-			Height:    int32(state.height),
-			TotalTxns: state.totalTxns,
-		}
-		utxoStateHashBytes := dbFetchUtxoStateConsistency(dbTx)
-		if len(utxoStateHashBytes) > 0 {
-			if len(utxoStateHashBytes) != chainhash.HashSize {
-				return database.Error{
-					ErrorCode: database.ErrCorruption,
-					Description: fmt.Sprintf("corrupt UTXO state consistency hash length %d",
-						len(utxoStateHashBytes)),
-				}
-			}
-			var utxoStateHash chainhash.Hash
-			copy(utxoStateHash[:], utxoStateHashBytes)
-			snapshot.UTXOStateHash = &utxoStateHash
-		}
-		return nil
+		var err error
+		snapshot, err = bestSnapshotInTx(dbTx)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return snapshot, nil
+}
+
+func bestSnapshotInTx(dbTx database.Tx) (*DBBestSnapshot, error) {
+	serializedData := dbTx.Metadata().Get(chainStateKeyName)
+	if serializedData == nil {
+		return nil, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: "missing best chain state",
+		}
+	}
+	state, err := deserializeBestChainState(serializedData)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := &DBBestSnapshot{
+		Hash:      state.hash,
+		Height:    int32(state.height),
+		TotalTxns: state.totalTxns,
+	}
+	utxoStateHashBytes := dbFetchUtxoStateConsistency(dbTx)
+	if utxoStateHashBytes != nil {
+		if len(utxoStateHashBytes) != chainhash.HashSize {
+			return nil, database.Error{
+				ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("corrupt UTXO state consistency hash length %d",
+					len(utxoStateHashBytes)),
+			}
+		}
+		var utxoStateHash chainhash.Hash
+		copy(utxoStateHash[:], utxoStateHashBytes)
+		snapshot.UTXOStateHash = &utxoStateHash
+	}
+	return snapshot, nil
+}
+
+// VerifyUTXOCheckpoint verifies the durable source snapshot within the
+// transaction used to publish an index derived from that snapshot.
+func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) error {
+	snapshot, err := bestSnapshotInTx(tx)
+	if err != nil {
+		return err
+	}
+	if snapshot.Height != height || snapshot.Hash != hash ||
+		snapshot.UTXOStateHash == nil || *snapshot.UTXOStateHash != hash {
+		return fmt.Errorf("UTXO checkpoint does not match block %s at height %d", hash, height)
+	}
+	return nil
 }
 
 // HashByHeightFromDB returns the main-chain block hash at the provided height

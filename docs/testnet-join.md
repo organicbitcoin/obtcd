@@ -86,6 +86,22 @@ index before attaching a wallet. If peers are unavailable, check name
 resolution, outbound access and any scheduled testnet reset. Pause dependent
 tests when the agreed reference tip cannot be verified.
 
+## Node troubleshooting
+
+Use the [loopback testnet configuration](testnet-join.md) and define
+[`obtc_test_ctl`](../NODE_OPERATOR_RUNBOOK.md#daily-checks) first. These
+are local diagnostics. No public seed availability or public testnet sync
+was verified in the [isolated regtest exercise](../NODE_OPERATOR_RUNBOOK.md#reproduce-an-expiry-and-reap-sample).
+
+| Symptom | Local check | Recovery |
+|---|---|---|
+| Unexpected chain or tip | `obtc_test_ctl getblockchaininfo` | Expect `obtctestnet`. Stop on a mismatch. Check `--obtctestnet`, the data directory and loopback RPC port 19528 on both sides. |
+| No peers, name lookup errors | `obtc_test_ctl getconnectioncount`. On Linux try `getent ahosts seed1.testnet.organicbitcoin.org`. | Check the configured `addpeer` names against the join guide and local DNS. Ask the test coordinator for a current peer if those names are unavailable. |
+| Names resolve but connections time out | `obtc_test_ctl getpeerinfo` and local connection logs | Check outbound TCP to approved peers on 19527 and the peer's availability. Leave RPC on loopback. Keep raw peer details private. |
+| Connection refused or authentication fails | `obtc_test_ctl getblockcount`. On Linux inspect the listener with `ss -ltn 'sport = :19528'`. | Wait for startup, then match the loopback address, TLS setting and private credentials in both configs. Never publish either file. |
+| Statistics show `disabled=true` | `obtc_test_ctl getexpiryindexstats` | Enable `--expiryindex` and restart. Missing monitoring access alone does not require a rebuild. |
+| Index appears behind | Compare `obtc_test_ctl getblockcount` with `tip_height` and check `obtc_test_ctl getexpirycommitment` on a stable tip. | Let startup finish. For a confirmed index-only failure follow [backup and recovery](../NODE_OPERATOR_RUNBOOK.md#backup-and-recovery) for a one-time `--reindex-expiry` on a stopped copy. Preserve the original. |
+
 ## Hand over a public testnet peer
 
 Keep two or three long-lived peers in independent locations, including an
