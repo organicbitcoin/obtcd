@@ -5,6 +5,7 @@
 package indexers
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -267,9 +268,12 @@ func (idx *CfIndex) entryByBlockHash(filterTypeKeys [][]byte,
 
 	var entry []byte
 	err := idx.db.View(func(dbTx database.Tx) error {
-		var err error
-		entry, err = dbFetchFilterIdxEntry(dbTx, key, h)
-		return err
+		data, err := dbFetchFilterIdxEntry(dbTx, key, h)
+		if err != nil {
+			return err
+		}
+		entry = bytes.Clone(data)
+		return nil
 	})
 	return entry, err
 }
@@ -291,7 +295,7 @@ func (idx *CfIndex) entriesByBlockHashes(filterTypeKeys [][]byte,
 			if err != nil {
 				return err
 			}
-			entries = append(entries, entry)
+			entries = append(entries, bytes.Clone(entry))
 		}
 		return nil
 	})
