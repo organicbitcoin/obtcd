@@ -1446,20 +1446,16 @@ func handleGetBlockHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct
 	return blockHeaderReply, nil
 }
 
-// encodeTemplateID encodes the passed details into an ID that can be used to
-// uniquely identify a block template.
-func encodeTemplateID(prevHash *chainhash.Hash, lastGenerated time.Time) string {
-	return fmt.Sprintf("%s-%d", prevHash.String(), lastGenerated.Unix())
+// The two payout modes can produce different transaction lists on the same
+// parent. A long poll for one must never wait on work from the other.
+func encodeTemplateID(prevHash *chainhash.Hash, lastGenerated time.Time, useCoinbaseValue bool) string {
+	return fmt.Sprintf("%s-%d-%t", prevHash.String(), lastGenerated.UnixNano(), useCoinbaseValue)
 }
 
-// decodeTemplateID decodes an ID that is used to uniquely identify a block
-// template.  This is mainly used as a mechanism to track when to update clients
-// that are using long polling for block templates.  The ID consists of the
-// previous block hash for the associated template and the time the associated
-// template was generated.
-func decodeTemplateID(templateID string) (*chainhash.Hash, int64, error) {
+// An old or different-mode ID makes the caller return fresh work immediately.
+func decodeTemplateID(templateID string, useCoinbaseValue bool) (*chainhash.Hash, int64, error) {
 	fields := strings.Split(templateID, "-")
-	if len(fields) != 2 {
+	if len(fields) != 3 || fields[2] != strconv.FormatBool(useCoinbaseValue) {
 		return nil, 0, errors.New("invalid longpollid format")
 	}
 
@@ -1508,7 +1504,7 @@ func (state *gbtWorkState) notifyLongPollers(latestHash *chainhash.Hash, lastGen
 	// Notify anything that is waiting for a block template update from a
 	// block template generated before the most recently generated block
 	// template.
-	lastGeneratedUnix := lastGenerated.Unix()
+	lastGeneratedUnix := lastGenerated.UnixNano()
 	for lastGen, c := range channels {
 		if lastGen < lastGeneratedUnix {
 			close(c)
@@ -1587,9 +1583,9 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 }
 
 // updateBlockTemplate creates or updates a block template for the work state.
-// Rebuild on tip changes, stale mempool contents or a switch from a
-// minimal payout to a full coinbase. A different payout script affects
-// both the transaction budget and the signature operation count.
+// Rebuild on tip changes, stale mempool contents or a change of payout
+// mode. A different payout script affects both the transaction budget and
+// the signature operation count.
 //
 // This function MUST be called with the state locked.
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
@@ -1607,8 +1603,9 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 	var targetDifficulty string
 	latestHash := &s.cfg.Chain.BestSnapshot().Hash
 	template := state.template
+	wantPayAddress := !useCoinbaseValue
 	if template == nil || state.prevHash == nil ||
-		(!useCoinbaseValue && !template.ValidPayAddress) ||
+		template.ValidPayAddress != wantPayAddress ||
 		!state.prevHash.IsEqual(latestHash) ||
 		(state.lastTxUpdate != lastTxUpdate &&
 			time.Now().After(state.lastGenerated.Add(time.Second*
@@ -1623,7 +1620,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// full coinbase as opposed to only the pertinent details needed
 		// to create their own coinbase.
 		var payAddr btcutil.Address
-		if !useCoinbaseValue {
+		if wantPayAddress {
 			payAddr = cfg.miningAddrs[rand.Intn(len(cfg.miningAddrs))]
 		}
 
@@ -1663,7 +1660,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 
 		// Notify any clients that are long polling about the new
 		// template.
-		state.notifyLongPollers(latestHash, lastTxUpdate)
+		state.notifyLongPollers(latestHash, state.lastGenerated)
 	} else {
 		// At this point, there is a saved block template and another
 		// request for a template was made, but either the available
@@ -1776,7 +1773,7 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 	//  Including MinTime -> time/decrement
 	//  Omitting CoinbaseTxn -> coinbase, generation
 	targetDifficulty := fmt.Sprintf("%064x", blockchain.CompactToBig(header.Bits))
-	templateID := encodeTemplateID(state.prevHash, state.lastGenerated)
+	templateID := encodeTemplateID(state.prevHash, state.lastGenerated, useCoinbaseValue)
 	reply := btcjson.GetBlockTemplateResult{
 		Bits:         strconv.FormatInt(int64(header.Bits), 16),
 		CurTime:      header.Timestamp.Unix(),
@@ -1851,6 +1848,15 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 	return &reply, nil
 }
 
+// Keep both templates and their waiters independent so alternating requests
+// do not evict each other's work or trigger unnecessary long poll replies.
+func (s *rpcServer) templateState(useCoinbaseValue bool) *gbtWorkState {
+	if useCoinbaseValue {
+		return s.gbtValueState
+	}
+	return s.gbtTxnState
+}
+
 // handleGetBlockTemplateLongPoll is a helper for handleGetBlockTemplateRequest
 // which deals with handling long polling for block templates.  When a caller
 // sends a request with a long poll ID that was previously returned, a response
@@ -1862,7 +1868,7 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 //
 // See https://en.bitcoin.it/wiki/BIP_0022 for more details.
 func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbaseValue bool, closeChan <-chan struct{}) (interface{}, error) {
-	state := s.gbtWorkState
+	state := s.templateState(useCoinbaseValue)
 	state.Lock()
 	// The state unlock is intentionally not deferred here since it needs to
 	// be manually unlocked before waiting for a notification about block
@@ -1875,7 +1881,7 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 
 	// Just return the current block template if the long poll ID provided by
 	// the caller is invalid.
-	prevHash, lastGenerated, err := decodeTemplateID(longPollID)
+	prevHash, lastGenerated, err := decodeTemplateID(longPollID, useCoinbaseValue)
 	if err != nil {
 		result, err := state.blockTemplateResult(useCoinbaseValue, nil)
 		if err != nil {
@@ -1892,7 +1898,7 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 	// template as this means the provided template is stale.
 	prevTemplateHash := &state.template.Block.Header.PrevBlock
 	if !prevHash.IsEqual(prevTemplateHash) ||
-		lastGenerated != state.lastGenerated.Unix() {
+		lastGenerated != state.lastGenerated.UnixNano() {
 
 		// Include whether or not it is valid to submit work against the
 		// old block template depending on whether or not a solution has
@@ -2017,7 +2023,7 @@ func handleGetBlockTemplateRequest(s *rpcServer, request *btcjson.TemplateReques
 	}
 
 	// Protect concurrent access when updating block templates.
-	state := s.gbtWorkState
+	state := s.templateState(useCoinbaseValue)
 	state.Lock()
 	defer state.Unlock()
 
@@ -4314,7 +4320,8 @@ type rpcServer struct {
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
 	wg                     sync.WaitGroup
-	gbtWorkState           *gbtWorkState
+	gbtValueState          *gbtWorkState
+	gbtTxnState            *gbtWorkState
 	helpCacher             *helpCacher
 	requestProcessShutdown chan struct{}
 	quit                   chan int
@@ -4411,10 +4418,12 @@ func (s *rpcServer) NotifyNewTransactions(txns []*mempool.TxDesc) {
 	for _, txD := range txns {
 		// Notify websocket clients about mempool transactions.
 		s.ntfnMgr.NotifyMempoolTx(txD.Tx, true)
-
-		// Potentially notify any getblocktemplate long poll clients
-		// about stale block templates due to the new transaction.
-		s.gbtWorkState.NotifyMempoolTx(s.cfg.TxMemPool.LastUpdated())
+	}
+	// All transactions in this batch share the same pool update.
+	if len(txns) != 0 {
+		updated := s.cfg.TxMemPool.LastUpdated()
+		s.gbtValueState.NotifyMempoolTx(updated)
+		s.gbtTxnState.NotifyMempoolTx(updated)
 	}
 }
 
@@ -5156,7 +5165,8 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 	rpc := rpcServer{
 		cfg:                    *config,
 		statusLines:            make(map[int]string),
-		gbtWorkState:           newGbtWorkState(config.TimeSource),
+		gbtValueState:          newGbtWorkState(config.TimeSource),
+		gbtTxnState:            newGbtWorkState(config.TimeSource),
 		helpCacher:             newHelpCacher(),
 		requestProcessShutdown: make(chan struct{}),
 		quit:                   make(chan int),
@@ -5191,7 +5201,8 @@ func (s *rpcServer) handleBlockchainNotification(notification *blockchain.Notifi
 		// Allow any clients performing long polling via the
 		// getblocktemplate RPC to be notified when the new block causes
 		// their old block template to become stale.
-		s.gbtWorkState.NotifyBlockConnected(block.Hash())
+		s.gbtValueState.NotifyBlockConnected(block.Hash())
+		s.gbtTxnState.NotifyBlockConnected(block.Hash())
 
 	case blockchain.NTBlockConnected:
 		block, ok := notification.Data.(*btcutil.Block)

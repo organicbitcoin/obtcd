@@ -68,13 +68,14 @@ func TestGBTValueCommitmentAtActivation(t *testing.T) {
 	}
 }
 
-func TestGBTCachedPayoutRebuild(t *testing.T) {
+func newLimitedGBTServer(t *testing.T) (*rpcServer, uint32) {
+	t.Helper()
 	s := newPreviewRPC(t, 144, 200)
 	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), s.cfg.ChainParams)
 	require.NoError(t, err)
 	saved := cfg
-	defer func() { cfg = saved }()
-	cfg = &config{miningAddrs: []btcutil.Address{addr}}
+	t.Cleanup(func() { cfg = saved })
+	cfg = &config{ObtcRegTest: true, miningAddrs: []btcutil.Address{addr}}
 	// Leave room for the original minimal-payout block but not a direct
 	// in-place change to a P2PKH payout.
 	full, err := s.cfg.Generator.NewBlockTemplate(nil)
@@ -86,6 +87,11 @@ func TestGBTCachedPayoutRebuild(t *testing.T) {
 	g.SetExpiryCommitmentSource(s.cfg.ExpiryIndex)
 	g.SetREAPIndex(s.cfg.ExpiryIndex)
 	s.cfg.Generator = g
+	return s, limit
+}
+
+func TestGBTCachedPayoutRebuild(t *testing.T) {
+	s, limit := newLimitedGBTServer(t)
 	state := newGbtWorkState(s.cfg.TimeSource)
 	state.Lock()
 	defer state.Unlock()
@@ -106,6 +112,74 @@ func TestGBTCachedPayoutRebuild(t *testing.T) {
 	require.Equal(t, cb.Hash().String(), result.CoinbaseTxn.TxID)
 	require.Equal(t, templateScript(t, result), cb.MsgTx().TxOut[len(cb.MsgTx().TxOut)-1].PkScript)
 	require.Nil(t, proposeExpiryBlock(t, s, got.Copy()))
+	require.NoError(t, state.updateBlockTemplate(s, true))
+	require.False(t, state.template.ValidPayAddress)
+	require.Len(t, state.template.Block.Transactions[1].TxIn, 200)
+}
+
+type currentGBTChain struct{ rpcserverSyncManager }
+
+func (currentGBTChain) IsCurrent() bool { return true }
+
+func TestGBTIndependentPayoutModes(t *testing.T) {
+	s, _ := newLimitedGBTServer(t)
+	s.cfg.SyncMgr = currentGBTChain{}
+	s.gbtValueState = newGbtWorkState(s.cfg.TimeSource)
+	s.gbtTxnState = newGbtWorkState(s.cfg.TimeSource)
+
+	// A closed client prevents a broken long poll from hanging the test.
+	closed := make(chan struct{})
+	close(closed)
+	request := func(mode, id string, count int) *btcjson.GetBlockTemplateResult {
+		t.Helper()
+		result, err := handleGetBlockTemplateRequest(s, &btcjson.TemplateRequest{
+			Capabilities: []string{mode}, LongPollID: id,
+		}, closed)
+		require.NoError(t, err)
+		reply := result.(*btcjson.GetBlockTemplateResult)
+		require.Len(t, reply.Transactions, 1)
+		raw, err := hex.DecodeString(reply.Transactions[0].Data)
+		require.NoError(t, err)
+		var tx wire.MsgTx
+		require.NoError(t, tx.Deserialize(bytes.NewReader(raw)))
+		require.Len(t, tx.TxIn, count)
+		return reply
+	}
+	value := request("coinbasevalue", "", 200)
+	full := request("coinbasetxn", value.LongPollID, 199)
+	require.NotEqual(t, value.LongPollID, full.LongPollID)
+	again := request("coinbasevalue", full.LongPollID, 200)
+	require.Equal(t, value.CoinbaseValue, again.CoinbaseValue)
+	require.Equal(t, value.LongPollID, again.LongPollID)
+	require.Equal(t, full.LongPollID, request("coinbasetxn", "", 199).LongPollID)
+
+	// The same-mode IDs should still wait. Both sets of waiters must be
+	// notified when the tip changes.
+	var waiters []chan struct{}
+	for _, mode := range []bool{true, false} {
+		state := s.templateState(mode)
+		id := value.LongPollID
+		if !mode {
+			id = full.LongPollID
+		}
+		_, err := handleGetBlockTemplateLongPoll(s, id, mode, closed)
+		require.ErrorIs(t, err, ErrClientQuit)
+		state.Lock()
+		ch := state.notifyMap[*state.prevHash][state.lastGenerated.UnixNano()]
+		state.Unlock()
+		require.NotNil(t, ch)
+		waiters = append(waiters, ch)
+	}
+	s.handleBlockchainNotification(&blockchain.Notification{
+		Type: blockchain.NTBlockAccepted, Data: btcutil.NewBlock(s.gbtValueState.template.Block.Copy()),
+	})
+	for _, ch := range waiters {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("tip change did not notify both payout modes")
+		}
+	}
 }
 
 func TestGBTCoinbaseWitnessMetadata(t *testing.T) {
