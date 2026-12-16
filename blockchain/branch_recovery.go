@@ -156,7 +156,9 @@ func (b *BlockChain) InvalidateBlock(hash *chainhash.Hash) error {
 	if node.height == 0 {
 		return fmt.Errorf("genesis block %s cannot be invalidated", hash)
 	}
-	if b.index.NodeStatus(node).KnownInvalid() {
+	// A block that only inherited invalidity still needs its own failure
+	// flag. Otherwise reconsidering the ancestor forgets this request.
+	if b.index.NodeStatus(node)&statusValidateFailed != 0 {
 		// The final detach can commit before an alternative branch
 		// finishes connecting. Retry that selection after a write error.
 		return b.activateBestBranch(b.index.InactiveTips(b.bestChain))

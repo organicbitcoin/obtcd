@@ -291,16 +291,24 @@ func TestReconsiderBlockSeparateFailures(t *testing.T) {
 	chain, p, done := utxoCacheTestChain(t.Name())
 	defer done()
 	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 9, 1)
-	require.NoError(t, chain.InvalidateBlock(blocks[5].Hash()))
-	require.NoError(t, chain.InvalidateBlock(blocks[1].Hash()))
-	require.NoError(t, chain.ReconsiderBlock(blocks[1].Hash()))
-	require.Equal(t, *blocks[4].Hash(), chain.BestSnapshot().Hash)
-	for i, block := range blocks {
-		assertBranchStatus(t, chain, block, i >= 5)
+	for _, order := range [][2]int{{5, 1}, {1, 5}} {
+		for _, i := range order {
+			require.NoError(t, chain.InvalidateBlock(blocks[i].Hash()))
+		}
+		// Explicit failures must survive in either order, including when
+		// the child was already ineligible through the parent.
+		status := diskBranchStatus(t, chain, blocks[5])
+		require.NotZero(t, status&statusValidateFailed)
+		require.NotZero(t, status&statusInvalidAncestor)
+		require.NoError(t, chain.ReconsiderBlock(blocks[1].Hash()))
+		require.Equal(t, *blocks[4].Hash(), chain.BestSnapshot().Hash)
+		for i, block := range blocks {
+			assertBranchStatus(t, chain, block, i >= 5)
+		}
+		require.NoError(t, chain.ReconsiderBlock(blocks[5].Hash()))
+		require.Equal(t, *blocks[8].Hash(), chain.BestSnapshot().Hash)
+		assertBestRecord(t, chain)
 	}
-	require.NoError(t, chain.ReconsiderBlock(blocks[5].Hash()))
-	require.Equal(t, *blocks[8].Hash(), chain.BestSnapshot().Hash)
-	assertBestRecord(t, chain)
 }
 
 func TestReconsiderBlockFallbackAfterRejection(t *testing.T) {
