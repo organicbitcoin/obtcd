@@ -1563,6 +1563,18 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 	return c
 }
 
+// Bound retries if a busy chain keeps invalidating mining work.
+const maxMiningTipAttempts = 3
+
+// miningTip waits out any manual branch change before starting a read.
+// The chain releases its lock between blocks to deliver notifications.
+// Do not hold this gate while building work or waiting for a long poll.
+func (s *rpcServer) miningTip() *blockchain.BestState {
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
+	return s.cfg.Chain.BestSnapshot()
+}
+
 // updateBlockTemplate creates or updates a block template for the work state.
 // Rebuild on tip changes, stale mempool contents or a change of payout
 // mode. A different payout script affects both the transaction budget and
@@ -1570,6 +1582,23 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 //
 // This function MUST be called with the state locked.
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
+	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+		best := s.miningTip()
+		err := state.tryBlockTemplate(s, useCoinbaseValue)
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			if err != nil {
+				return internalRPCError(err.Error(), "")
+			}
+			return nil
+		}
+		// Discard stale work even when refreshing a cached template.
+		state.prevHash = nil
+	}
+	return internalRPCError("Chain tip changed while preparing block template, retry", "")
+}
+
+// tryBlockTemplate performs one attempt with the work state locked.
+func (state *gbtWorkState) tryBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
 	generator := s.cfg.Generator
 	lastTxUpdate := generator.TxSource().LastUpdated()
 
@@ -1605,8 +1634,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// In value mode the caller replaces the minimal payout.
 		blkTemplate, err := generator.NewBlockTemplate(payAddr)
 		if err != nil {
-			return internalRPCError("Failed to create new block "+
-				"template: "+err.Error(), "")
+			return fmt.Errorf("Failed to create new block template: %w", err)
 		}
 		template = blkTemplate
 		msgBlock = template.Block
@@ -1618,7 +1646,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// consensus rules.
 		best := s.cfg.Chain.BestSnapshot()
 		if best.Hash != msgBlock.Header.PrevBlock || best.Height+1 != template.Height {
-			return internalRPCError("Chain tip changed while preparing block template, retry", "")
+			return errors.New("Chain tip changed while preparing block template, retry")
 		}
 		latestHash = &best.Hash
 		minTimestamp := mining.MinimumMedianTime(best)
@@ -1656,7 +1684,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// blocks per the chain consensus rules.
 		if err := generator.UpdateBlockTime(msgBlock); err != nil {
 			state.prevHash = nil
-			return internalRPCError("Failed to refresh block template: "+err.Error(), "")
+			return fmt.Errorf("Failed to refresh block template: %w", err)
 		}
 		msgBlock.Header.Nonce = 0
 
@@ -2246,64 +2274,62 @@ func handleGetChainTips(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	return ret, nil
 }
 
+// committedFilterEntry reads a filter or its header. A missing row is a
+// normal index result, distinct from a failed database read.
+func committedFilterEntry(s *rpcServer, blockHash string, filterType wire.FilterType, header bool) ([]byte, error) {
+	if s.cfg.CfIndex == nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCNoCFIndex,
+			"The CF index must be enabled for this command")
+	}
+	hash, err := chainhash.NewHashFromStr(blockHash)
+	if err != nil {
+		return nil, rpcDecodeHexError(blockHash)
+	}
+	if filterType != wire.GCSFilterRegular {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			"Unsupported filter type")
+	}
+
+	read := s.cfg.CfIndex.FilterByBlockHash
+	if header {
+		read = s.cfg.CfIndex.FilterHeaderByBlockHash
+	}
+	data, err := read(hash, filterType)
+	if err != nil {
+		rpcsLog.Errorf("Could not read committed filter index for %v: %v", hash, err)
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCDatabase,
+			"Could not read committed filter index")
+	}
+	if len(data) == 0 {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCBlockNotFound, "Block not found")
+	}
+	return data, nil
+}
+
 // handleGetCFilter implements the getcfilter command.
 func handleGetCFilter(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	if s.cfg.CfIndex == nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCNoCFIndex,
-			Message: "The CF index must be enabled for this command",
-		}
-	}
-
 	c := cmd.(*btcjson.GetCFilterCmd)
-	hash, err := chainhash.NewHashFromStr(c.Hash)
+	data, err := committedFilterEntry(s, c.Hash, c.FilterType, false)
 	if err != nil {
-		return nil, rpcDecodeHexError(c.Hash)
+		return nil, err
 	}
-
-	filterBytes, err := s.cfg.CfIndex.FilterByBlockHash(hash, c.FilterType)
-	if err != nil {
-		rpcsLog.Debugf("Could not find committed filter for %v: %v",
-			hash, err)
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCBlockNotFound,
-			Message: "Block not found",
-		}
-	}
-
-	rpcsLog.Debugf("Found committed filter for %v", hash)
-	return hex.EncodeToString(filterBytes), nil
+	return hex.EncodeToString(data), nil
 }
 
 // handleGetCFilterHeader implements the getcfilterheader command.
 func handleGetCFilterHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	if s.cfg.CfIndex == nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCNoCFIndex,
-			Message: "The CF index must be enabled for this command",
-		}
-	}
-
 	c := cmd.(*btcjson.GetCFilterHeaderCmd)
-	hash, err := chainhash.NewHashFromStr(c.Hash)
+	data, err := committedFilterEntry(s, c.Hash, c.FilterType, true)
 	if err != nil {
-		return nil, rpcDecodeHexError(c.Hash)
+		return nil, err
 	}
-
-	headerBytes, err := s.cfg.CfIndex.FilterHeaderByBlockHash(hash, c.FilterType)
-	if len(headerBytes) > 0 {
-		rpcsLog.Debugf("Found header of committed filter for %v", hash)
-	} else {
-		rpcsLog.Debugf("Could not find header of committed filter for %v: %v",
-			hash, err)
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCBlockNotFound,
-			Message: "Block not found",
-		}
+	header, err := chainhash.NewHash(data)
+	if err != nil {
+		rpcsLog.Errorf("Invalid committed filter header for %v: %v", c.Hash, err)
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCDatabase,
+			"Invalid committed filter header")
 	}
-
-	hash.SetBytes(headerBytes)
-	return hash.String(), nil
+	return header.String(), nil
 }
 
 // handleGetConnectionCount implements the getconnectioncount command.
@@ -2852,6 +2878,8 @@ func handleInvalidateBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
 	err = s.cfg.Chain.InvalidateBlock(invalidateHash)
 	return nil, err
 }
@@ -3105,6 +3133,8 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
 	err = s.cfg.Chain.ReconsiderBlock(reconsiderHash)
 	return nil, err
 }
@@ -4177,10 +4207,28 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	_ = cmd.(*btcjson.GetReapPlanCmd) // no parameters
 
-	var best *blockchain.BestState
+	if s.cfg.Chain == nil {
+		return reapPlanAtTip(s, nil)
+	}
+	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+		select {
+		case <-closeChan:
+			return nil, ErrClientQuit
+		default:
+		}
+		best := s.miningTip()
+		plan, err := reapPlanAtTip(s, best)
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			return plan, err
+		}
+	}
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+		"chain tip changed, retry the REAP preview")
+}
+
+func reapPlanAtTip(s *rpcServer, best *blockchain.BestState) (interface{}, error) {
 	nextHeight := int32(0)
-	if s.cfg.Chain != nil {
-		best = s.cfg.Chain.BestSnapshot()
+	if best != nil {
 		nextHeight = best.Height + 1
 	}
 
@@ -4241,8 +4289,7 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			fmt.Sprintf("failed to read expiry index tip: %v", err))
 	}
-	if best == nil || height != best.Height || *hash != best.Hash ||
-		s.cfg.Chain.BestSnapshot() != best {
+	if best == nil || height != best.Height || *hash != best.Hash {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			"chain or expiry index tip changed, retry the REAP preview")
 	}
@@ -4302,6 +4349,7 @@ type rpcServer struct {
 	numClients             int32
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
+	branchChange           sync.Mutex
 	wg                     sync.WaitGroup
 	gbtValueState          *gbtWorkState
 	gbtTxnState            *gbtWorkState
