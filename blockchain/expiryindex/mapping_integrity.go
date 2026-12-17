@@ -11,6 +11,48 @@ import (
 	"github.com/btcsuite/btcd/wire"
 )
 
+// checkPublishedState verifies a current-schema tip before migration or
+// catch-up can change it. An interrupted rebuild has height -1 and can
+// legitimately contain partial batches. Only published tips come here.
+func checkPublishedState(tx database.Tx) error {
+	if _, err := dbGetAccumulatorTipHash(tx); err != nil {
+		return err
+	}
+	if _, err := dbGetAccumulatorState(tx); err != nil {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: "invalid expiry accumulator state", Err: err}
+	}
+	stats, found, err := dbGetIndexStats(tx)
+	if err != nil {
+		return err
+	}
+
+	// All four mappings have one row per indexed output. Check only for
+	// emptiness here. AuditStats performs the full consistency scan.
+	nonempty := stats.totalUTXOs != 0
+	if nonempty && stats.totalExpiryKeys == 0 {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: "published expiry index has outputs but no expiry keys"}
+	}
+	for _, name := range expiryDataBuckets {
+		bucket := tx.Metadata().Bucket(name)
+		if bucket == nil {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("missing expiry index bucket %q", name)}
+		}
+		hasRows := bucket.Cursor().First()
+		// During legacy counter migration the first mapping provides
+		// the reference for the remaining buckets.
+		if !found {
+			nonempty, found = hasRows, true
+		} else if hasRows != nonempty {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("inconsistent expiry index bucket %q (expected nonempty=%t)", name, nonempty)}
+		}
+	}
+	return nil
+}
+
 // A reverse key is also the key we will delete from the ordered bucket.
 // Existence alone does not establish that it belongs to this output.
 func checkedReapAmount(key []byte, op *wire.OutPoint, expiry uint64) (int64, error) {

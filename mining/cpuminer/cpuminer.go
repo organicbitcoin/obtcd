@@ -5,6 +5,7 @@
 package cpuminer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -99,7 +100,7 @@ type CPUMiner struct {
 	submitBlockLock   sync.Mutex
 	wg                sync.WaitGroup
 	workerWg          sync.WaitGroup
-	updateNumWorkers  chan struct{}
+	updateNumWorkers  chan uint32
 	queryHashesPerSec chan float64
 	updateHashes      chan uint64
 	speedMonitorQuit  chan struct{}
@@ -150,9 +151,11 @@ out:
 	log.Tracef("CPU miner speed monitor done")
 }
 
-// submitBlock submits the passed block to network after ensuring it passes all
-// of the consensus validation rules.
-func (m *CPUMiner) submitBlock(block *btcutil.Block) bool {
+// errStaleBlock indicates that the parent changed before submission.
+var errStaleBlock = errors.New("block template is stale")
+
+// submitBlock submits a solved block and reports whether it was accepted.
+func (m *CPUMiner) submitBlock(block *btcutil.Block) error {
 	m.submitBlockLock.Lock()
 	defer m.submitBlockLock.Unlock()
 
@@ -165,7 +168,7 @@ func (m *CPUMiner) submitBlock(block *btcutil.Block) bool {
 	if !msgBlock.Header.PrevBlock.IsEqual(&m.g.BestSnapshot().Hash) {
 		log.Debugf("Block submitted via CPU miner with previous "+
 			"block %s is stale", msgBlock.Header.PrevBlock)
-		return false
+		return errStaleBlock
 	}
 
 	// Process this block using the same rules as blocks coming from other
@@ -177,22 +180,22 @@ func (m *CPUMiner) submitBlock(block *btcutil.Block) bool {
 		if _, ok := err.(blockchain.RuleError); !ok {
 			log.Errorf("Unexpected error while processing "+
 				"block submitted via CPU miner: %v", err)
-			return false
+			return err
 		}
 
 		log.Debugf("Block submitted via CPU miner rejected: %v", err)
-		return false
+		return err
 	}
 	if isOrphan {
 		log.Debugf("Block submitted via CPU miner is an orphan")
-		return false
+		return errors.New("generated block is an orphan")
 	}
 
 	// The block was accepted.
 	coinbaseTx := block.MsgBlock().Transactions[0].TxOut[0]
 	log.Infof("Block submitted via CPU miner accepted (hash %s, "+
 		"amount %v)", block.Hash(), btcutil.Amount(coinbaseTx.Value))
-	return true
+	return nil
 }
 
 // solveBlock attempts to find some combination of a nonce, extra nonce, and
@@ -205,7 +208,7 @@ func (m *CPUMiner) submitBlock(block *btcutil.Block) bool {
 // stale block such as a new block showing up or periodically when there are
 // new transactions and enough time has elapsed without finding a solution.
 func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
-	ticker *time.Ticker, quit chan struct{}) bool {
+	ticker *time.Ticker, quit <-chan struct{}) bool {
 
 	// Choose a random extra nonce offset for this block template and
 	// worker.
@@ -374,7 +377,7 @@ out:
 		// true a solution was found, so submit the solved block.
 		if m.solveBlock(template.Block, template.Height, ticker, quit) {
 			block := btcutil.NewBlock(template.Block)
-			m.submitBlock(block)
+			_ = m.submitBlock(block)
 		}
 	}
 
@@ -396,7 +399,7 @@ func (m *CPUMiner) requiresNetworkReadiness() bool {
 // dynamically adjust the number of running worker goroutines.
 //
 // It must be run as a goroutine.
-func (m *CPUMiner) miningWorkerController() {
+func (m *CPUMiner) miningWorkerController(initial uint32) {
 	// launchWorkers groups common code to launch a specified number of
 	// workers for generating blocks.
 	var runningWorkers []chan struct{}
@@ -411,32 +414,27 @@ func (m *CPUMiner) miningWorkerController() {
 	}
 
 	// Launch the current number of workers by default.
-	runningWorkers = make([]chan struct{}, 0, m.numWorkers)
-	launchWorkers(m.numWorkers)
+	runningWorkers = make([]chan struct{}, 0, initial)
+	launchWorkers(initial)
 
 out:
 	for {
 		select {
-		// Update the number of running workers.
-		case <-m.updateNumWorkers:
-			// No change.
+		// Work from the value sent by the caller. The next update may
+		// already be changing m.numWorkers while this one is applied.
+		case desired := <-m.updateNumWorkers:
 			numRunning := uint32(len(runningWorkers))
-			if m.numWorkers == numRunning {
-				continue
-			}
-
-			// Add new workers.
-			if m.numWorkers > numRunning {
-				launchWorkers(m.numWorkers - numRunning)
+			if desired > numRunning {
+				launchWorkers(desired - numRunning)
 				continue
 			}
 
 			// Signal the most recently created goroutines to exit.
-			for i := numRunning - 1; i >= m.numWorkers; i-- {
-				close(runningWorkers[i])
-				runningWorkers[i] = nil
-				runningWorkers = runningWorkers[:i]
+			for _, quit := range runningWorkers[desired:] {
+				close(quit)
 			}
+			clear(runningWorkers[desired:])
+			runningWorkers = runningWorkers[:desired]
 
 		case <-m.quit:
 			for _, quit := range runningWorkers {
@@ -472,7 +470,7 @@ func (m *CPUMiner) Start() {
 	m.speedMonitorQuit = make(chan struct{})
 	m.wg.Add(2)
 	go m.speedMonitor()
-	go m.miningWorkerController()
+	go m.miningWorkerController(m.numWorkers)
 
 	m.started = true
 	log.Infof("CPU miner started")
@@ -487,6 +485,11 @@ func (m *CPUMiner) Stop() {
 	m.Lock()
 	defer m.Unlock()
 
+	m.stop()
+}
+
+// stop stops continuous mining. The caller must hold the miner lock.
+func (m *CPUMiner) stop() {
 	// Nothing to do if the miner is not currently running or if running in
 	// discrete mode (using GenerateNBlocks).
 	if !m.started || m.discreteMining {
@@ -533,14 +536,14 @@ func (m *CPUMiner) HashesPerSecond() float64 {
 //
 // This function is safe for concurrent access.
 func (m *CPUMiner) SetNumWorkers(numWorkers int32) {
-	if numWorkers == 0 {
-		m.Stop()
-	}
-
-	// Don't lock until after the first check since Stop does its own
-	// locking.
 	m.Lock()
 	defer m.Unlock()
+
+	// Do not allow Start to interleave between stopping the miner and
+	// recording a zero worker count.
+	if numWorkers == 0 {
+		m.stop()
+	}
 
 	// Use default if provided value is negative.
 	if numWorkers < 0 {
@@ -549,10 +552,14 @@ func (m *CPUMiner) SetNumWorkers(numWorkers int32) {
 		m.numWorkers = uint32(numWorkers)
 	}
 
-	// When the miner is already running, notify the controller about the
-	// the change.
+	// A discrete request has no controller and uses a single worker.
+	if m.discreteMining {
+		return
+	}
+
+	// Notify the controller if continuous mining is running.
 	if m.started {
-		m.updateNumWorkers <- struct{}{}
+		m.updateNumWorkers <- m.numWorkers
 	}
 }
 
@@ -566,14 +573,23 @@ func (m *CPUMiner) NumWorkers() int32 {
 	return int32(m.numWorkers)
 }
 
-// GenerateNBlocks generates the requested number of blocks. It is self
-// contained in that it creates block templates and attempts to solve them while
-// detecting when it is performing stale work and reacting accordingly by
-// generating a new block template.  When a block is solved, it is submitted.
-// The function returns a list of the hashes of generated blocks.
+// GenerateNBlocks generates n blocks. On failure it returns the hashes of
+// the blocks already accepted and the error that stopped generation.
 func (m *CPUMiner) GenerateNBlocks(n uint32) ([]*chainhash.Hash, error) {
-	m.Lock()
+	return m.GenerateNBlocksWithCancel(n, nil)
+}
 
+// GenerateNBlocksWithCancel is like GenerateNBlocks but stops looking for
+// solutions when quit is closed. A submission in progress runs to completion.
+func (m *CPUMiner) GenerateNBlocksWithCancel(n uint32, quit <-chan struct{}) ([]*chainhash.Hash, error) {
+	if n == 0 {
+		return nil, nil
+	}
+	if len(m.cfg.MiningAddrs) == 0 {
+		return nil, errors.New("no mining addresses configured")
+	}
+
+	m.Lock()
 	// Respond with an error if server is already mining.
 	if m.started || m.discreteMining {
 		m.Unlock()
@@ -590,68 +606,61 @@ func (m *CPUMiner) GenerateNBlocks(n uint32) ([]*chainhash.Hash, error) {
 
 	m.Unlock()
 
+	defer func() {
+		m.Lock()
+		close(m.speedMonitorQuit)
+		m.wg.Wait()
+		m.started = false
+		m.discreteMining = false
+		m.Unlock()
+	}()
+
 	log.Tracef("Generating %d blocks", n)
-
-	i := uint32(0)
-	blockHashes := make([]*chainhash.Hash, n)
-
-	// Start a ticker which is used to signal checks for stale work and
-	// updates to the speed monitor.
 	ticker := time.NewTicker(time.Second * hashUpdateSecs)
 	defer ticker.Stop()
 
-	for {
-		// Read updateNumWorkers in case someone tries a `setgenerate` while
-		// we're generating. We can ignore it as the `generate` RPC call only
-		// uses 1 worker.
+	var hashes []*chainhash.Hash
+	for uint32(len(hashes)) < n {
 		select {
-		case <-m.updateNumWorkers:
+		case <-quit:
+			return hashes, context.Canceled
 		default:
 		}
 
-		// Grab the lock used for block submission, since the current block will
-		// be changing and this would otherwise end up building a new block
-		// template on a block that is in the process of becoming stale.
-		m.submitBlockLock.Lock()
-		curHeight := m.g.BestSnapshot().Height
-
-		// Choose a payment address at random.
-		rand.Seed(time.Now().UnixNano())
+		// Discrete mining has exclusive use of the miner. A tip change
+		// during template construction can invalidate its inputs.
+		parent := m.g.BestSnapshot().Hash
 		payToAddr := m.cfg.MiningAddrs[rand.Intn(len(m.cfg.MiningAddrs))]
-
-		// Create a new block template using the available transactions
-		// in the memory pool as a source of transactions to potentially
-		// include in the block.
 		template, err := m.g.NewBlockTemplate(payToAddr)
-		m.submitBlockLock.Unlock()
 		if err != nil {
-			errStr := fmt.Sprintf("Failed to create new block "+
-				"template: %v", err)
-			log.Errorf(errStr)
+			if m.g.BestSnapshot().Hash != parent {
+				continue
+			}
+			return hashes, fmt.Errorf("create block template: %w", err)
+		}
+
+		if !m.solveBlock(template.Block, template.Height, ticker, quit) {
 			continue
 		}
+		select {
+		case <-quit:
+			return hashes, context.Canceled
+		default:
+		}
 
-		// Attempt to solve the block.  The function will exit early
-		// with false when conditions that trigger a stale block, so
-		// a new block template can be generated.  When the return is
-		// true a solution was found, so submit the solved block.
-		if m.solveBlock(template.Block, curHeight+1, ticker, nil) {
-			block := btcutil.NewBlock(template.Block)
-			m.submitBlock(block)
-			blockHashes[i] = block.Hash()
-			i++
-			if i == n {
-				log.Tracef("Generated %d blocks", i)
-				m.Lock()
-				close(m.speedMonitorQuit)
-				m.wg.Wait()
-				m.started = false
-				m.discreteMining = false
-				m.Unlock()
-				return blockHashes, nil
-			}
+		block := btcutil.NewBlock(template.Block)
+		switch err := m.submitBlock(block); err {
+		case errStaleBlock:
+			continue
+		case nil:
+			hashes = append(hashes, block.Hash())
+		default:
+			return hashes, fmt.Errorf("submit generated block: %w", err)
 		}
 	}
+
+	log.Tracef("Generated %d blocks", len(hashes))
+	return hashes, nil
 }
 
 // New returns a new instance of a CPU miner for the provided configuration.
@@ -662,7 +671,7 @@ func New(cfg *Config) *CPUMiner {
 		g:                 cfg.BlockTemplateGenerator,
 		cfg:               *cfg,
 		numWorkers:        defaultNumWorkers,
-		updateNumWorkers:  make(chan struct{}),
+		updateNumWorkers:  make(chan uint32),
 		queryHashesPerSec: make(chan float64),
 		updateHashes:      make(chan uint64),
 	}
