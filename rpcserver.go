@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -908,20 +909,21 @@ func handleEstimateFee(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	c := cmd.(*btcjson.EstimateFeeCmd)
 
 	if s.cfg.FeeEstimator == nil {
-		return nil, errors.New("Fee estimation disabled")
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCMisc, "Fee estimation disabled")
 	}
 
-	if c.NumBlocks <= 0 {
-		return -1.0, errors.New("Parameter NumBlocks must be positive")
+	if c.NumBlocks < 1 || c.NumBlocks > mempool.MaxEstimateFeeTarget {
+		return -1.0, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			fmt.Sprintf("Confirmation target must be between 1 and %d blocks",
+				mempool.MaxEstimateFeeTarget))
 	}
 
 	feeRate, err := s.cfg.FeeEstimator.EstimateFee(uint32(c.NumBlocks))
-
 	if err != nil {
-		return -1.0, err
+		return -1.0, btcjson.NewRPCError(btcjson.ErrRPCMisc, err.Error())
 	}
 
-	// Convert to satoshis per kb.
+	// The estimator already returns BTC per 1,000 virtual bytes.
 	return float64(feeRate), nil
 }
 
@@ -959,19 +961,18 @@ func handleGenerate(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		}
 	}
 
-	// Create a reply
-	reply := make([]string, c.NumBlocks)
-
-	blockHashes, err := s.cfg.CPUMiner.GenerateNBlocks(c.NumBlocks)
+	blockHashes, err := s.cfg.CPUMiner.GenerateNBlocksWithCancel(c.NumBlocks, closeChan)
+	if errors.Is(err, context.Canceled) {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
-			Message: err.Error(),
+			Message: fmt.Sprintf("Generated %d of %d blocks: %v", len(blockHashes), c.NumBlocks, err),
 		}
 	}
 
-	// Mine the correct number of blocks, assigning the hex representation of the
-	// hash of each one to its place in the reply.
+	reply := make([]string, len(blockHashes))
 	for i, hash := range blockHashes {
 		reply[i] = hash.String()
 	}
@@ -1367,15 +1368,14 @@ func handleGetBlockCount(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 // handleGetBlockHash implements the getblockhash command.
 func handleGetBlockHash(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetBlockHashCmd)
-	hash, err := s.cfg.Chain.BlockHashByHeight(int32(c.Index))
-	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCOutOfRange,
-			Message: "Block number out of range",
+	// The RPC accepts a wider integer than the chain height.
+	if c.Index >= 0 && c.Index <= math.MaxInt32 {
+		hash, err := s.cfg.Chain.BlockHashByHeight(int32(c.Index))
+		if err == nil {
+			return hash.String(), nil
 		}
 	}
-
-	return hash.String(), nil
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCOutOfRange, "Block number out of range")
 }
 
 // handleGetBlockHeader implements the getblockheader command.
@@ -1527,7 +1527,7 @@ func (state *gbtWorkState) NotifyMempoolTx(lastUpdated time.Time) {
 			return
 		}
 
-		if time.Now().After(state.lastGenerated.Add(time.Second *
+		if !time.Now().Before(state.lastGenerated.Add(time.Second *
 			gbtRegenerateSeconds)) {
 
 			state.notifyLongPollers(state.prevHash, lastUpdated)
@@ -1563,6 +1563,18 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 	return c
 }
 
+// Bound retries if a busy chain keeps invalidating mining work.
+const maxMiningTipAttempts = 3
+
+// miningTip waits out any manual branch change before starting a read.
+// The chain releases its lock between blocks to deliver notifications.
+// Do not hold this gate while building work or waiting for a long poll.
+func (s *rpcServer) miningTip() *blockchain.BestState {
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
+	return s.cfg.Chain.BestSnapshot()
+}
+
 // updateBlockTemplate creates or updates a block template for the work state.
 // Rebuild on tip changes, stale mempool contents or a change of payout
 // mode. A different payout script affects both the transaction budget and
@@ -1570,11 +1582,25 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 //
 // This function MUST be called with the state locked.
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
+	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+		best := s.miningTip()
+		err := state.tryBlockTemplate(s, useCoinbaseValue)
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			if err != nil {
+				return internalRPCError(err.Error(), "")
+			}
+			return nil
+		}
+		// Discard stale work even when refreshing a cached template.
+		state.prevHash = nil
+	}
+	return internalRPCError("Chain tip changed while preparing block template, retry", "")
+}
+
+// tryBlockTemplate performs one attempt with the work state locked.
+func (state *gbtWorkState) tryBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
 	generator := s.cfg.Generator
 	lastTxUpdate := generator.TxSource().LastUpdated()
-	if lastTxUpdate.IsZero() {
-		lastTxUpdate = time.Now()
-	}
 
 	// Generate a new block template when the current best block has
 	// changed or the transactions in the memory pool have been updated and
@@ -1588,8 +1614,8 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 	if template == nil || state.prevHash == nil ||
 		template.ValidPayAddress != wantPayAddress ||
 		!state.prevHash.IsEqual(latestHash) ||
-		(state.lastTxUpdate != lastTxUpdate &&
-			time.Now().After(state.lastGenerated.Add(time.Second*
+		(!state.lastTxUpdate.Equal(lastTxUpdate) &&
+			!time.Now().Before(state.lastGenerated.Add(time.Second*
 				gbtRegenerateSeconds))) {
 
 		// Reset the previous best hash the block template was generated
@@ -1608,8 +1634,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// In value mode the caller replaces the minimal payout.
 		blkTemplate, err := generator.NewBlockTemplate(payAddr)
 		if err != nil {
-			return internalRPCError("Failed to create new block "+
-				"template: "+err.Error(), "")
+			return fmt.Errorf("Failed to create new block template: %w", err)
 		}
 		template = blkTemplate
 		msgBlock = template.Block
@@ -1621,7 +1646,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// consensus rules.
 		best := s.cfg.Chain.BestSnapshot()
 		if best.Hash != msgBlock.Header.PrevBlock || best.Height+1 != template.Height {
-			return internalRPCError("Chain tip changed while preparing block template, retry", "")
+			return errors.New("Chain tip changed while preparing block template, retry")
 		}
 		latestHash = &best.Hash
 		minTimestamp := mining.MinimumMedianTime(best)
@@ -1659,7 +1684,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// blocks per the chain consensus rules.
 		if err := generator.UpdateBlockTime(msgBlock); err != nil {
 			state.prevHash = nil
-			return internalRPCError("Failed to refresh block template: "+err.Error(), "")
+			return fmt.Errorf("Failed to refresh block template: %w", err)
 		}
 		msgBlock.Header.Nonce = 0
 
@@ -1901,20 +1926,30 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 	// the provided ID is stale and a new block template should be returned to
 	// the caller.
 	longPollChan := state.templateUpdateChan(prevHash, lastGenerated)
+	lastUpdate := state.lastTxUpdate
+	refreshAt := state.lastGenerated.Add(gbtRegenerateSeconds * time.Second)
 	state.Unlock()
 
-	select {
-	// When the client closes before it's time to send a reply, just return
-	// now so the goroutine doesn't hang around.
-	case <-closeChan:
-		return nil, ErrClientQuit
-
-	// Wait until signal received to send the reply.
-	case <-longPollChan:
-		// Fallthrough
+	// A pool update before the regeneration deadline cannot wake clients
+	// immediately. Check once at that deadline, including updates that
+	// happened before this waiter registered. If nothing changed, wait
+	// for notifications without polling the transaction source.
+	timer := time.NewTimer(time.Until(refreshAt))
+	defer timer.Stop()
+	for {
+		select {
+		case <-closeChan:
+			return nil, ErrClientQuit
+		case <-longPollChan:
+		case <-timer.C:
+			if s.cfg.Generator.TxSource().LastUpdated().Equal(lastUpdate) {
+				continue
+			}
+		}
+		break
 	}
 
-	// Get the lastest block template
+	// Get the latest block template.
 	state.Lock()
 	defer state.Unlock()
 
@@ -2366,6 +2401,13 @@ func handleGetHeaders(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) 
 	return hexBlockHeaders, nil
 }
 
+// isTestNet reports the public test networks identified by the legacy
+// testnet field. Regression, simulation and rehearsal chains are separate.
+func (s *rpcServer) isTestNet() bool {
+	net := s.cfg.ChainParams.Net
+	return net == wire.ObtcTestNet || net == wire.TestNet3 || net == wire.TestNet4
+}
+
 // handleGetInfo implements the getinfo command. We only return the fields
 // that are not related to wallet functionality.
 func handleGetInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
@@ -2378,7 +2420,7 @@ func handleGetInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (in
 		Connections:     s.cfg.ConnMgr.ConnectedCount(),
 		Proxy:           cfg.Proxy,
 		Difficulty:      getDifficultyRatio(best.Bits, s.cfg.ChainParams),
-		TestNet:         cfg.TestNet3 || cfg.TestNet4,
+		TestNet:         s.isTestNet(),
 		RelayFee:        cfg.minRelayTxFee.ToBTC(),
 	}
 
@@ -2433,7 +2475,7 @@ func handleGetMiningInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 		HashesPerSec:       s.cfg.CPUMiner.HashesPerSecond(),
 		NetworkHashPS:      networkHashesPerSec,
 		PooledTx:           uint64(s.cfg.TxMemPool.Count()),
-		TestNet:            cfg.TestNet3 || cfg.TestNet4,
+		TestNet:            s.isTestNet(),
 	}
 	return &result, nil
 }
@@ -2462,73 +2504,66 @@ func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	// per second from invalid values.  When it's negative, use the current
 	// best block height.
 	best := s.cfg.Chain.BestSnapshot()
-	endHeight := int32(-1)
-	if c.Height != nil {
-		endHeight = int32(*c.Height)
+	endHeight := int64(best.Height)
+	if c.Height != nil && *c.Height >= 0 {
+		endHeight = int64(*c.Height)
 	}
-	if endHeight > best.Height || endHeight == 0 {
+	if endHeight > int64(best.Height) || endHeight == 0 {
 		return float64(0), nil
 	}
-	if endHeight < 0 {
-		endHeight = best.Height
-	}
 
-	// Calculate the number of blocks per retarget interval based on the
-	// chain parameters.
-	blocksPerRetarget := int32(s.cfg.ChainParams.TargetTimespan /
-		s.cfg.ChainParams.TargetTimePerBlock)
-
-	// Calculate the starting block height based on the passed number of
-	// blocks.  When the passed value is negative, use the last block the
-	// difficulty changed as the starting height.  Also make sure the
-	// starting height is not before the beginning of the chain.
-	numBlocks := int32(120)
+	// Keep the full input width until the window has been bounded.
+	numBlocks := int64(120)
 	if c.Blocks != nil {
-		numBlocks = int32(*c.Blocks)
+		numBlocks = int64(*c.Blocks)
 	}
-	var startHeight int32
 	if numBlocks <= 0 {
-		startHeight = endHeight - ((endHeight % blocksPerRetarget) + 1)
-	} else {
-		startHeight = endHeight - numBlocks
+		blocksPerRetarget := int64(s.cfg.ChainParams.TargetTimespan /
+			s.cfg.ChainParams.TargetTimePerBlock)
+		numBlocks = endHeight%blocksPerRetarget + 1
 	}
-	if startHeight < 0 {
-		startHeight = 0
-	}
+	startHeight := max(endHeight-numBlocks, 0)
 	rpcsLog.Debugf("Calculating network hashes per second from %d to %d",
 		startHeight, endHeight)
 
-	// Find the min and max block timestamps as well as calculate the total
-	// amount of work that happened between the start and end blocks.
-	var minTimestamp, maxTimestamp time.Time
-	totalWork := big.NewInt(0)
-	for curHeight := startHeight; curHeight <= endHeight; curHeight++ {
-		hash, err := s.cfg.Chain.BlockHashByHeight(curHeight)
+	// Follow one branch from the selected endpoint even if the active
+	// chain changes while collecting timestamps.
+	hash := best.Hash
+	if endHeight != int64(best.Height) {
+		endHash, err := s.cfg.Chain.BlockHashByHeight(int32(endHeight))
 		if err != nil {
 			context := "Failed to fetch block hash"
 			return nil, internalRPCError(err.Error(), context)
 		}
+		hash = *endHash
+	}
 
-		// Fetch the header from chain.
-		header, err := s.cfg.Chain.HeaderByHash(hash)
+	var minTimestamp, maxTimestamp time.Time
+	totalWork := big.NewInt(0)
+	for height := endHeight; height >= startHeight; height-- {
+		select {
+		case <-closeChan:
+			return nil, ErrClientQuit
+		default:
+		}
+		header, err := s.cfg.Chain.HeaderByHash(&hash)
 		if err != nil {
 			context := "Failed to fetch block header"
 			return nil, internalRPCError(err.Error(), context)
 		}
 
-		if curHeight == startHeight {
+		if height == endHeight || header.Timestamp.Before(minTimestamp) {
 			minTimestamp = header.Timestamp
-			maxTimestamp = minTimestamp
-		} else {
-			totalWork.Add(totalWork, blockchain.CalcWork(header.Bits))
-
-			if minTimestamp.After(header.Timestamp) {
-				minTimestamp = header.Timestamp
-			}
-			if maxTimestamp.Before(header.Timestamp) {
-				maxTimestamp = header.Timestamp
-			}
 		}
+		if height == endHeight || header.Timestamp.After(maxTimestamp) {
+			maxTimestamp = header.Timestamp
+		}
+		// The first timestamp bounds the interval. Its own work
+		// predates the interval.
+		if height > startHeight {
+			totalWork.Add(totalWork, blockchain.CalcWork(header.Bits))
+		}
+		hash = header.PrevBlock
 	}
 
 	// Calculate the difference in seconds between the min and max block
@@ -2728,7 +2763,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	// If requested and the tx is available in the mempool try to fetch it
 	// from there, otherwise attempt to fetch from the block database.
 	var bestBlockHash string
-	var confirmations int32
+	var confirmations int64
 	var value int64
 	var pkScript []byte
 	var isCoinbase bool
@@ -2775,7 +2810,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		isCoinbase = blockchain.IsCoinBaseTx(mtx)
 	} else {
 		out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
-		entry, err := s.cfg.Chain.FetchUtxoEntry(out)
+		entry, best, err := s.cfg.Chain.FetchUtxoEntryAtTip(out)
 		if err != nil {
 			return nil, rpcNoTxInfoError(txHash)
 		}
@@ -2785,9 +2820,8 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			return nil, nil
 		}
 
-		best := s.cfg.Chain.BestSnapshot()
 		bestBlockHash = best.Hash.String()
-		confirmations = 1 + best.Height - entry.BlockHeight()
+		confirmations = int64(best.Height) - int64(entry.BlockHeight()) + 1
 		value = entry.Amount()
 		pkScript = entry.PkScript()
 		isCoinbase = entry.IsCoinBase()
@@ -2817,7 +2851,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 
 	txOutReply := &btcjson.GetTxOutResult{
 		BestBlock:     bestBlockHash,
-		Confirmations: int64(confirmations),
+		Confirmations: confirmations,
 		Value:         btcutil.Amount(value).ToBTC(),
 		ScriptPubKey: btcjson.ScriptPubKeyResult{
 			Asm:       disbuf,
@@ -2846,6 +2880,8 @@ func handleInvalidateBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
 	err = s.cfg.Chain.InvalidateBlock(invalidateHash)
 	return nil, err
 }
@@ -3099,6 +3135,8 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
 	err = s.cfg.Chain.ReconsiderBlock(reconsiderHash)
 	return nil, err
 }
@@ -3631,23 +3669,41 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 	return result, nil
 }
 
-func verifyChain(s *rpcServer, level, depth int32) error {
+func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) error {
 	best := s.cfg.Chain.BestSnapshot()
-	finishHeight := best.Height - depth
-	if finishHeight < 0 {
-		finishHeight = 0
+	// Zero requests the entire chain back to the genesis anchor. Bound
+	// positive depths to the same range before subtracting.
+	if depth == 0 || depth > best.Height {
+		depth = best.Height
 	}
+	finishHeight := best.Height - depth
 	rpcsLog.Infof("Verifying chain for %d blocks at level %d",
-		best.Height-finishHeight, level)
+		depth, level)
 
+	expected := best.Hash
 	for height := best.Height; height > finishHeight; height-- {
-		// Level 0 just looks up the block.
+		select {
+		case <-closeChan:
+			return ErrClientQuit
+		case <-s.quit:
+			return ErrClientQuit
+		default:
+		}
+
+		// Follow the original tip's ancestry. A different readable
+		// block at the requested height does not verify this chain.
 		block, err := s.cfg.Chain.BlockByHeight(height)
 		if err != nil {
 			rpcsLog.Errorf("Verify is unable to fetch block at "+
 				"height %d: %v", height, err)
 			return err
 		}
+
+		if *block.Hash() != expected {
+			return fmt.Errorf("unexpected block at height %d: got %s, expected %s",
+				height, block.Hash(), expected)
+		}
+		expected = block.MsgBlock().Header.PrevBlock
 
 		// Level 1 does basic chain sanity checks.
 		if level > 0 {
@@ -3670,7 +3726,7 @@ func verifyChain(s *rpcServer, level, depth int32) error {
 func handleVerifyChain(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.VerifyChainCmd)
 
-	var checkLevel, checkDepth int32
+	checkLevel, checkDepth := int32(3), int32(288)
 	if c.CheckLevel != nil {
 		checkLevel = *c.CheckLevel
 	}
@@ -3678,7 +3734,14 @@ func handleVerifyChain(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		checkDepth = *c.CheckDepth
 	}
 
-	err := verifyChain(s, checkLevel, checkDepth)
+	if checkLevel < 0 || checkDepth < 0 {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			"Check level and depth must be non-negative")
+	}
+	err := verifyChain(s, checkLevel, checkDepth, closeChan)
+	if errors.Is(err, ErrClientQuit) {
+		return nil, err
+	}
 	return err == nil, nil
 }
 
@@ -4146,10 +4209,28 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	_ = cmd.(*btcjson.GetReapPlanCmd) // no parameters
 
-	var best *blockchain.BestState
+	if s.cfg.Chain == nil {
+		return reapPlanAtTip(s, nil)
+	}
+	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+		select {
+		case <-closeChan:
+			return nil, ErrClientQuit
+		default:
+		}
+		best := s.miningTip()
+		plan, err := reapPlanAtTip(s, best)
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			return plan, err
+		}
+	}
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+		"chain tip changed, retry the REAP preview")
+}
+
+func reapPlanAtTip(s *rpcServer, best *blockchain.BestState) (interface{}, error) {
 	nextHeight := int32(0)
-	if s.cfg.Chain != nil {
-		best = s.cfg.Chain.BestSnapshot()
+	if best != nil {
 		nextHeight = best.Height + 1
 	}
 
@@ -4210,8 +4291,7 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			fmt.Sprintf("failed to read expiry index tip: %v", err))
 	}
-	if best == nil || height != best.Height || *hash != best.Hash ||
-		s.cfg.Chain.BestSnapshot() != best {
+	if best == nil || height != best.Height || *hash != best.Hash {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			"chain or expiry index tip changed, retry the REAP preview")
 	}
@@ -4271,6 +4351,7 @@ type rpcServer struct {
 	numClients             int32
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
+	branchChange           sync.Mutex
 	wg                     sync.WaitGroup
 	gbtValueState          *gbtWorkState
 	gbtTxnState            *gbtWorkState

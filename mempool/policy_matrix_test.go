@@ -142,9 +142,9 @@ func TestValidateRelayFeeMetRateLimitMatrix(t *testing.T) {
 
 	harness.txPool.cfg.Policy.DisableRelayPriority = true
 	harness.txPool.cfg.Policy.FreeTxRelayLimit = 0
-	harness.txPool.lastPennyUnix = time.Now().Unix()
+	harness.txPool.freeRelay.lastUnix = time.Now().Unix()
 	err = harness.txPool.validateRelayFeeMet(
-		tx, 0, txSize, utxoView, nextBlockHeight, true, true,
+		tx, 0, txSize, utxoView, nextBlockHeight, true, true, &harness.txPool.freeRelay,
 	)
 	if err == nil {
 		t.Fatal("expected free tx to be rejected by the rate limiter")
@@ -156,7 +156,7 @@ func TestValidateRelayFeeMetRateLimitMatrix(t *testing.T) {
 	harness.txPool.cfg.Policy.FreeTxRelayLimit = 15
 	minFee := calcMinRequiredTxRelayFee(txSize, harness.txPool.cfg.Policy.MinRelayTxFee)
 	if err := harness.txPool.validateRelayFeeMet(
-		tx, minFee, txSize, utxoView, nextBlockHeight, true, true,
+		tx, minFee, txSize, utxoView, nextBlockHeight, true, true, &harness.txPool.freeRelay,
 	); err != nil {
 		t.Fatalf("expected tx to pass once min relay fee is met: %v", err)
 	}
