@@ -6,7 +6,6 @@ package reap
 
 import (
 	"context"
-	"fmt"
 	"slices"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -24,16 +23,6 @@ func SelectCandidates(ctx context.Context, tip int32, idx *expiryindex.ExpiryInd
 		return REAPPlan{}, ErrNilIndex
 	}
 	return selectCandidatesWithScanner(ctx, tip, idx, view, p)
-}
-
-func (p REAPParams) validateSelectionLimits() error {
-	if p.MaxInputs <= 0 {
-		return fmt.Errorf("invalid MaxInputs: %d", p.MaxInputs)
-	}
-	if p.DustMaxInputs < 0 {
-		return fmt.Errorf("invalid DustMaxInputs: %d", p.DustMaxInputs)
-	}
-	return nil
 }
 
 // SelectPrefixCandidates builds a REAP plan from candidates that are already
@@ -134,6 +123,7 @@ func selectOrderedCandidates(ctx context.Context, tip int32,
 	if err := ctx.Err(); err != nil {
 		return REAPPlan{}, err
 	}
+	var totals amountTotals
 	plan := REAPPlan{Height: tip}
 	plan.Stats.Candidates = len(all)
 	dustCount := 0
@@ -158,11 +148,9 @@ func selectOrderedCandidates(ctx context.Context, tip int32,
 		} else {
 			normalCount++
 		}
-		tax := taxForValue(c.Amount, p)
-		refund := c.Amount - tax
-		refund, tax = applyDustRule(c.Amount, refund, tax, p.DustThresholdSat)
-		plan.TaxTotal += tax
-		plan.RefundTotal += refund
+		if _, err := totals.add(c.Amount, p); err != nil {
+			return REAPPlan{}, err
+		}
 		if tierLimitReached(dustCount, normalCount, p) {
 			plan.Stats.Skipped = len(all) - i - 1
 			p.debugLogf("REAP select stop reason=tier-max-inputs picked=%d skipped=%d dust=%d normal=%d",
@@ -171,6 +159,8 @@ func selectOrderedCandidates(ctx context.Context, tip int32,
 		}
 	}
 
+	plan.TaxTotal = totals.tax
+	plan.RefundTotal = totals.input - totals.tax
 	plan.Stats.Picked = len(plan.Inputs)
 	plan.Stats.EstWeight = estimatePlanWeight(dustCount, normalCount, len(plan.Inputs), p)
 	p.debugLogf("REAP select done tip=%d candidates=%d picked=%d skipped=%d refund=%d tax=%d estWeight=%d",
@@ -223,11 +213,4 @@ func estimatePlanWeight(dustCount, normalCount, inputCount int, p REAPParams) in
 		return EstimateBlueprintWeight(inputCount)
 	}
 	return EstimateTieredBlueprintWeight(dustCount, normalCount)
-}
-
-func taxForValue(v int64, p REAPParams) int64 {
-	if v <= 0 || p.TaxDen <= 0 || p.TaxNum <= 0 {
-		return 0
-	}
-	return (v * p.TaxNum) / p.TaxDen
 }
