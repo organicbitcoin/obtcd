@@ -29,6 +29,10 @@ const (
 	// is confirmed that we want to track.
 	estimateFeeDepth = 25
 
+	// MaxEstimateFeeTarget is the largest supported confirmation target
+	// in blocks. Callers can check wider inputs before conversion.
+	MaxEstimateFeeTarget = estimateFeeDepth
+
 	// estimateFeeBinSize is the number of txs stored in each bin.
 	estimateFeeBinSize = 100
 
@@ -63,7 +67,7 @@ type SatoshiPerByte float64
 type BtcPerKilobyte float64
 
 // ToBtcPerKb returns a float value that represents the given
-// SatoshiPerByte converted to satoshis per kb.
+// SatoshiPerByte converted to BTC per kilobyte.
 func (rate SatoshiPerByte) ToBtcPerKb() BtcPerKilobyte {
 	// If our rate is the error value, return that.
 	if rate == SatoshiPerByte(-1.0) {
