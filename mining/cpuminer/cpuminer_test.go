@@ -159,8 +159,8 @@ func TestSubmitBlockStateChecksAndErrors(t *testing.T) {
 		})
 
 		block := btcutil.NewBlock(template.Block)
-		if !miner.submitBlock(block) {
-			t.Fatalf("expected submitBlock to accept non-stale block")
+		if err := miner.submitBlock(block); err != nil {
+			t.Fatalf("submitBlock: %v", err)
 		}
 		if !called {
 			t.Fatalf("expected ProcessBlock to be called")
@@ -205,7 +205,7 @@ func TestSubmitBlockStateChecksAndErrors(t *testing.T) {
 			IsCurrent:      func() bool { return true },
 		})
 
-		if miner.submitBlock(btcutil.NewBlock(template.Block)) {
+		if err := miner.submitBlock(btcutil.NewBlock(template.Block)); err != errStaleBlock {
 			t.Fatalf("expected stale block submission to fail")
 		}
 		if called {
@@ -231,7 +231,7 @@ func TestSubmitBlockStateChecksAndErrors(t *testing.T) {
 			IsCurrent:              func() bool { return true },
 		})
 
-		if miner.submitBlock(btcutil.NewBlock(template.Block)) {
+		if err := miner.submitBlock(btcutil.NewBlock(template.Block)); err == nil {
 			t.Fatalf("expected orphan block submission to fail")
 		}
 	})
@@ -259,7 +259,7 @@ func TestSubmitBlockStateChecksAndErrors(t *testing.T) {
 			IsCurrent:      func() bool { return true },
 		})
 
-		if miner.submitBlock(btcutil.NewBlock(template.Block)) {
+		if err := miner.submitBlock(btcutil.NewBlock(template.Block)); err == nil {
 			t.Fatalf("expected rule-rejected block submission to fail")
 		}
 	})
@@ -284,7 +284,7 @@ func TestSubmitBlockStateChecksAndErrors(t *testing.T) {
 			IsCurrent:      func() bool { return true },
 		})
 
-		if miner.submitBlock(btcutil.NewBlock(template.Block)) {
+		if err := miner.submitBlock(btcutil.NewBlock(template.Block)); err == nil {
 			t.Fatalf("expected unexpected ProcessBlock error to fail submission")
 		}
 	})
