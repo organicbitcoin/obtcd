@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -93,13 +95,15 @@ func TestMiningTipDuringManualBranchChange(t *testing.T) {
 
 type previewTipDB struct {
 	database.DB
-	beforeView func()
+	beforeView func() error
 }
 
 func (db *previewTipDB) View(fn func(database.Tx) error) error {
 	if change := db.beforeView; change != nil {
 		db.beforeView = nil
-		change()
+		if err := change(); err != nil {
+			return err
+		}
 	}
 	return db.DB.View(fn)
 }
@@ -112,7 +116,7 @@ func TestREAPPreviewDuringTipChange(t *testing.T) {
 	s := newPreviewOnDB(t, db, 109, 0)
 	original := s.cfg.Chain.BestSnapshot()
 	// The first index read moves back across the activation boundary.
-	db.beforeView = func() { require.NoError(t, s.cfg.Chain.InvalidateBlock(&original.Hash)) }
+	db.beforeView = func() error { return s.cfg.Chain.InvalidateBlock(&original.Hash) }
 	result, err := handleGetReapPlan(s, &btcjson.GetReapPlanCmd{}, nil)
 	require.NoError(t, err)
 	plan := result.(*btcjson.GetReapPlanResult)
@@ -124,4 +128,151 @@ func TestREAPPreviewDuringTipChange(t *testing.T) {
 	result, err = handleGetReapPlan(s, &btcjson.GetReapPlanCmd{}, quit)
 	require.ErrorIs(t, err, ErrClientQuit)
 	require.Nil(t, result)
+}
+
+// A stale long-poll ID must never return the cached template while its
+// replacement changes underneath the generator. Exercise both payout modes.
+func TestGBTLongPollTipRetryBudget(t *testing.T) {
+	for _, value := range []bool{true, false} {
+		for _, changes := range []int{maxMiningTipAttempts - 1, maxMiningTipAttempts} {
+			name := fmt.Sprintf("value_%t_changes_%d", value, changes)
+			t.Run(name, func(t *testing.T) {
+				s, _ := newLimitedGBTServer(t)
+				s.gbtValueState = newGbtWorkState(s.cfg.TimeSource)
+				s.gbtTxnState = newGbtWorkState(s.cfg.TimeSource)
+				closed := make(chan struct{})
+				close(closed)
+				request := func(id string) (interface{}, error) {
+					return handleGetBlockTemplateLongPoll(s, id, value, closed)
+				}
+				initial, err := request("")
+				require.NoError(t, err)
+				old := initial.(*btcjson.GetBlockTemplateResult)
+				state := s.templateState(value)
+				state.Lock()
+				wait := state.templateUpdateChan(state.prevHash, state.lastGenerated.UnixNano())
+				state.Unlock()
+				chain := s.cfg.Chain
+				require.NoError(t, chain.InvalidateBlock(&chain.BestSnapshot().Hash))
+				calls := 0
+				s.cfg.Generator.SetExpiryCommitmentSource(templateSnapshotFunc(func() (expiryindex.AccumulatorSnapshot, error) {
+					calls++
+					if calls <= changes {
+						require.NoError(t, chain.InvalidateBlock(&chain.BestSnapshot().Hash))
+					}
+					return s.cfg.ExpiryIndex.GetAccumulatorSnapshot()
+				}))
+
+				result, err := request(old.LongPollID)
+				require.Equal(t, maxMiningTipAttempts, calls)
+				if changes == maxMiningTipAttempts {
+					require.Nil(t, result)
+					var rpcErr *btcjson.RPCError
+					require.ErrorAs(t, err, &rpcErr)
+					require.Equal(t, btcjson.ErrRPCInternal.Code, rpcErr.Code)
+					require.ErrorContains(t, err, "Chain tip changed")
+					require.Nil(t, state.prevHash)
+					// Once the tip settles the same ID can recover.
+					result, err = request(old.LongPollID)
+					require.Equal(t, maxMiningTipAttempts+1, calls)
+				}
+				require.NoError(t, err)
+				reply := result.(*btcjson.GetBlockTemplateResult)
+				best := chain.BestSnapshot()
+				require.Equal(t, best.Hash.String(), reply.PreviousHash)
+				require.Equal(t, int64(best.Height+1), reply.Height)
+				require.NotEqual(t, old.LongPollID, reply.LongPollID)
+				require.NotNil(t, reply.SubmitOld)
+				require.False(t, *reply.SubmitOld)
+				require.Equal(t, value, reply.CoinbaseValue != nil)
+				require.Equal(t, !value, reply.CoinbaseTxn != nil)
+				select {
+				case <-wait:
+				default:
+					t.Fatal("old waiter was not released after rebuilding")
+				}
+				require.Empty(t, state.notifyMap)
+			})
+		}
+	}
+}
+
+func TestREAPPreviewRetryBudget(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		changes int
+		sameTip bool
+		cancel  bool
+	}{
+		{"stable index error", 0, false, false},
+		{"same hash republished", 1, true, false},
+		{"last attempt", maxMiningTipAttempts - 1, false, false},
+		{"exhausted", maxMiningTipAttempts, false, false},
+		{"cancel between attempts", 1, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, err := database.Create("ffldb", filepath.Join(t.TempDir(), "preview.db"), chaincfg.ObtcRegTestParams.Net)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, raw.Close()) })
+			db := &previewTipDB{DB: raw}
+			s := newPreviewOnDB(t, db, 115, 0)
+			chain := s.cfg.Chain
+			original := chain.BestSnapshot()
+			calls := 0
+			quit := make(chan struct{})
+			fail := errors.New("test index read failure")
+			var interrupt func() error
+			interrupt = func() error {
+				calls++
+				if test.changes > 0 {
+					tip := chain.BestSnapshot()
+					require.NoError(t, chain.InvalidateBlock(&tip.Hash))
+					if test.sameTip {
+						require.NoError(t, chain.ReconsiderBlock(&tip.Hash))
+					}
+				}
+				if test.cancel {
+					close(quit)
+				} else if calls < test.changes {
+					db.beforeView = interrupt
+				}
+				return fail
+			}
+			db.beforeView = interrupt
+			preview := func() (interface{}, error) {
+				return handleGetReapPlan(s, &btcjson.GetReapPlanCmd{}, quit)
+			}
+			result, err := preview()
+			require.Equal(t, max(1, test.changes), calls)
+			switch {
+			case test.cancel:
+				require.ErrorIs(t, err, ErrClientQuit)
+				require.Nil(t, result)
+				return
+			case test.changes == 0:
+				require.ErrorContains(t, err, fail.Error())
+				require.Nil(t, result)
+				return
+			case test.changes == maxMiningTipAttempts:
+				var rpcErr *btcjson.RPCError
+				require.ErrorAs(t, err, &rpcErr)
+				require.Equal(t, btcjson.ErrRPCInternal.Code, rpcErr.Code)
+				require.ErrorContains(t, err, "chain tip changed")
+				require.Nil(t, result)
+				result, err = preview()
+			}
+			require.NoError(t, err)
+			best := chain.BestSnapshot()
+			require.NotSame(t, original, best)
+			if test.sameTip {
+				require.Equal(t, original.Hash, best.Hash)
+			}
+			plan := result.(*btcjson.GetReapPlanResult)
+			require.Equal(t, best.Height+1, plan.Height)
+			require.True(t, plan.Active)
+			stable, err := preview()
+			require.NoError(t, err)
+			require.Equal(t, plan, stable)
+		})
+	}
 }
