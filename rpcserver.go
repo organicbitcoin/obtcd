@@ -3992,6 +3992,20 @@ func validateFeeRate(feeSats btcutil.Amount, txSize int64,
 	}, true
 }
 
+// requestInterrupted reports a lost RPC client or a stopping server.
+// Index reads may hold a database transaction, so check at the boundaries
+// instead of abandoning the call in a background goroutine.
+func (s *rpcServer) requestInterrupted(closeChan <-chan struct{}) bool {
+	select {
+	case <-closeChan:
+		return true
+	case <-s.quit:
+		return true
+	default:
+		return false
+	}
+}
+
 // handleListExpiring implements the listexpiring command.
 func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.ListExpiringCmd)
@@ -4089,19 +4103,15 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	// the DB and rely on hasMore for pagination.  Under a min_amount_sat
 	// filter, fewer items may be returned per page, but the cursor always
 	// advances past the last *scanned* item, ensuring reliable iteration.
-	select {
-	case <-closeChan:
+	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
-	default:
 	}
 	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringUTXOsWithAmounts(
 		fromKey, toKey, maxResults, startAfter, best.Hash)
 	// The read transaction cannot be interrupted. Skip formatting the
 	// page if the caller left while the index was being read.
-	select {
-	case <-closeChan:
+	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
-	default:
 	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
@@ -4198,7 +4208,13 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 	}
 
 	// Get statistics from the expiry index
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	stats, err := s.cfg.ExpiryIndex.GetStats()
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
@@ -4235,16 +4251,17 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	_ = cmd.(*btcjson.GetReapPlanCmd) // no parameters
 
 	if s.cfg.Chain == nil {
-		return reapPlanAtTip(s, nil)
+		return reapPlanAtTip(s, nil, closeChan)
 	}
 	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
-		select {
-		case <-closeChan:
+		if s.requestInterrupted(closeChan) {
 			return nil, ErrClientQuit
-		default:
 		}
 		best := s.miningTip()
-		plan, err := reapPlanAtTip(s, best)
+		plan, err := reapPlanAtTip(s, best, closeChan)
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		if s.cfg.Chain.IsBestSnapshot(best) {
 			return plan, err
 		}
@@ -4253,7 +4270,9 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		"chain tip changed, retry the REAP preview")
 }
 
-func reapPlanAtTip(s *rpcServer, best *blockchain.BestState) (interface{}, error) {
+func reapPlanAtTip(s *rpcServer, best *blockchain.BestState,
+	closeChan <-chan struct{}) (interface{}, error) {
+
 	nextHeight := int32(0)
 	if best != nil {
 		if best.Height == math.MaxInt32 {
@@ -4309,6 +4328,9 @@ func reapPlanAtTip(s *rpcServer, best *blockchain.BestState) (interface{}, error
 			"REAP preview requires a template generator")
 	}
 	summary, err := s.cfg.Generator.PreviewREAP(nextHeight)
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			fmt.Sprintf("REAP preview failed: %v", err))
@@ -4342,7 +4364,13 @@ func handleGetExpiryCommitment(s *rpcServer, cmd interface{}, closeChan <-chan s
 		}, nil
 	}
 
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	snapshot, err := s.cfg.ExpiryIndex.GetAccumulatorSnapshot()
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
