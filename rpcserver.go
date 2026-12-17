@@ -4014,9 +4014,10 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 		startHeight = *c.StartHeight
 	}
 
-	// Calculate default end height (scan 1 day ahead by default)
-	defaultHorizon := int32(144) // ~1 day worth of blocks
-	endHeight := startHeight + defaultHorizon
+	// The inclusive default window can end above the largest height
+	// representable in the response or a continuation cursor.
+	const defaultHorizon = 144
+	endHeight := int32(min(int64(startHeight)+defaultHorizon, math.MaxInt32))
 	if c.EndHeight != nil {
 		endHeight = *c.EndHeight
 	}
@@ -4088,8 +4089,20 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	// the DB and rely on hasMore for pagination.  Under a min_amount_sat
 	// filter, fewer items may be returned per page, but the cursor always
 	// advances past the last *scanned* item, ensuring reliable iteration.
+	select {
+	case <-closeChan:
+		return nil, ErrClientQuit
+	default:
+	}
 	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringUTXOsWithAmounts(
 		fromKey, toKey, maxResults, startAfter, best.Hash)
+	// The read transaction cannot be interrupted. Skip formatting the
+	// page if the caller left while the index was being read.
+	select {
+	case <-closeChan:
+		return nil, ErrClientQuit
+	default:
+	}
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
@@ -4154,6 +4167,11 @@ func parseOutPointCursor(cursor string) (*wire.OutPoint, error) {
 		return nil, fmt.Errorf("expected format txid:vout")
 	}
 
+	// NewHashFromStr pads shortened hashes, including an empty string.
+	// Keep accepting abbreviated hashes, but require a transaction ID.
+	if parts[0] == "" {
+		return nil, fmt.Errorf("invalid txid: empty hash")
+	}
 	hash, err := chainhash.NewHashFromStr(parts[0])
 	if err != nil {
 		return nil, fmt.Errorf("invalid txid: %v", err)
@@ -4238,6 +4256,10 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 func reapPlanAtTip(s *rpcServer, best *blockchain.BestState) (interface{}, error) {
 	nextHeight := int32(0)
 	if best != nil {
+		if best.Height == math.MaxInt32 {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+				"REAP preview exceeds the maximum block height")
+		}
 		nextHeight = best.Height + 1
 	}
 
@@ -4340,7 +4362,7 @@ func handleGetExpiryCommitment(s *rpcServer, cmd interface{}, closeChan <-chan s
 		if ep := chaincfg.GetExpiryParams(s.cfg.ChainParams); ep != nil {
 			result.EnableAtHeight = ep.ExpiryCommitmentEnableAtHeight
 			result.Active = snapshot.TipHeight >= ep.ExpiryCommitmentEnableAtHeight
-			result.ActiveAtNextHeight = (snapshot.TipHeight + 1) >= ep.ExpiryCommitmentEnableAtHeight
+			result.ActiveAtNextHeight = int64(snapshot.TipHeight)+1 >= int64(ep.ExpiryCommitmentEnableAtHeight)
 		}
 	}
 

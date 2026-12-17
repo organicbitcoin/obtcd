@@ -759,9 +759,9 @@ var helpDescsEnUS = map[string]string{
 	// ListExpiringCmd help.
 	"listexpiring--synopsis":    "Returns a list of UTXOs that will expire within a specified height range",
 	"listexpiring-startheight":  "The minimum height at which UTXOs expire (optional)",
-	"listexpiring-endheight":    "The maximum height at which UTXOs expire (optional)",
+	"listexpiring-endheight":    "Inclusive end height (defaults to the start height plus 144, capped at 2147483647)",
 	"listexpiring-maxresults":   "Maximum rows to scan per page, capped at the network list_batch_limit (optional)",
-	"listexpiring-startafter":   "Pagination cursor in the form txid:vout (optional)",
+	"listexpiring-startafter":   "Exclusive txid:vout cursor at startheight. Resume with next_height and next_outpoint from the previous page.",
 	"listexpiring-minamountsat": "Only return UTXOs with value >= min_amount_sat (optional)",
 
 	// ListExpiringCmd result help.
