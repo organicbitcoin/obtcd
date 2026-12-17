@@ -445,7 +445,7 @@ var helpDescsEnUS = map[string]string{
 	"getmininginforesult-difficulty":         "Current target difficulty",
 	"getmininginforesult-errors":             "Any current errors",
 	"getmininginforesult-generate":           "Whether or not server is set to generate coins",
-	"getmininginforesult-genproclimit":       "Number of processors to use for coin generation (-1 when disabled)",
+	"getmininginforesult-genproclimit":       "Configured number of generation workers, retained while generation is stopped",
 	"getmininginforesult-hashespersec":       "Recent hashes per second performance measurement while generating coins",
 	"getmininginforesult-networkhashps":      "Estimated network hashes per second for the most recent blocks",
 	"getmininginforesult-pooledtx":           "Number of transactions in the memory pool",
@@ -589,7 +589,7 @@ var helpDescsEnUS = map[string]string{
 	// SetGenerateCmd help.
 	"setgenerate--synopsis":    "Set the server to generate coins (mine) or not.",
 	"setgenerate-generate":     "Use true to enable generation, false to disable it",
-	"setgenerate-genproclimit": "The number of processors (cores) to limit generation to or -1 for default",
+	"setgenerate-genproclimit": "Number of generation workers. Negative values use the CPU count, zero stops generation, and positive values must fit in a signed 32-bit integer.",
 
 	// SignMessageWithPrivKeyCmd help.
 	"signmessagewithprivkey--synopsis": "Sign a message with the private key of an address",
@@ -699,10 +699,10 @@ var helpDescsEnUS = map[string]string{
 	"rescan-beginblock": "Hash of the first block to begin rescanning",
 	"rescan-addresses":  "List of addresses to include in the rescan",
 	"rescan-outpoints":  "List of transaction outpoints to include in the rescan",
-	"rescan-endblock":   "Hash of final block to rescan",
+	"rescan-endblock":   "Hash of the exclusive stop block, which must follow the begin block",
 
 	// RescanBlocks help.
-	"rescanblocks--synopsis":   "Rescan blocks for transactions matching the loaded transaction filter.",
+	"rescanblocks--synopsis":   "Rescan blocks for transactions matching the loaded transaction filter. New outpoints are watched after the whole request succeeds.",
 	"rescanblocks-blockhashes": "List of hashes to rescan.  Each next block must be a child of the previous.",
 	"rescanblocks--result0":    "List of matching blocks.",
 

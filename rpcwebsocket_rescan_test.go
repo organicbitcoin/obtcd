@@ -11,6 +11,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/netsync"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -27,7 +28,11 @@ func (s rescanPause) Pause() chan<- struct{} { return s.pause() }
 
 func newRescanClient(t *testing.T) (*wsClient, *btcjson.RescanCmd) {
 	t.Helper()
-	s := newPreviewRPC(t, 3, 0)
+	return newRescanClientOnServer(t, newPreviewRPC(t, 3, 0))
+}
+
+func newRescanClientOnServer(t *testing.T, s *rpcServer) (*wsClient, *btcjson.RescanCmd) {
+	t.Helper()
 	s.ntfnMgr = newWsNotificationManager(s)
 	s.ntfnMgr.queueNotification = make(chan interface{}, 4)
 	client := &wsClient{server: s, quit: make(chan struct{}), ntfnChan: make(chan []byte, 4)}
@@ -255,5 +260,139 @@ func TestRescanStopBetweenWatches(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("notification shutdown left the sync manager paused")
 	}
+	require.Empty(t, client.ntfnChan)
+}
+
+// Change the active branch after the range was selected but while the
+// first block is being read. The first block remains on the active chain
+// unless it is explicitly removed by the test.
+func TestRescanRangeTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		remove    int32
+		replace   int
+		bounded   bool
+		wantReorg bool
+	}{
+		{name: "unread suffix disconnected", remove: 2},
+		{name: "unread suffix replaced", remove: 2, replace: 2},
+		{name: "scanned parent replaced", remove: 1, replace: 3, wantReorg: true},
+		{name: "bounded suffix replaced", remove: 2, replace: 2, bounded: true, wantReorg: true},
+		{name: "exclusive end replaced", remove: 3, replace: 1, bounded: true, wantReorg: true},
+		{name: "extension past end", replace: 1, bounded: true},
+		{name: "extension during read", replace: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 3)
+			client, cmd := newRescanClientOnServer(t, s)
+			chain := s.cfg.Chain
+			pauses := 1
+			if tc.bounded {
+				end := chain.BestSnapshot().Hash.String()
+				cmd.EndBlock = &end
+			}
+			if tc.bounded || tc.wantReorg {
+				pauses = 0
+			}
+			checkRescanPauses(t, client, pauses, nil)
+			db.after = func() {
+				if tc.remove != 0 {
+					hash, err := chain.BlockHashByHeight(tc.remove)
+					require.NoError(t, err)
+					require.NoError(t, chain.InvalidateBlock(hash))
+				}
+				for i := range tc.replace {
+					extendExpiryBranch(t, s, uint64(i+51))
+				}
+			}
+			_, err := handleRescan(client, cmd)
+			require.Nil(t, db.after, "the chain transition did not run")
+			if tc.wantReorg {
+				require.ErrorIs(t, err, &ErrRescanReorg)
+				require.Empty(t, client.ntfnChan)
+				require.Empty(t, s.ntfnMgr.queueNotification)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, s.ntfnMgr.queueNotification, 2*pauses)
+			last := chain.BestSnapshot().Height
+			if tc.bounded {
+				last = 2
+			}
+			block, err := chain.BlockByHeight(last)
+			require.NoError(t, err)
+			require.Equal(t, btcjson.NewRescanFinishedNtfn(block.Hash().String(), last,
+				block.MsgBlock().Header.Timestamp.Unix()), nextRescanNotification(t, client))
+			require.Empty(t, client.ntfnChan)
+		})
+	}
+}
+
+func TestRescanActiveBlockReadFailure(t *testing.T) {
+	for _, code := range []database.ErrorCode{database.ErrCorruption, database.ErrBlockNotFound} {
+		t.Run(code.String(), func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 3)
+			client, cmd := newRescanClientOnServer(t, s)
+			checkRescanPauses(t, client, 0, nil)
+			db.after = func() { db.fail = database.Error{ErrorCode: code, Description: "block read failed"} }
+			_, err := handleRescan(client, cmd)
+			var rpcErr *btcjson.RPCError
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, btcjson.ErrRPCDatabase, rpcErr.Code)
+			require.ErrorContains(t, err, "block read failed")
+			require.Empty(t, s.ntfnMgr.queueNotification)
+			require.Empty(t, client.ntfnChan)
+		})
+	}
+}
+
+func TestRescanFixedRangeInputs(t *testing.T) {
+	client, cmd := newRescanClient(t)
+	checkRescanPauses(t, client, 0, nil)
+	chain := client.server.cfg.Chain
+	end := chain.BestSnapshot().Hash.String()
+	same := cmd.BeginBlock
+	before := client.server.cfg.ChainParams.GenesisHash.String()
+	for _, stop := range []string{before, same} {
+		cmd.EndBlock = &stop
+		_, err := handleRescan(client, cmd)
+		var rpcErr *btcjson.RPCError
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
+	}
+	require.Empty(t, client.ntfnChan)
+
+	// A scan without lookups can skip reading transactions, but its
+	// completion height must still respect the caller's exclusive end.
+	cmd.Addresses = nil
+	cmd.EndBlock = &end
+	_, err := handleRescan(client, cmd)
+	require.NoError(t, err)
+	marker := nextRescanNotification(t, client).(*btcjson.RescanFinishedNtfn)
+	parent, err := chain.BlockHashByHeight(2)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, marker.Height)
+	require.Equal(t, parent.String(), marker.Hash)
+	cmd.EndBlock = nil
+	_, err = handleRescan(client, cmd)
+	require.NoError(t, err)
+	marker = nextRescanNotification(t, client).(*btcjson.RescanFinishedNtfn)
+	require.Equal(t, end, marker.Hash)
+	require.Empty(t, client.ntfnChan)
+	require.Empty(t, client.server.ntfnMgr.queueNotification)
+}
+
+func TestRescanFixedRangeRemoved(t *testing.T) {
+	client, cmd := newRescanClient(t)
+	checkRescanPauses(t, client, 0, nil)
+	chain := client.server.cfg.Chain
+	end := chain.BestSnapshot()
+	stop := end.Hash.String()
+	cmd.EndBlock = &stop
+	start, err := chain.BlockHashByHeight(1)
+	require.NoError(t, err)
+	require.NoError(t, chain.InvalidateBlock(start))
+	_, _, err = scanBlockChunks(client, cmd, &rescanKeys{}, 1, end.Height, start)
+	require.ErrorIs(t, err, &ErrRescanReorg)
 	require.Empty(t, client.ntfnChan)
 }
