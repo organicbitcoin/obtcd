@@ -3637,23 +3637,41 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 	return result, nil
 }
 
-func verifyChain(s *rpcServer, level, depth int32) error {
+func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) error {
 	best := s.cfg.Chain.BestSnapshot()
-	finishHeight := best.Height - depth
-	if finishHeight < 0 {
-		finishHeight = 0
+	// Zero requests the entire chain back to the genesis anchor. Bound
+	// positive depths to the same range before subtracting.
+	if depth == 0 || depth > best.Height {
+		depth = best.Height
 	}
+	finishHeight := best.Height - depth
 	rpcsLog.Infof("Verifying chain for %d blocks at level %d",
-		best.Height-finishHeight, level)
+		depth, level)
 
+	expected := best.Hash
 	for height := best.Height; height > finishHeight; height-- {
-		// Level 0 just looks up the block.
+		select {
+		case <-closeChan:
+			return ErrClientQuit
+		case <-s.quit:
+			return ErrClientQuit
+		default:
+		}
+
+		// Follow the original tip's ancestry. A different readable
+		// block at the requested height does not verify this chain.
 		block, err := s.cfg.Chain.BlockByHeight(height)
 		if err != nil {
 			rpcsLog.Errorf("Verify is unable to fetch block at "+
 				"height %d: %v", height, err)
 			return err
 		}
+
+		if *block.Hash() != expected {
+			return fmt.Errorf("unexpected block at height %d: got %s, expected %s",
+				height, block.Hash(), expected)
+		}
+		expected = block.MsgBlock().Header.PrevBlock
 
 		// Level 1 does basic chain sanity checks.
 		if level > 0 {
@@ -3676,7 +3694,7 @@ func verifyChain(s *rpcServer, level, depth int32) error {
 func handleVerifyChain(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.VerifyChainCmd)
 
-	var checkLevel, checkDepth int32
+	checkLevel, checkDepth := int32(3), int32(288)
 	if c.CheckLevel != nil {
 		checkLevel = *c.CheckLevel
 	}
@@ -3684,7 +3702,14 @@ func handleVerifyChain(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		checkDepth = *c.CheckDepth
 	}
 
-	err := verifyChain(s, checkLevel, checkDepth)
+	if checkLevel < 0 || checkDepth < 0 {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			"Check level and depth must be non-negative")
+	}
+	err := verifyChain(s, checkLevel, checkDepth, closeChan)
+	if errors.Is(err, ErrClientQuit) {
+		return nil, err
+	}
 	return err == nil, nil
 }
 
