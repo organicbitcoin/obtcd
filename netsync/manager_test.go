@@ -194,7 +194,7 @@ func TestStartSyncSkipsDisconnectedCandidates(t *testing.T) {
 
 	sm.startSync()
 
-	require.Same(t, fallbackPeer, sm.syncPeer)
+	require.Same(t, fallbackPeer, sm.syncPeer.Load())
 }
 
 func TestHandleDonePeerMsgPromotesBackupPeerAndClearsRequestedState(t *testing.T) {
@@ -212,7 +212,7 @@ func TestHandleDonePeerMsgPromotesBackupPeerAndClearsRequestedState(t *testing.T
 	syncState := newCandidatePeerState()
 	sm.peerStates[backupPeer] = backupState
 	sm.peerStates[syncPeer] = syncState
-	sm.syncPeer = syncPeer
+	sm.syncPeer.Store(syncPeer)
 
 	txHash := chainhash.Hash{0x01}
 	blockHash := chainhash.Hash{0x02}
@@ -227,7 +227,7 @@ func TestHandleDonePeerMsgPromotesBackupPeerAndClearsRequestedState(t *testing.T
 	require.False(t, exists)
 	require.Empty(t, sm.requestedTxns)
 	require.Empty(t, sm.requestedBlocks)
-	require.Same(t, backupPeer, sm.syncPeer)
+	require.Same(t, backupPeer, sm.syncPeer.Load())
 }
 
 func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
@@ -245,7 +245,7 @@ func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
 	stalledState := newCandidatePeerState()
 	sm.peerStates[backupPeer] = backupState
 	sm.peerStates[stalledPeer] = stalledState
-	sm.syncPeer = stalledPeer
+	sm.syncPeer.Store(stalledPeer)
 	sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Second)
 
 	txHash := chainhash.Hash{0x03}
@@ -262,7 +262,7 @@ func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 	require.Empty(t, sm.requestedTxns)
 	require.Empty(t, sm.requestedBlocks)
-	require.Same(t, backupPeer, sm.syncPeer)
+	require.Same(t, backupPeer, sm.syncPeer.Load())
 }
 
 func TestHandleInvMsgIgnoresNonSyncPeerWhileCatchingUp(t *testing.T) {
@@ -276,7 +276,7 @@ func TestHandleInvMsgIgnoresNonSyncPeerWhileCatchingUp(t *testing.T) {
 		t, params, 6, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:18562",
 	)
 
-	sm.syncPeer = syncPeer
+	sm.syncPeer.Store(syncPeer)
 	sm.peerStates[syncPeer] = newCandidatePeerState()
 	otherState := newCandidatePeerState()
 	sm.peerStates[otherPeer] = otherState
