@@ -1367,15 +1367,14 @@ func handleGetBlockCount(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 // handleGetBlockHash implements the getblockhash command.
 func handleGetBlockHash(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetBlockHashCmd)
-	hash, err := s.cfg.Chain.BlockHashByHeight(int32(c.Index))
-	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCOutOfRange,
-			Message: "Block number out of range",
+	// The RPC accepts a wider integer than the chain height.
+	if c.Index >= 0 && c.Index <= math.MaxInt32 {
+		hash, err := s.cfg.Chain.BlockHashByHeight(int32(c.Index))
+		if err == nil {
+			return hash.String(), nil
 		}
 	}
-
-	return hash.String(), nil
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCOutOfRange, "Block number out of range")
 }
 
 // handleGetBlockHeader implements the getblockheader command.
@@ -2469,73 +2468,66 @@ func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	// per second from invalid values.  When it's negative, use the current
 	// best block height.
 	best := s.cfg.Chain.BestSnapshot()
-	endHeight := int32(-1)
-	if c.Height != nil {
-		endHeight = int32(*c.Height)
+	endHeight := int64(best.Height)
+	if c.Height != nil && *c.Height >= 0 {
+		endHeight = int64(*c.Height)
 	}
-	if endHeight > best.Height || endHeight == 0 {
+	if endHeight > int64(best.Height) || endHeight == 0 {
 		return float64(0), nil
 	}
-	if endHeight < 0 {
-		endHeight = best.Height
-	}
 
-	// Calculate the number of blocks per retarget interval based on the
-	// chain parameters.
-	blocksPerRetarget := int32(s.cfg.ChainParams.TargetTimespan /
-		s.cfg.ChainParams.TargetTimePerBlock)
-
-	// Calculate the starting block height based on the passed number of
-	// blocks.  When the passed value is negative, use the last block the
-	// difficulty changed as the starting height.  Also make sure the
-	// starting height is not before the beginning of the chain.
-	numBlocks := int32(120)
+	// Keep the full input width until the window has been bounded.
+	numBlocks := int64(120)
 	if c.Blocks != nil {
-		numBlocks = int32(*c.Blocks)
+		numBlocks = int64(*c.Blocks)
 	}
-	var startHeight int32
 	if numBlocks <= 0 {
-		startHeight = endHeight - ((endHeight % blocksPerRetarget) + 1)
-	} else {
-		startHeight = endHeight - numBlocks
+		blocksPerRetarget := int64(s.cfg.ChainParams.TargetTimespan /
+			s.cfg.ChainParams.TargetTimePerBlock)
+		numBlocks = endHeight%blocksPerRetarget + 1
 	}
-	if startHeight < 0 {
-		startHeight = 0
-	}
+	startHeight := max(endHeight-numBlocks, 0)
 	rpcsLog.Debugf("Calculating network hashes per second from %d to %d",
 		startHeight, endHeight)
 
-	// Find the min and max block timestamps as well as calculate the total
-	// amount of work that happened between the start and end blocks.
-	var minTimestamp, maxTimestamp time.Time
-	totalWork := big.NewInt(0)
-	for curHeight := startHeight; curHeight <= endHeight; curHeight++ {
-		hash, err := s.cfg.Chain.BlockHashByHeight(curHeight)
+	// Follow one branch from the selected endpoint even if the active
+	// chain changes while collecting timestamps.
+	hash := best.Hash
+	if endHeight != int64(best.Height) {
+		endHash, err := s.cfg.Chain.BlockHashByHeight(int32(endHeight))
 		if err != nil {
 			context := "Failed to fetch block hash"
 			return nil, internalRPCError(err.Error(), context)
 		}
+		hash = *endHash
+	}
 
-		// Fetch the header from chain.
-		header, err := s.cfg.Chain.HeaderByHash(hash)
+	var minTimestamp, maxTimestamp time.Time
+	totalWork := big.NewInt(0)
+	for height := endHeight; height >= startHeight; height-- {
+		select {
+		case <-closeChan:
+			return nil, ErrClientQuit
+		default:
+		}
+		header, err := s.cfg.Chain.HeaderByHash(&hash)
 		if err != nil {
 			context := "Failed to fetch block header"
 			return nil, internalRPCError(err.Error(), context)
 		}
 
-		if curHeight == startHeight {
+		if height == endHeight || header.Timestamp.Before(minTimestamp) {
 			minTimestamp = header.Timestamp
-			maxTimestamp = minTimestamp
-		} else {
-			totalWork.Add(totalWork, blockchain.CalcWork(header.Bits))
-
-			if minTimestamp.After(header.Timestamp) {
-				minTimestamp = header.Timestamp
-			}
-			if maxTimestamp.Before(header.Timestamp) {
-				maxTimestamp = header.Timestamp
-			}
 		}
+		if height == endHeight || header.Timestamp.After(maxTimestamp) {
+			maxTimestamp = header.Timestamp
+		}
+		// The first timestamp bounds the interval. Its own work
+		// predates the interval.
+		if height > startHeight {
+			totalWork.Add(totalWork, blockchain.CalcWork(header.Bits))
+		}
+		hash = header.PrevBlock
 	}
 
 	// Calculate the difference in seconds between the min and max block
