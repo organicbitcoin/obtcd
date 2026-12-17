@@ -324,7 +324,7 @@ func (m *CPUMiner) generateBlocks(quit chan struct{}) {
 	ticker := time.NewTicker(time.Second * hashUpdateSecs)
 	defer ticker.Stop()
 
-	// Retry readiness checks once a second, but let Stop and worker
+	// Retry unavailable work once a second, but let Stop and worker
 	// reductions wake an idle worker immediately.
 	waitForRetry := func() {
 		select {
@@ -378,6 +378,9 @@ out:
 			errStr := fmt.Sprintf("Failed to create new block "+
 				"template: %v", err)
 			log.Errorf(errStr)
+			// A temporary index failure can persist for many
+			// attempts. Avoid a tight loop while it recovers.
+			waitForRetry()
 			continue
 		}
 

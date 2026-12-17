@@ -130,3 +130,49 @@ func TestContinuousMiningRetries(t *testing.T) {
 	require.EqualValues(t, 2, best.Height)
 	require.Equal(t, *accepted.Hash(), best.Hash)
 }
+
+// A transient expiry snapshot error must leave the tip untouched and retry
+// on the next readiness interval, without spinning on the unavailable index.
+func TestContinuousTemplateRecovery(t *testing.T) {
+	h := setupMinerHarness(t, 109)
+	defer h.cleanup()
+	failure := errors.New("temporary snapshot error")
+	h.generator.SetExpiryCommitmentSource(&failOnceSnapshot{h.reapIndex, failure})
+	m := newTestMiner(h)
+	m.SetNumWorkers(1)
+	defer m.Stop()
+
+	// Only the worker accesses this state until Stop joins it.
+	var attempts []time.Time
+	var accepted bool
+	var submitErr error
+	finished := make(chan struct{})
+	m.cfg.ConnectedCount = func() int32 {
+		select {
+		case <-finished:
+			return 0
+		default:
+			attempts = append(attempts, time.Now())
+			return 1
+		}
+	}
+	m.cfg.ProcessBlock = func(block *btcutil.Block, flags blockchain.BehaviorFlags) (bool, error) {
+		main, orphan, err := h.chain.ProcessBlock(block, flags)
+		accepted = main && !orphan
+		submitErr = err
+		close(finished)
+		return orphan, err
+	}
+	m.Start()
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("continuous miner did not recover from a template failure")
+	}
+	m.Stop()
+	require.NoError(t, submitErr)
+	require.True(t, accepted)
+	require.EqualValues(t, 110, h.chain.BestSnapshot().Height)
+	require.Len(t, attempts, 2)
+	require.GreaterOrEqual(t, attempts[1].Sub(attempts[0]), time.Second)
+}
