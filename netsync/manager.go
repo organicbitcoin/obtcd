@@ -1508,13 +1508,11 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		if current && sm.feeEstimator != nil {
 			err := sm.feeEstimator.RegisterBlock(block)
 
-			// If an error is somehow generated then the fee estimator
-			// has entered an invalid state. Since it doesn't know how
-			// to recover, create a new one.
+			// RPC, mempool and the server's saved state all use this
+			// instance. Restart its window at the first current block.
 			if err != nil {
-				sm.feeEstimator = mempool.NewFeeEstimator(
-					mempool.DefaultEstimateFeeMaxRollback,
-					mempool.DefaultEstimateFeeMinRegisteredBlocks)
+				log.Warnf("Restarting fee estimation at height %d: %v", block.Height(), err)
+				sm.feeEstimator.Reset(block)
 			}
 		}
 
@@ -1541,7 +1539,12 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 
 		// Rollback previous block recorded by the fee estimator.
 		if sm.feeEstimator != nil {
-			sm.feeEstimator.Rollback(block.Hash())
+			err := sm.feeEstimator.Rollback(block.Hash())
+			// Blocks skipped during catch-up were never sampled. Only
+			// reset if the estimator cannot undo its own tip.
+			if err != nil && sm.feeEstimator.LastKnownHeight() == block.Height() {
+				sm.feeEstimator.Reset(nil)
+			}
 		}
 	}
 }
