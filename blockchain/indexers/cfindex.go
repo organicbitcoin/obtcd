@@ -56,22 +56,39 @@ var (
 	zeroHash chainhash.Hash
 )
 
+func filterIndexBucket(tx database.Tx, key []byte) (database.Bucket, error) {
+	parent, err := requiredIndexBucket(tx.Metadata(), cfIndexParentBucketKey)
+	if err != nil {
+		return nil, err
+	}
+	return requiredIndexBucket(parent, key)
+}
+
 // dbFetchFilterIdxEntry retrieves a data blob from the filter index database.
 // An entry's absence is not considered an error.
 func dbFetchFilterIdxEntry(dbTx database.Tx, key []byte, h *chainhash.Hash) ([]byte, error) {
-	idx := dbTx.Metadata().Bucket(cfIndexParentBucketKey).Bucket(key)
+	idx, err := filterIndexBucket(dbTx, key)
+	if err != nil {
+		return nil, err
+	}
 	return idx.Get(h[:]), nil
 }
 
 // dbStoreFilterIdxEntry stores a data blob in the filter index database.
 func dbStoreFilterIdxEntry(dbTx database.Tx, key []byte, h *chainhash.Hash, f []byte) error {
-	idx := dbTx.Metadata().Bucket(cfIndexParentBucketKey).Bucket(key)
+	idx, err := filterIndexBucket(dbTx, key)
+	if err != nil {
+		return err
+	}
 	return idx.Put(h[:], f)
 }
 
 // dbDeleteFilterIdxEntry deletes a data blob from the filter index database.
 func dbDeleteFilterIdxEntry(dbTx database.Tx, key []byte, h *chainhash.Hash) error {
-	idx := dbTx.Metadata().Bucket(cfIndexParentBucketKey).Bucket(key)
+	idx, err := filterIndexBucket(dbTx, key)
+	if err != nil {
+		return err
+	}
 	return idx.Delete(h[:])
 }
 
@@ -98,7 +115,16 @@ func (idx *CfIndex) NeedsInputs() bool {
 // Init initializes the hash-based cf index. This is part of the Indexer
 // interface.
 func (idx *CfIndex) Init() error {
-	return nil // Nothing to do.
+	return idx.db.View(func(tx database.Tx) error {
+		for _, keys := range [][][]byte{cfIndexKeys, cfHeaderKeys, cfHashKeys} {
+			for _, key := range keys {
+				if _, err := filterIndexBucket(tx, key); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // Key returns the database key to use for the index as a byte slice. This is
