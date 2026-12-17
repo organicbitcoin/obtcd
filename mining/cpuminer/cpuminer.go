@@ -219,6 +219,14 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 		enOffset = 0
 	}
 
+	return m.solveBlockFrom(msgBlock, blockHeight, ticker, quit, enOffset, 0)
+}
+
+// solveBlockFrom searches from the supplied coinbase and header nonces.
+// Subsequent coinbases always start at header nonce zero.
+func (m *CPUMiner) solveBlockFrom(msgBlock *wire.MsgBlock, blockHeight int32,
+	ticker *time.Ticker, quit <-chan struct{}, enOffset uint64, firstNonce uint32) bool {
+
 	// Create some convenience variables.
 	header := &msgBlock.Header
 	targetDifficulty := blockchain.CompactToBig(header.Bits)
@@ -231,16 +239,20 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 	// Note that the entire extra nonce range is iterated and the offset is
 	// added relying on the fact that overflow will wrap around 0 as
 	// provided by the Go spec.
-	for extraNonce := uint64(0); extraNonce < maxExtraNonce; extraNonce++ {
+	for extraNonce := uint64(0); ; extraNonce++ {
 		// Update the extra nonce in the block template with the
 		// new value by regenerating the coinbase script and
 		// setting the merkle root to the new value.
-		m.g.UpdateExtraNonce(msgBlock, blockHeight, extraNonce+enOffset)
+		if err := m.g.UpdateExtraNonce(msgBlock, blockHeight, extraNonce+enOffset); err != nil {
+			log.Errorf("Failed to update extra nonce: %v", err)
+			return false
+		}
 
 		// Search through the entire nonce range for a solution while
 		// periodically checking for early quit and stale block
 		// conditions along with updates to the speed monitor.
-		for i := uint32(0); i <= maxNonce; i++ {
+		// The counter must be able to advance past the last uint32.
+		for i := uint64(firstNonce); i <= uint64(maxNonce); i++ {
 			select {
 			case <-quit:
 				return false
@@ -266,7 +278,11 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 					return false
 				}
 
-				m.g.UpdateBlockTime(msgBlock)
+				if err := m.g.UpdateBlockTime(msgBlock); err != nil {
+					log.Errorf("Failed to update block time: %v", err)
+					return false
+				}
+				targetDifficulty = blockchain.CompactToBig(header.Bits)
 
 			default:
 				// Non-blocking select to fall through
@@ -276,20 +292,21 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 			// hash is actually a double sha256 (two hashes), so
 			// increment the number of hashes completed for each
 			// attempt accordingly.
-			header.Nonce = i
+			header.Nonce = uint32(i)
 			hash := header.BlockHash()
 			hashesCompleted += 2
 
-			// The block is solved when the new block hash is less
-			// than the target difficulty.  Yay!
+			// The hash must meet the target in this header.
 			if blockchain.HashToBig(&hash).Cmp(targetDifficulty) <= 0 {
 				m.updateHashes <- hashesCompleted
 				return true
 			}
 		}
+		if extraNonce == maxExtraNonce {
+			return false
+		}
+		firstNonce = 0
 	}
-
-	return false
 }
 
 // generateBlocks is a worker that is controlled by the miningWorkerController.
@@ -358,7 +375,7 @@ out:
 		// with false when conditions that trigger a stale block, so
 		// a new block template can be generated.  When the return is
 		// true a solution was found, so submit the solved block.
-		if m.solveBlock(template.Block, curHeight+1, ticker, quit) {
+		if m.solveBlock(template.Block, template.Height, ticker, quit) {
 			block := btcutil.NewBlock(template.Block)
 			_ = m.submitBlock(block)
 		}
