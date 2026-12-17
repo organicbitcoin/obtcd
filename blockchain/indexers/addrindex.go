@@ -658,13 +658,12 @@ func (idx *AddrIndex) NeedsInputs() bool {
 	return true
 }
 
-// Init is only provided to satisfy the Indexer interface as there is nothing to
-// initialize for this index.
-//
-// This is part of the Indexer interface.
+// Init verifies the address bucket even when the index is already caught up.
 func (idx *AddrIndex) Init() error {
-	// Nothing to do.
-	return nil
+	return idx.db.View(func(tx database.Tx) error {
+		_, err := requiredIndexBucket(tx.Metadata(), addrIndexKey)
+		return err
+	})
 }
 
 // Key returns the database key to use for the index as a byte slice.
@@ -797,7 +796,10 @@ func (idx *AddrIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	}
 
 	// Add all of the index entries for each address.
-	addrIdxBucket := dbTx.Metadata().Bucket(addrIndexKey)
+	addrIdxBucket, err := requiredIndexBucket(dbTx.Metadata(), addrIndexKey)
+	if err != nil {
+		return err
+	}
 	for addrKey, txIdxs := range addrsToTxns {
 		for _, txIdx := range txIdxs {
 			err := dbPutAddrIndexEntry(addrIdxBucket, addrKey,
@@ -826,7 +828,10 @@ func (idx *AddrIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	}
 
 	// Remove all of the index entries for each address.
-	bucket := dbTx.Metadata().Bucket(addrIndexKey)
+	bucket, err := requiredIndexBucket(dbTx.Metadata(), addrIndexKey)
+	if err != nil {
+		return err
+	}
 	for addrKey, txIdxs := range addrsToTxns {
 		err := dbRemoveAddrIndexEntries(bucket, addrKey, len(txIdxs))
 		if err != nil {
@@ -866,8 +871,10 @@ func (idx *AddrIndex) TxRegionsForAddress(dbTx database.Tx, addr btcutil.Address
 			return dbRegionBlockHash(dbTx, id)
 		}
 
-		var err error
-		addrIdxBucket := dbTx.Metadata().Bucket(addrIndexKey)
+		addrIdxBucket, err := requiredIndexBucket(dbTx.Metadata(), addrIndexKey)
+		if err != nil {
+			return err
+		}
 		regions, skipped, err = dbFetchAddrIndexEntries(addrIdxBucket,
 			addrKey, numToSkip, numRequested, reverse,
 			fetchBlockHash)

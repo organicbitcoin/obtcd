@@ -1,0 +1,120 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package expiryindex
+
+import (
+	"testing"
+
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExpiryIndexPublishedState(t *testing.T) {
+	check := func(t *testing.T, change func(database.Tx) error) {
+		t.Helper()
+		db, idx, cleanup := setupSafetyIndex(t)
+		defer cleanup()
+		block, _, _ := buildSafetyBlock(t, 12, chainhash.Hash{}, true)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return idx.ConnectBlock(tx, block, nil)
+		}))
+		require.NoError(t, db.Update(change))
+		before, err := idx.GetStats()
+		require.NoError(t, err)
+		require.Positive(t, before.TotalUTXOs)
+		reopened, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+		require.NoError(t, err)
+		reopened.SetChainAccessor(&safetyMockChain{bestHeight: block.Height()})
+		err = reopened.Init()
+		require.Error(t, err)
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		require.False(t, reopened.initialized)
+		after, err := idx.GetStats()
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+		hash, height, err := idx.IndexTip()
+		require.NoError(t, err)
+		require.Equal(t, block.Hash(), hash)
+		require.Equal(t, block.Height(), height)
+
+		// Explicit recovery must still be able to recreate missing buckets.
+		require.NoError(t, ReindexExpiryIndex(db))
+		fresh, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+		require.NoError(t, err)
+		require.NoError(t, fresh.Init())
+		stats, err := fresh.AuditStats()
+		require.NoError(t, err)
+		require.EqualValues(t, -1, stats.TipHeight)
+		require.Zero(t, stats.TotalUTXOs)
+	}
+	t.Run("missing accumulator", func(t *testing.T) {
+		check(t, func(tx database.Tx) error {
+			return tx.Metadata().Bucket(bktExpiryMeta).Delete(keyAccumulatorState)
+		})
+	})
+	t.Run("invalid accumulator", func(t *testing.T) {
+		check(t, func(tx database.Tx) error {
+			return dbPutIndexMeta(tx, keyAccumulatorState, make([]byte, muhashSerializedSize))
+		})
+	})
+	t.Run("outputs without expiry keys", func(t *testing.T) {
+		check(t, func(tx database.Tx) error {
+			return dbPutIndexMeta(tx, keyStatsTotalExpiryKeys, encodeStatsCounter(0))
+		})
+	})
+	for _, name := range expiryDataBuckets {
+		t.Run("missing "+string(name), func(t *testing.T) {
+			check(t, func(tx database.Tx) error { return tx.Metadata().DeleteBucket(name) })
+		})
+		t.Run("empty "+string(name), func(t *testing.T) {
+			check(t, func(tx database.Tx) error {
+				if err := tx.Metadata().DeleteBucket(name); err != nil {
+					return err
+				}
+				_, err := tx.Metadata().CreateBucket(name)
+				return err
+			})
+		})
+	}
+}
+
+func TestExpiryIndexEmptyBeforeScan(t *testing.T) {
+	db, _, cleanup := setupSafetyIndex(t)
+	defer cleanup()
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		if err := dbPutTipHeightIndexed(tx, 0); err != nil {
+			return err
+		}
+		return dbPutAccumulatorTipHash(tx, chaincfg.ObtcRegTestParams.GenesisHash)
+	}))
+	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+	require.NoError(t, err)
+	require.NoError(t, idx.Init())
+	snapshot, err := idx.GetAccumulatorSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, NewMuHash().Digest(), snapshot.Root)
+}
+
+func TestExpiryIndexPublishedLegacyStats(t *testing.T) {
+	db, idx, cleanup := setupSafetyIndex(t)
+	defer cleanup()
+	block, _, _ := buildSafetyBlock(t, 12, chainhash.Hash{}, true)
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		if err := idx.ConnectBlock(tx, block, nil); err != nil {
+			return err
+		}
+		return removePersistedStats(tx)
+	}))
+	reopened, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Init())
+	stats, err := reopened.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, block.Height(), stats.TipHeight)
+	require.Positive(t, stats.TotalUTXOs)
+}
