@@ -18,9 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestGetTxOutMempool(t *testing.T) {
+func newMempoolRPC(t *testing.T, outputs int) (*rpcServer, *mempool.TxPool) {
+	t.Helper()
 	height := int32(chaincfg.ObtcRegTestParams.CoinbaseMaturity)
-	s := newPreviewRPC(t, height, 2)
+	s := newPreviewRPC(t, height, outputs)
 	chain := s.cfg.Chain
 	pool := mempool.New(&mempool.Config{
 		Policy: mempool.Policy{
@@ -40,6 +41,13 @@ func TestGetTxOutMempool(t *testing.T) {
 		HashCache:          txscript.NewHashCache(100),
 	})
 	s.cfg.TxMemPool = pool
+	return s, pool
+}
+
+func TestGetTxOutMempool(t *testing.T) {
+	s, pool := newMempoolRPC(t, 2)
+	chain := s.cfg.Chain
+	height := int32(chaincfg.ObtcRegTestParams.CoinbaseMaturity)
 	block, err := chain.BlockByHeight(1)
 	require.NoError(t, err)
 	mined := wire.OutPoint{Hash: *block.Transactions()[0].Hash()}

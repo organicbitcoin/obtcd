@@ -967,8 +967,15 @@ func (m *wsNotificationManager) addSpentRequests(opMap map[wire.OutPoint]map[cha
 		}
 	}
 
+	// Only the registering client needs the current mempool spend.
+	// Existing subscribers will still be notified on confirmation.
 	for _, spend := range spends {
-		m.notifyForTx(opMap, nil, spend, nil)
+		msg, err := newRedeemingTxNotification(txHexString(spend.MsgTx()), spend.Index(), nil)
+		if err != nil {
+			rpcsLog.Warnf("Failed to marshal redeemingtx notification: %v", err)
+			continue
+		}
+		wsc.QueueNotification(msg)
 	}
 }
 
@@ -1050,8 +1057,9 @@ func (m *wsNotificationManager) notifyForTxOuts(ops map[wire.OutPoint]map[chan s
 		return
 	}
 
-	txHex := ""
-	wscNotified := make(map[chan struct{}]struct{})
+	// Group matches by client so a child spending multiple watched
+	// outputs is reported once, after the parent transaction.
+	matches := make(map[*wsClient][]*wire.OutPoint)
 	for i, txOut := range tx.MsgTx().TxOut {
 		_, txAddrs, _, err := txscript.ExtractPkScriptAddrs(
 			txOut.PkScript, m.server.cfg.ChainParams)
@@ -1059,33 +1067,32 @@ func (m *wsNotificationManager) notifyForTxOuts(ops map[wire.OutPoint]map[chan s
 			continue
 		}
 
-		for _, txAddr := range txAddrs {
-			cmap, ok := addrs[txAddr.EncodeAddress()]
-			if !ok {
-				continue
-			}
-
-			if txHex == "" {
-				txHex = txHexString(tx.MsgTx())
-			}
-			ntfn := btcjson.NewRecvTxNtfn(txHex, blockDetails(block,
-				tx.Index()))
-
-			marshalledJSON, err := btcjson.MarshalCmd(btcjson.RpcVersion1, nil, ntfn)
-			if err != nil {
-				rpcsLog.Errorf("Failed to marshal processedtx notification: %v", err)
-				continue
-			}
-
-			op := []*wire.OutPoint{wire.NewOutPoint(tx.Hash(), uint32(i))}
-			for wscQuit, wsc := range cmap {
-				m.addSpentRequests(ops, wsc, op)
-
-				if _, ok := wscNotified[wscQuit]; !ok {
-					wscNotified[wscQuit] = struct{}{}
-					wsc.QueueNotification(marshalledJSON)
+		var op *wire.OutPoint
+		for _, addr := range txAddrs {
+			for _, wsc := range addrs[addr.EncodeAddress()] {
+				if op == nil {
+					op = wire.NewOutPoint(tx.Hash(), uint32(i))
+				}
+				// Multiple addresses can match the same output.
+				points := matches[wsc]
+				if len(points) == 0 || points[len(points)-1] != op {
+					matches[wsc] = append(points, op)
 				}
 			}
+		}
+	}
+	if len(matches) == 0 {
+		return
+	}
+	ntfn := btcjson.NewRecvTxNtfn(txHexString(tx.MsgTx()), blockDetails(block, tx.Index()))
+	msg, err := btcjson.MarshalCmd(btcjson.RpcVersion1, nil, ntfn)
+	if err != nil {
+		rpcsLog.Errorf("Failed to marshal processedtx notification: %v", err)
+		return
+	}
+	for wsc, points := range matches {
+		if wsc.QueueNotification(msg) == nil {
+			m.addSpentRequests(ops, wsc, points)
 		}
 	}
 }
