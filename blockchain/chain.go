@@ -1348,6 +1348,16 @@ func (b *BlockChain) BestSnapshot() *BestState {
 	return snapshot
 }
 
+// IsBestSnapshot reports whether a snapshot is still current after any
+// in-flight chain update. A writer commits its index changes before publishing
+// the corresponding best state. Wait for that publication before comparing.
+// The caller must not hold the chain lock.
+func (b *BlockChain) IsBestSnapshot(snapshot *BestState) bool {
+	b.chainLock.RLock()
+	defer b.chainLock.RUnlock()
+	return b.BestSnapshot() == snapshot
+}
+
 // TipStatus is the status of a chain tip.
 type TipStatus byte
 
