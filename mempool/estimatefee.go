@@ -195,6 +195,31 @@ func NewFeeEstimator(maxRollback, minRegisteredBlocks uint32) *FeeEstimator {
 	}
 }
 
+// Reset discards samples and rollback history without replacing the shared
+// estimator or changing its configuration. If block is non-nil it becomes
+// the first registered block of the new observation window.
+func (ef *FeeEstimator) Reset(block *btcutil.Block) {
+	ef.mtx.Lock()
+	defer ef.mtx.Unlock()
+
+	ef.lastKnownHeight = mining.UnminedHeight
+	ef.numBlocksRegistered = 0
+	ef.observed = make(map[chainhash.Hash]*observedTransaction)
+	clear(ef.bin[:])
+	ef.cached = nil
+	ef.dropped = nil
+	if block == nil {
+		return
+	}
+
+	// No transactions were observed before this new starting point.
+	ef.lastKnownHeight = block.Height()
+	ef.numBlocksRegistered = 1
+	if ef.maxRollback != 0 {
+		ef.dropped = []*registeredBlock{{hash: *block.Hash()}}
+	}
+}
+
 // ObserveTransaction is called when a new transaction is observed in the mempool.
 func (ef *FeeEstimator) ObserveTransaction(t *TxDesc) {
 	ef.mtx.Lock()
