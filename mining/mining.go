@@ -531,9 +531,13 @@ func (g *BlkTmplGenerator) NewBlockTemplate(payToAddress btcutil.Address) (*Bloc
 
 mempoolLoop:
 	for _, txDesc := range sourceTxns {
+		// Concurrent template builders can receive the same descriptor.
+		// Share the read-only wire message but keep lazy transaction and
+		// witness caches private to this build.
+		tx := btcutil.NewTx(txDesc.Tx.MsgTx())
+
 		// A block can't have more than one coinbase or contain
 		// non-finalized transactions.
-		tx := txDesc.Tx
 		if blockchain.IsCoinBase(tx) {
 			log.Tracef("Skipping coinbase tx %s", tx.Hash())
 			continue

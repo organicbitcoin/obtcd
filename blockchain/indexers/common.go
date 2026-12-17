@@ -10,6 +10,7 @@ package indexers
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
@@ -26,6 +27,19 @@ var (
 	// to a user-requested interrupt.
 	errInterruptRequested = errors.New("interrupt requested")
 )
+
+// A retained index tip prevents automatic creation of missing data buckets.
+// Return a storage error rather than proceeding with a partial index.
+func requiredIndexBucket(parent database.Bucket, name []byte) (database.Bucket, error) {
+	bucket := parent.Bucket(name)
+	if bucket == nil {
+		return nil, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("missing index bucket %q", name),
+		}
+	}
+	return bucket, nil
+}
 
 // NeedsInputser provides a generic interface for an indexer to specify the it
 // requires the ability to look up inputs for a transaction.

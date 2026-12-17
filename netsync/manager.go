@@ -136,6 +136,7 @@ type isCurrentMsg struct {
 // exclusive access over the manager until a receive is performed on the
 // unpause channel.
 type pauseMsg struct {
+	paused  chan struct{}
 	unpause <-chan struct{}
 }
 
@@ -1416,7 +1417,9 @@ out:
 				msg.reply <- sm.current()
 
 			case pauseMsg:
-				// Wait until the sender unpauses the manager.
+				// The queue is buffered. Confirm exclusive access only
+				// after handling all messages ahead of this pause.
+				close(msg.paused)
 				select {
 				case <-msg.unpause:
 				case <-sm.quit:
@@ -1470,10 +1473,10 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 
 	// A block has been connected to the main block chain.
 	case blockchain.NTBlockConnected:
-		// Don't attempt to update the mempool if we're not current.
-		// The mempool is empty and the fee estimator is useless unless
-		// we're caught up.
-		if !sm.current() {
+		// The pool is normally empty during initial sync. A disconnect
+		// or a local submission can populate it while catching up.
+		current := sm.current()
+		if !current && sm.txMemPool.IsEmpty() {
 			return
 		}
 
@@ -1496,11 +1499,13 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			sm.txMemPool.RemoveOrphan(tx)
 			sm.peerNotifier.TransactionConfirmed(tx)
 			acceptedTxs := sm.txMemPool.ProcessOrphans(tx)
-			sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+			if current {
+				sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+			}
 		}
 
-		// Register block with the fee estimator, if it exists.
-		if sm.feeEstimator != nil {
+		// Only sample blocks for fee estimation after catching up.
+		if current && sm.feeEstimator != nil {
 			err := sm.feeEstimator.RegisterBlock(block)
 
 			// If an error is somehow generated then the fee estimator
@@ -1524,9 +1529,9 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// Reinsert all of the transactions (except the coinbase) into
 		// the transaction pool.
 		for _, tx := range block.Transactions()[1:] {
-			_, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,
+			missing, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,
 				false, false)
-			if err != nil {
+			if err != nil || len(missing) != 0 {
 				// Remove the transaction and all transactions
 				// that depend on it if it wasn't accepted into
 				// the transaction pool.
@@ -1558,6 +1563,8 @@ func cancelQueued(m interface{}) {
 		msg.reply <- processBlockResponse{err: ErrShutdown}
 	case isCurrentMsg:
 		msg.reply <- false
+	case pauseMsg:
+		close(msg.paused)
 	}
 }
 
@@ -1678,14 +1685,17 @@ func (sm *SyncManager) IsCurrent() bool {
 	return <-reply
 }
 
-// Pause pauses the sync manager until the returned channel is closed.
+// Pause waits for the handler to finish earlier requests, then pauses it
+// until the returned channel is closed. Shutdown releases waiting callers.
 //
 // Note that while paused, all peer and block processing is halted.  The
 // message sender should avoid pausing the sync manager for long durations.
 func (sm *SyncManager) Pause() chan<- struct{} {
-	c := make(chan struct{})
-	sm.enqueue(pauseMsg{c})
-	return c
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	sm.enqueue(pauseMsg{paused: paused, unpause: resume})
+	<-paused
+	return resume
 }
 
 // New constructs a new SyncManager. Use Start to begin processing asynchronous
