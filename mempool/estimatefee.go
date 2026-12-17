@@ -182,6 +182,10 @@ type FeeEstimator struct {
 	// Transactions that have been removed from the bins. This allows us to
 	// revert in case of an orphaned block.
 	dropped []*registeredBlock
+
+	// Older snapshots retained mined samples after their rollback
+	// records expired. Compact once when updating a restored estimator.
+	needsPrune bool
 }
 
 // NewFeeEstimator creates a FeeEstimator for which at most maxRollback blocks
@@ -196,6 +200,31 @@ func NewFeeEstimator(maxRollback, minRegisteredBlocks uint32) *FeeEstimator {
 		maxReplacements:     estimateFeeMaxReplacements,
 		observed:            make(map[chainhash.Hash]*observedTransaction),
 		dropped:             make([]*registeredBlock, 0, maxRollback),
+	}
+}
+
+// Reset discards samples and rollback history without replacing the shared
+// estimator or changing its configuration. If block is non-nil it becomes
+// the first registered block of the new observation window.
+func (ef *FeeEstimator) Reset(block *btcutil.Block) {
+	ef.mtx.Lock()
+	defer ef.mtx.Unlock()
+
+	ef.lastKnownHeight = mining.UnminedHeight
+	ef.numBlocksRegistered = 0
+	ef.observed = make(map[chainhash.Hash]*observedTransaction)
+	clear(ef.bin[:])
+	ef.cached = nil
+	ef.dropped = nil
+	if block == nil {
+		return
+	}
+
+	// No transactions were observed before this new starting point.
+	ef.lastKnownHeight = block.Height()
+	ef.numBlocksRegistered = 1
+	if ef.maxRollback != 0 {
+		ef.dropped = []*registeredBlock{{hash: *block.Hash()}}
 	}
 }
 
@@ -223,6 +252,29 @@ func (ef *FeeEstimator) ObserveTransaction(t *TxDesc) {
 	}
 }
 
+// pruneMined rebuilds the observation table from pending transactions and
+// the samples that are still reachable from bins or rollback history.
+func (ef *FeeEstimator) pruneMined() {
+	live := make(map[chainhash.Hash]*observedTransaction)
+	for hash, sample := range ef.observed {
+		if sample.mined == mining.UnminedHeight {
+			live[hash] = sample
+		}
+	}
+	for _, bin := range ef.bin {
+		for _, sample := range bin {
+			live[sample.hash] = sample
+		}
+	}
+	for _, block := range ef.dropped {
+		for _, sample := range block.transactions {
+			live[sample.hash] = sample
+		}
+	}
+	ef.observed = live
+	ef.needsPrune = false
+}
+
 // RegisterBlock informs the fee estimator of a new block to take into account.
 func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 	ef.mtx.Lock()
@@ -235,6 +287,10 @@ func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 	if height != ef.lastKnownHeight+1 && ef.lastKnownHeight != mining.UnminedHeight {
 		return fmt.Errorf("intermediate block not recorded; current height is %d; new height is %d",
 			ef.lastKnownHeight, height)
+	}
+
+	if ef.needsPrune {
+		ef.pruneMined()
 	}
 
 	// Update the last known height.
@@ -299,13 +355,12 @@ func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 
 		o.mined = height
 
-		replacementCounts[blocksToConfirm]++
-
 		bin := ef.bin[blocksToConfirm]
 
 		// Remove a random element and replace it with this new tx.
 		if len(bin) == int(ef.binSize) {
-			// Don't drop transactions we have just added from this same block.
+			// Only exclude samples already added by this block.
+			// Count the current replacement after choosing its slot.
 			l := int(ef.binSize) - replacementCounts[blocksToConfirm]
 			drop := rand.Intn(l)
 			dropped.transactions = append(dropped.transactions, bin[drop])
@@ -316,6 +371,7 @@ func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 			bin = append(bin, o)
 		}
 		ef.bin[blocksToConfirm] = bin
+		replacementCounts[blocksToConfirm]++
 	}
 
 	// Go through the mempool for txs that have been in too long.
@@ -325,15 +381,23 @@ func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 		}
 	}
 
-	// Add dropped list to history.
+	// A displaced sample can only return through the undo record that
+	// removed it. Forget it when that record leaves the window.
+	var expired *registeredBlock
 	if ef.maxRollback == 0 {
-		return nil
-	}
-
-	if uint32(len(ef.dropped)) == ef.maxRollback {
-		ef.dropped = append(ef.dropped[1:], dropped)
+		expired = dropped
 	} else {
+		if uint32(len(ef.dropped)) == ef.maxRollback {
+			expired = ef.dropped[0]
+			ef.dropped[0] = nil
+			ef.dropped = ef.dropped[1:]
+		}
 		ef.dropped = append(ef.dropped, dropped)
+	}
+	if expired != nil {
+		for _, sample := range expired.transactions {
+			delete(ef.observed, sample.hash)
+		}
 	}
 
 	return nil
@@ -459,6 +523,7 @@ func (ef *FeeEstimator) rollback() {
 		}
 	}
 
+	ef.dropped[last] = nil
 	ef.dropped = ef.dropped[0:last]
 
 	// The number of blocks the fee estimator has seen is decrimented.
@@ -704,7 +769,8 @@ func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
 	}
 
 	ef := &FeeEstimator{
-		observed: make(map[chainhash.Hash]*observedTransaction),
+		observed:   make(map[chainhash.Hash]*observedTransaction),
+		needsPrune: true,
 	}
 
 	// Read basic parameters.
