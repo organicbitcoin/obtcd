@@ -1157,6 +1157,14 @@ func (mp *TxPool) ProcessTransaction(tx *btcutil.Tx, allowOrphan, rateLimit bool
 	return nil, err
 }
 
+// IsEmpty reports whether both the main and orphan pools are empty.
+// This function is safe for concurrent access.
+func (mp *TxPool) IsEmpty() bool {
+	mp.mtx.RLock()
+	defer mp.mtx.RUnlock()
+	return len(mp.pool) == 0 && len(mp.orphans) == 0
+}
+
 // Count returns the number of transactions in the main pool.  It does not
 // include the orphan pool.
 //
