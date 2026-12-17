@@ -1037,12 +1037,10 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 				missing, txD, err := mp.maybeAcceptTransaction(
 					tx, true, true, false)
 				if err != nil {
-					// The orphan is now invalid, so there
-					// is no way any other orphans which
-					// redeem any of its outputs can be
-					// accepted.  Remove them.
+					// Remove this branch. Other candidates
+					// spending the parent output may be valid.
 					mp.removeOrphan(tx, true)
-					break
+					continue
 				}
 
 				// Transaction is still an orphan.  Try the next
@@ -1161,6 +1159,14 @@ func (mp *TxPool) ProcessTransaction(tx *btcutil.Tx, allowOrphan, rateLimit bool
 	// Potentially add the orphan transaction to the orphan pool.
 	err = mp.maybeAddOrphan(tx, tag)
 	return nil, err
+}
+
+// IsEmpty reports whether both the main and orphan pools are empty.
+// This function is safe for concurrent access.
+func (mp *TxPool) IsEmpty() bool {
+	mp.mtx.RLock()
+	defer mp.mtx.RUnlock()
+	return len(mp.pool) == 0 && len(mp.orphans) == 0
 }
 
 // Count returns the number of transactions in the main pool.  It does not
