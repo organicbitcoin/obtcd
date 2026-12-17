@@ -909,20 +909,21 @@ func handleEstimateFee(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	c := cmd.(*btcjson.EstimateFeeCmd)
 
 	if s.cfg.FeeEstimator == nil {
-		return nil, errors.New("Fee estimation disabled")
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCMisc, "Fee estimation disabled")
 	}
 
-	if c.NumBlocks <= 0 {
-		return -1.0, errors.New("Parameter NumBlocks must be positive")
+	if c.NumBlocks < 1 || c.NumBlocks > mempool.MaxEstimateFeeTarget {
+		return -1.0, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			fmt.Sprintf("Confirmation target must be between 1 and %d blocks",
+				mempool.MaxEstimateFeeTarget))
 	}
 
 	feeRate, err := s.cfg.FeeEstimator.EstimateFee(uint32(c.NumBlocks))
-
 	if err != nil {
-		return -1.0, err
+		return -1.0, btcjson.NewRPCError(btcjson.ErrRPCMisc, err.Error())
 	}
 
-	// Convert to satoshis per kb.
+	// The estimator already returns BTC per 1,000 virtual bytes.
 	return float64(feeRate), nil
 }
 
