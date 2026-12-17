@@ -8,11 +8,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/mempool"
 )
 
 // helpDescsEnUS defines the English descriptions used for the help strings.
@@ -119,13 +121,10 @@ var helpDescsEnUS = map[string]string{
 	"decodescript-hexscript": "Hex-encoded script",
 
 	// EstimateFeeCmd help.
-	"estimatefee--synopsis": "Estimate the fee per kilobyte in satoshis " +
-		"required for a transaction to be mined before a certain number of " +
-		"blocks have been generated.",
-	"estimatefee-numblocks": "The maximum number of blocks which can be " +
-		"generated before the transaction is mined.",
-	"estimatefee--result0": "Estimated fee per kilobyte in satoshis for a block to " +
-		"be mined in the next NumBlocks blocks.",
+	"estimatefee--synopsis": "Estimate the fee rate for a transaction to confirm " +
+		"within the requested number of blocks.",
+	"estimatefee-numblocks": fmt.Sprintf("Confirmation target in blocks (1 to %d).", mempool.MaxEstimateFeeTarget),
+	"estimatefee--result0":  "Estimated fee rate in BTC per 1,000 virtual bytes (BTC/kvB).",
 
 	// GenerateCmd help
 	"generate--synopsis": "Generates a set number of blocks (simnet or regtest only) and returns a JSON\n" +
