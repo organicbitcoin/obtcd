@@ -8,11 +8,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/mempool"
 )
 
 // helpDescsEnUS defines the English descriptions used for the help strings.
@@ -119,13 +121,10 @@ var helpDescsEnUS = map[string]string{
 	"decodescript-hexscript": "Hex-encoded script",
 
 	// EstimateFeeCmd help.
-	"estimatefee--synopsis": "Estimate the fee per kilobyte in satoshis " +
-		"required for a transaction to be mined before a certain number of " +
-		"blocks have been generated.",
-	"estimatefee-numblocks": "The maximum number of blocks which can be " +
-		"generated before the transaction is mined.",
-	"estimatefee--result0": "Estimated fee per kilobyte in satoshis for a block to " +
-		"be mined in the next NumBlocks blocks.",
+	"estimatefee--synopsis": "Estimate the fee rate for a transaction to confirm " +
+		"within the requested number of blocks.",
+	"estimatefee-numblocks": fmt.Sprintf("Confirmation target in blocks (1 to %d).", mempool.MaxEstimateFeeTarget),
+	"estimatefee--result0":  "Estimated fee rate in BTC per 1,000 virtual bytes (BTC/kvB).",
 
 	// GenerateCmd help
 	"generate--synopsis": "Generates a set number of blocks (simnet or regtest only) and returns a JSON\n" +
@@ -242,7 +241,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetBlockVerboseResult help.
 	"getblockverboseresult-hash":              "The hash of the block (same as provided)",
-	"getblockverboseresult-confirmations":     "The number of confirmations",
+	"getblockverboseresult-confirmations":     "The number of confirmations, or -1 outside the active chain",
 	"getblockverboseresult-size":              "The size of the block",
 	"getblockverboseresult-height":            "The height of the block in the block chain",
 	"getblockverboseresult-version":           "The block version",
@@ -278,7 +277,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetBlockHeaderVerboseResult help.
 	"getblockheaderverboseresult-hash":              "The hash of the block (same as provided)",
-	"getblockheaderverboseresult-confirmations":     "The number of confirmations",
+	"getblockheaderverboseresult-confirmations":     "The number of confirmations, or -1 outside the active chain",
 	"getblockheaderverboseresult-height":            "The height of the block in the block chain",
 	"getblockheaderverboseresult-version":           "The block version",
 	"getblockheaderverboseresult-versionHex":        "The block version in hexadecimal",
@@ -534,7 +533,7 @@ var helpDescsEnUS = map[string]string{
 	"getrawtransaction--result0":    "Hex-encoded bytes of the serialized transaction",
 
 	// GetTxOutResult help.
-	"gettxoutresult-bestblock":     "The block hash that contains the transaction output",
+	"gettxoutresult-bestblock":     "The hash of the current best block",
 	"gettxoutresult-confirmations": "The number of confirmations",
 	"gettxoutresult-value":         "The transaction amount in BTC",
 	"gettxoutresult-scriptPubKey":  "The public key script used to pay coins as a JSON object",
@@ -545,7 +544,7 @@ var helpDescsEnUS = map[string]string{
 	"gettxout--synopsis":      "Returns information about an unspent transaction output.",
 	"gettxout-txid":           "The hash of the transaction",
 	"gettxout-vout":           "The index of the output",
-	"gettxout-includemempool": "Include the mempool when true",
+	"gettxout-includemempool": "Include outputs created in the mempool and exclude outputs spent by mempool transactions (default true)",
 
 	// InvalidateBlockCmd help.
 	"invalidateblock--synopsis": "Invalidates the block of the given block hash. To re-validate the invalidated block, use the reconsiderblock rpc",
@@ -632,7 +631,7 @@ var helpDescsEnUS = map[string]string{
 		"checklevel=0 - Look up each block and ensure it can be loaded from the database.\n" +
 		"checklevel=1 - Perform basic context-free sanity checks on each block.",
 	"verifychain-checklevel": "How thorough the block verification is",
-	"verifychain-checkdepth": "The number of blocks to check",
+	"verifychain-checkdepth": "The number of blocks to check from the tip (default 288, 0 checks all blocks after genesis)",
 	"verifychain--result0":   "Whether or not the chain verified",
 
 	// VerifyMessageCmd help.
