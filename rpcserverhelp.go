@@ -242,7 +242,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetBlockVerboseResult help.
 	"getblockverboseresult-hash":              "The hash of the block (same as provided)",
-	"getblockverboseresult-confirmations":     "The number of confirmations",
+	"getblockverboseresult-confirmations":     "The number of confirmations, or -1 outside the active chain",
 	"getblockverboseresult-size":              "The size of the block",
 	"getblockverboseresult-height":            "The height of the block in the block chain",
 	"getblockverboseresult-version":           "The block version",
@@ -278,7 +278,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetBlockHeaderVerboseResult help.
 	"getblockheaderverboseresult-hash":              "The hash of the block (same as provided)",
-	"getblockheaderverboseresult-confirmations":     "The number of confirmations",
+	"getblockheaderverboseresult-confirmations":     "The number of confirmations, or -1 outside the active chain",
 	"getblockheaderverboseresult-height":            "The height of the block in the block chain",
 	"getblockheaderverboseresult-version":           "The block version",
 	"getblockheaderverboseresult-versionHex":        "The block version in hexadecimal",
@@ -534,7 +534,7 @@ var helpDescsEnUS = map[string]string{
 	"getrawtransaction--result0":    "Hex-encoded bytes of the serialized transaction",
 
 	// GetTxOutResult help.
-	"gettxoutresult-bestblock":     "The block hash that contains the transaction output",
+	"gettxoutresult-bestblock":     "The hash of the current best block",
 	"gettxoutresult-confirmations": "The number of confirmations",
 	"gettxoutresult-value":         "The transaction amount in BTC",
 	"gettxoutresult-scriptPubKey":  "The public key script used to pay coins as a JSON object",
@@ -545,7 +545,7 @@ var helpDescsEnUS = map[string]string{
 	"gettxout--synopsis":      "Returns information about an unspent transaction output.",
 	"gettxout-txid":           "The hash of the transaction",
 	"gettxout-vout":           "The index of the output",
-	"gettxout-includemempool": "Include the mempool when true",
+	"gettxout-includemempool": "Include outputs created in the mempool and exclude outputs spent by mempool transactions (default true)",
 
 	// InvalidateBlockCmd help.
 	"invalidateblock--synopsis": "Invalidates the block of the given block hash. To re-validate the invalidated block, use the reconsiderblock rpc",

@@ -1623,28 +1623,17 @@ func (s *server) pushTxMsg(sp *serverPeer, hash *chainhash.Hash,
 func (s *server) pushBlockMsg(sp *serverPeer, hash *chainhash.Hash,
 	doneChan chan<- struct{}, encoding wire.MessageEncoding) error {
 
-	// Fetch the raw block bytes from the database.
-	var blockBytes []byte
+	// Decode before the database can reclaim the serialized block.
+	var msgBlock wire.MsgBlock
 	err := sp.server.db.View(func(dbTx database.Tx) error {
-		var err error
-		blockBytes, err = dbTx.FetchBlock(hash)
-		return err
+		blockBytes, err := dbTx.FetchBlock(hash)
+		if err != nil {
+			return err
+		}
+		return msgBlock.Deserialize(bytes.NewReader(blockBytes))
 	})
 	if err != nil {
-		peerLog.Tracef("Unable to fetch requested block hash %v: %v",
-			hash, err)
-
-		if doneChan != nil {
-			doneChan <- struct{}{}
-		}
-		return err
-	}
-
-	// Deserialize the block.
-	var msgBlock wire.MsgBlock
-	err = msgBlock.Deserialize(bytes.NewReader(blockBytes))
-	if err != nil {
-		peerLog.Tracef("Unable to deserialize requested block hash "+
+		peerLog.Tracef("Unable to read requested block hash "+
 			"%v: %v", hash, err)
 
 		if doneChan != nil {

@@ -369,32 +369,15 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		// Loop until the tip is a block that exists in the main chain.
 		initialHeight := height
 		for !chain.MainChainHasBlock(hash) {
-			// At this point the index tip is orphaned, so load the
-			// orphaned block from the database directly and
-			// disconnect it from the index.  The block has to be
-			// loaded directly since it is no longer in the main
-			// chain and thus the chain.BlockByHash function would
-			// error.
-			var block *btcutil.Block
-			err := m.db.View(func(dbTx database.Tx) error {
-				blockBytes, err := dbTx.FetchBlock(hash)
-				if err != nil {
-					return err
-				}
-				block, err = btcutil.NewBlockFromBytes(blockBytes)
-				if err != nil {
-					return err
-				}
-				block.SetHeight(height)
-				return err
-			})
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
+			block, err := m.offlineBlock(hash, height)
 			if err != nil {
 				return err
 			}
 
-			// We'll also grab the set of outputs spent by this
-			// block so we can remove them from the index.
-			spentTxos, err := chain.FetchSpendJournal(block)
+			spentTxos, err := m.offlineInputs(chain, indexer, block, interrupt)
 			if err != nil {
 				return err
 			}
