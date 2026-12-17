@@ -109,15 +109,7 @@ func (s *rpcServer) WebsocketHandler(conn *websocket.Conn, remoteAddr string,
 	// the connection.
 	conn.SetReadDeadline(timeZeroVal)
 
-	// Limit max number of websocket clients.
 	rpcsLog.Infof("New websocket client %s", remoteAddr)
-	if s.ntfnMgr.NumClients()+1 > cfg.RPCMaxWebsockets {
-		rpcsLog.Infof("Max websocket clients exceeded [%d] - "+
-			"disconnecting client %s", cfg.RPCMaxWebsockets,
-			remoteAddr)
-		conn.Close()
-		return
-	}
 
 	// Create a new websocket client to handle the new websocket connection
 	// and wait for it to shutdown.  Once it has shutdown (and hence
@@ -128,7 +120,9 @@ func (s *rpcServer) WebsocketHandler(conn *websocket.Conn, remoteAddr string,
 		conn.Close()
 		return
 	}
-	if !s.ntfnMgr.AddClient(client) {
+	if !s.ntfnMgr.AddClient(client, cfg.RPCMaxWebsockets) {
+		rpcsLog.Infof("Websocket client %s not admitted (limit %d or server stopping)",
+			remoteAddr, cfg.RPCMaxWebsockets)
 		client.Disconnect()
 		return
 	}
@@ -477,7 +471,8 @@ type notificationTxAcceptedByMempool struct {
 // Notification control requests
 type notificationRegisterClient struct {
 	wsc   *wsClient
-	ready chan struct{}
+	limit int
+	ready chan bool
 }
 type notificationUnregisterClient wsClient
 type notificationRegisterBlocks wsClient
@@ -576,8 +571,13 @@ out:
 				delete(blockNotifications, wsc.quit)
 
 			case *notificationRegisterClient:
-				clients[n.wsc.quit] = n.wsc
-				close(n.ready)
+				// Check and reserve the slot in the same handler turn.
+				// Concurrent upgrades must not share the last slot.
+				accepted := len(clients) < n.limit
+				if accepted {
+					clients[n.wsc.quit] = n.wsc
+				}
+				n.ready <- accepted
 
 			case *notificationUnregisterClient:
 				wsc := (*wsClient)(n)
@@ -1239,17 +1239,19 @@ func (*wsNotificationManager) removeAddrRequest(addrs map[string]map[chan struct
 	}
 }
 
-// AddClient waits for the manager to track the client before starting its
-// handlers. A queued registration can be discarded during shutdown, leaving
-// an untracked connection that would never receive a disconnect.
-func (m *wsNotificationManager) AddClient(wsc *wsClient) bool {
-	ready := make(chan struct{})
-	if !m.queueRegistration(wsc, &notificationRegisterClient{wsc: wsc, ready: ready}) {
+// AddClient reserves a slot before starting the client's handlers. It
+// returns false if the server is full or shutting down.
+func (m *wsNotificationManager) AddClient(wsc *wsClient, limit int) bool {
+	// Shutdown may release the caller before the manager replies.
+	ready := make(chan bool, 1)
+	if !m.queueRegistration(wsc, &notificationRegisterClient{
+		wsc: wsc, limit: limit, ready: ready,
+	}) {
 		return false
 	}
 	select {
-	case <-ready:
-		return true
+	case accepted := <-ready:
+		return accepted
 	case <-m.quit:
 		return false
 	}

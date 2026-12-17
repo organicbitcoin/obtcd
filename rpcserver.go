@@ -4468,29 +4468,24 @@ func (s *rpcServer) NotifyNewTransactions(txns []*mempool.TxDesc) {
 	}
 }
 
-// limitConnections responds with a 503 service unavailable and returns true if
-// adding another client would exceed the maximum allow RPC clients.
-//
-// This function is safe for concurrent access.
-func (s *rpcServer) limitConnections(w http.ResponseWriter, remoteAddr string) bool {
-	if int(atomic.LoadInt32(&s.numClients)+1) > cfg.RPCMaxClients {
-		rpcsLog.Infof("Max RPC clients exceeded [%d] - "+
-			"disconnecting client %s", cfg.RPCMaxClients,
-			remoteAddr)
-		http.Error(w, "503 Too busy.  Try again later.",
-			http.StatusServiceUnavailable)
-		return true
+// reserveHTTPClient reserves one HTTP client slot or sends a 503 response.
+// A successful reservation must be paired with a call to decrementClients.
+// WebSocket connections are counted separately by the notification manager.
+func (s *rpcServer) reserveHTTPClient(w http.ResponseWriter, remoteAddr string) bool {
+	for {
+		n := atomic.LoadInt32(&s.numClients)
+		if int(n) >= cfg.RPCMaxClients || n == math.MaxInt32 {
+			rpcsLog.Infof("Max RPC clients exceeded [%d] - "+
+				"disconnecting client %s", cfg.RPCMaxClients,
+				remoteAddr)
+			http.Error(w, "503 Too busy.  Try again later.",
+				http.StatusServiceUnavailable)
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&s.numClients, n, n+1) {
+			return true
+		}
 	}
-	return false
-}
-
-// incrementClients adds one to the number of connected RPC clients.  Note
-// this only applies to standard clients.  Websocket clients have their own
-// limits and are tracked separately.
-//
-// This function is safe for concurrent access.
-func (s *rpcServer) incrementClients() {
-	atomic.AddInt32(&s.numClients, 1)
 }
 
 // decrementClients subtracts one from the number of connected RPC clients.
@@ -4961,12 +4956,9 @@ func (s *rpcServer) Start() {
 		r.Close = true
 
 		// Limit the number of connections to max allowed.
-		if s.limitConnections(w, r.RemoteAddr) {
+		if !s.reserveHTTPClient(w, r.RemoteAddr) {
 			return
 		}
-
-		// Keep track of the number of connected clients.
-		s.incrementClients()
 		defer s.decrementClients()
 		_, isAdmin, err := s.checkAuth(r, true)
 		if err != nil {

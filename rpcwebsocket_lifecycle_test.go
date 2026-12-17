@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -184,7 +185,7 @@ func TestWebsocketShutdownQueues(t *testing.T) {
 		m := newWsNotificationManager(&rpcServer{})
 		c := newNotificationClient(m.server)
 		registered := make(chan bool, 1)
-		go func() { registered <- m.AddClient(c) }()
+		go func() { registered <- m.AddClient(c, 1) }()
 		select {
 		case <-m.queueNotification:
 		case <-time.After(5 * time.Second):
@@ -198,7 +199,7 @@ func TestWebsocketShutdownQueues(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("registration did not stop with the notification manager")
 		}
-		require.False(t, m.AddClient(c))
+		require.False(t, m.AddClient(c, 1))
 	})
 }
 
@@ -362,4 +363,81 @@ func TestWebsocketNotificationShutdown(t *testing.T) {
 		t.Fatal("notification manager stuck behind an unread event")
 	}
 	require.IsType(t, &btcjson.BlockDisconnectedNtfn{}, nextRescanNotification(t, client))
+}
+
+// Have all connections finish the upgrade before admitting any of them.
+// Hold the successful connections open until every request has a result.
+func TestWebsocketClientSlots(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{
+		{"disabled", 0}, {"one", 1}, {"several", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newLongPollRPC(t)
+			cfg.RPCMaxWebsockets = tc.limit
+			m := newWsNotificationManager(s)
+			s.ntfnMgr = m
+			m.Start()
+			const clients = 6
+			start := make(chan struct{}, clients)
+			var handlers sync.WaitGroup
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlers.Add(1)
+				defer handlers.Done()
+				conn, err := websocket.Upgrade(w, r, nil, 0, 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				<-start
+				s.WebsocketHandler(conn, r.RemoteAddr, true, true)
+			}))
+			defer func() {
+				close(start)
+				m.Shutdown()
+				m.WaitForShutdown()
+				server.Close()
+				handlers.Wait()
+			}()
+			dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+			request, err := btcjson.MarshalCmd(btcjson.RpcVersion2, 1, btcjson.NewGetBlockCountCmd())
+			require.NoError(t, err)
+			// Repeat after all clients disconnect to check slot reuse.
+			for range 2 {
+				var connections []*websocket.Conn
+				for range clients {
+					conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+					require.NoError(t, err)
+					defer conn.Close()
+					connections = append(connections, conn)
+					require.NoError(t, conn.WriteMessage(websocket.TextMessage, request))
+				}
+				for range connections {
+					start <- struct{}{}
+				}
+				accepted := 0
+				for _, conn := range connections {
+					require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+					_, msg, err := conn.ReadMessage()
+					if err != nil {
+						require.False(t, os.IsTimeout(err), "client was left waiting for admission")
+						continue
+					}
+					var reply btcjson.Response
+					require.NoError(t, json.Unmarshal(msg, &reply))
+					require.Nil(t, reply.Error)
+					require.Equal(t, "1", string(reply.Result))
+					accepted++
+				}
+				require.Equal(t, tc.limit, accepted)
+				require.Equal(t, tc.limit, m.NumClients())
+				for _, conn := range connections {
+					conn.Close()
+				}
+				require.Eventually(t, func() bool { return m.NumClients() == 0 }, 5*time.Second, time.Millisecond)
+			}
+		})
+	}
 }
