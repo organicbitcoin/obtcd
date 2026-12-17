@@ -45,10 +45,28 @@ const (
 type semaphore chan struct{}
 
 func makeSemaphore(n int) semaphore {
-	return make(chan struct{}, n)
+	// A zero limit is accepted by the configuration parser. Serialize
+	// requests in that case, since an unbuffered semaphore has no
+	// initial slot and could never dispatch the first request.
+	return make(chan struct{}, max(n, 1))
 }
 
-func (s semaphore) acquire() { s <- struct{}{} }
+func (s semaphore) acquire(quit <-chan struct{}) bool {
+	select {
+	case s <- struct{}{}:
+		// A slot and shutdown can become ready at the same time.
+		select {
+		case <-quit:
+			s.release()
+			return false
+		default:
+			return true
+		}
+	case <-quit:
+		return false
+	}
+}
+
 func (s semaphore) release() { <-s }
 
 // timeZeroVal is simply the zero value for a time.Time and is used to avoid
@@ -110,7 +128,10 @@ func (s *rpcServer) WebsocketHandler(conn *websocket.Conn, remoteAddr string,
 		conn.Close()
 		return
 	}
-	s.ntfnMgr.AddClient(client)
+	if !s.ntfnMgr.AddClient(client) {
+		client.Disconnect()
+		return
+	}
 	client.Start()
 	client.WaitForShutdown()
 	s.ntfnMgr.RemoveClient(client)
@@ -454,11 +475,17 @@ type notificationTxAcceptedByMempool struct {
 }
 
 // Notification control requests
-type notificationRegisterClient wsClient
+type notificationRegisterClient struct {
+	wsc   *wsClient
+	ready chan struct{}
+}
 type notificationUnregisterClient wsClient
 type notificationRegisterBlocks wsClient
 type notificationUnregisterBlocks wsClient
-type notificationRegisterNewMempoolTxs wsClient
+type notificationRegisterNewMempoolTxs struct {
+	wsc     *wsClient
+	verbose bool
+}
 type notificationUnregisterNewMempoolTxs wsClient
 type notificationRegisterSpent struct {
 	wsc *wsClient
@@ -549,8 +576,8 @@ out:
 				delete(blockNotifications, wsc.quit)
 
 			case *notificationRegisterClient:
-				wsc := (*wsClient)(n)
-				clients[wsc.quit] = wsc
+				clients[n.wsc.quit] = n.wsc
+				close(n.ready)
 
 			case *notificationUnregisterClient:
 				wsc := (*wsClient)(n)
@@ -580,8 +607,8 @@ out:
 				m.removeAddrRequest(watchedAddrs, n.wsc, n.addr)
 
 			case *notificationRegisterNewMempoolTxs:
-				wsc := (*wsClient)(n)
-				txNotifications[wsc.quit] = wsc
+				n.wsc.verboseTxUpdates = n.verbose
+				txNotifications[n.wsc.quit] = n.wsc
 
 			case *notificationUnregisterNewMempoolTxs:
 				wsc := (*wsClient)(n)
@@ -617,13 +644,13 @@ func (m *wsNotificationManager) NumClients() (n int) {
 // RegisterBlockUpdates requests block update notifications to the passed
 // websocket client.
 func (m *wsNotificationManager) RegisterBlockUpdates(wsc *wsClient) {
-	m.queueNotification <- (*notificationRegisterBlocks)(wsc)
+	m.queueRegistration(wsc, (*notificationRegisterBlocks)(wsc))
 }
 
 // UnregisterBlockUpdates removes block update notifications for the passed
 // websocket client.
 func (m *wsNotificationManager) UnregisterBlockUpdates(wsc *wsClient) {
-	m.queueNotification <- (*notificationUnregisterBlocks)(wsc)
+	m.queueRegistration(wsc, (*notificationUnregisterBlocks)(wsc))
 }
 
 // subscribedClients returns the set of all websocket client quit channels that
@@ -810,14 +837,19 @@ func (*wsNotificationManager) notifyFilteredBlockDisconnected(clients map[chan s
 
 // RegisterNewMempoolTxsUpdates requests notifications to the passed websocket
 // client when new transactions are added to the memory pool.
-func (m *wsNotificationManager) RegisterNewMempoolTxsUpdates(wsc *wsClient) {
-	m.queueNotification <- (*notificationRegisterNewMempoolTxs)(wsc)
+func (m *wsNotificationManager) RegisterNewMempoolTxsUpdates(wsc *wsClient, verbose bool) {
+	// Queue the mode with the request. Older transactions in the queue
+	// must still use the previous setting.
+	m.queueRegistration(wsc, &notificationRegisterNewMempoolTxs{
+		wsc:     wsc,
+		verbose: verbose,
+	})
 }
 
 // UnregisterNewMempoolTxsUpdates removes notifications to the passed websocket
 // client when new transaction are added to the memory pool.
 func (m *wsNotificationManager) UnregisterNewMempoolTxsUpdates(wsc *wsClient) {
-	m.queueNotification <- (*notificationUnregisterNewMempoolTxs)(wsc)
+	m.queueRegistration(wsc, (*notificationUnregisterNewMempoolTxs)(wsc))
 }
 
 // notifyForNewTx notifies websocket clients that have registered for updates
@@ -944,10 +976,10 @@ func (m *wsNotificationManager) addSpentRequests(opMap map[wire.OutPoint]map[cha
 // to be notified when the passed outpoint is confirmed spent (contained in a
 // block connected to the main chain).
 func (m *wsNotificationManager) UnregisterSpentRequest(wsc *wsClient, op *wire.OutPoint) {
-	m.queueNotification <- &notificationUnregisterSpent{
+	m.queueRegistration(wsc, &notificationUnregisterSpent{
 		wsc: wsc,
 		op:  op,
-	}
+	})
 }
 
 // removeSpentRequest modifies a map of watched outpoints to remove the
@@ -1169,10 +1201,10 @@ func (*wsNotificationManager) addAddrRequests(addrMap map[string]map[chan struct
 // UnregisterTxOutAddressRequest removes a request from the passed websocket
 // client to be notified when a transaction spends to the passed address.
 func (m *wsNotificationManager) UnregisterTxOutAddressRequest(wsc *wsClient, addr string) {
-	m.queueNotification <- &notificationUnregisterAddr{
+	m.queueRegistration(wsc, &notificationUnregisterAddr{
 		wsc:  wsc,
 		addr: addr,
-	}
+	})
 }
 
 // removeAddrRequest removes the websocket client wsc from the address to
@@ -1200,9 +1232,20 @@ func (*wsNotificationManager) removeAddrRequest(addrs map[string]map[chan struct
 	}
 }
 
-// AddClient adds the passed websocket client to the notification manager.
-func (m *wsNotificationManager) AddClient(wsc *wsClient) {
-	m.queueNotification <- (*notificationRegisterClient)(wsc)
+// AddClient waits for the manager to track the client before starting its
+// handlers. A queued registration can be discarded during shutdown, leaving
+// an untracked connection that would never receive a disconnect.
+func (m *wsNotificationManager) AddClient(wsc *wsClient) bool {
+	ready := make(chan struct{})
+	if !m.queueRegistration(wsc, &notificationRegisterClient{wsc: wsc, ready: ready}) {
+		return false
+	}
+	select {
+	case <-ready:
+		return true
+	case <-m.quit:
+		return false
+	}
 }
 
 // RemoveClient removes the passed websocket client and all notifications
@@ -1298,7 +1341,8 @@ type wsClient struct {
 	sessionID uint64
 
 	// verboseTxUpdates specifies whether a client has requested verbose
-	// information about all new transactions.
+	// information about all new transactions. Owned by the notification
+	// manager and updated in registration order.
 	verboseTxUpdates bool
 
 	// addrRequests is a set of addresses the caller has requested to be
@@ -1319,32 +1363,47 @@ type wsClient struct {
 	// Networking infrastructure.
 	serviceRequestSem semaphore
 	ntfnChan          chan []byte
+	ntfnMgrQuit       <-chan struct{}
 	sendChan          chan wsResponse
 	quit              chan struct{}
 	wg                sync.WaitGroup
 }
 
-// inHandler handles all incoming messages for the websocket connection.  It
-// must be run as a goroutine.
-func (c *wsClient) inHandler() {
-out:
+// readMessages keeps reading the transport while the dispatcher is serving
+// a batch or waiting for a request slot. This allows a remote disconnect to
+// cancel a long poll. The unbuffered handoff limits read-ahead to one frame.
+func (c *wsClient) readMessages(messages chan<- []byte) {
+	defer c.wg.Done()
+	defer c.Disconnect()
 	for {
-		// Break out of the loop once the quit channel has been closed.
-		// Use a non-blocking select here so we fall through otherwise.
-		select {
-		case <-c.quit:
-			break out
-		default:
-		}
-
 		_, msg, err := c.conn.ReadMessage()
 		if err != nil {
-			// Log the error if it's not due to disconnecting.
-			if err != io.EOF {
+			if err != io.EOF && !c.Disconnected() {
 				rpcsLog.Errorf("Websocket receive error from "+
 					"%s: %v", c.addr, err)
 			}
+			return
+		}
+		select {
+		case messages <- msg:
+		case <-c.quit:
+			return
+		}
+	}
+}
+
+// inHandler dispatches incoming messages in order.
+func (c *wsClient) inHandler(messages <-chan []byte) {
+	defer c.wg.Done()
+	defer c.Disconnect()
+out:
+	for {
+		var msg []byte
+		var err error
+		select {
+		case <-c.quit:
 			break out
+		case msg = <-messages:
 		}
 
 		var batchedRequest bool
@@ -1497,10 +1556,14 @@ out:
 			// that also reads a time.After channel.  This will unblock the
 			// read of the next request from the websocket client and allow
 			// many requests to be waited on concurrently.
-			c.serviceRequestSem.acquire()
+			if !c.serviceRequestSem.acquire(c.quit) {
+				break out
+			}
+			c.wg.Add(1)
 			go func() {
+				defer c.wg.Done()
+				defer c.serviceRequestSem.release()
 				c.serviceRequest(cmd)
-				c.serviceRequestSem.release()
 			}()
 		}
 
@@ -1510,7 +1573,9 @@ out:
 			var results []json.RawMessage
 			var batchSize int
 			var reply json.RawMessage
-			c.serviceRequestSem.acquire()
+			if !c.serviceRequestSem.acquire(c.quit) {
+				break out
+			}
 			err = json.Unmarshal(msg, &batchedRequests)
 			if err != nil {
 				// Only process requests from authenticated clients
@@ -1558,6 +1623,11 @@ out:
 				if len(batchedRequests) > 0 {
 					batchSize = len(batchedRequests)
 					for _, entry := range batchedRequests {
+						select {
+						case <-c.quit:
+							break out
+						default:
+						}
 						var reqBytes []byte
 						reqBytes, err = json.Marshal(entry)
 						if err != nil {
@@ -1728,7 +1798,11 @@ out:
 						if ok {
 							resp, err = wsHandler(c, cmd.cmd)
 						} else {
-							resp, err = c.server.standardCmdResult(cmd, nil)
+							resp, err = c.server.standardCmdResult(cmd, c.quit)
+						}
+
+						if errors.Is(err, ErrClientQuit) {
+							break out
 						}
 
 						// Marshal request output.
@@ -1778,9 +1852,6 @@ out:
 		}
 	}
 
-	// Ensure the connection is closed.
-	c.Disconnect()
-	c.wg.Done()
 	rpcsLog.Tracef("Websocket client input handler done for %s", c.addr)
 }
 
@@ -1799,7 +1870,10 @@ func (c *wsClient) serviceRequest(r *parsedRPCCmd) {
 	if ok {
 		result, err = wsHandler(c, r.cmd)
 	} else {
-		result, err = c.server.standardCmdResult(r, nil)
+		result, err = c.server.standardCmdResult(r, c.quit)
+	}
+	if errors.Is(err, ErrClientQuit) {
+		return
 	}
 	reply, err := createMarshalledReply(r.jsonrpc, r.id, result, err)
 	if err != nil {
@@ -1932,15 +2006,17 @@ cleanup:
 // the number of outstanding requests a client can make without preventing or
 // blocking on async notifications.
 func (c *wsClient) SendMessage(marshalledJSON []byte, doneChan chan bool) {
-	// Don't send the message if disconnected.
-	if c.Disconnected() {
-		if doneChan != nil {
-			doneChan <- false
+	// The output handler may exit while the send queue is full.
+	if !c.Disconnected() {
+		select {
+		case c.sendChan <- wsResponse{msg: marshalledJSON, doneChan: doneChan}:
+			return
+		case <-c.quit:
 		}
-		return
 	}
-
-	c.sendChan <- wsResponse{msg: marshalledJSON, doneChan: doneChan}
+	if doneChan != nil {
+		doneChan <- false
+	}
 }
 
 // ErrClientQuit describes the error where a client send is not processed due
@@ -1962,8 +2038,16 @@ func (c *wsClient) QueueNotification(marshalledJSON []byte) error {
 		return ErrClientQuit
 	}
 
-	c.ntfnChan <- marshalledJSON
-	return nil
+	select {
+	case c.ntfnChan <- marshalledJSON:
+		return nil
+	case <-c.quit:
+		return ErrClientQuit
+	case <-c.ntfnMgrQuit:
+		// The manager must leave this send before it can disconnect
+		// its clients and close their individual quit channels.
+		return ErrClientQuit
+	}
 }
 
 // Disconnected returns whether or not the websocket client is disconnected.
@@ -1996,8 +2080,10 @@ func (c *wsClient) Start() {
 	rpcsLog.Tracef("Starting websocket client %s", c.addr)
 
 	// Start processing input and output.
-	c.wg.Add(3)
-	go c.inHandler()
+	messages := make(chan []byte)
+	c.wg.Add(4)
+	go c.readMessages(messages)
+	go c.inHandler(messages)
 	go c.notificationQueueHandler()
 	go c.outHandler()
 }
@@ -2033,6 +2119,7 @@ func newWebsocketClient(server *rpcServer, conn *websocket.Conn,
 		spentRequests:     make(map[wire.OutPoint]struct{}),
 		serviceRequestSem: makeSemaphore(cfg.RPCMaxConcurrentReqs),
 		ntfnChan:          make(chan []byte, 1), // nonblocking sync
+		ntfnMgrQuit:       server.ntfnMgr.quit,
 		sendChan:          make(chan wsResponse, websocketSendBufferSize),
 		quit:              make(chan struct{}),
 	}
@@ -2179,8 +2266,8 @@ func handleNotifyNewTransactions(wsc *wsClient, icmd interface{}) (interface{}, 
 		return nil, btcjson.ErrRPCInternal
 	}
 
-	wsc.verboseTxUpdates = cmd.Verbose != nil && *cmd.Verbose
-	wsc.server.ntfnMgr.RegisterNewMempoolTxsUpdates(wsc)
+	verbose := cmd.Verbose != nil && *cmd.Verbose
+	wsc.server.ntfnMgr.RegisterNewMempoolTxsUpdates(wsc, verbose)
 	return nil, nil
 }
 
