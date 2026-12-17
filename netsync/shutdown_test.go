@@ -36,6 +36,54 @@ func TestProcessBlockSingleReply(t *testing.T) {
 	require.Error(t, (<-replies).err)
 }
 
+func TestPauseBufferedQueue(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		name := "resume"
+		if stop {
+			name = "shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			sm := shutdownTestManager(t, 3)
+			sm.Start()
+			t.Cleanup(func() { require.NoError(t, sm.Stop()) })
+			first := sm.Pause()
+			// A request between the pauses must be processed before the
+			// second caller can safely read the chain tip and register.
+			before := make(chan int32, 1)
+			sm.enqueue(getSyncPeerMsg{reply: before})
+			paused := make(chan chan<- struct{}, 1)
+			go func() { paused <- sm.Pause() }()
+			require.Eventually(t, func() bool {
+				return len(sm.msgChan) == 2
+			}, time.Second, time.Millisecond)
+			select {
+			case second := <-paused:
+				close(second)
+				close(first)
+				t.Fatal("buffered Pause returned while the first caller still held the pause")
+			case <-time.After(25 * time.Millisecond):
+			}
+			if stop {
+				require.NoError(t, sm.Stop())
+			}
+			close(first)
+			select {
+			case second := <-paused:
+				defer close(second)
+			case <-time.After(2 * time.Second):
+				t.Fatal("queued Pause did not return")
+			}
+			require.Len(t, before, 1)
+			if !stop {
+				after := make(chan int32, 1)
+				sm.enqueue(getSyncPeerMsg{reply: after})
+				require.Len(t, sm.msgChan, 1)
+				require.Empty(t, after)
+			}
+		})
+	}
+}
+
 func TestStopWhilePaused(t *testing.T) {
 	sm := shutdownTestManager(t, 0)
 	sm.Start()

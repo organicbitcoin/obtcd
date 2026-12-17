@@ -1453,8 +1453,9 @@ func dbFetchBlockByNode(dbTx database.Tx, node *blockNode) (*btcutil.Block, erro
 		return nil, err
 	}
 
-	// Create the encapsulated block and set the height appropriately.
-	block, err := btcutil.NewBlockFromBytes(blockBytes)
+	// The bytes are borrowed until the transaction ends. The reader
+	// constructor does not cache them on the block or its transactions.
+	block, err := btcutil.NewBlockFromReader(bytes.NewReader(blockBytes))
 	if err != nil {
 		return nil, err
 	}
