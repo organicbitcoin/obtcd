@@ -283,8 +283,7 @@ func (idx *ExpiryIndex) Init() error {
 			return fmt.Errorf("failed to get tip height: %v", err)
 		}
 		if storedVersion == CurrentIndexVersion && indexTipHeight >= 0 {
-			_, err = dbGetAccumulatorTipHash(dbTx)
-			return err
+			return checkPublishedState(dbTx)
 		}
 
 		return nil
