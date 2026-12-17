@@ -169,7 +169,7 @@ func TestAddressRPCMempoolParallelReads(t *testing.T) {
 	require.Len(t, idx.UnconfirmedTxnsForAddress(addr), len(all)-3)
 }
 
-// Region bytes are borrowed until View returns. Simulate a backend that
+// Database bytes are borrowed until View returns. Simulate a backend that
 // immediately reuses those buffers after a read transaction.
 type borrowedDB struct{ database.DB }
 
@@ -188,11 +188,16 @@ func (db borrowedDB) View(fn func(database.Tx) error) error {
 		return err
 	})
 }
-func (b *borrowedTx) FetchBlockRegion(r *database.BlockRegion) ([]byte, error) {
-	data, err := b.Tx.FetchBlockRegion(r)
+
+func (b *borrowedTx) borrow(data []byte) []byte {
 	buf := bytes.Clone(data)
 	b.data = append(b.data, buf)
-	return buf, err
+	return buf
+}
+
+func (b *borrowedTx) FetchBlockRegion(r *database.BlockRegion) ([]byte, error) {
+	data, err := b.Tx.FetchBlockRegion(r)
+	return b.borrow(data), err
 }
 func (b *borrowedTx) FetchBlockRegions(rs []database.BlockRegion) ([][]byte, error) {
 	var result [][]byte

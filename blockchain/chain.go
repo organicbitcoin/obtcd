@@ -1474,6 +1474,38 @@ func (b *BlockChain) HeaderByHash(hash *chainhash.Hash) (wire.BlockHeader, error
 	return node.Header(), nil
 }
 
+// BlockInfo describes an indexed block relative to a single active chain view.
+// Confirmations is -1 off the active chain. NextHash is nil for the active tip
+// and for all blocks outside the active chain.
+type BlockInfo struct {
+	Header        wire.BlockHeader
+	Height        int32
+	Confirmations int64
+	NextHash      *chainhash.Hash
+}
+
+// BlockInfoByHash looks up an indexed block on any branch. Membership,
+// confirmation count and successor are sampled together, so a concurrent
+// reorganization cannot mix metadata from different branches.
+func (b *BlockChain) BlockInfoByHash(hash *chainhash.Hash) (BlockInfo, error) {
+	node := b.index.LookupNode(hash)
+	if node == nil {
+		return BlockInfo{}, fmt.Errorf("block %s is not known", hash)
+	}
+	info := BlockInfo{Header: node.Header(), Height: node.height, Confirmations: -1}
+	view := b.bestChain
+	view.mtx.Lock()
+	defer view.mtx.Unlock()
+	if view.contains(node) {
+		info.Confirmations = int64(view.height()) - int64(node.height) + 1
+		if next := view.next(node); next != nil {
+			hash := next.hash
+			info.NextHash = &hash
+		}
+	}
+	return info, nil
+}
+
 // MainChainHasBlock returns whether or not the block with the given hash is in
 // the main chain.
 //
