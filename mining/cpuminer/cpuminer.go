@@ -323,6 +323,16 @@ func (m *CPUMiner) generateBlocks(quit chan struct{}) {
 	// updates to the speed monitor.
 	ticker := time.NewTicker(time.Second * hashUpdateSecs)
 	defer ticker.Stop()
+
+	// Retry readiness checks once a second, but let Stop and worker
+	// reductions wake an idle worker immediately.
+	waitForRetry := func() {
+		select {
+		case <-quit:
+		case <-time.After(time.Second):
+		}
+	}
+
 out:
 	for {
 		// Quit when the miner is stopped.
@@ -337,7 +347,7 @@ out:
 		// since there is no way to relay a found block or receive
 		// transactions to work on when there are no connected peers.
 		if m.requiresNetworkReadiness() && m.cfg.ConnectedCount() == 0 {
-			time.Sleep(time.Second)
+			waitForRetry()
 			continue
 		}
 
@@ -351,7 +361,7 @@ out:
 		if m.requiresNetworkReadiness() && curHeight != 0 &&
 			!m.cfg.IsCurrent() {
 			m.submitBlockLock.Unlock()
-			time.Sleep(time.Second)
+			waitForRetry()
 			continue
 		}
 
@@ -453,16 +463,15 @@ out:
 
 // Start begins the CPU mining process as well as the speed monitor used to
 // track hashing metrics.  Calling this function when the CPU miner has
-// already been started will have no effect.
+// already been started or the worker count is zero will have no effect.
 //
 // This function is safe for concurrent access.
 func (m *CPUMiner) Start() {
 	m.Lock()
 	defer m.Unlock()
 
-	// Nothing to do if the miner is already running or if running in
-	// discrete mode (using GenerateNBlocks).
-	if m.started || m.discreteMining {
+	// Do not start a controller without any workers.
+	if m.started || m.discreteMining || m.numWorkers == 0 {
 		return
 	}
 
