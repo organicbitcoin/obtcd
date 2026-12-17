@@ -182,7 +182,7 @@ type orphanTx struct {
 // peers.
 type TxPool struct {
 	// The following variables must only be used atomically.
-	lastUpdated int64 // last time pool was updated
+	lastUpdated int64 // last main pool update in Unix nanoseconds
 
 	mtx           sync.RWMutex
 	cfg           Config
@@ -502,7 +502,7 @@ func (mp *TxPool) removeTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 			delete(mp.outpoints, txIn.PreviousOutPoint)
 		}
 		delete(mp.pool, *txHash)
-		atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
+		mp.markUpdated()
 	}
 }
 
@@ -562,7 +562,7 @@ func (mp *TxPool) addTransaction(utxoView *blockchain.UtxoViewpoint, tx *btcutil
 	for _, txIn := range tx.MsgTx().TxIn {
 		mp.outpoints[txIn.PreviousOutPoint] = tx
 	}
-	atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
+	mp.markUpdated()
 
 	// Add unconfirmed address index entries associated with the transaction
 	// if enabled.
@@ -1271,12 +1271,19 @@ func (mp *TxPool) RawMempoolVerbose() map[string]*btcjson.GetRawMempoolVerboseRe
 	return result
 }
 
+// markUpdated distinguishes consecutive changes even on a coarse clock.
+// Writers hold the pool lock. LastUpdated readers are lock-free.
+func (mp *TxPool) markUpdated() {
+	previous := atomic.LoadInt64(&mp.lastUpdated)
+	atomic.StoreInt64(&mp.lastUpdated, max(time.Now().UnixNano(), previous+1))
+}
+
 // LastUpdated returns the last time a transaction was added to or removed from
 // the main pool.  It does not include the orphan pool.
 //
 // This function is safe for concurrent access.
 func (mp *TxPool) LastUpdated() time.Time {
-	return time.Unix(atomic.LoadInt64(&mp.lastUpdated), 0)
+	return time.Unix(0, atomic.LoadInt64(&mp.lastUpdated))
 }
 
 // MempoolAcceptResult holds the result from mempool acceptance check.
