@@ -868,15 +868,37 @@ func (m *wsNotificationManager) notifyForNewTx(clients map[chan struct{}]*wsClie
 	}
 }
 
+// queueRegistration stops waiting if the client or notification manager
+// shuts down. A rescan may be holding the sync manager paused while it queues
+// the last watches, so it must also be able to leave a blocked send.
+func (m *wsNotificationManager) queueRegistration(wsc *wsClient, request interface{}) bool {
+	// Prefer cancellation if it happened while waiting to acquire the pause.
+	select {
+	case <-wsc.quit:
+		return false
+	case <-m.quit:
+		return false
+	default:
+	}
+
+	select {
+	case m.queueNotification <- request:
+		return true
+	case <-wsc.quit:
+	case <-m.quit:
+	}
+	return false
+}
+
 // RegisterSpentRequests requests a notification when each of the passed
 // outpoints is confirmed spent (contained in a block connected to the main
 // chain) for the passed websocket client.  The request is automatically
-// removed once the notification has been sent.
-func (m *wsNotificationManager) RegisterSpentRequests(wsc *wsClient, ops []*wire.OutPoint) {
-	m.queueNotification <- &notificationRegisterSpent{
+// removed once the notification has been sent. It returns false on shutdown.
+func (m *wsNotificationManager) RegisterSpentRequests(wsc *wsClient, ops []*wire.OutPoint) bool {
+	return m.queueRegistration(wsc, &notificationRegisterSpent{
 		wsc: wsc,
 		ops: ops,
-	}
+	})
 }
 
 // addSpentRequests modifies a map of watched outpoints to sets of websocket
@@ -1112,12 +1134,13 @@ func (m *wsNotificationManager) notifyForTxIns(ops map[wire.OutPoint]map[chan st
 }
 
 // RegisterTxOutAddressRequests requests notifications to the passed websocket
-// client when a transaction output spends to the passed address.
-func (m *wsNotificationManager) RegisterTxOutAddressRequests(wsc *wsClient, addrs []string) {
-	m.queueNotification <- &notificationRegisterAddr{
+// client when a transaction output spends to the passed address. It returns
+// false on shutdown.
+func (m *wsNotificationManager) RegisterTxOutAddressRequests(wsc *wsClient, addrs []string) bool {
+	return m.queueRegistration(wsc, &notificationRegisterAddr{
 		wsc:   wsc,
 		addrs: addrs,
-	}
+	})
 }
 
 // addAddrRequests adds the websocket client wsc to the address to client set
@@ -2608,8 +2631,10 @@ func descendantBlock(prevHash *chainhash.Hash, curBlock *btcutil.Block) error {
 // we'll send back a rescan progress notification to the websockets client. The
 // final block and block hash that we've scanned will be returned.
 func scanBlockChunks(wsc *wsClient, cmd *btcjson.RescanCmd, lookups *rescanKeys, minBlock,
-	maxBlock int32, chain *blockchain.BlockChain) (
+	maxBlock int32, startHash *chainhash.Hash) (
 	*btcutil.Block, *chainhash.Hash, error) {
+
+	chain := wsc.server.cfg.Chain
 
 	// lastBlock and lastBlockHash track the previously-rescanned block.
 	// They equal nil when no previous blocks have been rescanned.
@@ -2652,45 +2677,42 @@ fetchRange:
 				break
 			}
 
-			// If the rescan is through the current block, set up
-			// the client to continue to receive notifications
-			// regarding all rescanned addresses and the current set
-			// of unspent outputs.
-			//
-			// This is done safely by temporarily grabbing exclusive
-			// access of the block manager.  If no more blocks have
-			// been attached between this pause and the fetch above,
-			// then it is safe to register the websocket client for
-			// continuous notifications if necessary.  Otherwise,
-			// continue the fetch loop again to rescan the new
-			// blocks (or error due to an irrecoverable reorganize).
+			// The start block can disappear before the first range read.
+			if lastBlockHash == nil {
+				return nil, nil, &ErrRescanReorg
+			}
+
+			// Only retry if the scanned block still has an active successor.
+			// A shorter or equal-height replacement has no next range to
+			// scan, so waiting for another block would never detect the reorg.
 			pauseGuard := wsc.server.cfg.SyncMgr.Pause()
-			best := wsc.server.cfg.Chain.BestSnapshot()
-			curHash := &best.Hash
-			again := true
-			if lastBlockHash == nil || *lastBlockHash == *curHash {
-				again = false
-				n := wsc.server.ntfnMgr
-				n.RegisterSpentRequests(wsc, lookups.unspentSlice())
-				n.RegisterTxOutAddressRequests(wsc, cmd.Addresses)
+			info, err := chain.BlockInfoByHash(lastBlockHash)
+			if err != nil || info.Confirmations < 0 {
+				close(pauseGuard)
+				return nil, nil, &ErrRescanReorg
 			}
-			close(pauseGuard)
-			if err != nil {
-				rpcsLog.Errorf("Error fetching best block "+
-					"hash: %v", err)
-				return nil, nil, &btcjson.RPCError{
-					Code: btcjson.ErrRPCDatabase,
-					Message: "Database error: " +
-						err.Error(),
-				}
-			}
-			if again {
+			if info.NextHash != nil {
+				close(pauseGuard)
 				continue
+			}
+
+			// Enqueue both watches before allowing the next block through.
+			n := wsc.server.ntfnMgr
+			registered := n.RegisterSpentRequests(wsc, lookups.unspentSlice()) &&
+				n.RegisterTxOutAddressRequests(wsc, cmd.Addresses)
+			close(pauseGuard)
+			if !registered {
+				return nil, nil, nil
 			}
 			break
 		}
 
 	loopHashList:
+		// BeginBlock was resolved to a height before this range was read.
+		// Never silently scan a replacement at that height.
+		if lastBlockHash == nil && hashList[0] != *startHash {
+			return nil, nil, &ErrRescanReorg
+		}
 		for i := range hashList {
 			blk, err := chain.BlockByHash(&hashList[i])
 			if err != nil {
@@ -2879,7 +2901,7 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		// which will notify the clients of any address deposits or output
 		// spends.
 		lastBlock, lastBlockHash, err = scanBlockChunks(
-			wsc, cmd, &lookups, minBlock, maxBlock, chain,
+			wsc, cmd, &lookups, minBlock, maxBlock, minBlockHash,
 		)
 		if err != nil {
 			return nil, err

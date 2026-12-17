@@ -100,7 +100,7 @@ type CPUMiner struct {
 	submitBlockLock   sync.Mutex
 	wg                sync.WaitGroup
 	workerWg          sync.WaitGroup
-	updateNumWorkers  chan struct{}
+	updateNumWorkers  chan uint32
 	queryHashesPerSec chan float64
 	updateHashes      chan uint64
 	speedMonitorQuit  chan struct{}
@@ -219,6 +219,14 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 		enOffset = 0
 	}
 
+	return m.solveBlockFrom(msgBlock, blockHeight, ticker, quit, enOffset, 0)
+}
+
+// solveBlockFrom searches from the supplied coinbase and header nonces.
+// Subsequent coinbases always start at header nonce zero.
+func (m *CPUMiner) solveBlockFrom(msgBlock *wire.MsgBlock, blockHeight int32,
+	ticker *time.Ticker, quit <-chan struct{}, enOffset uint64, firstNonce uint32) bool {
+
 	// Create some convenience variables.
 	header := &msgBlock.Header
 	targetDifficulty := blockchain.CompactToBig(header.Bits)
@@ -231,16 +239,20 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 	// Note that the entire extra nonce range is iterated and the offset is
 	// added relying on the fact that overflow will wrap around 0 as
 	// provided by the Go spec.
-	for extraNonce := uint64(0); extraNonce < maxExtraNonce; extraNonce++ {
+	for extraNonce := uint64(0); ; extraNonce++ {
 		// Update the extra nonce in the block template with the
 		// new value by regenerating the coinbase script and
 		// setting the merkle root to the new value.
-		m.g.UpdateExtraNonce(msgBlock, blockHeight, extraNonce+enOffset)
+		if err := m.g.UpdateExtraNonce(msgBlock, blockHeight, extraNonce+enOffset); err != nil {
+			log.Errorf("Failed to update extra nonce: %v", err)
+			return false
+		}
 
 		// Search through the entire nonce range for a solution while
 		// periodically checking for early quit and stale block
 		// conditions along with updates to the speed monitor.
-		for i := uint32(0); i <= maxNonce; i++ {
+		// The counter must be able to advance past the last uint32.
+		for i := uint64(firstNonce); i <= uint64(maxNonce); i++ {
 			select {
 			case <-quit:
 				return false
@@ -266,7 +278,11 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 					return false
 				}
 
-				m.g.UpdateBlockTime(msgBlock)
+				if err := m.g.UpdateBlockTime(msgBlock); err != nil {
+					log.Errorf("Failed to update block time: %v", err)
+					return false
+				}
+				targetDifficulty = blockchain.CompactToBig(header.Bits)
 
 			default:
 				// Non-blocking select to fall through
@@ -276,20 +292,21 @@ func (m *CPUMiner) solveBlock(msgBlock *wire.MsgBlock, blockHeight int32,
 			// hash is actually a double sha256 (two hashes), so
 			// increment the number of hashes completed for each
 			// attempt accordingly.
-			header.Nonce = i
+			header.Nonce = uint32(i)
 			hash := header.BlockHash()
 			hashesCompleted += 2
 
-			// The block is solved when the new block hash is less
-			// than the target difficulty.  Yay!
+			// The hash must meet the target in this header.
 			if blockchain.HashToBig(&hash).Cmp(targetDifficulty) <= 0 {
 				m.updateHashes <- hashesCompleted
 				return true
 			}
 		}
+		if extraNonce == maxExtraNonce {
+			return false
+		}
+		firstNonce = 0
 	}
-
-	return false
 }
 
 // generateBlocks is a worker that is controlled by the miningWorkerController.
@@ -358,7 +375,7 @@ out:
 		// with false when conditions that trigger a stale block, so
 		// a new block template can be generated.  When the return is
 		// true a solution was found, so submit the solved block.
-		if m.solveBlock(template.Block, curHeight+1, ticker, quit) {
+		if m.solveBlock(template.Block, template.Height, ticker, quit) {
 			block := btcutil.NewBlock(template.Block)
 			_ = m.submitBlock(block)
 		}
@@ -382,7 +399,7 @@ func (m *CPUMiner) requiresNetworkReadiness() bool {
 // dynamically adjust the number of running worker goroutines.
 //
 // It must be run as a goroutine.
-func (m *CPUMiner) miningWorkerController() {
+func (m *CPUMiner) miningWorkerController(initial uint32) {
 	// launchWorkers groups common code to launch a specified number of
 	// workers for generating blocks.
 	var runningWorkers []chan struct{}
@@ -397,32 +414,27 @@ func (m *CPUMiner) miningWorkerController() {
 	}
 
 	// Launch the current number of workers by default.
-	runningWorkers = make([]chan struct{}, 0, m.numWorkers)
-	launchWorkers(m.numWorkers)
+	runningWorkers = make([]chan struct{}, 0, initial)
+	launchWorkers(initial)
 
 out:
 	for {
 		select {
-		// Update the number of running workers.
-		case <-m.updateNumWorkers:
-			// No change.
+		// Work from the value sent by the caller. The next update may
+		// already be changing m.numWorkers while this one is applied.
+		case desired := <-m.updateNumWorkers:
 			numRunning := uint32(len(runningWorkers))
-			if m.numWorkers == numRunning {
-				continue
-			}
-
-			// Add new workers.
-			if m.numWorkers > numRunning {
-				launchWorkers(m.numWorkers - numRunning)
+			if desired > numRunning {
+				launchWorkers(desired - numRunning)
 				continue
 			}
 
 			// Signal the most recently created goroutines to exit.
-			for i := numRunning - 1; i >= m.numWorkers; i-- {
-				close(runningWorkers[i])
-				runningWorkers[i] = nil
-				runningWorkers = runningWorkers[:i]
+			for _, quit := range runningWorkers[desired:] {
+				close(quit)
 			}
+			clear(runningWorkers[desired:])
+			runningWorkers = runningWorkers[:desired]
 
 		case <-m.quit:
 			for _, quit := range runningWorkers {
@@ -458,7 +470,7 @@ func (m *CPUMiner) Start() {
 	m.speedMonitorQuit = make(chan struct{})
 	m.wg.Add(2)
 	go m.speedMonitor()
-	go m.miningWorkerController()
+	go m.miningWorkerController(m.numWorkers)
 
 	m.started = true
 	log.Infof("CPU miner started")
@@ -473,6 +485,11 @@ func (m *CPUMiner) Stop() {
 	m.Lock()
 	defer m.Unlock()
 
+	m.stop()
+}
+
+// stop stops continuous mining. The caller must hold the miner lock.
+func (m *CPUMiner) stop() {
 	// Nothing to do if the miner is not currently running or if running in
 	// discrete mode (using GenerateNBlocks).
 	if !m.started || m.discreteMining {
@@ -519,14 +536,14 @@ func (m *CPUMiner) HashesPerSecond() float64 {
 //
 // This function is safe for concurrent access.
 func (m *CPUMiner) SetNumWorkers(numWorkers int32) {
-	if numWorkers == 0 {
-		m.Stop()
-	}
-
-	// Don't lock until after the first check since Stop does its own
-	// locking.
 	m.Lock()
 	defer m.Unlock()
+
+	// Do not allow Start to interleave between stopping the miner and
+	// recording a zero worker count.
+	if numWorkers == 0 {
+		m.stop()
+	}
 
 	// Use default if provided value is negative.
 	if numWorkers < 0 {
@@ -542,7 +559,7 @@ func (m *CPUMiner) SetNumWorkers(numWorkers int32) {
 
 	// Notify the controller if continuous mining is running.
 	if m.started {
-		m.updateNumWorkers <- struct{}{}
+		m.updateNumWorkers <- m.numWorkers
 	}
 }
 
@@ -654,7 +671,7 @@ func New(cfg *Config) *CPUMiner {
 		g:                 cfg.BlockTemplateGenerator,
 		cfg:               *cfg,
 		numWorkers:        defaultNumWorkers,
-		updateNumWorkers:  make(chan struct{}),
+		updateNumWorkers:  make(chan uint32),
 		queryHashesPerSec: make(chan float64),
 		updateHashes:      make(chan uint64),
 	}
