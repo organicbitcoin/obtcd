@@ -246,9 +246,9 @@ func (ef *FeeEstimator) ObserveTransaction(t *TxDesc) {
 	}
 }
 
-// pruneMined rebuilds the observation table from pending transactions and
-// the samples that are still reachable from bins or rollback history.
-func (ef *FeeEstimator) pruneMined() {
+// liveObservations builds a new table from pending transactions and the
+// samples that are still reachable from bins or rollback history.
+func (ef *FeeEstimator) liveObservations() map[chainhash.Hash]*observedTransaction {
 	live := make(map[chainhash.Hash]*observedTransaction)
 	for hash, sample := range ef.observed {
 		if sample.mined == mining.UnminedHeight {
@@ -265,8 +265,7 @@ func (ef *FeeEstimator) pruneMined() {
 			live[sample.hash] = sample
 		}
 	}
-	ef.observed = live
-	ef.needsPrune = false
+	return live
 }
 
 // RegisterBlock informs the fee estimator of a new block to take into account.
@@ -274,28 +273,38 @@ func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 	ef.mtx.Lock()
 	defer ef.mtx.Unlock()
 
-	// The previous sorted list is invalid, so delete it.
-	ef.cached = nil
-
 	height := block.Height()
 	if height != ef.lastKnownHeight+1 && ef.lastKnownHeight != mining.UnminedHeight {
 		return fmt.Errorf("intermediate block not recorded; current height is %d; new height is %d",
 			ef.lastKnownHeight, height)
 	}
 
+	observed := ef.observed
 	if ef.needsPrune {
-		ef.pruneMined()
+		observed = ef.liveObservations()
 	}
 
-	// Update the last known height.
+	// Validate the full set before changing the height, undo window or
+	// any sample. An invalid registration must be retryable at this height.
+	// Iterating the set below retains the random order used for sampling.
+	transactions := make(map[*observedTransaction]struct{})
+	for _, tx := range block.Transactions() {
+		o := observed[*tx.Hash()]
+		if o == nil {
+			continue
+		}
+		if _, repeated := transactions[o]; repeated || o.mined != mining.UnminedHeight {
+			log.Error("Estimate fee: transaction ", o.hash.String(), " has already been mined")
+			return errors.New("Transaction has already been mined")
+		}
+		transactions[o] = struct{}{}
+	}
+
+	ef.observed = observed
+	ef.needsPrune = false
+	ef.cached = nil
 	ef.lastKnownHeight = height
 	ef.numBlocksRegistered++
-
-	// Randomly order txs in block.
-	transactions := make(map[*btcutil.Tx]struct{})
-	for _, t := range block.Transactions() {
-		transactions[t] = struct{}{}
-	}
 
 	// Count the number of replacements we make per bin so that we don't
 	// replace too many.
@@ -307,25 +316,8 @@ func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 		transactions: make([]*observedTransaction, 0, 100),
 	}
 
-	// Go through the txs in the block.
-	for t := range transactions {
-		hash := *t.Hash()
-
-		// Have we observed this tx in the mempool?
-		o, ok := ef.observed[hash]
-		if !ok {
-			continue
-		}
-
-		// Put the observed tx in the oppropriate bin.
+	for o := range transactions {
 		blocksToConfirm := height - o.observed - 1
-
-		// This shouldn't happen if the fee estimator works correctly,
-		// but return an error if it does.
-		if o.mined != mining.UnminedHeight {
-			log.Error("Estimate fee: transaction ", hash.String(), " has already been mined")
-			return errors.New("Transaction has already been mined")
-		}
 
 		// This shouldn't happen but check just in case to avoid
 		// an out-of-bounds array index later.
