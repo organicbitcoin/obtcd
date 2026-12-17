@@ -26,58 +26,29 @@ func SelectCandidates(ctx context.Context, tip int32, idx *expiryindex.ExpiryInd
 	return selectCandidatesWithScanner(ctx, tip, idx, view, p)
 }
 
+func (p REAPParams) validateSelectionLimits() error {
+	if p.MaxInputs <= 0 {
+		return fmt.Errorf("invalid MaxInputs: %d", p.MaxInputs)
+	}
+	if p.DustMaxInputs < 0 {
+		return fmt.Errorf("invalid DustMaxInputs: %d", p.DustMaxInputs)
+	}
+	return nil
+}
+
 // SelectPrefixCandidates builds a REAP plan from candidates that are already
 // ordered by the consensus global-prefix source.
 func SelectPrefixCandidates(ctx context.Context, tip int32,
 	candidates []blockchain.ReapPrefixCandidate, p REAPParams) (REAPPlan, error) {
 
-	if p.MaxInputs <= 0 {
-		return REAPPlan{}, fmt.Errorf("invalid MaxInputs: %d", p.MaxInputs)
-	}
-	if p.DustMaxInputs < 0 {
-		return REAPPlan{}, fmt.Errorf("invalid DustMaxInputs: %d", p.DustMaxInputs)
+	if err := p.validateSelectionLimits(); err != nil {
+		return REAPPlan{}, err
 	}
 
-	plan := REAPPlan{Height: tip}
-	plan.Stats.Candidates = len(candidates)
-	dustCount := 0
-	normalCount := 0
-
-	for i, c := range candidates {
-		if err := ctx.Err(); err != nil {
-			return REAPPlan{}, err
-		}
-		dustTier := isDustTierAmount(c.Amount, p.DustThresholdSat)
-		if !canSelectTierCandidate(dustTier, dustCount, normalCount, p) {
-			plan.Stats.Skipped += len(candidates) - i
-			break
-		}
-		nextWeight := estimateNextWeight(dustTier, dustCount, normalCount, len(plan.Inputs), p)
-		if p.WeightBudget > 0 && nextWeight > p.WeightBudget &&
-			len(plan.Inputs) > 0 {
-			plan.Stats.Skipped += len(candidates) - i
-			break
-		}
-		plan.Inputs = append(plan.Inputs, c.OutPoint)
-		if dustTier {
-			dustCount++
-		} else {
-			normalCount++
-		}
-		tax := taxForValue(c.Amount, p)
-		refund := c.Amount - tax
-		refund, tax = applyDustRule(c.Amount, refund, tax, p.DustThresholdSat)
-		plan.TaxTotal += tax
-		plan.RefundTotal += refund
-		if tierLimitReached(dustCount, normalCount, p) {
-			plan.Stats.Skipped += len(candidates) - i - 1
-			break
-		}
+	if tip < 0 {
+		candidates = nil
 	}
-
-	plan.Stats.Picked = len(plan.Inputs)
-	plan.Stats.EstWeight = estimatePlanWeight(dustCount, normalCount, len(plan.Inputs), p)
-	return plan, nil
+	return selectOrderedCandidates(ctx, tip, candidates, p)
 }
 
 // SelectCandidatesWithScanner is an integration-friendly variant that accepts
@@ -96,11 +67,14 @@ func selectCandidatesWithScanner(ctx context.Context, tip int32, scanner expirin
 	if view == nil {
 		return REAPPlan{}, ErrNilView
 	}
-	if p.MaxInputs <= 0 {
-		return REAPPlan{}, fmt.Errorf("invalid MaxInputs: %d", p.MaxInputs)
+	if err := p.validateSelectionLimits(); err != nil {
+		return REAPPlan{}, err
 	}
-	if p.DustMaxInputs < 0 {
-		return REAPPlan{}, fmt.Errorf("invalid DustMaxInputs: %d", p.DustMaxInputs)
+	// A negative height denotes a tip before genesis. Like the direct
+	// index prefix lookup it has no eligible inputs. Converting that
+	// height to uint64 would instead include every expiry key.
+	if tip < 0 {
+		return selectOrderedCandidates(ctx, tip, nil, p)
 	}
 	if p.ScanBatch <= 0 {
 		p.ScanBatch = 10_000
@@ -110,9 +84,6 @@ func selectCandidatesWithScanner(ctx context.Context, tip int32, scanner expirin
 
 	var all []blockchain.ReapPrefixCandidate
 	var fromKey uint64
-	if tip >= 0 {
-		fromKey = 0
-	}
 	toKey := uint64(tip)
 	var startAfter *wire.OutPoint
 
@@ -122,6 +93,9 @@ func selectCandidatesWithScanner(ctx context.Context, tip int32, scanner expirin
 		}
 		rows, hasMore, err := scanner.ScanExpiringUTXOs(fromKey, toKey, p.ScanBatch, startAfter)
 		if err != nil {
+			return REAPPlan{}, err
+		}
+		if err := ctx.Err(); err != nil {
 			return REAPPlan{}, err
 		}
 		liveRows := 0
@@ -149,7 +123,17 @@ func selectCandidatesWithScanner(ctx context.Context, tip int32, scanner expirin
 	}
 
 	sortCandidates(all, p.Sort)
+	return selectOrderedCandidates(ctx, tip, all, p)
+}
 
+// Both sources must stop at the same prefix and account for every
+// remaining candidate, including the tail after either tier hits its cap.
+func selectOrderedCandidates(ctx context.Context, tip int32,
+	all []blockchain.ReapPrefixCandidate, p REAPParams) (REAPPlan, error) {
+
+	if err := ctx.Err(); err != nil {
+		return REAPPlan{}, err
+	}
 	plan := REAPPlan{Height: tip}
 	plan.Stats.Candidates = len(all)
 	dustCount := 0
@@ -160,16 +144,10 @@ func selectCandidatesWithScanner(ctx context.Context, tip int32, scanner expirin
 			return REAPPlan{}, err
 		}
 		dustTier := isDustTierAmount(c.Amount, p.DustThresholdSat)
-		if !canSelectTierCandidate(dustTier, dustCount, normalCount, p) {
-			plan.Stats.Skipped += len(all) - i
-			p.debugLogf("REAP select stop reason=max-inputs picked=%d skipped=%d",
-				len(plan.Inputs), plan.Stats.Skipped)
-			break
-		}
 		nextWeight := estimateNextWeight(dustTier, dustCount, normalCount, len(plan.Inputs), p)
 		if p.WeightBudget > 0 && nextWeight > p.WeightBudget &&
 			len(plan.Inputs) > 0 {
-			plan.Stats.Skipped += len(all) - len(plan.Inputs)
+			plan.Stats.Skipped = len(all) - i
 			p.debugLogf("REAP select stop reason=weight-budget picked=%d nextWeight=%d budget=%d skipped=%d",
 				len(plan.Inputs), nextWeight, p.WeightBudget, plan.Stats.Skipped)
 			break
@@ -186,7 +164,7 @@ func selectCandidatesWithScanner(ctx context.Context, tip int32, scanner expirin
 		plan.TaxTotal += tax
 		plan.RefundTotal += refund
 		if tierLimitReached(dustCount, normalCount, p) {
-			plan.Stats.Skipped += len(all) - i - 1
+			plan.Stats.Skipped = len(all) - i - 1
 			p.debugLogf("REAP select stop reason=tier-max-inputs picked=%d skipped=%d dust=%d normal=%d",
 				len(plan.Inputs), plan.Stats.Skipped, dustCount, normalCount)
 			break
@@ -215,19 +193,6 @@ func sortCandidates(cs []blockchain.ReapPrefixCandidate, mode SortMode) {
 
 func isDustTierAmount(amount, dustThresholdSat int64) bool {
 	return dustThresholdSat > 0 && amount > 0 && amount < dustThresholdSat
-}
-
-func canSelectTierCandidate(dustTier bool, dustCount, normalCount int, p REAPParams) bool {
-	if p.DustMaxInputs <= 0 {
-		return dustCount+normalCount < p.MaxInputs
-	}
-	if dustCount >= p.DustMaxInputs || normalCount >= p.MaxInputs {
-		return false
-	}
-	if dustTier {
-		return dustCount < p.DustMaxInputs
-	}
-	return normalCount < p.MaxInputs
 }
 
 func tierLimitReached(dustCount, normalCount int, p REAPParams) bool {
