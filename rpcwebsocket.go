@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -2115,16 +2116,19 @@ func handleLoadTxFilter(wsc *wsClient, icmd interface{}) (interface{}, error) {
 			params)
 		wsc.Unlock()
 	} else {
+		// A concurrent reload may replace filterData after releasing
+		// the client lock. Keep all updates on the same filter.
+		filter := wsc.filterData
 		wsc.Unlock()
 
-		wsc.filterData.mu.Lock()
+		filter.mu.Lock()
 		for _, a := range cmd.Addresses {
-			wsc.filterData.addAddressStr(a, params)
+			filter.addAddressStr(a, params)
 		}
 		for i := range outPoints {
-			wsc.filterData.addUnspentOutPoint(&outPoints[i])
+			filter.addUnspentOutPoint(&outPoints[i])
 		}
-		wsc.filterData.mu.Unlock()
+		filter.mu.Unlock()
 	}
 
 	return nil, nil
@@ -2450,10 +2454,12 @@ func rescanBlock(wsc *wsClient, lookups *rescanKeys, blk *btcutil.Block) {
 
 // rescanBlockFilter rescans a block for any relevant transactions for the
 // passed lookup keys. Any discovered transactions are returned hex encoded as
-// a string slice.
+// a string slice. Newly matched outpoints remain local to this request until
+// every block has been scanned successfully.
 //
 // NOTE: This extension is ported from github.com/decred/dcrd
-func rescanBlockFilter(filter *wsClientFilter, block *btcutil.Block, params *chaincfg.Params) []string {
+func rescanBlockFilter(filter *wsClientFilter, matches map[wire.OutPoint]struct{},
+	block *btcutil.Block, params *chaincfg.Params) []string {
 	var transactions []string
 
 	filter.mu.Lock()
@@ -2467,7 +2473,8 @@ func rescanBlockFilter(filter *wsClientFilter, block *btcutil.Block, params *cha
 		// Scan inputs if not a coinbase transaction.
 		if !blockchain.IsCoinBaseTx(msgTx) {
 			for _, input := range msgTx.TxIn {
-				if !filter.existsUnspentOutPoint(&input.PreviousOutPoint) {
+				op := input.PreviousOutPoint
+				if _, ok := matches[op]; !ok && !filter.existsUnspentOutPoint(&op) {
 					continue
 				}
 				if !added {
@@ -2495,7 +2502,7 @@ func rescanBlockFilter(filter *wsClientFilter, block *btcutil.Block, params *cha
 					Hash:  *tx.Hash(),
 					Index: uint32(i),
 				}
-				filter.addUnspentOutPoint(&op)
+				matches[op] = struct{}{}
 
 				if !added {
 					transactions = append(
@@ -2537,7 +2544,7 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	for i := range cmd.BlockHashes {
 		hash, err := chainhash.NewHashFromStr(cmd.BlockHashes[i])
 		if err != nil {
-			return nil, err
+			return nil, rpcDecodeHexError(cmd.BlockHashes[i])
 		}
 		blockHashes[i] = hash
 	}
@@ -2548,14 +2555,23 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	// contains relevant transactions, add it to the response.
 	bc := wsc.server.cfg.Chain
 	params := wsc.server.cfg.ChainParams
+	matches := make(map[wire.OutPoint]struct{})
 	var lastBlockHash *chainhash.Hash
 	for i := range blockHashes {
+		select {
+		case <-wsc.quit:
+			return nil, ErrClientQuit
+		default:
+		}
 		block, err := bc.BlockByHash(blockHashes[i])
 		if err != nil {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCBlockNotFound,
-				Message: "Failed to fetch block: " + err.Error(),
+			code := btcjson.ErrRPCBlockNotFound
+			var dbErr database.Error
+			if bc.MainChainHasBlock(blockHashes[i]) &&
+				(!errors.As(err, &dbErr) || dbErr.ErrorCode != database.ErrBlockNotFound) {
+				code = btcjson.ErrRPCDatabase
 			}
+			return nil, btcjson.NewRPCError(code, "Failed to fetch block: "+err.Error())
 		}
 		if lastBlockHash != nil && block.MsgBlock().Header.PrevBlock != *lastBlockHash {
 			return nil, &btcjson.RPCError{
@@ -2566,7 +2582,7 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		}
 		lastBlockHash = blockHashes[i]
 
-		transactions := rescanBlockFilter(filter, block, params)
+		transactions := rescanBlockFilter(filter, matches, block, params)
 		if len(transactions) != 0 {
 			discoveredData = append(discoveredData, btcjson.RescannedBlock{
 				Hash:         cmd.BlockHashes[i],
@@ -2575,43 +2591,22 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		}
 	}
 
+	// Merge additions only. Concurrently loaded outpoints must survive,
+	// and a replacement filter must not inherit results for the old one.
+	filter.mu.Lock()
+	defer filter.mu.Unlock()
+	select {
+	case <-wsc.quit:
+		return nil, ErrClientQuit
+	default:
+	}
+	// Each block was checked against its parent. If the last one
+	// is still active, the entire requested range is on that branch.
+	if lastBlockHash != nil && !bc.MainChainHasBlock(lastBlockHash) {
+		return nil, &ErrRescanReorg
+	}
+	maps.Copy(filter.unspent, matches)
 	return &discoveredData, nil
-}
-
-// recoverFromReorg attempts to recover from a detected reorganize during a
-// rescan.  It fetches a new range of block shas from the database and
-// verifies that the new range of blocks is on the same fork as a previous
-// range of blocks.  If this condition does not hold true, the JSON-RPC error
-// for an unrecoverable reorganize is returned.
-func recoverFromReorg(chain *blockchain.BlockChain, minBlock, maxBlock int32,
-	lastBlock *chainhash.Hash) ([]chainhash.Hash, error) {
-
-	hashList, err := chain.HeightRange(minBlock, maxBlock)
-	if err != nil {
-		rpcsLog.Errorf("Error looking up block range: %v", err)
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCDatabase,
-			Message: "Database error: " + err.Error(),
-		}
-	}
-	if lastBlock == nil || len(hashList) == 0 {
-		return hashList, nil
-	}
-
-	blk, err := chain.BlockByHash(&hashList[0])
-	if err != nil {
-		rpcsLog.Errorf("Error looking up possibly reorged block: %v",
-			err)
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCDatabase,
-			Message: "Database error: " + err.Error(),
-		}
-	}
-	jsonErr := descendantBlock(lastBlock, blk)
-	if jsonErr != nil {
-		return nil, jsonErr
-	}
-	return hashList, nil
 }
 
 // descendantBlock returns the appropriate JSON-RPC error if a current block
@@ -2670,11 +2665,11 @@ fetchRange:
 			}
 		}
 		if len(hashList) == 0 {
-			// The rescan is finished if no blocks hashes for this
-			// range were successfully fetched and a stop block
-			// was provided.
+			// A resolved, exclusive end guarantees at least one
+			// more block while minBlock < maxBlock. An empty
+			// range here means that branch was disconnected.
 			if maxBlock != math.MaxInt32 {
-				break
+				return nil, nil, &ErrRescanReorg
 			}
 
 			// The start block can disappear before the first range read.
@@ -2707,7 +2702,6 @@ fetchRange:
 			break
 		}
 
-	loopHashList:
 		// BeginBlock was resolved to a height before this range was read.
 		// Never silently scan a replacement at that height.
 		if lastBlockHash == nil && hashList[0] != *startHash {
@@ -2716,50 +2710,26 @@ fetchRange:
 		for i := range hashList {
 			blk, err := chain.BlockByHash(&hashList[i])
 			if err != nil {
-				// Only handle reorgs if a block could not be
-				// found for the hash.
-				if dbErr, ok := err.(database.Error); !ok ||
-					dbErr.ErrorCode != database.ErrBlockNotFound {
-
-					rpcsLog.Errorf("Error looking up "+
-						"block: %v", err)
-					return nil, nil, &btcjson.RPCError{
-						Code: btcjson.ErrRPCDatabase,
-						Message: "Database error: " +
-							err.Error(),
-					}
+				// A missing block on the active chain is a read
+				// failure. Refetching the same range cannot fix it.
+				if chain.MainChainHasBlock(&hashList[i]) {
+					return nil, nil, btcjson.NewRPCError(
+						btcjson.ErrRPCDatabase, "Database error: "+err.Error())
 				}
 
-				// If an absolute max block was specified, don't
-				// attempt to handle the reorg.
-				if maxBlock != math.MaxInt32 {
-					rpcsLog.Errorf("Stopping rescan for "+
-						"reorged block %v",
-						cmd.EndBlock)
+				// A fixed endpoint or an already scanned block
+				// was disconnected. The client must choose a new
+				// range, since notifications cannot be retracted.
+				if maxBlock != math.MaxInt32 ||
+					(lastBlockHash != nil && !chain.MainChainHasBlock(lastBlockHash)) {
 					return nil, nil, &ErrRescanReorg
 				}
 
-				// If the lookup for the previously valid block
-				// hash failed, there may have been a reorg.
-				// Fetch a new range of block hashes and verify
-				// that the previously processed block (if there
-				// was any) still exists in the database.  If it
-				// doesn't, we error.
-				//
-				// A goto is used to branch execution back to
-				// before the range was evaluated, as it must be
-				// reevaluated for the new hashList.
+				// Only the unread suffix changed. Reuse the normal
+				// chunk limit, parent check and tip handoff even if
+				// the new branch ends at the last scanned block.
 				minBlock += int32(i)
-				hashList, err = recoverFromReorg(
-					chain, minBlock, maxBlock, lastBlockHash,
-				)
-				if err != nil {
-					return nil, nil, err
-				}
-				if len(hashList) == 0 {
-					break fetchRange
-				}
-				goto loopHashList
+				continue fetchRange
 			}
 			if i == 0 && lastBlockHash != nil {
 				// Ensure the new hashList is on the same fork
@@ -2878,8 +2848,9 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	}
 
 	maxBlock := int32(math.MaxInt32)
+	var maxBlockHash *chainhash.Hash
 	if cmd.EndBlock != nil {
-		maxBlockHash, err := chainhash.NewHashFromStr(*cmd.EndBlock)
+		maxBlockHash, err = chainhash.NewHashFromStr(*cmd.EndBlock)
 		if err != nil {
 			return nil, rpcDecodeHexError(*cmd.EndBlock)
 		}
@@ -2889,6 +2860,10 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 				Code:    btcjson.ErrRPCBlockNotFound,
 				Message: "Error getting block: " + err.Error(),
 			}
+		}
+		if maxBlock <= minBlock {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+				"End block must follow the begin block")
 		}
 	}
 
@@ -2914,13 +2889,16 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 			return nil, nil
 		}
 	} else {
-		rpcsLog.Infof("Skipping rescan as client has no addrs/utxos")
-
-		// If we didn't actually do a rescan, then we'll give the
-		// client our best known block within the final rescan finished
-		// notification.
-		chainTip := chain.BestSnapshot()
-		lastBlockHash = &chainTip.Hash
+		// No lookups are needed, but a bounded request must still
+		// honor the exclusive end in the completion notification.
+		if maxBlockHash != nil {
+			lastBlockHash, err = chain.BlockHashByHeight(maxBlock - 1)
+			if err != nil {
+				return nil, &ErrRescanReorg
+			}
+		} else {
+			lastBlockHash = &chain.BestSnapshot().Hash
+		}
 		lastBlock, err = chain.BlockByHash(lastBlockHash)
 		if err != nil {
 			return nil, &btcjson.RPCError{
@@ -2928,6 +2906,13 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 				Message: "Error getting block: " + err.Error(),
 			}
 		}
+	}
+
+	// The exclusive end is never read by the loop. It can be
+	// replaced even if every block we fetched is still active.
+	if maxBlockHash != nil && (!chain.MainChainHasBlock(maxBlockHash) ||
+		!chain.MainChainHasBlock(lastBlockHash)) {
+		return nil, &ErrRescanReorg
 	}
 
 	// Notify websocket client of the finished rescan.  Due to how btcd

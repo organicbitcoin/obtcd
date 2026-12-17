@@ -699,10 +699,10 @@ var helpDescsEnUS = map[string]string{
 	"rescan-beginblock": "Hash of the first block to begin rescanning",
 	"rescan-addresses":  "List of addresses to include in the rescan",
 	"rescan-outpoints":  "List of transaction outpoints to include in the rescan",
-	"rescan-endblock":   "Hash of final block to rescan",
+	"rescan-endblock":   "Hash of the exclusive stop block, which must follow the begin block",
 
 	// RescanBlocks help.
-	"rescanblocks--synopsis":   "Rescan blocks for transactions matching the loaded transaction filter.",
+	"rescanblocks--synopsis":   "Rescan blocks for transactions matching the loaded transaction filter. New outpoints are watched after the whole request succeeds.",
 	"rescanblocks-blockhashes": "List of hashes to rescan.  Each next block must be a child of the previous.",
 	"rescanblocks--result0":    "List of matching blocks.",
 
