@@ -1527,7 +1527,7 @@ func (state *gbtWorkState) NotifyMempoolTx(lastUpdated time.Time) {
 			return
 		}
 
-		if time.Now().After(state.lastGenerated.Add(time.Second *
+		if !time.Now().Before(state.lastGenerated.Add(time.Second *
 			gbtRegenerateSeconds)) {
 
 			state.notifyLongPollers(state.prevHash, lastUpdated)
@@ -1572,9 +1572,6 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
 	generator := s.cfg.Generator
 	lastTxUpdate := generator.TxSource().LastUpdated()
-	if lastTxUpdate.IsZero() {
-		lastTxUpdate = time.Now()
-	}
 
 	// Generate a new block template when the current best block has
 	// changed or the transactions in the memory pool have been updated and
@@ -1588,8 +1585,8 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 	if template == nil || state.prevHash == nil ||
 		template.ValidPayAddress != wantPayAddress ||
 		!state.prevHash.IsEqual(latestHash) ||
-		(state.lastTxUpdate != lastTxUpdate &&
-			time.Now().After(state.lastGenerated.Add(time.Second*
+		(!state.lastTxUpdate.Equal(lastTxUpdate) &&
+			!time.Now().Before(state.lastGenerated.Add(time.Second*
 				gbtRegenerateSeconds))) {
 
 		// Reset the previous best hash the block template was generated
@@ -1901,20 +1898,30 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 	// the provided ID is stale and a new block template should be returned to
 	// the caller.
 	longPollChan := state.templateUpdateChan(prevHash, lastGenerated)
+	lastUpdate := state.lastTxUpdate
+	refreshAt := state.lastGenerated.Add(gbtRegenerateSeconds * time.Second)
 	state.Unlock()
 
-	select {
-	// When the client closes before it's time to send a reply, just return
-	// now so the goroutine doesn't hang around.
-	case <-closeChan:
-		return nil, ErrClientQuit
-
-	// Wait until signal received to send the reply.
-	case <-longPollChan:
-		// Fallthrough
+	// A pool update before the regeneration deadline cannot wake clients
+	// immediately. Check once at that deadline, including updates that
+	// happened before this waiter registered. If nothing changed, wait
+	// for notifications without polling the transaction source.
+	timer := time.NewTimer(time.Until(refreshAt))
+	defer timer.Stop()
+	for {
+		select {
+		case <-closeChan:
+			return nil, ErrClientQuit
+		case <-longPollChan:
+		case <-timer.C:
+			if s.cfg.Generator.TxSource().LastUpdated().Equal(lastUpdate) {
+				continue
+			}
+		}
+		break
 	}
 
-	// Get the lastest block template
+	// Get the latest block template.
 	state.Lock()
 	defer state.Unlock()
 
