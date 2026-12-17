@@ -114,20 +114,14 @@ func (o *observedTransaction) Serialize(w io.Writer) {
 	binary.Write(w, binary.BigEndian, o.mined)
 }
 
-func deserializeObservedTransaction(r io.Reader) (*observedTransaction, error) {
-	ot := observedTransaction{}
-
-	// The first 32 bytes should be a hash.
-	binary.Read(r, binary.BigEndian, &ot.hash)
-
-	// The next 8 are SatoshiPerByte
-	binary.Read(r, binary.BigEndian, &ot.feeRate)
-
-	// And next there are two uint32's.
-	binary.Read(r, binary.BigEndian, &ot.observed)
-	binary.Read(r, binary.BigEndian, &ot.mined)
-
-	return &ot, nil
+// readFeeFields reads the fixed-width fields in serialization order.
+func readFeeFields(r io.Reader, fields ...any) error {
+	for _, field := range fields {
+		if err := binary.Read(r, binary.BigEndian, field); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // registeredBlock has the hash of a block and the list of transactions
@@ -589,22 +583,62 @@ func (ef *FeeEstimator) EstimateFee(numBlocks uint32) (BtcPerKilobyte, error) {
 // start fee estimation over.
 const estimateFeeSaveVersion = 1
 
-func deserializeRegisteredBlock(r io.Reader, txs map[uint32]*observedTransaction) (*registeredBlock, error) {
-	var lenTransactions uint32
-
-	rb := &registeredBlock{}
-	binary.Read(r, binary.BigEndian, &rb.hash)
-	binary.Read(r, binary.BigEndian, &lenTransactions)
-
-	rb.transactions = make([]*observedTransaction, lenTransactions)
-
-	for i := uint32(0); i < lenTransactions; i++ {
-		var index uint32
-		binary.Read(r, binary.BigEndian, &index)
-		rb.transactions[i] = txs[index]
+// readFeeSamples reads the observation references used by both the
+// confirmation bins and the rollback history.
+func readFeeSamples(r *bytes.Reader, observed []*observedTransaction) ([]*observedTransaction, error) {
+	var count uint32
+	if err := binary.Read(r, binary.BigEndian, &count); err != nil {
+		return nil, err
+	}
+	if uint64(count) > uint64(r.Len()/4) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if uint64(count) > uint64(len(observed)) {
+		return nil, errors.New("too many fee sample references")
 	}
 
-	return rb, nil
+	samples := make([]*observedTransaction, count)
+	for i := range samples {
+		var index uint32
+		if err := binary.Read(r, binary.BigEndian, &index); err != nil {
+			return nil, err
+		}
+		if uint64(index) >= uint64(len(observed)) || observed[index] == nil {
+			return nil, fmt.Errorf("invalid or duplicate fee observation reference %d", index)
+		}
+		samples[i] = observed[index]
+		// Each mined sample belongs to one active bin or one undo record.
+		observed[index] = nil
+	}
+	return samples, nil
+}
+
+// validateRollbackHistory checks that each displaced observation has a
+// replacement in the same bin at the height that displaced it. Walk backwards
+// so that later replacements are undone before validating earlier blocks.
+func (ef *FeeEstimator) validateRollbackHistory() error {
+	type slot struct{ height, depth int64 }
+	counts := make(map[slot]int)
+	for depth, bin := range ef.bin {
+		for _, sample := range bin {
+			counts[slot{int64(sample.mined), int64(depth)}]++
+		}
+	}
+	height := int64(ef.lastKnownHeight)
+	for i := len(ef.dropped) - 1; i >= 0; i-- {
+		for _, sample := range ef.dropped[i].transactions {
+			mined := int64(sample.mined)
+			depth := mined - int64(sample.observed) - 1
+			replacement := slot{height, depth}
+			if mined >= height || counts[replacement] == 0 {
+				return fmt.Errorf("inconsistent fee rollback at height %d", height)
+			}
+			counts[replacement]--
+			counts[slot{mined, depth}]++
+		}
+		height--
+	}
+	return nil
 }
 
 // FeeEstimatorState represents a saved FeeEstimator that can be
@@ -704,54 +738,78 @@ func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
 	}
 
 	// Read basic parameters.
-	binary.Read(r, binary.BigEndian, &ef.maxRollback)
-	binary.Read(r, binary.BigEndian, &ef.binSize)
-	binary.Read(r, binary.BigEndian, &ef.maxReplacements)
-	binary.Read(r, binary.BigEndian, &ef.minRegisteredBlocks)
-	binary.Read(r, binary.BigEndian, &ef.lastKnownHeight)
-	binary.Read(r, binary.BigEndian, &ef.numBlocksRegistered)
-
-	// Read transactions.
 	var numObserved uint32
-	observed := make(map[uint32]*observedTransaction)
-	binary.Read(r, binary.BigEndian, &numObserved)
-	for i := uint32(0); i < numObserved; i++ {
-		ot, err := deserializeObservedTransaction(r)
+	err = readFeeFields(r, &ef.maxRollback, &ef.binSize, &ef.maxReplacements,
+		&ef.minRegisteredBlocks, &ef.lastKnownHeight, &ef.numBlocksRegistered,
+		&numObserved)
+	if err != nil {
+		return nil, fmt.Errorf("read fee estimator header: %w", err)
+	}
+	if ef.binSize <= 0 || ef.maxReplacements < 0 || ef.maxReplacements >= ef.binSize {
+		return nil, errors.New("invalid fee estimator bin settings")
+	}
+
+	const observationSize = chainhash.HashSize + 8 + 4 + 4
+	if uint64(numObserved) > uint64(r.Len()/observationSize) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	observed := make([]*observedTransaction, numObserved)
+	for i := range observed {
+		ot := new(observedTransaction)
+		err := readFeeFields(r, &ot.hash, &ot.feeRate, &ot.observed, &ot.mined)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read fee observation %d: %w", i, err)
+		}
+		if _, exists := ef.observed[ot.hash]; exists {
+			return nil, fmt.Errorf("duplicate fee observation %d", i)
+		}
+		if ot.feeRate < 0 || math.IsNaN(float64(ot.feeRate)) || math.IsInf(float64(ot.feeRate), 0) {
+			return nil, fmt.Errorf("invalid fee rate for observation %d", i)
 		}
 		observed[i] = ot
 		ef.observed[ot.hash] = ot
 	}
 
-	// Read bins.
-	for i := 0; i < estimateFeeDepth; i++ {
-		var numTransactions uint32
-		binary.Read(r, binary.BigEndian, &numTransactions)
-		bin := make([]*observedTransaction, numTransactions)
-		for j := uint32(0); j < numTransactions; j++ {
-			var index uint32
-			binary.Read(r, binary.BigEndian, &index)
-
-			var exists bool
-			bin[j], exists = observed[index]
-			if !exists {
-				return nil, fmt.Errorf("Invalid transaction reference %d", index)
+	for i := range ef.bin {
+		bin, err := readFeeSamples(r, observed)
+		if err != nil {
+			return nil, fmt.Errorf("read fee bin %d: %w", i, err)
+		}
+		if len(bin) > int(ef.binSize) {
+			return nil, fmt.Errorf("too many samples in fee bin %d", i)
+		}
+		for _, sample := range bin {
+			if int64(sample.mined)-int64(sample.observed)-1 != int64(i) ||
+				sample.mined > ef.lastKnownHeight || sample.mined == mining.UnminedHeight {
+				return nil, fmt.Errorf("inconsistent observation in fee bin %d", i)
 			}
 		}
 		ef.bin[i] = bin
 	}
 
-	// Read dropped transactions.
 	var numDropped uint32
-	binary.Read(r, binary.BigEndian, &numDropped)
-	ef.dropped = make([]*registeredBlock, numDropped)
+	if err := binary.Read(r, binary.BigEndian, &numDropped); err != nil {
+		return nil, fmt.Errorf("read fee rollback count: %w", err)
+	}
+	if numDropped > ef.maxRollback || numDropped > ef.numBlocksRegistered {
+		return nil, errors.New("invalid fee rollback count")
+	}
 	for i := uint32(0); i < numDropped; i++ {
-		var err error
-		ef.dropped[int(i)], err = deserializeRegisteredBlock(r, observed)
-		if err != nil {
-			return nil, err
+		rb := new(registeredBlock)
+		if err := binary.Read(r, binary.BigEndian, &rb.hash); err != nil {
+			return nil, fmt.Errorf("read fee rollback block %d: %w", i, err)
 		}
+		rb.transactions, err = readFeeSamples(r, observed)
+		if err != nil {
+			return nil, fmt.Errorf("read fee rollback samples %d: %w", i, err)
+		}
+		ef.dropped = append(ef.dropped, rb)
+	}
+	if r.Len() != 0 {
+		return nil, fmt.Errorf("trailing data in fee estimator state: %d bytes", r.Len())
+	}
+	if err := ef.validateRollbackHistory(); err != nil {
+		return nil, err
 	}
 
 	return ef, nil
