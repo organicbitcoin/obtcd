@@ -1519,16 +1519,12 @@ func (state *gbtWorkState) notifyLongPollers(latestHash *chainhash.Hash, lastGen
 	}
 }
 
-// NotifyBlockConnected uses the newly-connected block to notify any long poll
-// clients with a new block template when their existing block template is
-// stale due to the newly connected block.
-func (state *gbtWorkState) NotifyBlockConnected(blockHash *chainhash.Hash) {
-	go func() {
-		state.Lock()
-		defer state.Unlock()
-
-		state.notifyLongPollers(blockHash, state.lastTxUpdate)
-	}()
+// Read the active tip after acquiring the lock. A queued notification may
+// already have been superseded by another connect or disconnect.
+func (state *gbtWorkState) notifyTipChanged(chain *blockchain.BlockChain) {
+	state.Lock()
+	defer state.Unlock()
+	state.notifyLongPollers(&chain.BestSnapshot().Hash, time.Time{})
 }
 
 // NotifyMempoolTx uses the new last updated time for the transaction memory
@@ -5191,38 +5187,23 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 // long polling for changes or subscribed to websockets notifications.
 func (s *rpcServer) handleBlockchainNotification(notification *blockchain.Notification) {
 	switch notification.Type {
-	case blockchain.NTBlockAccepted:
+	case blockchain.NTBlockConnected, blockchain.NTBlockDisconnected:
 		block, ok := notification.Data.(*btcutil.Block)
 		if !ok {
-			rpcsLog.Warnf("Chain accepted notification is not a block.")
+			rpcsLog.Warnf("Chain notification %v is not a block.", notification.Type)
 			break
 		}
 
-		// Allow any clients performing long polling via the
-		// getblocktemplate RPC to be notified when the new block causes
-		// their old block template to become stale.
-		s.gbtValueState.NotifyBlockConnected(block.Hash())
-		s.gbtTxnState.NotifyBlockConnected(block.Hash())
+		// An accepted side block need not change the tip, and manual
+		// branch switches can move it without accepting any new blocks.
+		go s.gbtValueState.notifyTipChanged(s.cfg.Chain)
+		go s.gbtTxnState.notifyTipChanged(s.cfg.Chain)
 
-	case blockchain.NTBlockConnected:
-		block, ok := notification.Data.(*btcutil.Block)
-		if !ok {
-			rpcsLog.Warnf("Chain connected notification is not a block.")
-			break
+		if notification.Type == blockchain.NTBlockConnected {
+			s.ntfnMgr.NotifyBlockConnected(block)
+		} else {
+			s.ntfnMgr.NotifyBlockDisconnected(block)
 		}
-
-		// Notify registered websocket clients of incoming block.
-		s.ntfnMgr.NotifyBlockConnected(block)
-
-	case blockchain.NTBlockDisconnected:
-		block, ok := notification.Data.(*btcutil.Block)
-		if !ok {
-			rpcsLog.Warnf("Chain disconnected notification is not a block.")
-			break
-		}
-
-		// Notify registered websocket clients.
-		s.ntfnMgr.NotifyBlockDisconnected(block)
 	}
 }
 

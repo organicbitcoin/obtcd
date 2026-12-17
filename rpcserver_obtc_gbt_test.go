@@ -170,15 +170,67 @@ func TestGBTIndependentPayoutModes(t *testing.T) {
 		require.NotNil(t, ch)
 		waiters = append(waiters, ch)
 	}
-	s.handleBlockchainNotification(&blockchain.Notification{
-		Type: blockchain.NTBlockAccepted, Data: btcutil.NewBlock(s.gbtValueState.template.Block.Copy()),
-	})
+	s.ntfnMgr = newWsNotificationManager(s)
+	s.ntfnMgr.Shutdown()
+	s.cfg.Chain.Subscribe(s.handleBlockchainNotification)
+	processExpiryBlock(t, s, s.gbtValueState.template.Block.Copy(), true)
 	for _, ch := range waiters {
 		select {
 		case <-ch:
 		case <-time.After(5 * time.Second):
 			t.Fatal("tip change did not notify both payout modes")
 		}
+	}
+}
+
+func TestGBTLongPollManualTipChanges(t *testing.T) {
+	fixture, _ := newLimitedGBTServer(t)
+	s, err := newRPCServer(&fixture.cfg)
+	require.NoError(t, err)
+	// No websocket clients participate in this test.
+	s.ntfnMgr.Shutdown()
+	chain := s.cfg.Chain
+	oldTip := chain.BestSnapshot().Hash
+	msg := extendExpiryBranch(t, s, 9)
+	tip := msg.BlockHash()
+
+	watch := func(value bool) <-chan struct{} {
+		t.Helper()
+		state := s.templateState(value)
+		state.Lock()
+		defer state.Unlock()
+		require.NoError(t, state.updateBlockTemplate(s, value))
+		return state.templateUpdateChan(state.prevHash, state.lastGenerated.UnixNano())
+	}
+	for _, step := range []struct {
+		name   string
+		change func() error
+		parent string
+	}{
+		{"disconnect", func() error { return chain.InvalidateBlock(&tip) }, oldTip.String()},
+		{"reconnect", func() error { return chain.ReconsiderBlock(&tip) }, tip.String()},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			waiters := []<-chan struct{}{watch(true), watch(false)}
+			// A delayed callback for a previous tip must leave fresh work alone.
+			for i, value := range []bool{true, false} {
+				s.templateState(value).notifyTipChanged(chain)
+				select {
+				case <-waiters[i]:
+					t.Fatal("current template was retired")
+				default:
+				}
+			}
+			require.NoError(t, step.change())
+			require.Equal(t, step.parent, chain.BestSnapshot().Hash.String())
+			for _, ch := range waiters {
+				select {
+				case <-ch:
+				case <-time.After(5 * time.Second):
+					t.Fatal("tip change left a stale long poll waiting")
+				}
+			}
+		})
 	}
 }
 
