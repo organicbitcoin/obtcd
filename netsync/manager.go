@@ -1474,10 +1474,10 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 
 	// A block has been connected to the main block chain.
 	case blockchain.NTBlockConnected:
-		// Don't attempt to update the mempool if we're not current.
-		// The mempool is empty and the fee estimator is useless unless
-		// we're caught up.
-		if !sm.current() {
+		// The pool is normally empty during initial sync. A disconnect
+		// or a local submission can populate it while catching up.
+		current := sm.current()
+		if !current && sm.txMemPool.IsEmpty() {
 			return
 		}
 
@@ -1500,11 +1500,13 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			sm.txMemPool.RemoveOrphan(tx)
 			sm.peerNotifier.TransactionConfirmed(tx)
 			acceptedTxs := sm.txMemPool.ProcessOrphans(tx)
-			sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+			if current {
+				sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+			}
 		}
 
-		// Register block with the fee estimator, if it exists.
-		if sm.feeEstimator != nil {
+		// Only sample blocks for fee estimation after catching up.
+		if current && sm.feeEstimator != nil {
 			err := sm.feeEstimator.RegisterBlock(block)
 
 			// If an error is somehow generated then the fee estimator
@@ -1528,9 +1530,9 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// Reinsert all of the transactions (except the coinbase) into
 		// the transaction pool.
 		for _, tx := range block.Transactions()[1:] {
-			_, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,
+			missing, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,
 				false, false)
-			if err != nil {
+			if err != nil || len(missing) != 0 {
 				// Remove the transaction and all transactions
 				// that depend on it if it wasn't accepted into
 				// the transaction pool.
