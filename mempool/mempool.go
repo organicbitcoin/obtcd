@@ -177,12 +177,19 @@ type orphanTx struct {
 	expiration time.Time
 }
 
+// relayUsage holds the decaying free relay total and its timestamp.
+// Admission checks can apply the same policy to a private copy.
+type relayUsage struct {
+	total    float64
+	lastUnix int64
+}
+
 // TxPool is used as a source of transactions that need to be mined into blocks
 // and relayed to other peers.  It is safe for concurrent access from multiple
 // peers.
 type TxPool struct {
 	// The following variables must only be used atomically.
-	lastUpdated int64 // last time pool was updated
+	lastUpdated int64 // last main pool update in Unix nanoseconds
 
 	mtx           sync.RWMutex
 	cfg           Config
@@ -190,8 +197,7 @@ type TxPool struct {
 	orphans       map[chainhash.Hash]*orphanTx
 	orphansByPrev map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
 	outpoints     map[wire.OutPoint]*btcutil.Tx
-	pennyTotal    float64 // exponentially decaying total for penny spends.
-	lastPennyUnix int64   // unix time of last ``penny spend''
+	freeRelay     relayUsage
 
 	// nextExpireScan is the time after which the orphan pool will be
 	// scanned in order to evict orphans.  This is NOT a hard deadline as
@@ -502,7 +508,7 @@ func (mp *TxPool) removeTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 			delete(mp.outpoints, txIn.PreviousOutPoint)
 		}
 		delete(mp.pool, *txHash)
-		atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
+		mp.markUpdated()
 	}
 }
 
@@ -562,7 +568,7 @@ func (mp *TxPool) addTransaction(utxoView *blockchain.UtxoViewpoint, tx *btcutil
 	for _, txIn := range tx.MsgTx().TxIn {
 		mp.outpoints[txIn.PreviousOutPoint] = tx
 	}
-	atomic.StoreInt64(&mp.lastUpdated, time.Now().Unix())
+	mp.markUpdated()
 
 	// Add unconfirmed address index entries associated with the transaction
 	// if enabled.
@@ -939,7 +945,7 @@ func (mp *TxPool) maybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit,
 
 	// Check for mempool acceptance.
 	r, err := mp.checkMempoolAcceptance(
-		tx, isNew, rateLimit, rejectDupOrphans,
+		tx, isNew, rateLimit, rejectDupOrphans, &mp.freeRelay,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1275,12 +1281,19 @@ func (mp *TxPool) RawMempoolVerbose() map[string]*btcjson.GetRawMempoolVerboseRe
 	return result
 }
 
+// markUpdated distinguishes consecutive changes even on a coarse clock.
+// Writers hold the pool lock. LastUpdated readers are lock-free.
+func (mp *TxPool) markUpdated() {
+	previous := atomic.LoadInt64(&mp.lastUpdated)
+	atomic.StoreInt64(&mp.lastUpdated, max(time.Now().UnixNano(), previous+1))
+}
+
 // LastUpdated returns the last time a transaction was added to or removed from
 // the main pool.  It does not include the orphan pool.
 //
 // This function is safe for concurrent access.
 func (mp *TxPool) LastUpdated() time.Time {
-	return time.Unix(atomic.LoadInt64(&mp.lastUpdated), 0)
+	return time.Unix(0, atomic.LoadInt64(&mp.lastUpdated))
 }
 
 // MempoolAcceptResult holds the result from mempool acceptance check.
@@ -1322,11 +1335,10 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 	mp.mtx.RLock()
 	defer mp.mtx.RUnlock()
 
-	// Call checkMempoolAcceptance with isNew=true and rateLimit=true,
-	// which has the effect that we always check the fee paid from this tx
-	// is greater than min relay fee. We also reject this tx if it's
-	// already an orphan.
-	result, err := mp.checkMempoolAcceptance(tx, true, true, true)
+	// Check the same limits as submission without modifying shared
+	// accounting under the read lock or charging a preview.
+	usage := mp.freeRelay
+	result, err := mp.checkMempoolAcceptance(tx, true, true, true, &usage)
 	if err != nil {
 		log.Errorf("CheckMempoolAcceptance: %v", err)
 		return nil, err
@@ -1342,7 +1354,7 @@ func (mp *TxPool) CheckMempoolAcceptance(tx *btcutil.Tx) (
 // transaction. It returns an error when the transaction fails to meet the
 // mempool policy, otherwise a `mempoolAcceptResult` is returned.
 func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
-	isNew, rateLimit, rejectDupOrphans bool) (*MempoolAcceptResult, error) {
+	isNew, rateLimit, rejectDupOrphans bool, usage *relayUsage) (*MempoolAcceptResult, error) {
 
 	txHash := tx.Hash()
 
@@ -1528,7 +1540,7 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 	// Don't allow transactions with fees too low to get into a mined
 	// block.
 	err = mp.validateRelayFeeMet(
-		tx, txFee, txSize, utxoView, nextBlockHeight, isNew, rateLimit,
+		tx, txFee, txSize, utxoView, nextBlockHeight, isNew, rateLimit, usage,
 	)
 	if err != nil {
 		return nil, err
@@ -1693,7 +1705,7 @@ func (mp *TxPool) validateSigCost(tx *btcutil.Tx,
 // transaction.
 func (mp *TxPool) validateRelayFeeMet(tx *btcutil.Tx, txFee, txSize int64,
 	utxoView *blockchain.UtxoViewpoint, nextBlockHeight int32,
-	isNew, rateLimit bool) error {
+	isNew, rateLimit bool, usage *relayUsage) error {
 
 	txHash := tx.Hash()
 
@@ -1749,23 +1761,23 @@ func (mp *TxPool) validateRelayFeeMet(tx *btcutil.Tx, txFee, txSize int64,
 
 	// Decay passed data with an exponentially decaying ~10 minute window -
 	// matches bitcoind handling.
-	mp.pennyTotal *= math.Pow(
-		1.0-1.0/600.0, float64(nowUnix-mp.lastPennyUnix),
+	usage.total *= math.Pow(
+		1.0-1.0/600.0, float64(nowUnix-usage.lastUnix),
 	)
-	mp.lastPennyUnix = nowUnix
+	usage.lastUnix = nowUnix
 
 	// Are we still over the limit?
-	if mp.pennyTotal >= mp.cfg.Policy.FreeTxRelayLimit*10*1000 {
+	if usage.total >= mp.cfg.Policy.FreeTxRelayLimit*10*1000 {
 		str := fmt.Sprintf("transaction %v has been rejected "+
 			"by the rate limiter due to low fees", txHash)
 
 		return txRuleError(wire.RejectInsufficientFee, str)
 	}
 
-	oldTotal := mp.pennyTotal
-	mp.pennyTotal += float64(txSize)
+	oldTotal := usage.total
+	usage.total += float64(txSize)
 	log.Tracef("rate limit: curTotal %v, nextTotal: %v, limit %v",
-		oldTotal, mp.pennyTotal, mp.cfg.Policy.FreeTxRelayLimit*10*1000)
+		oldTotal, usage.total, mp.cfg.Policy.FreeTxRelayLimit*10*1000)
 
 	return nil
 }
