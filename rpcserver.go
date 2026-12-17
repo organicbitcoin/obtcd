@@ -2274,64 +2274,62 @@ func handleGetChainTips(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	return ret, nil
 }
 
+// committedFilterEntry reads a filter or its header. A missing row is a
+// normal index result, distinct from a failed database read.
+func committedFilterEntry(s *rpcServer, blockHash string, filterType wire.FilterType, header bool) ([]byte, error) {
+	if s.cfg.CfIndex == nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCNoCFIndex,
+			"The CF index must be enabled for this command")
+	}
+	hash, err := chainhash.NewHashFromStr(blockHash)
+	if err != nil {
+		return nil, rpcDecodeHexError(blockHash)
+	}
+	if filterType != wire.GCSFilterRegular {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			"Unsupported filter type")
+	}
+
+	read := s.cfg.CfIndex.FilterByBlockHash
+	if header {
+		read = s.cfg.CfIndex.FilterHeaderByBlockHash
+	}
+	data, err := read(hash, filterType)
+	if err != nil {
+		rpcsLog.Errorf("Could not read committed filter index for %v: %v", hash, err)
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCDatabase,
+			"Could not read committed filter index")
+	}
+	if len(data) == 0 {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCBlockNotFound, "Block not found")
+	}
+	return data, nil
+}
+
 // handleGetCFilter implements the getcfilter command.
 func handleGetCFilter(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	if s.cfg.CfIndex == nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCNoCFIndex,
-			Message: "The CF index must be enabled for this command",
-		}
-	}
-
 	c := cmd.(*btcjson.GetCFilterCmd)
-	hash, err := chainhash.NewHashFromStr(c.Hash)
+	data, err := committedFilterEntry(s, c.Hash, c.FilterType, false)
 	if err != nil {
-		return nil, rpcDecodeHexError(c.Hash)
+		return nil, err
 	}
-
-	filterBytes, err := s.cfg.CfIndex.FilterByBlockHash(hash, c.FilterType)
-	if err != nil {
-		rpcsLog.Debugf("Could not find committed filter for %v: %v",
-			hash, err)
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCBlockNotFound,
-			Message: "Block not found",
-		}
-	}
-
-	rpcsLog.Debugf("Found committed filter for %v", hash)
-	return hex.EncodeToString(filterBytes), nil
+	return hex.EncodeToString(data), nil
 }
 
 // handleGetCFilterHeader implements the getcfilterheader command.
 func handleGetCFilterHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	if s.cfg.CfIndex == nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCNoCFIndex,
-			Message: "The CF index must be enabled for this command",
-		}
-	}
-
 	c := cmd.(*btcjson.GetCFilterHeaderCmd)
-	hash, err := chainhash.NewHashFromStr(c.Hash)
+	data, err := committedFilterEntry(s, c.Hash, c.FilterType, true)
 	if err != nil {
-		return nil, rpcDecodeHexError(c.Hash)
+		return nil, err
 	}
-
-	headerBytes, err := s.cfg.CfIndex.FilterHeaderByBlockHash(hash, c.FilterType)
-	if len(headerBytes) > 0 {
-		rpcsLog.Debugf("Found header of committed filter for %v", hash)
-	} else {
-		rpcsLog.Debugf("Could not find header of committed filter for %v: %v",
-			hash, err)
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCBlockNotFound,
-			Message: "Block not found",
-		}
+	header, err := chainhash.NewHash(data)
+	if err != nil {
+		rpcsLog.Errorf("Invalid committed filter header for %v: %v", c.Hash, err)
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCDatabase,
+			"Invalid committed filter header")
 	}
-
-	hash.SetBytes(headerBytes)
-	return hash.String(), nil
+	return header.String(), nil
 }
 
 // handleGetConnectionCount implements the getconnectioncount command.

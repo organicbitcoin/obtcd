@@ -1486,6 +1486,20 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			break
 		}
 
+		// Start or recover the fee window before processing orphans.
+		// Transactions admitted by this block are observed immediately
+		// by the pool and must count if mined in a subsequent block.
+		if current && sm.feeEstimator != nil {
+			err := sm.feeEstimator.RegisterBlock(block)
+
+			// RPC, mempool and the server's saved state all use this
+			// instance. Restart its window at the first current block.
+			if err != nil {
+				log.Warnf("Restarting fee estimation at height %d: %v", block.Height(), err)
+				sm.feeEstimator.Reset(block)
+			}
+		}
+
 		// Remove all of the transactions (except the coinbase) in the
 		// connected block from the transaction pool.  Secondly, remove any
 		// transactions which are now double spends as a result of these
@@ -1501,18 +1515,6 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			acceptedTxs := sm.txMemPool.ProcessOrphans(tx)
 			if current {
 				sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
-			}
-		}
-
-		// Only sample blocks for fee estimation after catching up.
-		if current && sm.feeEstimator != nil {
-			err := sm.feeEstimator.RegisterBlock(block)
-
-			// RPC, mempool and the server's saved state all use this
-			// instance. Restart its window at the first current block.
-			if err != nil {
-				log.Warnf("Restarting fee estimation at height %d: %v", block.Height(), err)
-				sm.feeEstimator.Reset(block)
 			}
 		}
 
