@@ -193,11 +193,14 @@ type SyncManager struct {
 	wg             sync.WaitGroup
 	quit           chan struct{}
 
+	// The block handler selects the peer. Chain notifications may
+	// concurrently consult the selected peer to check sync progress.
+	syncPeer atomic.Pointer[peerpkg.Peer]
+
 	// These fields should only be accessed from the blockHandler thread
 	rejectedTxns     map[chainhash.Hash]struct{}
 	requestedTxns    map[chainhash.Hash]struct{}
 	requestedBlocks  map[chainhash.Hash]struct{}
-	syncPeer         *peerpkg.Peer
 	peerStates       map[*peerpkg.Peer]*peerSyncState
 	lastProgressTime time.Time
 
@@ -261,7 +264,7 @@ func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoi
 // candidates and removes them as needed.
 func (sm *SyncManager) startSync() {
 	// Return now if we're already syncing.
-	if sm.syncPeer != nil {
+	if sm.syncPeer.Load() != nil {
 		return
 	}
 
@@ -382,7 +385,7 @@ func (sm *SyncManager) startSync() {
 		} else {
 			bestPeer.PushGetBlocksMsg(locator, &zeroHash)
 		}
-		sm.syncPeer = bestPeer
+		sm.syncPeer.Store(bestPeer)
 
 		// Reset the last progress time now that we have a non-nil
 		// syncPeer to avoid instantly detecting it as stalled in the
@@ -485,7 +488,7 @@ func (sm *SyncManager) handleNewPeerMsg(peer *peerpkg.Peer) {
 	}
 
 	// Start syncing by choosing the best candidate if needed.
-	if isSyncCandidate && sm.syncPeer == nil {
+	if isSyncCandidate && sm.syncPeer.Load() == nil {
 		sm.startSync()
 	}
 }
@@ -500,7 +503,8 @@ func (sm *SyncManager) handleStallSample() {
 	}
 
 	// If we don't have an active sync peer, exit early.
-	if sm.syncPeer == nil {
+	syncPeer := sm.syncPeer.Load()
+	if syncPeer == nil {
 		return
 	}
 
@@ -510,7 +514,7 @@ func (sm *SyncManager) handleStallSample() {
 	}
 
 	// Check to see that the peer's sync state exists.
-	state, exists := sm.peerStates[sm.syncPeer]
+	state, exists := sm.peerStates[syncPeer]
 	if !exists {
 		return
 	}
@@ -526,8 +530,9 @@ func (sm *SyncManager) handleStallSample() {
 // than our own best height, we will disconnect it. Otherwise, we will keep the
 // peer connected in case we are already at tip.
 func (sm *SyncManager) shouldDCStalledSyncPeer() bool {
-	lastBlock := sm.syncPeer.LastBlock()
-	startHeight := sm.syncPeer.StartingHeight()
+	syncPeer := sm.syncPeer.Load()
+	lastBlock := syncPeer.LastBlock()
+	startHeight := syncPeer.StartingHeight()
 
 	var peerHeight int32
 	if lastBlock > startHeight {
@@ -561,7 +566,7 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	sm.clearRequestedState(state)
 
-	if peer == sm.syncPeer {
+	if peer == sm.syncPeer.Load() {
 		// Update the sync peer. The server has already disconnected the
 		// peer before signaling to the sync manager.
 		sm.updateSyncPeer(false)
@@ -597,7 +602,7 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 
 	// First, disconnect the current sync peer if requested.
 	if dcSyncPeer {
-		sm.syncPeer.Disconnect()
+		sm.syncPeer.Load().Disconnect()
 	}
 
 	// Reset any header state before we choose our next active sync peer.
@@ -606,7 +611,7 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 		sm.resetHeaderState(&best.Hash, best.Height)
 	}
 
-	sm.syncPeer = nil
+	sm.syncPeer.Store(nil)
 	sm.startSync()
 }
 
@@ -684,18 +689,10 @@ func (sm *SyncManager) current() bool {
 		return false
 	}
 
-	// if blockChain thinks we are current and we have no syncPeer it
-	// is probably right.
-	if sm.syncPeer == nil {
-		return true
-	}
-
-	// No matter what chain thinks, if we are below the block we are syncing
-	// to we are not current.
-	if sm.chain.BestSnapshot().Height < sm.syncPeer.LastBlock() {
-		return false
-	}
-	return true
+	// Compare against one peer snapshot, even if the handler changes
+	// peers between the nil check and the height lookup.
+	peer := sm.syncPeer.Load()
+	return peer == nil || sm.chain.BestSnapshot().Height >= peer.LastBlock()
 }
 
 // handleBlockMsg handles block messages from all peers.
@@ -823,7 +820,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 			peer.PushGetBlocksMsg(locator, orphanRoot)
 		}
 	} else {
-		if peer == sm.syncPeer {
+		if peer == sm.syncPeer.Load() {
 			sm.lastProgressTime = time.Now()
 		}
 
@@ -891,7 +888,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		}
 		log.Infof("Downloading headers for blocks %d to %d from "+
 			"peer %s", prevHeight+1, sm.nextCheckpoint.Height,
-			sm.syncPeer.Addr())
+			peer.Addr())
 		return
 	}
 
@@ -919,6 +916,7 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 		return
 	}
 
+	syncPeer := sm.syncPeer.Load()
 	// Build up a getdata request for the list of blocks the headers
 	// describe.  The size hint will be limited to wire.MaxInvPerMsg by
 	// the function, so no need to double check it here.
@@ -939,7 +937,7 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 				"fetch: %v", err)
 		}
 		if !haveInv {
-			syncPeerState := sm.peerStates[sm.syncPeer]
+			syncPeerState := sm.peerStates[syncPeer]
 
 			sm.requestedBlocks[*node.hash] = struct{}{}
 			syncPeerState.requestedBlocks[*node.hash] = struct{}{}
@@ -947,7 +945,7 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 			// If we're fetching from a witness enabled peer
 			// post-fork, then ensure that we receive all the
 			// witness data in the blocks.
-			if sm.syncPeer.IsWitnessEnabled() {
+			if syncPeer.IsWitnessEnabled() {
 				iv.Type = wire.InvTypeWitnessBlock
 			}
 
@@ -960,7 +958,7 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 		}
 	}
 	if len(gdmsg.InvList) > 0 {
-		sm.syncPeer.QueueMessage(gdmsg, nil)
+		syncPeer.QueueMessage(gdmsg, nil)
 	}
 }
 
@@ -1175,18 +1173,19 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		}
 	}
 
+	syncPeer := sm.syncPeer.Load()
 	// If this inv contains a block announcement, and this isn't coming from
 	// our current sync peer or we're current, then update the last
 	// announced block for this peer. We'll use this information later to
 	// update the heights of peers based on blocks we've accepted that they
 	// previously announced.
-	if lastBlock != -1 && (peer != sm.syncPeer || sm.current()) {
+	if lastBlock != -1 && (peer != syncPeer || sm.current()) {
 		peer.UpdateLastAnnouncedBlock(&invVects[lastBlock].Hash)
 	}
 
 	// Ignore invs from peers that aren't the sync if we are not current.
 	// Helps prevent fetching a mass of orphans.
-	if peer != sm.syncPeer && !sm.current() {
+	if peer != syncPeer && !sm.current() {
 		return
 	}
 
@@ -1400,8 +1399,8 @@ out:
 
 			case getSyncPeerMsg:
 				var peerID int32
-				if sm.syncPeer != nil {
-					peerID = sm.syncPeer.ID()
+				if peer := sm.syncPeer.Load(); peer != nil {
+					peerID = peer.ID()
 				}
 				msg.reply <- peerID
 
