@@ -26,7 +26,7 @@ func IsLikelyREAPTx(tx *wire.MsgTx) bool {
 		return false
 	}
 	markerOut := tx.TxOut[len(tx.TxOut)-1]
-	if markerOut.Value != 0 {
+	if markerOut == nil || markerOut.Value != 0 {
 		return false
 	}
 	marker, ok := ExtractMarkerPayload(markerOut.PkScript)

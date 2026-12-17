@@ -4,6 +4,8 @@
 
 package reap
 
+import "math"
+
 const (
 	estBaseWeight         int64 = 40
 	estInputWeight        int64 = 164
@@ -12,27 +14,28 @@ const (
 	estMarkOutputWeight   int64 = 120
 )
 
-// EstimateBlueprintWeight returns a conservative upper bound for a blueprint
-// with numInputs inputs. Refund outputs are conservatively modeled as one per
-// input plus one marker output.
-func EstimateBlueprintWeight(numInputs int) int64 {
-	if numInputs < 0 {
-		numInputs = 0
+// addInputWeight treats negative counts as zero. Saturate estimates
+// that do not fit in int64 so they cannot wrap below a weight budget.
+func addInputWeight(weight int64, count int, cost int64) int64 {
+	if count <= 0 {
+		return weight
 	}
-	return estBaseWeight + int64(numInputs)*estInputWeightUpper + int64(numInputs)*estRefundOutputWeight + estMarkOutputWeight
+	if int64(count) > (math.MaxInt64-weight)/cost {
+		return math.MaxInt64
+	}
+	return weight + int64(count)*cost
 }
 
-// EstimateTieredBlueprintWeight returns a conservative estimate for REAP
-// blueprints under the two-tier cap rules.  Dust inputs are refundless by
-// definition, so only normal inputs are modeled with refund outputs.
+// EstimateBlueprintWeight estimates the weight of a blueprint with numInputs
+// inputs, one refund output per input and a marker output.
+func EstimateBlueprintWeight(numInputs int) int64 {
+	return addInputWeight(estBaseWeight+estMarkOutputWeight, numInputs,
+		estInputWeightUpper+estRefundOutputWeight)
+}
+
+// EstimateTieredBlueprintWeight estimates the weight under the two-tier
+// cap rules. Only normal inputs are modeled with refund outputs.
 func EstimateTieredBlueprintWeight(dustInputs, normalInputs int) int64 {
-	if dustInputs < 0 {
-		dustInputs = 0
-	}
-	if normalInputs < 0 {
-		normalInputs = 0
-	}
-	totalInputs := dustInputs + normalInputs
-	return estBaseWeight + int64(totalInputs)*estInputWeight +
-		int64(normalInputs)*estRefundOutputWeight + estMarkOutputWeight
+	weight := addInputWeight(estBaseWeight+estMarkOutputWeight, dustInputs, estInputWeight)
+	return addInputWeight(weight, normalInputs, estInputWeight+estRefundOutputWeight)
 }
