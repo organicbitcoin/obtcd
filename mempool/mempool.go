@@ -1031,12 +1031,10 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 				missing, txD, err := mp.maybeAcceptTransaction(
 					tx, true, true, false)
 				if err != nil {
-					// The orphan is now invalid, so there
-					// is no way any other orphans which
-					// redeem any of its outputs can be
-					// accepted.  Remove them.
+					// Remove this branch. Other candidates
+					// spending the parent output may be valid.
 					mp.removeOrphan(tx, true)
-					break
+					continue
 				}
 
 				// Transaction is still an orphan.  Try the next
