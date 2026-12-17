@@ -909,20 +909,21 @@ func handleEstimateFee(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	c := cmd.(*btcjson.EstimateFeeCmd)
 
 	if s.cfg.FeeEstimator == nil {
-		return nil, errors.New("Fee estimation disabled")
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCMisc, "Fee estimation disabled")
 	}
 
-	if c.NumBlocks <= 0 {
-		return -1.0, errors.New("Parameter NumBlocks must be positive")
+	if c.NumBlocks < 1 || c.NumBlocks > mempool.MaxEstimateFeeTarget {
+		return -1.0, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			fmt.Sprintf("Confirmation target must be between 1 and %d blocks",
+				mempool.MaxEstimateFeeTarget))
 	}
 
 	feeRate, err := s.cfg.FeeEstimator.EstimateFee(uint32(c.NumBlocks))
-
 	if err != nil {
-		return -1.0, err
+		return -1.0, btcjson.NewRPCError(btcjson.ErrRPCMisc, err.Error())
 	}
 
-	// Convert to satoshis per kb.
+	// The estimator already returns BTC per 1,000 virtual bytes.
 	return float64(feeRate), nil
 }
 
@@ -1562,6 +1563,18 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 	return c
 }
 
+// Bound retries if a busy chain keeps invalidating mining work.
+const maxMiningTipAttempts = 3
+
+// miningTip waits out any manual branch change before starting a read.
+// The chain releases its lock between blocks to deliver notifications.
+// Do not hold this gate while building work or waiting for a long poll.
+func (s *rpcServer) miningTip() *blockchain.BestState {
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
+	return s.cfg.Chain.BestSnapshot()
+}
+
 // updateBlockTemplate creates or updates a block template for the work state.
 // Rebuild on tip changes, stale mempool contents or a change of payout
 // mode. A different payout script affects both the transaction budget and
@@ -1569,6 +1582,23 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 //
 // This function MUST be called with the state locked.
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
+	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+		best := s.miningTip()
+		err := state.tryBlockTemplate(s, useCoinbaseValue)
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			if err != nil {
+				return internalRPCError(err.Error(), "")
+			}
+			return nil
+		}
+		// Discard stale work even when refreshing a cached template.
+		state.prevHash = nil
+	}
+	return internalRPCError("Chain tip changed while preparing block template, retry", "")
+}
+
+// tryBlockTemplate performs one attempt with the work state locked.
+func (state *gbtWorkState) tryBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
 	generator := s.cfg.Generator
 	lastTxUpdate := generator.TxSource().LastUpdated()
 
@@ -1604,8 +1634,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// In value mode the caller replaces the minimal payout.
 		blkTemplate, err := generator.NewBlockTemplate(payAddr)
 		if err != nil {
-			return internalRPCError("Failed to create new block "+
-				"template: "+err.Error(), "")
+			return fmt.Errorf("Failed to create new block template: %w", err)
 		}
 		template = blkTemplate
 		msgBlock = template.Block
@@ -1617,7 +1646,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// consensus rules.
 		best := s.cfg.Chain.BestSnapshot()
 		if best.Hash != msgBlock.Header.PrevBlock || best.Height+1 != template.Height {
-			return internalRPCError("Chain tip changed while preparing block template, retry", "")
+			return errors.New("Chain tip changed while preparing block template, retry")
 		}
 		latestHash = &best.Hash
 		minTimestamp := mining.MinimumMedianTime(best)
@@ -1655,7 +1684,7 @@ func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bo
 		// blocks per the chain consensus rules.
 		if err := generator.UpdateBlockTime(msgBlock); err != nil {
 			state.prevHash = nil
-			return internalRPCError("Failed to refresh block template: "+err.Error(), "")
+			return fmt.Errorf("Failed to refresh block template: %w", err)
 		}
 		msgBlock.Header.Nonce = 0
 
@@ -2849,6 +2878,8 @@ func handleInvalidateBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
 	err = s.cfg.Chain.InvalidateBlock(invalidateHash)
 	return nil, err
 }
@@ -3102,6 +3133,8 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
 	err = s.cfg.Chain.ReconsiderBlock(reconsiderHash)
 	return nil, err
 }
@@ -4174,10 +4207,28 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	_ = cmd.(*btcjson.GetReapPlanCmd) // no parameters
 
-	var best *blockchain.BestState
+	if s.cfg.Chain == nil {
+		return reapPlanAtTip(s, nil)
+	}
+	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+		select {
+		case <-closeChan:
+			return nil, ErrClientQuit
+		default:
+		}
+		best := s.miningTip()
+		plan, err := reapPlanAtTip(s, best)
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			return plan, err
+		}
+	}
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+		"chain tip changed, retry the REAP preview")
+}
+
+func reapPlanAtTip(s *rpcServer, best *blockchain.BestState) (interface{}, error) {
 	nextHeight := int32(0)
-	if s.cfg.Chain != nil {
-		best = s.cfg.Chain.BestSnapshot()
+	if best != nil {
 		nextHeight = best.Height + 1
 	}
 
@@ -4238,8 +4289,7 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			fmt.Sprintf("failed to read expiry index tip: %v", err))
 	}
-	if best == nil || height != best.Height || *hash != best.Hash ||
-		s.cfg.Chain.BestSnapshot() != best {
+	if best == nil || height != best.Height || *hash != best.Hash {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 			"chain or expiry index tip changed, retry the REAP preview")
 	}
@@ -4299,6 +4349,7 @@ type rpcServer struct {
 	numClients             int32
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
+	branchChange           sync.Mutex
 	wg                     sync.WaitGroup
 	gbtValueState          *gbtWorkState
 	gbtTxnState            *gbtWorkState
