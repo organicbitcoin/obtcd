@@ -1263,12 +1263,16 @@ func (mp *TxPool) RawMempoolVerbose() map[string]*btcjson.GetRawMempoolVerboseRe
 			CurrentPriority:  currentPriority,
 			Depends:          make([]string, 0),
 		}
+		// Report each unconfirmed parent once, in first-input order.
+		// Several inputs may spend different outputs of the same parent.
+		seen := make(map[chainhash.Hash]struct{})
 		for _, txIn := range tx.MsgTx().TxIn {
-			hash := &txIn.PreviousOutPoint.Hash
-			if mp.haveTransaction(hash) {
-				mpd.Depends = append(mpd.Depends,
-					hash.String())
+			hash := txIn.PreviousOutPoint.Hash
+			if _, found := seen[hash]; found || !mp.isTransactionInPool(&hash) {
+				continue
 			}
+			seen[hash] = struct{}{}
+			mpd.Depends = append(mpd.Depends, hash.String())
 		}
 
 		result[tx.Hash().String()] = mpd
