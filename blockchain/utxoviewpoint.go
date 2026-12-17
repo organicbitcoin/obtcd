@@ -5,6 +5,7 @@
 package blockchain
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -132,6 +133,16 @@ func (entry *UtxoEntry) Clone() *UtxoEntry {
 		blockHeight: entry.blockHeight,
 		packedFlags: entry.packedFlags,
 	}
+}
+
+// snapshot gives public callers their own mutable entry and script.
+// Internal validation views continue to share read-only scripts via Clone.
+func (entry *UtxoEntry) snapshot() *UtxoEntry {
+	copy := entry.Clone()
+	if copy != nil {
+		copy.pkScript = bytes.Clone(entry.pkScript)
+	}
+	return copy
 }
 
 // NewUtxoEntry returns a new UtxoEntry built from the arguments.
@@ -677,13 +688,20 @@ func (b *BlockChain) FetchUtxoView(tx *btcutil.Tx) (*UtxoViewpoint, error) {
 		}
 	}
 
-	// Request the utxos from the point of view of the end of the main
-	// chain.
-	view := NewUtxoViewpoint()
+	// Capture the tip together with the entries and detach the scripts
+	// before handing the view to the caller.
 	b.chainLock.RLock()
-	err := view.fetchUtxosFromCache(b.utxoCache, needed)
-	b.chainLock.RUnlock()
-	return view, err
+	defer b.chainLock.RUnlock()
+	entries, err := b.utxoCache.fetchEntries(needed)
+	if err != nil {
+		return nil, err
+	}
+	view := NewUtxoViewpoint()
+	view.SetBestHash(&b.BestSnapshot().Hash)
+	for i, entry := range entries {
+		view.entries[needed[i]] = entry.snapshot()
+	}
+	return view, nil
 }
 
 // FetchUtxoEntry loads and returns the requested unspent transaction output
@@ -694,16 +712,24 @@ func (b *BlockChain) FetchUtxoView(tx *btcutil.Tx) (*UtxoViewpoint, error) {
 // allow pruning of spent transaction outputs.  In practice this means the
 // caller must check if the returned entry is nil before invoking methods on it.
 //
-// This function is safe for concurrent access however the returned entry (if
-// any) is NOT.
+// This function is safe for concurrent access. The caller owns the entry
+// and its script.
 func (b *BlockChain) FetchUtxoEntry(outpoint wire.OutPoint) (*UtxoEntry, error) {
+	entry, _, err := b.FetchUtxoEntryAtTip(outpoint)
+	return entry, err
+}
+
+// FetchUtxoEntryAtTip returns an owned entry and the best chain state from
+// the same read. A missing output still returns its associated chain tip.
+// As with BestSnapshot, the returned BestState must be treated as immutable.
+func (b *BlockChain) FetchUtxoEntryAtTip(outpoint wire.OutPoint) (*UtxoEntry, *BestState, error) {
 	b.chainLock.RLock()
 	defer b.chainLock.RUnlock()
 
 	entries, err := b.utxoCache.fetchEntries([]wire.OutPoint{outpoint})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return entries[0], nil
+	return entries[0].snapshot(), b.BestSnapshot(), nil
 }

@@ -136,6 +136,7 @@ type isCurrentMsg struct {
 // exclusive access over the manager until a receive is performed on the
 // unpause channel.
 type pauseMsg struct {
+	paused  chan struct{}
 	unpause <-chan struct{}
 }
 
@@ -1417,7 +1418,9 @@ out:
 				msg.reply <- sm.current()
 
 			case pauseMsg:
-				// Wait until the sender unpauses the manager.
+				// The queue is buffered. Confirm exclusive access only
+				// after handling all messages ahead of this pause.
+				close(msg.paused)
 				select {
 				case <-msg.unpause:
 				case <-sm.quit:
@@ -1559,6 +1562,8 @@ func cancelQueued(m interface{}) {
 		msg.reply <- processBlockResponse{err: ErrShutdown}
 	case isCurrentMsg:
 		msg.reply <- false
+	case pauseMsg:
+		close(msg.paused)
 	}
 }
 
@@ -1679,14 +1684,17 @@ func (sm *SyncManager) IsCurrent() bool {
 	return <-reply
 }
 
-// Pause pauses the sync manager until the returned channel is closed.
+// Pause waits for the handler to finish earlier requests, then pauses it
+// until the returned channel is closed. Shutdown releases waiting callers.
 //
 // Note that while paused, all peer and block processing is halted.  The
 // message sender should avoid pausing the sync manager for long durations.
 func (sm *SyncManager) Pause() chan<- struct{} {
-	c := make(chan struct{})
-	sm.enqueue(pauseMsg{c})
-	return c
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	sm.enqueue(pauseMsg{paused: paused, unpause: resume})
+	<-paused
+	return resume
 }
 
 // New constructs a new SyncManager. Use Start to begin processing asynchronous
