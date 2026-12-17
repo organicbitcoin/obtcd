@@ -109,9 +109,6 @@ var (
 	// declared here to avoid the overhead of creating the slice on every
 	// invocation for constant data.
 	gbtCapabilities = []string{"proposal"}
-
-	// JSON 2.0 batched request prefix
-	batchedRequestPrefix = []byte("[")
 )
 
 // Errors
@@ -1939,6 +1936,8 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 	for {
 		select {
 		case <-closeChan:
+			return nil, ErrClientQuit
+		case <-s.quit:
 			return nil, ErrClientQuit
 		case <-longPollChan:
 		case <-timer.C:
@@ -4622,6 +4621,22 @@ func createMarshalledReply(rpcVersion btcjson.RPCVersion, id interface{}, result
 		}
 	}
 
+	// Older clients omit the version. btcjson requires an explicit
+	// version when encoding a response.
+	if rpcVersion == "" {
+		rpcVersion = btcjson.RpcVersion1
+	}
+	if _, ok := id.(json.Number); ok {
+		// MarshalResponse only accepts built-in numeric types. Echo the
+		// original JSON number without rounding it through float64.
+		raw, err := json.Marshal(result)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(btcjson.Response{
+			Jsonrpc: rpcVersion, ID: &id, Result: raw, Error: jsonErr,
+		})
+	}
 	return btcjson.MarshalResponse(rpcVersion, id, result, jsonErr)
 }
 
@@ -4653,9 +4668,9 @@ func (s *rpcServer) processRequest(request *btcjson.Request, isAdmin bool, close
 			return msg
 		}
 
-		// Valid requests with no ID (notifications) must not have a response
-		// per the JSON-RPC spec.
-		if request.ID == nil {
+		// With RPC quirks enabled only unversioned HTTP requests can
+		// receive a reply without an ID. Otherwise omit notifications.
+		if request.ID == nil && !(request.Jsonrpc == "" && cfg != nil && cfg.RPCQuirks) {
 			return nil
 		}
 
@@ -4667,6 +4682,9 @@ func (s *rpcServer) processRequest(request *btcjson.Request, isAdmin bool, close
 		} else {
 			result, err = s.standardCmdResult(parsedCmd,
 				closeChan)
+			if errors.Is(err, ErrClientQuit) {
+				return nil
+			}
 			if err != nil {
 				if rpcErr, ok := err.(*btcjson.RPCError); ok {
 					jsonErr = rpcErr
@@ -4687,6 +4705,84 @@ func (s *rpcServer) processRequest(request *btcjson.Request, isAdmin bool, close
 		return nil
 	}
 	return msg
+}
+
+// splitRPCRequests validates the envelope once. Keep each entry as raw
+// JSON so integer parameters survive both single and batch dispatch.
+func splitRPCRequests(body []byte) ([]json.RawMessage, bool, *btcjson.RPCError) {
+	body = bytes.TrimLeft(body, " \t\n\r")
+	if len(body) == 0 || body[0] != '[' {
+		if !json.Valid(body) {
+			return nil, false, btcjson.ErrRPCParse
+		}
+		return []json.RawMessage{body}, false, nil
+	}
+
+	var entries []json.RawMessage
+	if err := json.Unmarshal(body, &entries); err != nil {
+		return nil, true, btcjson.ErrRPCParse
+	}
+	if len(entries) == 0 {
+		return nil, true, btcjson.ErrRPCInvalidRequest
+	}
+	return entries, true, nil
+}
+
+// decodeRPCRequest receives one syntactically valid entry. Decode directly
+// into raw parameters instead of round-tripping them through interface{}.
+func decodeRPCRequest(entry json.RawMessage, req *btcjson.Request) error {
+	type wireRequest btcjson.Request
+	decoder := json.NewDecoder(bytes.NewReader(entry))
+	decoder.UseNumber()
+	if err := decoder.Decode((*wireRequest)(req)); err != nil {
+		return err
+	}
+	if req.Jsonrpc != "" && !req.Jsonrpc.IsValid() {
+		return btcjson.ErrRPCInvalidRequest
+	}
+	switch req.ID.(type) {
+	case nil, string, json.Number:
+	default:
+		return btcjson.ErrRPCInvalidRequest
+	}
+	if req.Params == nil {
+		req.Params = []json.RawMessage{}
+	}
+	return nil
+}
+
+// rpcEnvelopeError returns a single error object even for an invalid batch.
+func rpcEnvelopeError(batch bool, rpcErr *btcjson.RPCError) []byte {
+	version := btcjson.RpcVersion1
+	if batch {
+		version = btcjson.RpcVersion2
+	}
+	msg, err := createMarshalledReply(version, nil, nil, rpcErr)
+	if err != nil {
+		rpcsLog.Errorf("Failed to marshal RPC error: %v", err)
+	}
+	return msg
+}
+
+// rpcReplies preserves batch order. A notification-only batch produces
+// neither an empty array nor an empty WebSocket message.
+func rpcReplies(results []json.RawMessage, batch bool) []byte {
+	if len(results) == 0 {
+		return nil
+	}
+	if !batch {
+		return results[0]
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	for i, reply := range results {
+		if i != 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(reply)
+	}
+	buf.WriteByte(']')
+	return buf.Bytes()
 }
 
 // jsonRPCRead handles reading and responding to RPC messages.
@@ -4730,187 +4826,41 @@ func (s *rpcServer) jsonRPCRead(w http.ResponseWriter, r *http.Request, isAdmin 
 	defer buf.Flush()
 	conn.SetReadDeadline(timeZeroVal)
 
-	// Attempt to parse the raw body into a JSON-RPC request.
 	// Setup a close notifier.  Since the connection is hijacked,
 	// the CloseNotifier on the ResponseWriter is not available.
 	closeChan := make(chan struct{}, 1)
 	go func() {
-		_, err = conn.Read(make([]byte, 1))
-		if err != nil {
+		if _, err := conn.Read(make([]byte, 1)); err != nil {
 			close(closeChan)
 		}
 	}()
 
-	var results []json.RawMessage
-	var batchSize int
-	var batchedRequest bool
-
-	// Determine request type
-	if bytes.HasPrefix(body, batchedRequestPrefix) {
-		batchedRequest = true
-	}
-
-	// Process a single request
-	if !batchedRequest {
-		var req btcjson.Request
-		var resp json.RawMessage
-		err = json.Unmarshal(body, &req)
-		if err != nil {
-			jsonErr := &btcjson.RPCError{
-				Code: btcjson.ErrRPCParse.Code,
-				Message: fmt.Sprintf("Failed to parse request: %v",
-					err),
-			}
-			resp, err = btcjson.MarshalResponse(btcjson.RpcVersion1, nil, nil, jsonErr)
-			if err != nil {
-				rpcsLog.Errorf("Failed to create reply: %v", err)
-			}
-		}
-
-		if err == nil {
-			// The JSON-RPC 1.0 spec defines that notifications must have their "id"
-			// set to null and states that notifications do not have a response.
-			//
-			// A JSON-RPC 2.0 notification is a request with "json-rpc":"2.0", and
-			// without an "id" member. The specification states that notifications
-			// must not be responded to. JSON-RPC 2.0 permits the null value as a
-			// valid request id, therefore such requests are not notifications.
-			//
-			// Bitcoin Core serves requests with "id":null or even an absent "id",
-			// and responds to such requests with "id":null in the response.
-			//
-			// Btcd does not respond to any request without and "id" or "id":null,
-			// regardless the indicated JSON-RPC protocol version unless RPC quirks
-			// are enabled. With RPC quirks enabled, such requests will be responded
-			// to if the request does not indicate JSON-RPC version.
-			//
-			// RPC quirks can be enabled by the user to avoid compatibility issues
-			// with software relying on Core's behavior.
-			if req.ID == nil && !(cfg.RPCQuirks && req.Jsonrpc == "") {
+	entries, batch, envelopeErr := splitRPCRequests(body)
+	var msg []byte
+	if envelopeErr != nil {
+		msg = rpcEnvelopeError(batch, envelopeErr)
+	} else {
+		var results []json.RawMessage
+		for _, entry := range entries {
+			// A long poll may have ended because the client or server
+			// shut down. Do not start the next command in that batch.
+			select {
+			case <-closeChan:
 				return
+			case <-s.quit:
+				return
+			default:
 			}
-			resp = s.processRequest(&req, isAdmin, closeChan)
-		}
-
-		if resp != nil {
-			results = append(results, resp)
-		}
-	}
-
-	// Process a batched request
-	if batchedRequest {
-		var batchedRequests []interface{}
-		var resp json.RawMessage
-		err = json.Unmarshal(body, &batchedRequests)
-		if err != nil {
-			jsonErr := &btcjson.RPCError{
-				Code: btcjson.ErrRPCParse.Code,
-				Message: fmt.Sprintf("Failed to parse request: %v",
-					err),
+			var req btcjson.Request
+			if err := decodeRPCRequest(entry, &req); err != nil {
+				results = append(results, rpcEnvelopeError(batch, btcjson.ErrRPCInvalidRequest))
+				continue
 			}
-			resp, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-			if err != nil {
-				rpcsLog.Errorf("Failed to create reply: %v", err)
-			}
-
-			if resp != nil {
-				results = append(results, resp)
+			if reply := s.processRequest(&req, isAdmin, closeChan); reply != nil {
+				results = append(results, reply)
 			}
 		}
-
-		if err == nil {
-			// Response with an empty batch error if the batch size is zero
-			if len(batchedRequests) == 0 {
-				jsonErr := &btcjson.RPCError{
-					Code:    btcjson.ErrRPCInvalidRequest.Code,
-					Message: "Invalid request: empty batch",
-				}
-				resp, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-				if err != nil {
-					rpcsLog.Errorf("Failed to marshal reply: %v", err)
-				}
-
-				if resp != nil {
-					results = append(results, resp)
-				}
-			}
-
-			// Process each batch entry individually
-			if len(batchedRequests) > 0 {
-				batchSize = len(batchedRequests)
-
-				for _, entry := range batchedRequests {
-					var reqBytes []byte
-					reqBytes, err = json.Marshal(entry)
-					if err != nil {
-						jsonErr := &btcjson.RPCError{
-							Code: btcjson.ErrRPCInvalidRequest.Code,
-							Message: fmt.Sprintf("Invalid request: %v",
-								err),
-						}
-						resp, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-						if err != nil {
-							rpcsLog.Errorf("Failed to create reply: %v", err)
-						}
-
-						if resp != nil {
-							results = append(results, resp)
-						}
-						continue
-					}
-
-					var req btcjson.Request
-					err := json.Unmarshal(reqBytes, &req)
-					if err != nil {
-						jsonErr := &btcjson.RPCError{
-							Code: btcjson.ErrRPCInvalidRequest.Code,
-							Message: fmt.Sprintf("Invalid request: %v",
-								err),
-						}
-						resp, err = btcjson.MarshalResponse("", nil, nil, jsonErr)
-						if err != nil {
-							rpcsLog.Errorf("Failed to create reply: %v", err)
-						}
-
-						if resp != nil {
-							results = append(results, resp)
-						}
-						continue
-					}
-
-					resp = s.processRequest(&req, isAdmin, closeChan)
-					if resp != nil {
-						results = append(results, resp)
-					}
-				}
-			}
-		}
-	}
-
-	var msg = []byte{}
-	if batchedRequest && batchSize > 0 {
-		if len(results) > 0 {
-			// Form the batched response json
-			var buffer bytes.Buffer
-			buffer.WriteByte('[')
-			for idx, reply := range results {
-				if idx == len(results)-1 {
-					buffer.Write(reply)
-					buffer.WriteByte(']')
-					break
-				}
-				buffer.Write(reply)
-				buffer.WriteByte(',')
-			}
-			msg = buffer.Bytes()
-		}
-	}
-
-	if !batchedRequest || batchSize == 0 {
-		// Respond with the first results entry for single requests
-		if len(results) > 0 {
-			msg = results[0]
-		}
+		msg = rpcReplies(results, batch)
 	}
 
 	// Write the response.

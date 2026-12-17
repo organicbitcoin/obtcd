@@ -1415,33 +1415,23 @@ out:
 		case msg = <-messages:
 		}
 
-		var batchedRequest bool
-
-		// Determine request type
-		if bytes.HasPrefix(msg, batchedRequestPrefix) {
-			batchedRequest = true
+		entries, batchedRequest, envelopeErr := splitRPCRequests(msg)
+		if envelopeErr != nil {
+			if !c.authenticated {
+				break out
+			}
+			c.SendMessage(rpcEnvelopeError(batchedRequest, envelopeErr), nil)
+			continue
 		}
 
 		if !batchedRequest {
 			var req btcjson.Request
 			var reply json.RawMessage
-			err = json.Unmarshal(msg, &req)
-			if err != nil {
-				// only process requests from authenticated clients
+			if err := decodeRPCRequest(entries[0], &req); err != nil {
 				if !c.authenticated {
 					break out
 				}
-
-				jsonErr := &btcjson.RPCError{
-					Code:    btcjson.ErrRPCParse.Code,
-					Message: "Failed to parse request: " + err.Error(),
-				}
-				reply, err = createMarshalledReply(btcjson.RpcVersion1, nil, nil, jsonErr)
-				if err != nil {
-					rpcsLog.Errorf("Failed to marshal reply: %v", err)
-					continue
-				}
-				c.SendMessage(reply, nil)
+				c.SendMessage(rpcEnvelopeError(false, btcjson.ErrRPCInvalidRequest), nil)
 				continue
 			}
 
@@ -1578,285 +1568,168 @@ out:
 
 		// Process a batched request
 		if batchedRequest {
-			var batchedRequests []interface{}
 			var results []json.RawMessage
-			var batchSize int
 			var reply json.RawMessage
 			if !c.serviceRequestSem.acquire(c.quit) {
 				break out
 			}
-			err = json.Unmarshal(msg, &batchedRequests)
-			if err != nil {
-				// Only process requests from authenticated clients
-				if !c.authenticated {
+			for _, entry := range entries {
+				select {
+				case <-c.quit:
+					break out
+				default:
+				}
+				var req btcjson.Request
+				if err := decodeRPCRequest(entry, &req); err != nil {
+					if !c.authenticated {
+						break out
+					}
+					results = append(results, rpcEnvelopeError(true, btcjson.ErrRPCInvalidRequest))
+					continue
+				}
+
+				if req.Method == "" || req.Params == nil {
+					jsonErr := &btcjson.RPCError{
+						Code:    btcjson.ErrRPCInvalidRequest.Code,
+						Message: "Invalid request: malformed",
+					}
+					reply, err := createMarshalledReply(req.Jsonrpc, req.ID, nil, jsonErr)
+					if err != nil {
+						rpcsLog.Errorf("Failed to marshal reply: %v", err)
+						continue
+					}
+
+					if reply != nil {
+						results = append(results, reply)
+					}
+					continue
+				}
+
+				// Valid requests with no ID (notifications) must not have a response
+				// per the JSON-RPC spec.
+				if req.ID == nil {
+					if !c.authenticated {
+						break out
+					}
+					continue
+				}
+
+				cmd := parseCmd(&req)
+				if cmd.err != nil {
+					// Only process requests from authenticated clients
+					if !c.authenticated {
+						break out
+					}
+
+					reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, cmd.err)
+					if err != nil {
+						rpcsLog.Errorf("Failed to marshal reply: %v", err)
+						continue
+					}
+
+					if reply != nil {
+						results = append(results, reply)
+					}
+					continue
+				}
+
+				rpcsLog.Debugf("Received command <%s> from %s", cmd.method, c.addr)
+
+				// Check auth.  The client is immediately disconnected if the
+				// first request of an unauthentiated websocket client is not
+				// the authenticate request, an authenticate request is received
+				// when the client is already authenticated, or incorrect
+				// authentication credentials are provided in the request.
+				switch authCmd, ok := cmd.cmd.(*btcjson.AuthenticateCmd); {
+				case c.authenticated && ok:
+					rpcsLog.Warnf("Websocket client %s is already authenticated",
+						c.addr)
+					break out
+				case !c.authenticated && !ok:
+					rpcsLog.Warnf("Unauthenticated websocket message " +
+						"received")
+					break out
+				case !c.authenticated:
+					// Check credentials.
+					login := authCmd.Username + ":" + authCmd.Passphrase
+					auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
+					authSha := sha256.Sum256([]byte(auth))
+					cmp := subtle.ConstantTimeCompare(authSha[:], c.server.authsha[:])
+					limitcmp := subtle.ConstantTimeCompare(authSha[:], c.server.limitauthsha[:])
+					if cmp != 1 && limitcmp != 1 {
+						rpcsLog.Warnf("Auth failure.")
+						break out
+					}
+
+					c.authenticated = true
+					c.isAdmin = cmp == 1
+
+					// Marshal and send response.
+					reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, nil)
+					if err != nil {
+						rpcsLog.Errorf("Failed to marshal authenticate reply: "+
+							"%v", err.Error())
+						continue
+					}
+
+					if reply != nil {
+						results = append(results, reply)
+					}
+					continue
+				}
+
+				// Check if the client is using limited RPC credentials and
+				// error when not authorized to call the supplied RPC.
+				if !c.isAdmin {
+					if _, ok := rpcLimited[req.Method]; !ok {
+						jsonErr := &btcjson.RPCError{
+							Code:    btcjson.ErrRPCInvalidParams.Code,
+							Message: "limited user not authorized for this method",
+						}
+						// Marshal and send response.
+						reply, err = createMarshalledReply(req.Jsonrpc, req.ID, nil, jsonErr)
+						if err != nil {
+							rpcsLog.Errorf("Failed to marshal parse failure "+
+								"reply: %v", err)
+							continue
+						}
+
+						if reply != nil {
+							results = append(results, reply)
+						}
+						continue
+					}
+				}
+
+				// Lookup the websocket extension for the command, if it doesn't
+				// exist fallback to handling the command as a standard command.
+				var resp interface{}
+				wsHandler, ok := wsHandlers[cmd.method]
+				if ok {
+					resp, err = wsHandler(c, cmd.cmd)
+				} else {
+					resp, err = c.server.standardCmdResult(cmd, c.quit)
+				}
+
+				if errors.Is(err, ErrClientQuit) {
 					break out
 				}
 
-				jsonErr := &btcjson.RPCError{
-					Code: btcjson.ErrRPCParse.Code,
-					Message: fmt.Sprintf("Failed to parse request: %v",
-						err),
-				}
-				reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
+				// Marshal request output.
+				reply, err := createMarshalledReply(cmd.jsonrpc, cmd.id, resp, err)
 				if err != nil {
-					rpcsLog.Errorf("Failed to create reply: %v", err)
+					rpcsLog.Errorf("Failed to marshal reply for <%s> "+
+						"command: %v", cmd.method, err)
+					return
 				}
 
 				if reply != nil {
 					results = append(results, reply)
 				}
 			}
-
-			if err == nil {
-				// Response with an empty batch error if the batch size is zero
-				if len(batchedRequests) == 0 {
-					if !c.authenticated {
-						break out
-					}
-
-					jsonErr := &btcjson.RPCError{
-						Code:    btcjson.ErrRPCInvalidRequest.Code,
-						Message: "Invalid request: empty batch",
-					}
-					reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-					if err != nil {
-						rpcsLog.Errorf("Failed to marshal reply: %v", err)
-					}
-
-					if reply != nil {
-						results = append(results, reply)
-					}
-				}
-
-				// Process each batch entry individually
-				if len(batchedRequests) > 0 {
-					batchSize = len(batchedRequests)
-					for _, entry := range batchedRequests {
-						select {
-						case <-c.quit:
-							break out
-						default:
-						}
-						var reqBytes []byte
-						reqBytes, err = json.Marshal(entry)
-						if err != nil {
-							// Only process requests from authenticated clients
-							if !c.authenticated {
-								break out
-							}
-
-							jsonErr := &btcjson.RPCError{
-								Code: btcjson.ErrRPCInvalidRequest.Code,
-								Message: fmt.Sprintf("Invalid request: %v",
-									err),
-							}
-							reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-							if err != nil {
-								rpcsLog.Errorf("Failed to create reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						var req btcjson.Request
-						err := json.Unmarshal(reqBytes, &req)
-						if err != nil {
-							// Only process requests from authenticated clients
-							if !c.authenticated {
-								break out
-							}
-
-							jsonErr := &btcjson.RPCError{
-								Code: btcjson.ErrRPCInvalidRequest.Code,
-								Message: fmt.Sprintf("Invalid request: %v",
-									err),
-							}
-							reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-							if err != nil {
-								rpcsLog.Errorf("Failed to create reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						if req.Method == "" || req.Params == nil {
-							jsonErr := &btcjson.RPCError{
-								Code:    btcjson.ErrRPCInvalidRequest.Code,
-								Message: "Invalid request: malformed",
-							}
-							reply, err := createMarshalledReply(req.Jsonrpc, req.ID, nil, jsonErr)
-							if err != nil {
-								rpcsLog.Errorf("Failed to marshal reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						// Valid requests with no ID (notifications) must not have a response
-						// per the JSON-RPC spec.
-						if req.ID == nil {
-							if !c.authenticated {
-								break out
-							}
-							continue
-						}
-
-						cmd := parseCmd(&req)
-						if cmd.err != nil {
-							// Only process requests from authenticated clients
-							if !c.authenticated {
-								break out
-							}
-
-							reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, cmd.err)
-							if err != nil {
-								rpcsLog.Errorf("Failed to marshal reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						rpcsLog.Debugf("Received command <%s> from %s", cmd.method, c.addr)
-
-						// Check auth.  The client is immediately disconnected if the
-						// first request of an unauthentiated websocket client is not
-						// the authenticate request, an authenticate request is received
-						// when the client is already authenticated, or incorrect
-						// authentication credentials are provided in the request.
-						switch authCmd, ok := cmd.cmd.(*btcjson.AuthenticateCmd); {
-						case c.authenticated && ok:
-							rpcsLog.Warnf("Websocket client %s is already authenticated",
-								c.addr)
-							break out
-						case !c.authenticated && !ok:
-							rpcsLog.Warnf("Unauthenticated websocket message " +
-								"received")
-							break out
-						case !c.authenticated:
-							// Check credentials.
-							login := authCmd.Username + ":" + authCmd.Passphrase
-							auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
-							authSha := sha256.Sum256([]byte(auth))
-							cmp := subtle.ConstantTimeCompare(authSha[:], c.server.authsha[:])
-							limitcmp := subtle.ConstantTimeCompare(authSha[:], c.server.limitauthsha[:])
-							if cmp != 1 && limitcmp != 1 {
-								rpcsLog.Warnf("Auth failure.")
-								break out
-							}
-
-							c.authenticated = true
-							c.isAdmin = cmp == 1
-
-							// Marshal and send response.
-							reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, nil)
-							if err != nil {
-								rpcsLog.Errorf("Failed to marshal authenticate reply: "+
-									"%v", err.Error())
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						// Check if the client is using limited RPC credentials and
-						// error when not authorized to call the supplied RPC.
-						if !c.isAdmin {
-							if _, ok := rpcLimited[req.Method]; !ok {
-								jsonErr := &btcjson.RPCError{
-									Code:    btcjson.ErrRPCInvalidParams.Code,
-									Message: "limited user not authorized for this method",
-								}
-								// Marshal and send response.
-								reply, err = createMarshalledReply(req.Jsonrpc, req.ID, nil, jsonErr)
-								if err != nil {
-									rpcsLog.Errorf("Failed to marshal parse failure "+
-										"reply: %v", err)
-									continue
-								}
-
-								if reply != nil {
-									results = append(results, reply)
-								}
-								continue
-							}
-						}
-
-						// Lookup the websocket extension for the command, if it doesn't
-						// exist fallback to handling the command as a standard command.
-						var resp interface{}
-						wsHandler, ok := wsHandlers[cmd.method]
-						if ok {
-							resp, err = wsHandler(c, cmd.cmd)
-						} else {
-							resp, err = c.server.standardCmdResult(cmd, c.quit)
-						}
-
-						if errors.Is(err, ErrClientQuit) {
-							break out
-						}
-
-						// Marshal request output.
-						reply, err := createMarshalledReply(cmd.jsonrpc, cmd.id, resp, err)
-						if err != nil {
-							rpcsLog.Errorf("Failed to marshal reply for <%s> "+
-								"command: %v", cmd.method, err)
-							return
-						}
-
-						if reply != nil {
-							results = append(results, reply)
-						}
-					}
-				}
+			if payload := rpcReplies(results, true); payload != nil {
+				c.SendMessage(payload, nil)
 			}
-
-			// generate reply
-			var payload = []byte{}
-			if batchedRequest && batchSize > 0 {
-				if len(results) > 0 {
-					// Form the batched response json
-					var buffer bytes.Buffer
-					buffer.WriteByte('[')
-					for idx, marshalledReply := range results {
-						if idx == len(results)-1 {
-							buffer.Write(marshalledReply)
-							buffer.WriteByte(']')
-							break
-						}
-						buffer.Write(marshalledReply)
-						buffer.WriteByte(',')
-					}
-					payload = buffer.Bytes()
-				}
-			}
-
-			if !batchedRequest || batchSize == 0 {
-				// Respond with the first results entry for single requests
-				if len(results) > 0 {
-					payload = results[0]
-				}
-			}
-
-			c.SendMessage(payload, nil)
 			c.serviceRequestSem.release()
 		}
 	}
