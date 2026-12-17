@@ -240,12 +240,8 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 		return fmt.Errorf("failed to inspect index stats: %v", err)
 	}
 	if !statsInitialized {
-		stats, err := scanIndexStats(dbTx)
-		if err != nil {
-			return fmt.Errorf("failed to initialize index stats: %v", err)
-		}
-		if err := dbPutIndexStats(dbTx, stats); err != nil {
-			return fmt.Errorf("failed to initialize index stats: %v", err)
+		if err := migrateIndexStats(dbTx); err != nil {
+			return fmt.Errorf("failed to initialize index stats: %w", err)
 		}
 	}
 
@@ -1359,6 +1355,21 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 	return stats, nil
 }
 
+// migrateIndexStats is only used when both counters are absent. A matching
+// count in the two expiry buckets does not establish that the ordered REAP
+// candidates and reverse mappings agree. Verify them in the same transaction
+// before publishing the counters that mark migration complete.
+func migrateIndexStats(dbTx database.Tx) error {
+	stats, err := scanIndexStats(dbTx)
+	if err != nil {
+		return err
+	}
+	if err := auditStrictMappings(dbTx, stats.totalUTXOs); err != nil {
+		return err
+	}
+	return dbPutIndexStats(dbTx, stats)
+}
+
 func (idx *ExpiryIndex) ensurePersistedStats() error {
 	var initialized bool
 	if err := idx.db.View(func(dbTx database.Tx) error {
@@ -1385,11 +1396,7 @@ func (idx *ExpiryIndex) ensurePersistedStats() error {
 		if found {
 			return nil
 		}
-		stats, err := scanIndexStats(dbTx)
-		if err != nil {
-			return err
-		}
-		return dbPutIndexStats(dbTx, stats)
+		return migrateIndexStats(dbTx)
 	})
 	if err != nil {
 		return err
