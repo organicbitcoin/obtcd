@@ -3519,6 +3519,16 @@ func handleSetGenerate(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 			}
 		}
 
+		// SetNumWorkers takes an int32. Preserve the documented default
+		// for any negative limit and reject positive values that would
+		// otherwise silently wrap on 64-bit hosts.
+		if genProcLimit < 0 {
+			genProcLimit = -1
+		} else if genProcLimit > math.MaxInt32 {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+				"genproclimit exceeds the supported worker count")
+		}
+
 		// It's safe to call start even if it's already started.
 		s.cfg.CPUMiner.SetNumWorkers(int32(genProcLimit))
 		s.cfg.CPUMiner.Start()
