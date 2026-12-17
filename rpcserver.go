@@ -1117,11 +1117,25 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	if err != nil {
 		return nil, rpcDecodeHexError(c.Hash)
 	}
-	var blkBytes []byte
+	// FetchBlock returns borrowed bytes. Finish encoding or decoding while
+	// the view is open and keep only data owned by this request.
+	raw := c.Verbosity != nil && *c.Verbosity == 0
+	var serialized string
+	var blk *btcutil.Block
+	var blockSize int
+	var decodeErr error
 	err = s.cfg.DB.View(func(dbTx database.Tx) error {
-		var err error
-		blkBytes, err = dbTx.FetchBlock(hash)
-		return err
+		data, err := dbTx.FetchBlock(hash)
+		if err != nil {
+			return err
+		}
+		if raw {
+			serialized = hex.EncodeToString(data)
+			return nil
+		}
+		blockSize = len(data)
+		blk, decodeErr = btcutil.NewBlockFromReader(bytes.NewReader(data))
+		return nil
 	})
 	if err != nil {
 		return nil, &btcjson.RPCError{
@@ -1129,18 +1143,12 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			Message: "Block not found",
 		}
 	}
-	// If verbosity is 0, return the serialized block as a hex encoded string.
-	if c.Verbosity != nil && *c.Verbosity == 0 {
-		return hex.EncodeToString(blkBytes), nil
+	if raw {
+		return serialized, nil
 	}
-
-	// Otherwise, generate the JSON object and return it.
-
-	// Deserialize the block.
-	blk, err := btcutil.NewBlockFromBytes(blkBytes)
-	if err != nil {
+	if decodeErr != nil {
 		context := "Failed to deserialize block"
-		return nil, internalRPCError(err.Error(), context)
+		return nil, internalRPCError(decodeErr.Error(), context)
 	}
 
 	info, err := s.cfg.Chain.BlockInfoByHash(hash)
@@ -1166,7 +1174,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		Time:          blockHeader.Timestamp.Unix(),
 		Confirmations: info.Confirmations,
 		Height:        int64(blockHeight),
-		Size:          int32(len(blkBytes)),
+		Size:          int32(blockSize),
 		StrippedSize:  int32(blk.MsgBlock().SerializeSizeStripped()),
 		Weight:        int32(blockchain.GetBlockWeight(blk)),
 		Bits:          strconv.FormatInt(int64(blockHeader.Bits), 16),
@@ -1174,7 +1182,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		NextHash:      nextHashString,
 	}
 
-	if *c.Verbosity == 1 {
+	if c.Verbosity == nil || *c.Verbosity == 1 {
 		transactions := blk.Transactions()
 		txNames := make([]string, len(transactions))
 		for i, tx := range transactions {
@@ -1496,16 +1504,12 @@ func (state *gbtWorkState) notifyLongPollers(latestHash *chainhash.Hash, lastGen
 	}
 }
 
-// NotifyBlockConnected uses the newly-connected block to notify any long poll
-// clients with a new block template when their existing block template is
-// stale due to the newly connected block.
-func (state *gbtWorkState) NotifyBlockConnected(blockHash *chainhash.Hash) {
-	go func() {
-		state.Lock()
-		defer state.Unlock()
-
-		state.notifyLongPollers(blockHash, state.lastTxUpdate)
-	}()
+// Read the active tip after acquiring the lock. A queued notification may
+// already have been superseded by another connect or disconnect.
+func (state *gbtWorkState) notifyTipChanged(chain *blockchain.BlockChain) {
+	state.Lock()
+	defer state.Unlock()
+	state.notifyLongPollers(&chain.BestSnapshot().Hash, time.Time{})
 }
 
 // NotifyMempoolTx uses the new last updated time for the transaction memory
@@ -5137,38 +5141,23 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 // long polling for changes or subscribed to websockets notifications.
 func (s *rpcServer) handleBlockchainNotification(notification *blockchain.Notification) {
 	switch notification.Type {
-	case blockchain.NTBlockAccepted:
+	case blockchain.NTBlockConnected, blockchain.NTBlockDisconnected:
 		block, ok := notification.Data.(*btcutil.Block)
 		if !ok {
-			rpcsLog.Warnf("Chain accepted notification is not a block.")
+			rpcsLog.Warnf("Chain notification %v is not a block.", notification.Type)
 			break
 		}
 
-		// Allow any clients performing long polling via the
-		// getblocktemplate RPC to be notified when the new block causes
-		// their old block template to become stale.
-		s.gbtValueState.NotifyBlockConnected(block.Hash())
-		s.gbtTxnState.NotifyBlockConnected(block.Hash())
+		// An accepted side block need not change the tip, and manual
+		// branch switches can move it without accepting any new blocks.
+		go s.gbtValueState.notifyTipChanged(s.cfg.Chain)
+		go s.gbtTxnState.notifyTipChanged(s.cfg.Chain)
 
-	case blockchain.NTBlockConnected:
-		block, ok := notification.Data.(*btcutil.Block)
-		if !ok {
-			rpcsLog.Warnf("Chain connected notification is not a block.")
-			break
+		if notification.Type == blockchain.NTBlockConnected {
+			s.ntfnMgr.NotifyBlockConnected(block)
+		} else {
+			s.ntfnMgr.NotifyBlockDisconnected(block)
 		}
-
-		// Notify registered websocket clients of incoming block.
-		s.ntfnMgr.NotifyBlockConnected(block)
-
-	case blockchain.NTBlockDisconnected:
-		block, ok := notification.Data.(*btcutil.Block)
-		if !ok {
-			rpcsLog.Warnf("Chain disconnected notification is not a block.")
-			break
-		}
-
-		// Notify registered websocket clients.
-		s.ntfnMgr.NotifyBlockDisconnected(block)
 	}
 }
 
