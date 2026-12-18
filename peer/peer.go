@@ -2438,6 +2438,10 @@ func (p *Peer) start() error {
 			p.Disconnect()
 			return err
 		}
+	case <-p.quit:
+		// Release queued messages even if a negotiation callback is
+		// still running. Its one result fits in negotiateErr.
+		return errors.New("peer disconnected during negotiation")
 	case <-time.After(negotiateTimeout):
 		p.Disconnect()
 		return errors.New("protocol negotiation timeout")

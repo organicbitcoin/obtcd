@@ -91,12 +91,14 @@ func TestDisconnectReleasesQueuedSenders(t *testing.T) {
 		}()
 	}
 	started.Wait()
+	// Even if a negotiation callback has not returned, disconnect
+	// must release producers and complete accepted messages.
 	p.Disconnect()
-	abort()
 	allDone := make(chan struct{})
 	go func() { finished.Wait(); close(allDone) }()
 	waitForPeerSignal(t, allDone, "blocked producers")
 	waitForPeerSignal(t, p.queueQuit, "queue cleanup")
+	abort()
 	for _, done := range replies {
 		waitForPeerSignal(t, done, "message completion")
 		require.Empty(t, done)
