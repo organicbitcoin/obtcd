@@ -76,6 +76,7 @@ func newResponseServer(t *testing.T, height int, filters bool) (*server, []chain
 // A ping following each request is the end marker for the response.
 // This also tests absence of a reply without waiting for a quiet period.
 type responsePeer struct {
+	local    *serverPeer
 	request  *peer.Peer
 	events   chan wire.Message
 	sequence uint64
@@ -90,7 +91,7 @@ func connectResponsePeer(t *testing.T, s *server) *responsePeer {
 	// Use normal data listeners without adding either peer to discovery.
 	local.Listeners.OnVersion = nil
 	local.Listeners.OnVerAck = nil
-	fixture := &responsePeer{events: make(chan wire.Message, wire.MaxGetCFiltersReqRange+16)}
+	fixture := &responsePeer{local: sp, events: make(chan wire.Message, wire.MaxGetCFiltersReqRange+16)}
 	stopped := make(chan struct{})
 	remote := &peer.Config{ChainParams: s.chainParams, UserAgentName: "chain-response-test",
 		UserAgentVersion: "1.0", Services: s.services, AllowSelfConns: true,

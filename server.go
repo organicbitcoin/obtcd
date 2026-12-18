@@ -544,10 +544,21 @@ func (sp *serverPeer) OnVerAck(_ *peer.Peer, _ *wire.MsgVerAck) {
 	sp.server.AddPeer(sp)
 }
 
+// matchesTxFilters applies the peer's fee threshold before a bloom
+// match can update the filter. Announced and requested transaction
+// inventories use the same criteria. Explicit getdata requests do not.
+func (sp *serverPeer) matchesTxFilters(desc *mempool.TxDesc) bool {
+	minimum := atomic.LoadInt64(&sp.feeFilter)
+	if minimum > 0 && desc.FeePerKB < minimum {
+		return false
+	}
+	return !sp.filter.IsLoaded() || sp.filter.MatchTxAndUpdate(desc.Tx)
+}
+
 // OnMemPool is invoked when a peer receives a mempool bitcoin message.
 // It creates and sends an inventory message with the contents of the memory
-// pool up to the maximum inventory allowed per message.  When the peer has a
-// bloom filter loaded, the contents are filtered accordingly.
+// pool up to the maximum allowed per message,
+// subject to the peer's fee and bloom filters.
 func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
 	// Only allow mempool requests if the server has bloom filtering
 	// enabled.
@@ -576,15 +587,13 @@ func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
 	invMsg := wire.NewMsgInvSizeHint(uint(len(txDescs)))
 
 	for _, txDesc := range txDescs {
-		// Either add all transactions when there is no bloom filter,
-		// or only the transactions that match the filter when there is
-		// one.
-		if !sp.filter.IsLoaded() || sp.filter.MatchTxAndUpdate(txDesc.Tx) {
-			iv := wire.NewInvVect(wire.InvTypeTx, txDesc.Tx.Hash())
-			invMsg.AddInvVect(iv)
-			if len(invMsg.InvList)+1 > wire.MaxInvPerMsg {
-				break
-			}
+		if !sp.matchesTxFilters(txDesc) {
+			continue
+		}
+		iv := wire.NewInvVect(wire.InvTypeTx, txDesc.Tx.Hash())
+		invMsg.AddInvVect(iv)
+		if len(invMsg.InvList) == wire.MaxInvPerMsg {
+			break
 		}
 	}
 
@@ -1797,19 +1806,8 @@ func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 				return
 			}
 
-			// Don't relay the transaction if the transaction fee-per-kb
-			// is less than the peer's feefilter.
-			feeFilter := atomic.LoadInt64(&sp.feeFilter)
-			if feeFilter > 0 && txD.FeePerKB < feeFilter {
+			if !sp.matchesTxFilters(txD) {
 				return
-			}
-
-			// Don't relay the transaction if there is a bloom
-			// filter loaded and the transaction doesn't match it.
-			if sp.filter.IsLoaded() {
-				if !sp.filter.MatchTxAndUpdate(txD.Tx) {
-					return
-				}
 			}
 		}
 
