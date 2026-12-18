@@ -663,11 +663,11 @@ var helpDescsEnUS = map[string]string{
 	// NotifyReceivedCmd help.
 	"notifyreceived--synopsis": "Send a recvtx notification when a transaction added to mempool or appears in a newly-attached block contains a txout pkScript sending to any of the passed addresses.\n" +
 		"Matching outpoints are automatically registered for redeemingtx notifications.",
-	"notifyreceived-addresses": "List of address to receive notifications about",
+	"notifyreceived-addresses": "Addresses on this network to watch for payments",
 
 	// StopNotifyReceivedCmd help.
 	"stopnotifyreceived--synopsis": "Cancel registered receive notifications for each passed address.",
-	"stopnotifyreceived-addresses": "List of address to cancel receive notifications for",
+	"stopnotifyreceived-addresses": "Addresses on this network for which to cancel receive notifications",
 
 	// OutPoint help.
 	"outpoint-hash":  "The hex-encoded bytes of the outpoint hash",
@@ -684,7 +684,7 @@ var helpDescsEnUS = map[string]string{
 	// LoadTxFilterCmd help.
 	"loadtxfilter--synopsis": "Load, add to, or reload a websocket client's transaction filter for mempool transactions, new blocks and rescanblocks.",
 	"loadtxfilter-reload":    "Load a new filter instead of adding data to an existing one",
-	"loadtxfilter-addresses": "Array of addresses to add to the transaction filter",
+	"loadtxfilter-addresses": "Addresses on this network to add to the filter. An invalid entry leaves the filter unchanged.",
 	"loadtxfilter-outpoints": "Array of outpoints to add to the transaction filter",
 
 	// ReconsiderBlockCmd help.
@@ -697,7 +697,7 @@ var helpDescsEnUS = map[string]string{
 		"Rescan results are sent as recvtx and redeemingtx notifications.\n" +
 		"This call returns once the rescan completes.",
 	"rescan-beginblock": "Hash of the first block to begin rescanning",
-	"rescan-addresses":  "List of addresses to include in the rescan",
+	"rescan-addresses":  "Addresses on this network to include in the rescan",
 	"rescan-outpoints":  "List of transaction outpoints to include in the rescan",
 	"rescan-endblock":   "Hash of the exclusive stop block, which must follow the begin block",
 
@@ -901,8 +901,9 @@ var rpcResultTypes = map[string][]interface{}{
 // the RPC server commands and caches the results for future calls.
 type helpCacher struct {
 	sync.Mutex
-	usage      string
-	methodHelp map[string]string
+	httpUsage      string
+	websocketUsage string
+	methodHelp     map[string]string
 }
 
 // rpcMethodHelp returns an RPC help string for the provided method.
@@ -933,16 +934,20 @@ func (c *helpCacher) rpcMethodHelp(method string) (string, error) {
 	return help, nil
 }
 
-// rpcUsage returns one-line usage for all support RPC commands.
+// rpcUsage returns one-line usage for every supported RPC command.
 //
 // This function is safe for concurrent access.
 func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	c.Lock()
 	defer c.Unlock()
 
-	// Return the cached usage if it is available.
-	if c.usage != "" {
-		return c.usage, nil
+	// A server shares this cache between HTTP and WebSocket requests.
+	cached := &c.httpUsage
+	if includeWebsockets {
+		cached = &c.websocketUsage
+	}
+	if *cached != "" {
+		return *cached, nil
 	}
 
 	// Generate a list of one-line usage for every command.
@@ -958,6 +963,10 @@ func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	// Include websockets commands if requested.
 	if includeWebsockets {
 		for k := range wsHandlers {
+			// A WebSocket handler may override an existing method (help).
+			if _, common := rpcHandlers[k]; common {
+				continue
+			}
 			usage, err := btcjson.MethodUsageText(k)
 			if err != nil {
 				return "", err
@@ -967,8 +976,8 @@ func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	}
 
 	sort.Strings(usageTexts)
-	c.usage = strings.Join(usageTexts, "\n")
-	return c.usage, nil
+	*cached = strings.Join(usageTexts, "\n")
+	return *cached, nil
 }
 
 // newHelpCacher returns a new instance of a help cacher which provides help and
