@@ -901,8 +901,9 @@ var rpcResultTypes = map[string][]interface{}{
 // the RPC server commands and caches the results for future calls.
 type helpCacher struct {
 	sync.Mutex
-	usage      string
-	methodHelp map[string]string
+	httpUsage      string
+	websocketUsage string
+	methodHelp     map[string]string
 }
 
 // rpcMethodHelp returns an RPC help string for the provided method.
@@ -933,16 +934,20 @@ func (c *helpCacher) rpcMethodHelp(method string) (string, error) {
 	return help, nil
 }
 
-// rpcUsage returns one-line usage for all support RPC commands.
+// rpcUsage returns one-line usage for every supported RPC command.
 //
 // This function is safe for concurrent access.
 func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	c.Lock()
 	defer c.Unlock()
 
-	// Return the cached usage if it is available.
-	if c.usage != "" {
-		return c.usage, nil
+	// A server shares this cache between HTTP and WebSocket requests.
+	cached := &c.httpUsage
+	if includeWebsockets {
+		cached = &c.websocketUsage
+	}
+	if *cached != "" {
+		return *cached, nil
 	}
 
 	// Generate a list of one-line usage for every command.
@@ -958,6 +963,10 @@ func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	// Include websockets commands if requested.
 	if includeWebsockets {
 		for k := range wsHandlers {
+			// A WebSocket handler may override an existing method (help).
+			if _, common := rpcHandlers[k]; common {
+				continue
+			}
 			usage, err := btcjson.MethodUsageText(k)
 			if err != nil {
 				return "", err
@@ -967,8 +976,8 @@ func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	}
 
 	sort.Strings(usageTexts)
-	c.usage = strings.Join(usageTexts, "\n")
-	return c.usage, nil
+	*cached = strings.Join(usageTexts, "\n")
+	return *cached, nil
 }
 
 // newHelpCacher returns a new instance of a help cacher which provides help and
