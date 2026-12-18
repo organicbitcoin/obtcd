@@ -140,6 +140,16 @@ type pauseMsg struct {
 	unpause <-chan struct{}
 }
 
+// syncPhase distinguishes an unverified header batch from the blocks
+// requested after the entire batch has linked to a checkpoint.
+type syncPhase uint8
+
+const (
+	syncByInv syncPhase = iota
+	syncHeaders
+	syncHeaderBlocks
+)
+
 // headerNode is used as a node in a list of headers that are linked together
 // between checkpoints.
 type headerNode struct {
@@ -238,29 +248,52 @@ type SyncManager struct {
 	lastProgressTime time.Time
 
 	// The following fields are used for headers-first mode.
-	headersFirstMode bool
-	headerList       *list.List
-	startHeader      *list.Element
-	nextCheckpoint   *chaincfg.Checkpoint
+	disableCheckpoints bool
+	phase              syncPhase
+	headerList         *list.List
+	startHeader        *list.Element
+	nextCheckpoint     *chaincfg.Checkpoint
 
 	// An optional fee estimator.
 	feeEstimator *mempool.FeeEstimator
 }
 
-// resetHeaderState sets the headers-first mode state to values appropriate for
-// syncing from a new peer.
-func (sm *SyncManager) resetHeaderState(newestHash *chainhash.Hash, newestHeight int32) {
-	sm.headersFirstMode = false
+// resetHeaderState discards the previous peer's download plan.
+func (sm *SyncManager) resetHeaderState() {
+	sm.phase = syncByInv
 	sm.headerList.Init()
 	sm.startHeader = nil
+	sm.nextCheckpoint = nil
+}
 
-	// When there is a next checkpoint, add an entry for the latest known
-	// block into the header pool.  This allows the next downloaded header
-	// to prove it links to the chain properly.
-	if sm.nextCheckpoint != nil {
-		node := headerNode{height: newestHeight, hash: newestHash}
-		sm.headerList.PushBack(&node)
+// requestFromTip starts a round of synchronization. The locator, first
+// header and next checkpoint must all refer to the same tip, which can
+// change while waiting for a peer or between rounds.
+func (sm *SyncManager) requestFromTip(peer *peerpkg.Peer, best *blockchain.BestState) {
+	sm.resetHeaderState()
+	locator := sm.chain.BlockLocatorFromHash(&best.Hash)
+	checkpoint := sm.findNextHeaderCheckpoint(best.Height)
+
+	// A shorter peer can provide blocks but cannot complete the header
+	// chain to the checkpoint. Use ordinary block validation in that case.
+	if checkpoint == nil || peer.LastBlock() < checkpoint.Height ||
+		sm.chainParams == &chaincfg.RegressionNetParams {
+
+		if err := peer.PushGetBlocksMsg(locator, &zeroHash); err != nil {
+			log.Warnf("Failed to request blocks from %s: %v", peer, err)
+		}
+		return
 	}
+
+	if err := peer.PushGetHeadersMsg(locator, checkpoint.Hash); err != nil {
+		log.Warnf("Failed to request headers from %s: %v", peer, err)
+		return
+	}
+	sm.nextCheckpoint = checkpoint
+	sm.phase = syncHeaders
+	sm.headerList.PushBack(&headerNode{height: best.Height, hash: &best.Hash})
+	log.Infof("Downloading headers for blocks %d to %d from peer %s",
+		best.Height+1, checkpoint.Height, peer.Addr())
 }
 
 // findNextHeaderCheckpoint returns the next checkpoint after the passed height.
@@ -268,6 +301,9 @@ func (sm *SyncManager) resetHeaderState(newestHash *chainhash.Hash, newestHeight
 // later than the final checkpoint or some other reason such as disabled
 // checkpoints.
 func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoint {
+	if sm.disableCheckpoints {
+		return nil
+	}
 	checkpoints := sm.chain.Checkpoints()
 	if len(checkpoints) == 0 {
 		return nil
@@ -362,45 +398,9 @@ func (sm *SyncManager) startSync() {
 
 	// Start syncing from the best peer if one was selected.
 	if bestPeer != nil {
-		locator, err := sm.chain.LatestBlockLocator()
-		if err != nil {
-			log.Errorf("Failed to get block locator for the "+
-				"latest block: %v", err)
-			return
-		}
-
 		log.Infof("Syncing to block height %d from peer %v",
 			bestPeer.LastBlock(), bestPeer.Addr())
-
-		// When the current height is less than a known checkpoint we
-		// can use block headers to learn about which blocks comprise
-		// the chain up to the checkpoint and perform less validation
-		// for them.  This is possible since each header contains the
-		// hash of the previous header and a merkle root.  Therefore if
-		// we validate all of the received headers link together
-		// properly and the checkpoint hashes match, we can be sure the
-		// hashes for the blocks in between are accurate.  Further, once
-		// the full blocks are downloaded, the merkle root is computed
-		// and compared against the value in the header which proves the
-		// full block hasn't been tampered with.
-		//
-		// Once we have passed the final checkpoint, or checkpoints are
-		// disabled, use standard inv messages learn about the blocks
-		// and fully validate them.  Finally, regression test mode does
-		// not support the headers-first approach so do normal block
-		// downloads when in regression test mode.
-		if sm.nextCheckpoint != nil &&
-			best.Height < sm.nextCheckpoint.Height &&
-			sm.chainParams != &chaincfg.RegressionNetParams {
-
-			bestPeer.PushGetHeadersMsg(locator, sm.nextCheckpoint.Hash)
-			sm.headersFirstMode = true
-			log.Infof("Downloading headers for blocks %d to "+
-				"%d from peer %s", best.Height+1,
-				sm.nextCheckpoint.Height, bestPeer.Addr())
-		} else {
-			bestPeer.PushGetBlocksMsg(locator, &zeroHash)
-		}
+		sm.requestFromTip(bestPeer, best)
 		sm.syncPeer.Store(bestPeer)
 
 		// Reset the last progress time now that we have a non-nil
@@ -564,12 +564,7 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 		sm.syncPeer.Load().Disconnect()
 	}
 
-	// Reset any header state before we choose our next active sync peer.
-	if sm.headersFirstMode {
-		best := sm.chain.BestSnapshot()
-		sm.resetHeaderState(&best.Hash, best.Height)
-	}
-
+	sm.resetHeaderState()
 	sm.syncPeer.Store(nil)
 	sm.startSync()
 }
@@ -682,7 +677,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// properly.
 	isCheckpointBlock := false
 	behaviorFlags := blockchain.BFNone
-	if sm.headersFirstMode {
+	if sm.phase == syncHeaderBlocks {
 		firstNodeEl := sm.headerList.Front()
 		if firstNodeEl != nil {
 			firstNode := firstNodeEl.Value.(*headerNode)
@@ -806,57 +801,24 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// If we are not in headers first mode, it's a good time to periodically
 	// flush the blockchain cache because we don't expect new blocks immediately.
 	// After that, there is nothing more to do.
-	if !sm.headersFirstMode {
+	if sm.phase == syncByInv {
 		if err := sm.chain.FlushUtxoCache(blockchain.FlushPeriodic); err != nil {
 			log.Errorf("Error while flushing the blockchain cache: %v", err)
 		}
 		return
 	}
 
-	// This is headers-first mode, so if the block is not a checkpoint
-	// request more blocks using the header list when the request queue is
-	// getting short.
-	if !isCheckpointBlock {
-		if sm.startHeader != nil &&
-			len(state.requestedBlocks) < minInFlightBlocks {
-			sm.fetchHeaderBlocks()
-		}
+	if sm.phase != syncHeaderBlocks {
 		return
 	}
-
-	// This is headers-first mode and the block is a checkpoint.  When
-	// there is a next checkpoint, get the next round of headers by asking
-	// for headers starting from the block after this one up to the next
-	// checkpoint.
-	prevHeight := sm.nextCheckpoint.Height
-	prevHash := sm.nextCheckpoint.Hash
-	sm.nextCheckpoint = sm.findNextHeaderCheckpoint(prevHeight)
-	if sm.nextCheckpoint != nil {
-		locator := blockchain.BlockLocator([]*chainhash.Hash{prevHash})
-		err := peer.PushGetHeadersMsg(locator, sm.nextCheckpoint.Hash)
-		if err != nil {
-			log.Warnf("Failed to send getheaders message to "+
-				"peer %s: %v", peer.Addr(), err)
-			return
-		}
-		log.Infof("Downloading headers for blocks %d to %d from "+
-			"peer %s", prevHeight+1, sm.nextCheckpoint.Height,
-			peer.Addr())
+	syncPeer := sm.syncPeer.Load()
+	if isCheckpointBlock {
+		sm.requestFromTip(syncPeer, sm.chain.BestSnapshot())
 		return
 	}
-
-	// This is headers-first mode, the block is a checkpoint, and there are
-	// no more checkpoints, so switch to normal mode by requesting blocks
-	// from the block after this one up to the end of the chain (zero hash).
-	sm.headersFirstMode = false
-	sm.headerList.Init()
-	log.Infof("Reached the final checkpoint -- switching to normal mode")
-	locator := blockchain.BlockLocator([]*chainhash.Hash{blockHash})
-	err = peer.PushGetBlocksMsg(locator, &zeroHash)
-	if err != nil {
-		log.Warnf("Failed to send getblocks message to peer %s: %v",
-			peer.Addr(), err)
-		return
+	if sm.startHeader != nil &&
+		len(sm.peerStates[syncPeer].requestedBlocks) < minInFlightBlocks {
+		sm.fetchHeaderBlocks()
 	}
 }
 
@@ -928,15 +890,16 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 	// The remote peer is misbehaving if we didn't request headers.
 	msg := hmsg.headers
 	numHeaders := len(msg.Headers)
-	if !sm.headersFirstMode {
+	if sm.phase == syncByInv {
 		log.Warnf("Got %d unrequested headers from %s -- "+
 			"disconnecting", numHeaders, peer.Addr())
 		peer.Disconnect()
 		return
 	}
 
-	// Nothing to do for an empty headers message.
-	if numHeaders == 0 {
+	// A response from a previous sync peer may already be queued.
+	// Once the checkpoint is linked, only block data can advance it.
+	if peer != sm.syncPeer.Load() || sm.phase != syncHeaders || numHeaders == 0 {
 		return
 	}
 
@@ -996,6 +959,10 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 		}
 	}
 
+	// Valid, nonempty batches count as progress even before the
+	// first block can be requested.
+	sm.lastProgressTime = time.Now()
+
 	// When this header is a checkpoint, switch to fetching the blocks for
 	// all of the headers since the last checkpoint.
 	if receivedCheckpoint {
@@ -1004,6 +971,7 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 		// the next header links properly, it must be removed before
 		// fetching the blocks.
 		sm.headerList.Remove(sm.headerList.Front())
+		sm.phase = syncHeaderBlocks
 		log.Infof("Received %v block headers: Fetching blocks",
 			sm.headerList.Len())
 		sm.progressLogger.SetLastLogTime(time.Now())
@@ -1162,7 +1130,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		peer.AddKnownInventory(iv)
 
 		// Ignore inventory when we're in headers-first mode.
-		if sm.headersFirstMode {
+		if sm.phase != syncByInv {
 			continue
 		}
 
@@ -1630,29 +1598,23 @@ func (sm *SyncManager) Pause() chan<- struct{} {
 // block, tx, and inv updates.
 func New(config *Config) (*SyncManager, error) {
 	sm := SyncManager{
-		peerNotifier:    config.PeerNotifier,
-		chain:           config.Chain,
-		txMemPool:       config.TxMemPool,
-		chainParams:     config.ChainParams,
-		rejectedTxns:    make(map[chainhash.Hash]struct{}),
-		requestedTxns:   make(requestOwners),
-		requestedBlocks: make(requestOwners),
-		peerStates:      make(map[*peerpkg.Peer]*peerSyncState),
-		progressLogger:  newBlockProgressLogger("Processed", log),
-		msgChan:         make(chan interface{}, config.MaxPeers*3),
-		headerList:      list.New(),
-		quit:            make(chan struct{}),
-		feeEstimator:    config.FeeEstimator,
+		peerNotifier:       config.PeerNotifier,
+		chain:              config.Chain,
+		txMemPool:          config.TxMemPool,
+		chainParams:        config.ChainParams,
+		disableCheckpoints: config.DisableCheckpoints,
+		rejectedTxns:       make(map[chainhash.Hash]struct{}),
+		requestedTxns:      make(requestOwners),
+		requestedBlocks:    make(requestOwners),
+		peerStates:         make(map[*peerpkg.Peer]*peerSyncState),
+		progressLogger:     newBlockProgressLogger("Processed", log),
+		msgChan:            make(chan interface{}, config.MaxPeers*3),
+		headerList:         list.New(),
+		quit:               make(chan struct{}),
+		feeEstimator:       config.FeeEstimator,
 	}
 
-	best := sm.chain.BestSnapshot()
-	if !config.DisableCheckpoints {
-		// Initialize the next checkpoint based on the current height.
-		sm.nextCheckpoint = sm.findNextHeaderCheckpoint(best.Height)
-		if sm.nextCheckpoint != nil {
-			sm.resetHeaderState(&best.Hash, best.Height)
-		}
-	} else {
+	if config.DisableCheckpoints {
 		log.Info("Checkpoints are disabled")
 	}
 

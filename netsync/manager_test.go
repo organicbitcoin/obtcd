@@ -20,7 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func createNetsyncTestChain(t *testing.T, params *chaincfg.Params) *blockchain.BlockChain {
+func createNetsyncTestChain(t *testing.T, params *chaincfg.Params,
+	checkpoints ...chaincfg.Checkpoint) *blockchain.BlockChain {
+
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "ffldb")
@@ -33,6 +35,7 @@ func createNetsyncTestChain(t *testing.T, params *chaincfg.Params) *blockchain.B
 
 	chain, err := blockchain.New(&blockchain.Config{
 		DB:               db,
+		Checkpoints:      checkpoints,
 		UtxoCacheMaxSize: 1 << 20,
 		ChainParams:      params,
 		TimeSource:       blockchain.NewMedianTime(),
