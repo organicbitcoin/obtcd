@@ -74,6 +74,15 @@ func (c *ConnReq) updateState(state ConnState) {
 	c.stateMtx.Unlock()
 }
 
+// closeConn releases an established connection. Only the connection
+// handler owns this field.
+func (c *ConnReq) closeConn() {
+	if c.conn != nil {
+		c.conn.Close()
+		c.conn = nil
+	}
+}
+
 // ID returns a unique identifier for the connection request.
 func (c *ConnReq) ID() uint64 {
 	return atomic.LoadUint64(&c.id)
@@ -278,7 +287,7 @@ out:
 			case handleConnected:
 				connReq := msg.c
 
-				if _, ok := pending[connReq.id]; !ok {
+				if pending[connReq.id] != connReq || atomic.LoadInt32(&cm.stop) != 0 {
 					if msg.conn != nil {
 						msg.conn.Close()
 					}
@@ -326,10 +335,7 @@ out:
 				log.Debugf("Disconnected from %v", connReq)
 				delete(conns, msg.id)
 
-				if connReq.conn != nil {
-					connReq.conn.Close()
-					connReq.conn = nil
-				}
+				connReq.closeConn()
 
 				// Only a retry of the same request remains pending. A
 				// replacement gets its own ID, and an explicit reconnect
@@ -371,6 +377,17 @@ out:
 		case <-cm.quit:
 			break out
 		}
+	}
+
+	// No new results can reach the handler after it exits. Dials that
+	// finish later close their own sockets. Shutdown does not request
+	// reconnects or fire per-peer disconnection callbacks.
+	for _, c := range pending {
+		c.updateState(ConnCanceled)
+	}
+	for _, c := range conns {
+		c.closeConn()
+		c.updateState(ConnDisconnected)
 	}
 
 	cm.wg.Done()
@@ -448,6 +465,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 		select {
 		case cm.requests <- registerPending{c, done}:
 		case <-cm.quit:
+			c.updateState(ConnCanceled)
 			return
 		}
 
@@ -474,6 +492,9 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 	select {
 	case cm.requests <- handleConnected{c, conn}:
 	case <-cm.quit:
+		if conn != nil {
+			conn.Close()
+		}
 	}
 }
 
