@@ -490,6 +490,7 @@ type Peer struct {
 	lastPingTime       time.Time // Time we sent last ping.
 	lastPingMicros     int64     // Time for last ping to return.
 
+	outputMu      sync.RWMutex // serializes the final drain with queue producers
 	stallControl  chan stallControlMsg
 	outputQueue   chan outMsg
 	sendQueue     chan outMsg
@@ -1808,22 +1809,31 @@ out:
 			msg.doneChan <- struct{}{}
 		}
 	}
-cleanup:
-	for {
-		select {
-		case msg := <-p.outputQueue:
-			if msg.doneChan != nil {
-				msg.doneChan <- struct{}{}
-			}
-		case <-p.outputInvChan:
-			// Just drain channel
-		// sendDoneQueue is buffered so doesn't need draining.
-		default:
-			break cleanup
+	p.drainOutput()
+	log.Tracef("Peer queue handler done for %s", p)
+}
+
+// drainOutput completes messages left at disconnect. The queue handler
+// owns this cleanup after negotiation, and the startup path owns it if
+// negotiation fails before the handler starts.
+func (p *Peer) drainOutput() {
+	// Disconnect has closed quit, so blocked producers can return and
+	// new calls will see a disconnected peer. Wait for in-flight sends
+	// before draining, without holding the lock while notifying callers.
+	p.outputMu.Lock()
+	close(p.outputQueue)
+	close(p.outputInvChan)
+	p.outputMu.Unlock()
+
+	for msg := range p.outputQueue {
+		if msg.doneChan != nil {
+			msg.doneChan <- struct{}{}
 		}
 	}
+	for range p.outputInvChan {
+		// Release references to any inventory left in the queue.
+	}
 	close(p.queueQuit)
-	log.Tracef("Peer queue handler done for %s", p)
 }
 
 // shouldLogWriteError returns whether or not the passed error, which is
@@ -1957,18 +1967,20 @@ func (p *Peer) QueueMessage(msg wire.Message, doneChan chan<- struct{}) {
 func (p *Peer) QueueMessageWithEncoding(msg wire.Message, doneChan chan<- struct{},
 	encoding wire.MessageEncoding) {
 
-	// Avoid risk of deadlock if goroutine already exited.  The goroutine
-	// we will be sending to hangs around until it knows for a fact that
-	// it is marked as disconnected and *then* it drains the channels.
-	if !p.Connected() {
-		if doneChan != nil {
-			go func() {
-				doneChan <- struct{}{}
-			}()
+	p.outputMu.RLock()
+	defer p.outputMu.RUnlock()
+	if p.Connected() {
+		select {
+		case p.outputQueue <- outMsg{msg: msg, encoding: encoding, doneChan: doneChan}:
+			return
+		case <-p.quit:
 		}
-		return
 	}
-	p.outputQueue <- outMsg{msg: msg, encoding: encoding, doneChan: doneChan}
+
+	// Only the sender or the queue owns completion, never both.
+	if doneChan != nil {
+		go func() { doneChan <- struct{}{} }()
+	}
 }
 
 // QueueInventory adds the passed inventory to the inventory send queue which
@@ -1983,16 +1995,18 @@ func (p *Peer) QueueInventory(invVect *wire.InvVect) {
 		return
 	}
 
-	// Avoid risk of deadlock if goroutine already exited.  The goroutine
-	// we will be sending to hangs around until it knows for a fact that
-	// it is marked as disconnected and *then* it drains the channels.
+	p.outputMu.RLock()
+	defer p.outputMu.RUnlock()
 	if !p.Connected() {
 		return
 	}
 
 	// Keep the queued value independent of the caller's vector.
 	queued := *invVect
-	p.outputInvChan <- &queued
+	select {
+	case p.outputInvChan <- &queued:
+	case <-p.quit:
+	}
 }
 
 // Connected returns whether or not the peer is currently connected.
@@ -2466,6 +2480,7 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 		if err != nil {
 			log.Errorf("Cannot create remote net address: %v", err)
 			p.Disconnect()
+			go p.drainOutput()
 			return
 		}
 
@@ -2480,6 +2495,7 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 		if err := p.start(); err != nil {
 			log.Debugf("Cannot start peer %v: %v", p, err)
 			p.Disconnect()
+			p.drainOutput()
 		}
 	}()
 }
