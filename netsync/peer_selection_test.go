@@ -239,3 +239,36 @@ func TestSyncContinuesWithHigherPeer(t *testing.T) {
 		})
 	}
 }
+
+// After an unsuccessful handoff the previous peer can have more blocks
+// even though our locator is unchanged. An announcement may have arrived
+// while that peer was not selected.
+func TestReselectPeerAtUnchangedTip(t *testing.T) {
+	for _, event := range []string{"disconnect", "stall"} {
+		t.Run(event, func(t *testing.T) {
+			sm, blocks := checkpointManager(t, false)
+			old, a := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			next, b := observeSyncPeer(t, sm.chainParams, 2, syncServices)
+			sm.handleNewPeerMsg(old)
+			require.Same(t, old, sm.syncPeer.Load())
+			first := nextRequest(t, a.blocks)
+			sm.handleNewPeerMsg(next)
+			require.Same(t, next, sm.syncPeer.Load())
+			require.Equal(t, first, nextRequest(t, b.blocks))
+			announceInventory(t, sm, old, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[0].Hash()})
+			require.Empty(t, sm.requestedBlocks)
+			if event == "stall" {
+				sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Second)
+				sm.handleStallSample()
+			}
+			sm.handleDonePeerMsg(next)
+			require.Same(t, old, sm.syncPeer.Load())
+			require.True(t, old.Connected())
+			require.Equal(t, first, nextRequest(t, a.blocks))
+			announceInventory(t, sm, old, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[0].Hash()})
+			requireBlockRequests(t, a, blocks[0])
+			sm.handleBlockMsg(&blockMsg{peer: old, block: blocks[0]})
+			require.Equal(t, *blocks[0].Hash(), sm.chain.BestSnapshot().Hash)
+		})
+	}
+}

@@ -430,6 +430,9 @@ func (sm *SyncManager) startSync() {
 	if bestPeer != nil {
 		log.Infof("Syncing to block height %d from peer %v",
 			bestPeer.LastBlock(), bestPeer.Addr())
+		// A previous attempt with this peer may have started from
+		// exactly the same tip. Suppress duplicates only within a round.
+		bestPeer.ResetSyncRequestHistory()
 		sm.requestFromTip(bestPeer, best)
 		sm.syncPeer.Store(bestPeer)
 

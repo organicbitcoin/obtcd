@@ -106,3 +106,32 @@ func checkLocatorRequest(t *testing.T, kind, event string) {
 	require.Equal(t, []*chainhash.Hash{{1}, {2}, {3}}, got)
 	require.Equal(t, chainhash.Hash{4}, end)
 }
+
+// Starting a new sync round must permit the same locator once without
+// losing relay history or suppressing a request with a different stop.
+func TestSyncRequestHistory(t *testing.T) {
+	p := inventoryPeer()
+	start, stop := chainhash.Hash{1}, chainhash.Hash{2}
+	inv := wire.NewInvVect(wire.InvTypeBlock, &start)
+	p.AddKnownInventory(inv)
+	locator := []*chainhash.Hash{&start}
+	send := func(end *chainhash.Hash) {
+		t.Helper()
+		require.NoError(t, p.PushGetBlocksMsg(locator, end))
+		require.NoError(t, p.PushGetHeadersMsg(locator, end))
+	}
+	for i := 0; i < 2; i++ {
+		send(&stop)
+		send(&stop)
+		require.Len(t, p.outputQueue, 2)
+		require.IsType(t, (*wire.MsgGetBlocks)(nil), (<-p.outputQueue).msg)
+		require.IsType(t, (*wire.MsgGetHeaders)(nil), (<-p.outputQueue).msg)
+		if i == 0 {
+			p.ResetSyncRequestHistory()
+			p.QueueInventory(inv)
+			require.Empty(t, p.outputInvChan)
+		}
+	}
+	send(&chainhash.Hash{3})
+	require.Len(t, p.outputQueue, 2)
+}

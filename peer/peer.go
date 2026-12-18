@@ -963,6 +963,18 @@ func (p *Peer) pushLocatorRequest(prev *locatorRequest, msg locatorMessage,
 	return nil
 }
 
+// ResetSyncRequestHistory starts a fresh round of block discovery.
+// A peer selected again after a handoff may have new inventory even
+// when the local locator is unchanged. Keep known inventory intact.
+//
+// This function is safe for concurrent access.
+func (p *Peer) ResetSyncRequestHistory() {
+	p.locatorMu.Lock()
+	p.prevGetBlocks = locatorRequest{}
+	p.prevGetHdrs = locatorRequest{}
+	p.locatorMu.Unlock()
+}
+
 // PushGetBlocksMsg sends a getblocks message for the provided block locator
 // and stop hash. It ignores consecutive identical nonempty requests.
 //
