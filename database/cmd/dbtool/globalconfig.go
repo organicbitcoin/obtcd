@@ -7,115 +7,97 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
-	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btclog"
 )
 
-var (
-	btcdHomeDir     = btcutil.AppDataDir("btcd", false)
-	knownDbTypes    = database.SupportedDrivers()
-	activeNetParams = &chaincfg.MainNetParams
-
-	// Default global config.
-	cfg = &config{
-		DataDir: filepath.Join(btcdHomeDir, "data"),
-		DbType:  "ffldb",
-	}
-)
-
-// config defines the global configuration options.
+// config belongs to one command invocation. Resolve the network directory
+// without changing the user-supplied data root.
 type config struct {
 	DataDir        string `short:"b" long:"datadir" description:"Location of the btcd data directory"`
-	DbType         string `long:"dbtype" description:"Database backend to use for the Block Chain"`
+	DbType         string `long:"dbtype" description:"Database backend to use for the block chain"`
 	RegressionTest bool   `long:"regtest" description:"Use the regression test network"`
 	SimNet         bool   `long:"simnet" description:"Use the simulation test network"`
-	TestNet3       bool   `long:"testnet" description:"Use the test network"`
+	TestNet3       bool   `long:"testnet" description:"Use the test network (version 3)"`
 	TestNet4       bool   `long:"testnet4" description:"Use the test network (version 4)"`
+
+	out io.Writer
+	log btclog.Logger
 }
 
-// fileExists reports whether the named file or directory exists.
-func fileExists(name string) bool {
-	if _, err := os.Stat(name); err != nil {
-		if os.IsNotExist(err) {
-			return false
+type dbTarget struct {
+	path   string
+	dbType string
+	net    wire.BitcoinNet
+}
+
+func (cfg *config) target() (dbTarget, error) {
+	selected := &chaincfg.MainNetParams
+	count := 0
+	for _, choice := range []struct {
+		enabled bool
+		params  *chaincfg.Params
+	}{
+		{cfg.RegressionTest, &chaincfg.RegressionNetParams},
+		{cfg.SimNet, &chaincfg.SimNetParams},
+		{cfg.TestNet3, &chaincfg.TestNet3Params},
+		{cfg.TestNet4, &chaincfg.TestNet4Params},
+	} {
+		if choice.enabled {
+			count++
+			selected = choice.params
 		}
 	}
-	return true
+	if count > 1 {
+		return dbTarget{}, usageError("select only one of --testnet, --testnet4, --regtest and --simnet")
+	}
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return dbTarget{}, usageError("a data directory is required")
+	}
+	if !slices.Contains(database.SupportedDrivers(), cfg.DbType) {
+		return dbTarget{}, usageError(fmt.Sprintf("unknown database type %q, supported types %v", cfg.DbType, database.SupportedDrivers()))
+	}
+	dir := selected.Name
+	if selected.Net == wire.TestNet3 {
+		// The legacy testnet3 data directory is named testnet.
+		dir = "testnet"
+	}
+	return dbTarget{path: filepath.Join(cfg.DataDir, dir, "blocks_"+cfg.DbType), dbType: cfg.DbType, net: selected.Net}, nil
 }
 
-// validDbType returns whether or not dbType is a supported database type.
-func validDbType(dbType string) bool {
-	return slices.Contains(knownDbTypes, dbType)
+// Only the test importer can create a database, and only after reading
+// the first complete record. A failed query must not initialize a new DB.
+func (target dbTarget) open(create bool) (database.DB, error) {
+	db, err := database.Open(target.dbType, target.path, target.net)
+	var dbErr database.Error
+	if !create || !errors.As(err, &dbErr) || dbErr.ErrorCode != database.ErrDbDoesNotExist {
+		return db, err
+	}
+	if err := os.MkdirAll(filepath.Dir(target.path), 0700); err != nil {
+		return nil, err
+	}
+	return database.Create(target.dbType, target.path, target.net)
 }
 
-// netName returns the name used when referring to a bitcoin network.  At the
-// time of writing, btcd currently places blocks for testnet version 3 in the
-// data and log directory "testnet", which does not match the Name field of the
-// chaincfg parameters.  This function can be used to override this directory name
-// as "testnet" when the passed active network matches wire.TestNet3.
-//
-// A proper upgrade to move the data and log directories for this network to
-// "testnet3" is planned for the future, at which point this function can be
-// removed and the network parameter's name used instead.
-func netName(chainParams *chaincfg.Params) string {
-	switch chainParams.Net {
-	case wire.TestNet3:
-		return "testnet"
-	default:
-		return chainParams.Name
+func (cfg *config) view(fn func(database.Tx) error) (err error) {
+	target, err := cfg.target()
+	if err != nil {
+		return err
 	}
-}
-
-// setupGlobalConfig examine the global configuration options for any conditions
-// which are invalid as well as performs any addition setup necessary after the
-// initial parse.
-func setupGlobalConfig() error {
-	// Multiple networks can't be selected simultaneously.
-	// Count number of network flags passed; assign active network params
-	// while we're at it
-	numNets := 0
-	if cfg.TestNet3 {
-		numNets++
-		activeNetParams = &chaincfg.TestNet3Params
+	cfg.log.Infof("Loading block database from '%s'", target.path)
+	db, err := target.open(false)
+	if err != nil {
+		return err
 	}
-	if cfg.TestNet4 {
-		numNets++
-		activeNetParams = &chaincfg.TestNet4Params
-	}
-	if cfg.RegressionTest {
-		numNets++
-		activeNetParams = &chaincfg.RegressionNetParams
-	}
-	if cfg.SimNet {
-		numNets++
-		activeNetParams = &chaincfg.SimNetParams
-	}
-	if numNets > 1 {
-		return errors.New("The testnet, regtest, and simnet params " +
-			"can't be used together -- choose one of the three")
-	}
-
-	// Validate database type.
-	if !validDbType(cfg.DbType) {
-		str := "The specified database type [%v] is invalid -- " +
-			"supported types %v"
-		return fmt.Errorf(str, cfg.DbType, knownDbTypes)
-	}
-
-	// Append the network type to the data directory so it is "namespaced"
-	// per network.  In addition to the block database, there are other
-	// pieces of data that are saved to disk such as address manager state.
-	// All data is specific to a network, so namespacing the data directory
-	// means each individual piece of serialized data does not have to
-	// worry about changing names per network and such.
-	cfg.DataDir = filepath.Join(cfg.DataDir, netName(activeNetParams))
-
-	return nil
+	defer func() { err = errors.Join(err, db.Close()) }()
+	return db.View(fn)
 }

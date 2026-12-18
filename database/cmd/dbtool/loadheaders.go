@@ -5,89 +5,108 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 )
 
-// headersCmd defines the configuration options for the loadheaders command.
 type headersCmd struct {
-	Bulk bool `long:"bulk" description:"Use bulk loading of headers instead of one at a time"`
+	cfg  *config
+	Bulk bool `long:"bulk" description:"Load headers in bounded batches"`
 }
 
-var (
-	// headersCfg defines the configuration options for the command.
-	headersCfg = headersCmd{
-		Bulk: false,
-	}
-)
+const headerBatchSize = 4096
 
-// Execute is the main entry point for the command.  It's invoked by the parser.
-func (cmd *headersCmd) Execute(args []string) error {
-	// Setup the global config options and ensure they are valid.
-	if err := setupGlobalConfig(); err != nil {
-		return err
+func checkHeader(hash chainhash.Hash, raw []byte) error {
+	if len(raw) != wire.MaxBlockHeaderPayload || chainhash.DoubleHashH(raw) != hash {
+		return fmt.Errorf("stored header does not match block %s", hash)
 	}
+	return nil
+}
 
-	// Load the block database.
-	db, err := loadBlockDB()
-	if err != nil {
-		return err
+// loadHeaders walks the ffldb index once. FetchBlockHeaders returns its
+// results in request order, so each header can be checked against its key.
+func loadHeaders(tx database.Tx, bulk bool) (int, error) {
+	bucket := tx.Metadata().Bucket([]byte("ffldb-blockidx"))
+	if bucket == nil {
+		return 0, errors.New("ffldb block index not found")
 	}
-	defer db.Close()
-
-	// NOTE: This code will only work for ffldb.  Ideally the package using
-	// the database would keep a metadata index of its own.
-	blockIdxName := []byte("ffldb-blockidx")
-	if !headersCfg.Bulk {
-		err = db.View(func(tx database.Tx) error {
-			totalHdrs := 0
-			blockIdxBucket := tx.Metadata().Bucket(blockIdxName)
-			blockIdxBucket.ForEach(func(k, v []byte) error {
-				totalHdrs++
-				return nil
-			})
-			log.Infof("Loading headers for %d blocks...", totalHdrs)
-			numLoaded := 0
-			startTime := time.Now()
-			blockIdxBucket.ForEach(func(k, v []byte) error {
-				var hash chainhash.Hash
-				copy(hash[:], k)
-				_, err := tx.FetchBlockHeader(&hash)
-				if err != nil {
-					return err
-				}
-				numLoaded++
-				return nil
-			})
-			log.Infof("Loaded %d headers in %v", numLoaded,
-				time.Since(startTime))
+	var hashes []chainhash.Hash
+	if bulk {
+		hashes = make([]chainhash.Hash, 0, headerBatchSize)
+	}
+	loaded := 0
+	flush := func() error {
+		if len(hashes) == 0 {
 			return nil
-		})
-		return err
-	}
-
-	// Bulk load headers.
-	err = db.View(func(tx database.Tx) error {
-		blockIdxBucket := tx.Metadata().Bucket(blockIdxName)
-		hashes := make([]chainhash.Hash, 0, 500000)
-		blockIdxBucket.ForEach(func(k, v []byte) error {
-			var hash chainhash.Hash
-			copy(hash[:], k)
-			hashes = append(hashes, hash)
-			return nil
-		})
-
-		log.Infof("Loading headers for %d blocks...", len(hashes))
-		startTime := time.Now()
-		hdrs, err := tx.FetchBlockHeaders(hashes)
+		}
+		headers, err := tx.FetchBlockHeaders(hashes)
 		if err != nil {
 			return err
 		}
-		log.Infof("Loaded %d headers in %v", len(hdrs),
-			time.Since(startTime))
+		if len(headers) != len(hashes) {
+			return fmt.Errorf("got %d headers, expected %d", len(headers), len(hashes))
+		}
+		for i, raw := range headers {
+			if err := checkHeader(hashes[i], raw); err != nil {
+				return err
+			}
+		}
+		loaded += len(headers)
+		hashes = hashes[:0]
+		return nil
+	}
+	err := bucket.ForEach(func(key, _ []byte) error {
+		hash, err := chainhash.NewHash(key)
+		if err != nil {
+			return fmt.Errorf("invalid block index key: %w", err)
+		}
+		if bulk {
+			hashes = append(hashes, *hash)
+			if len(hashes) == headerBatchSize {
+				return flush()
+			}
+			return nil
+		}
+		raw, err := tx.FetchBlockHeader(hash)
+		if err != nil {
+			return err
+		}
+		if err := checkHeader(*hash, raw); err != nil {
+			return err
+		}
+		loaded++
 		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	if err := flush(); err != nil {
+		return 0, err
+	}
+	return loaded, nil
+}
+
+func (cmd *headersCmd) Execute(args []string) error {
+	if len(args) != 0 {
+		return usageError("loadheaders takes no positional arguments")
+	}
+	var count int
+	var elapsed time.Duration
+	err := cmd.cfg.view(func(tx database.Tx) error {
+		start := time.Now()
+		var err error
+		count, err = loadHeaders(tx, cmd.Bulk)
+		elapsed = time.Since(start)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(cmd.cfg.out, "Loaded %d headers in %v (including index traversal and verification)\n", count, elapsed)
 	return err
 }
