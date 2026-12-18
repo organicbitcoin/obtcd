@@ -6,6 +6,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -48,7 +49,7 @@ var winServiceMain func() (bool, error)
 // optional serverChan parameter is mainly used by the service code to be
 // notified with the server once it is setup so it can gracefully stop it when
 // requested from the service control manager.
-func btcdMain(serverChan chan<- *server) error {
+func btcdMain(serverChan chan<- *server) (result error) {
 	// Load configuration and parse command line.  This function also
 	// initializes logging and configures it accordingly.
 	tcfg, _, err := loadConfig()
@@ -139,7 +140,10 @@ func btcdMain(serverChan chan<- *server) error {
 	defer func() {
 		// Ensure the database is sync'd and closed on shutdown.
 		btcdLog.Infof("Gracefully shutting down the database...")
-		db.Close()
+		if err := db.Close(); err != nil {
+			btcdLog.Errorf("Closing block database: %v", err)
+			result = errors.Join(result, fmt.Errorf("close block database: %w", err))
+		}
 	}()
 	if err := verifyObtcMainNet72hDatabase(db); err != nil {
 		btcdLog.Errorf("%v", err)
@@ -297,7 +301,10 @@ func btcdMain(serverChan chan<- *server) error {
 	}
 	defer func() {
 		btcdLog.Infof("Gracefully shutting down the server...")
-		server.Stop()
+		if err := server.Stop(); err != nil {
+			srvrLog.Errorf("Stopping server: %v", err)
+			result = errors.Join(result, err)
+		}
 		server.WaitForShutdown()
 		srvrLog.Infof("Server shutdown complete")
 	}()
