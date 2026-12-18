@@ -186,7 +186,7 @@ func TestRescanDetachedTip(t *testing.T) {
 			if replace {
 				extendExpiryBranch(t, client.server, 93)
 			}
-			_, _, err := scanBlockChunks(client, cmd, &rescanKeys{}, tip.Height, math.MaxInt32, &tip.Hash)
+			_, _, err := scanBlockChunks(client, cmd.Addresses, &rescanKeys{}, tip.Height, math.MaxInt32, &tip.Hash)
 			require.ErrorIs(t, err, &ErrRescanReorg)
 			require.Empty(t, client.server.ntfnMgr.queueNotification)
 			require.Empty(t, client.ntfnChan)
@@ -392,7 +392,7 @@ func TestRescanFixedRangeRemoved(t *testing.T) {
 	start, err := chain.BlockHashByHeight(1)
 	require.NoError(t, err)
 	require.NoError(t, chain.InvalidateBlock(start))
-	_, _, err = scanBlockChunks(client, cmd, &rescanKeys{}, 1, end.Height, start)
+	_, _, err = scanBlockChunks(client, cmd.Addresses, &rescanKeys{}, 1, end.Height, start)
 	require.ErrorIs(t, err, &ErrRescanReorg)
 	require.Empty(t, client.ntfnChan)
 }
