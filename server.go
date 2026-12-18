@@ -1548,7 +1548,10 @@ func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data interface{}) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}
+	select {
+	case s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}:
+	case <-s.quit:
+	}
 }
 
 // RemoveRebroadcastInventory removes 'iv' from the list of items to be
@@ -1559,7 +1562,10 @@ func (s *server) RemoveRebroadcastInventory(iv *wire.InvVect) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryDel(iv)
+	select {
+	case s.modifyRebroadcastInv <- broadcastInventoryDel(iv):
+	case <-s.quit:
+	}
 }
 
 // relayTransactions generates and relays inventory vectors for all of the
@@ -2349,7 +2355,10 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 	}
 
 	// This is sent to a buffered channel, so it may not execute immediately.
-	s.donePeers <- sp
+	select {
+	case s.donePeers <- sp:
+	case <-s.quit:
+	}
 
 	// Only tell sync manager we are gone if we ever told it we existed.
 	if sp.VerAckReceived() {
@@ -2400,7 +2409,8 @@ func (s *server) peerHandler() {
 				s.addrManager.AddAddresses(addrs, addrs[0])
 			})
 	}
-	go s.connManager.Start()
+	// Register the handlers before shutdown can wait for them.
+	s.connManager.Start()
 
 out:
 	for {
@@ -2444,19 +2454,17 @@ out:
 	}
 
 	s.connManager.Stop()
+	s.connManager.Wait()
 	s.syncManager.Stop()
 	s.addrManager.Stop()
 
-	// Drain channels before exiting so nothing is left waiting around
-	// to send.
+	// Handshakes that completed before the shutdown signal may still
+	// own a socket in the queue, outside the active peer maps.
 cleanup:
 	for {
 		select {
-		case <-s.newPeers:
-		case <-s.donePeers:
-		case <-s.peerHeightsUpdate:
-		case <-s.relayInv:
-		case <-s.broadcast:
+		case p := <-s.newPeers:
+			p.Disconnect()
 		default:
 			break cleanup
 		}
@@ -2467,18 +2475,35 @@ cleanup:
 
 // AddPeer adds a new peer that has already been connected to the server.
 func (s *server) AddPeer(sp *serverPeer) {
-	s.newPeers <- sp
+	if sp == nil {
+		return
+	}
+	select {
+	case s.newPeers <- sp:
+		// A buffered send can still succeed after the final drain.
+		if atomic.LoadInt32(&s.shutdown) == 0 {
+			return
+		}
+	case <-s.quit:
+	}
+	sp.Disconnect()
 }
 
 // BanPeer bans a peer that has already been connected to the server by ip.
 func (s *server) BanPeer(sp *serverPeer) {
-	s.banPeers <- sp
+	select {
+	case s.banPeers <- sp:
+	case <-s.quit:
+	}
 }
 
 // RelayInventory relays the passed inventory vector to all connected peers
 // that are not already known to have it.
 func (s *server) RelayInventory(invVect *wire.InvVect, data interface{}) {
-	s.relayInv <- relayMsg{invVect: invVect, data: data}
+	select {
+	case s.relayInv <- relayMsg{invVect: invVect, data: data}:
+	case <-s.quit:
+	}
 }
 
 // BroadcastMessage sends msg to all peers currently connected to the server
@@ -2487,7 +2512,10 @@ func (s *server) BroadcastMessage(msg wire.Message, exclPeers ...*serverPeer) {
 	// XXX: Need to determine if this is an alert that has already been
 	// broadcast and refrain from broadcasting again.
 	bmsg := broadcastMsg{message: msg, excludePeers: exclPeers}
-	s.broadcast <- bmsg
+	select {
+	case s.broadcast <- bmsg:
+	case <-s.quit:
+	}
 }
 
 // ConnectedCount returns the number of currently connected peers.
@@ -2535,10 +2563,13 @@ func (s *server) NetTotals() (uint64, uint64) {
 // updates allow us to dynamically refresh peer heights, ensuring sync peer
 // selection has access to the latest block heights for each peer.
 func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight int32, updateSource *peer.Peer) {
-	s.peerHeightsUpdate <- updatePeerHeightsMsg{
+	select {
+	case s.peerHeightsUpdate <- updatePeerHeightsMsg{
 		newHash:    latestBlkHash,
 		newHeight:  latestHeight,
 		originPeer: updateSource,
+	}:
+	case <-s.quit:
 	}
 }
 
@@ -2585,16 +2616,6 @@ out:
 
 	timer.Stop()
 
-	// Drain channels before exiting so nothing is left waiting around
-	// to send.
-cleanup:
-	for {
-		select {
-		case <-s.modifyRebroadcastInv:
-		default:
-			break cleanup
-		}
-	}
 	s.wg.Done()
 }
 
