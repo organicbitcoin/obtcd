@@ -165,47 +165,45 @@ type wsNotificationManager struct {
 // in or quit channels are closed, and closes out before returning, without
 // waiting to send any variables still remaining in the queue.
 func queueHandler(in <-chan interface{}, out chan<- interface{}, quit <-chan struct{}) {
+	defer close(out)
 	var q []interface{}
-	var dequeue chan<- interface{}
-	skipQueue := out
-	var next interface{}
-out:
+	head := 0
 	for {
+		var dequeue chan<- interface{}
+		var next interface{}
+		if len(q) > 0 {
+			dequeue = out
+			next = q[head]
+		}
 		select {
 		case n, ok := <-in:
 			if !ok {
-				// Sender closed input channel.
-				break out
+				return
 			}
-
-			// Either send to out immediately if skipQueue is
-			// non-nil (queue is empty) and reader is ready,
-			// or append to the queue and send later.
-			select {
-			case skipQueue <- n:
-			default:
-				q = append(q, n)
-				dequeue = out
-				skipQueue = nil
-				next = q[0]
-			}
-
-		case dequeue <- next:
-			copy(q, q[1:])
-			q[len(q)-1] = nil // avoid leak
-			q = q[:len(q)-1]
 			if len(q) == 0 {
-				dequeue = nil
-				skipQueue = out
-			} else {
-				next = q[0]
+				// Bypass the queue if a reader is already waiting.
+				select {
+				case out <- n:
+					continue
+				default:
+				}
 			}
-
+			q = append(q, n)
+		case dequeue <- next:
+			q[head] = nil
+			head++
+			// Reclaim the prefix only after removing at least as many
+			// items as we have left. Each move is paid for by a dequeue.
+			if head >= len(q)-head {
+				n := copy(q, q[head:])
+				clear(q[n:])
+				q = q[:n]
+				head = 0
+			}
 		case <-quit:
-			break out
+			return
 		}
 	}
-	close(out)
 }
 
 // queueHandler maintains a queue of notifications and notification handler
@@ -1834,8 +1832,7 @@ cleanup:
 
 // outHandler handles all outgoing messages for the websocket connection.  It
 // must be run as a goroutine.  It uses a buffered channel to serialize output
-// messages while allowing the sender to continue running asynchronously.  It
-// must be run as a goroutine.
+// messages while allowing the sender to continue running asynchronously.
 func (c *wsClient) outHandler() {
 out:
 	for {
@@ -1844,12 +1841,12 @@ out:
 		select {
 		case r := <-c.sendChan:
 			err := c.conn.WriteMessage(websocket.TextMessage, r.msg)
+			if r.doneChan != nil {
+				r.doneChan <- err == nil
+			}
 			if err != nil {
 				c.Disconnect()
 				break out
-			}
-			if r.doneChan != nil {
-				r.doneChan <- true
 			}
 
 		case <-c.quit:
