@@ -64,6 +64,7 @@ type ConnReq struct {
 
 	conn       net.Conn
 	state      ConnState
+	dialing    bool
 	stateMtx   sync.RWMutex
 	retryCount uint32
 }
@@ -72,7 +73,24 @@ type ConnReq struct {
 func (c *ConnReq) updateState(state ConnState) {
 	c.stateMtx.Lock()
 	c.state = state
+	// Registration leaves the initial dial reserved. Release it only
+	// when the handler processes its result or cancels the request.
+	if state != ConnPending {
+		c.dialing = false
+	}
 	c.stateMtx.Unlock()
+}
+
+// beginDial reserves the request before assigning an ID so concurrent
+// calls cannot register or dial it twice. Failed attempts can be retried.
+func (c *ConnReq) beginDial() bool {
+	c.stateMtx.Lock()
+	defer c.stateMtx.Unlock()
+	if c.dialing || (c.state != ConnPending && c.state != ConnFailing) {
+		return false
+	}
+	c.dialing = true
+	return true
 }
 
 // closeConn releases an established connection. Only the connection
@@ -442,16 +460,14 @@ func (cm *ConnManager) NewConnReq() {
 }
 
 // Connect assigns an id and dials a connection to the address of the
-// connection request.
+// connection request. Repeated calls for an in-flight, connected or
+// closed request are ignored.
 func (cm *ConnManager) Connect(c *ConnReq) {
 	if atomic.LoadInt32(&cm.stop) != 0 {
 		return
 	}
 
-	// During the time we wait for retry there is a chance that
-	// this connection was already cancelled
-	if c.State() == ConnCanceled {
-		log.Debugf("Ignoring connect for canceled connreq=%v", c)
+	if !c.beginDial() {
 		return
 	}
 
