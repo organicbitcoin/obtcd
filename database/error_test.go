@@ -95,3 +95,19 @@ func TestError(t *testing.T) {
 		}
 	}
 }
+
+func TestErrorUnwrap(t *testing.T) {
+	write := errors.New("write")
+	rollback := errors.New("rollback")
+	for _, cause := range []error{nil, write, errors.Join(write, rollback)} {
+		err := database.Error{ErrorCode: database.ErrDriverSpecific, Err: cause}
+		if errors.Unwrap(err) != cause {
+			t.Fatalf("unexpected underlying error for %v", cause)
+		}
+		for _, target := range []error{write, rollback} {
+			if errors.Is(err, target) != errors.Is(cause, target) {
+				t.Fatalf("lost error %v from %v", target, cause)
+			}
+		}
+	}
+}

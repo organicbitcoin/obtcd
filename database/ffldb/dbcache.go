@@ -645,22 +645,12 @@ func (c *dbCache) commitTx(tx *transaction) error {
 //
 // This function MUST be called with the database write lock held.
 func (c *dbCache) Close() error {
-	// Flush any outstanding cached entries to disk.
-	if err := c.flush(); err != nil {
-		// Even if there is an error while flushing, attempt to close
-		// the underlying database.  The error is ignored since it would
-		// mask the flush error.
-		_ = c.ldb.Close()
-		return err
-	}
-
-	// Close the underlying leveldb database.
+	flushErr := c.flush()
 	if err := c.ldb.Close(); err != nil {
-		str := "failed to close underlying leveldb database"
-		return convertErr(str, err)
+		closeErr := convertErr("failed to close underlying leveldb database", err)
+		return combineCloseErrors(flushErr, closeErr)
 	}
-
-	return nil
+	return flushErr
 }
 
 // newDbCache returns a new database cache instance backed by the provided

@@ -7,6 +7,7 @@ package ffldb
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1640,11 +1641,14 @@ func (tx *transaction) writePendingAndCommit() error {
 	oldBlkOffset := wc.curOffset
 	wc.RUnlock()
 
-	// rollback is a closure that is used to rollback all writes to the
-	// block files.
-	rollback := func() {
-		// Rollback any modifications made to the block files if needed.
-		tx.db.store.handleRollback(oldBlkFileNum, oldBlkOffset)
+	// Preserve the original commit error if cleanup also fails.
+	rollback := func(cause error) error {
+		err := tx.db.store.handleRollback(oldBlkFileNum, oldBlkOffset)
+		if err != nil {
+			return makeDbErr(database.ErrDriverSpecific,
+				"block write and rollback failed", errors.Join(cause, err))
+		}
+		return cause
 	}
 
 	// Loop through all of the pending blocks to store and write them.
@@ -1652,8 +1656,7 @@ func (tx *transaction) writePendingAndCommit() error {
 		log.Tracef("Storing block %s", blockData.hash)
 		location, err := tx.db.store.writeBlock(blockData.bytes)
 		if err != nil {
-			rollback()
-			return err
+			return rollback(err)
 		}
 
 		// Add a record in the block index for the block.  The record
@@ -1663,23 +1666,20 @@ func (tx *transaction) writePendingAndCommit() error {
 		blockRow := serializeBlockLoc(location)
 		err = tx.blockIdxBucket.Put(blockData.hash[:], blockRow)
 		if err != nil {
-			rollback()
-			return err
+			return rollback(err)
 		}
 	}
 
 	// Update the metadata for the current write file and offset.
 	writeRow := serializeWriteRow(wc.curFileNum, wc.curOffset)
 	if err := tx.metaBucket.Put(writeLocKeyName, writeRow); err != nil {
-		rollback()
-		return convertErr("failed to store write cursor", err)
+		return rollback(convertErr("failed to store write cursor", err))
 	}
 
 	// Atomically update the database cache.  The cache automatically
 	// handles flushing to the underlying persistent storage database.
 	if err := tx.db.cache.commitTx(tx); err != nil {
-		rollback()
-		return err
+		return rollback(err)
 	}
 	if tx.pruneEnd != 0 {
 		tx.db.prune.schedule(tx.db.store, tx.pruneStart, tx.pruneEnd)
@@ -2046,20 +2046,36 @@ func (db *db) Close() error {
 	// good way for the caller to recover from a failure here anyways.
 	closeErr := db.cache.Close()
 
-	// Close any open flat files that house the blocks.
+	// Attempt every close even after a flush or handle failure.
+	closeFile := func(n uint32, file filer) {
+		if err := file.Close(); err != nil {
+			desc := fmt.Sprintf("close block file %d", n)
+			closeErr = combineCloseErrors(closeErr, makeDbErr(database.ErrDriverSpecific, desc, err))
+		}
+	}
 	wc := db.store.writeCursor
 	if wc.curFile.file != nil {
-		_ = wc.curFile.file.Close()
+		closeFile(wc.curFileNum, wc.curFile.file)
 		wc.curFile.file = nil
 	}
-	for _, blockFile := range db.store.openBlockFiles {
-		_ = blockFile.file.Close()
+	for n, blockFile := range db.store.openBlockFiles {
+		closeFile(n, blockFile.file)
 	}
 	db.store.openBlockFiles = nil
 	db.store.openBlocksLRU.Init()
 	db.store.fileNumToLRUElem = nil
 
 	return closeErr
+}
+
+// combineCloseErrors retains the original database error for one failure
+// and keeps all causes available to errors.Is for multiple failures.
+func combineCloseErrors(first, next error) error {
+	if first == nil {
+		return next
+	}
+	return makeDbErr(database.ErrDriverSpecific, "multiple database close failures",
+		errors.Join(first, next))
 }
 
 // fileExists reports whether the named file or directory exists.
@@ -2104,31 +2120,49 @@ func initDB(ldb *leveldb.DB) error {
 // openDB opens the database at the provided path.  database.ErrDbDoesNotExist
 // is returned if the database doesn't exist and the create flag is not set.
 func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, error) {
-	// Error if the database doesn't exist and the create flag is not set.
 	metadataDbPath := filepath.Join(dbPath, metadataDbName)
 	dbExists := fileExists(metadataDbPath)
-	if !create && !dbExists {
-		str := fmt.Sprintf("database %q does not exist", metadataDbPath)
-		return nil, makeDbErr(database.ErrDbDoesNotExist, str, nil)
-	}
-
-	// Ensure the full path to the database exists.
-	if !dbExists {
-		// The error can be ignored here since the call to
-		// leveldb.OpenFile will fail if the directory couldn't be
-		// created.
-		_ = os.MkdirAll(dbPath, 0700)
+	if !dbExists || create {
+		// Never initialize a zero cursor over existing block files.
+		// Reconciliation would otherwise treat them as an uncommitted
+		// tail and truncate them on the first open.
+		if fileExists(dbPath) {
+			first, _, _, err := scanBlockFiles(dbPath)
+			if err != nil {
+				return nil, convertErr("scan block files: "+err.Error(), err)
+			}
+			if first >= 0 {
+				if dbExists {
+					return nil, makeDbErr(database.ErrDbExists, "block database already exists", nil)
+				}
+				return nil, makeDbErr(database.ErrCorruption, "block files exist without metadata", nil)
+			}
+		}
+		if !create {
+			str := fmt.Sprintf("database %q does not exist", metadataDbPath)
+			return nil, makeDbErr(database.ErrDbDoesNotExist, str, nil)
+		}
+		if err := os.MkdirAll(dbPath, 0700); err != nil {
+			return nil, convertErr("create database directory: "+err.Error(), err)
+		}
 	}
 
 	// Open the metadata database (will create it if needed).
 	opts := opt.Options{
-		ErrorIfExist: create,
-		Strict:       opt.DefaultStrict,
-		Compression:  opt.NoCompression,
-		Filter:       filter.NewBloomFilter(10),
+		ErrorIfExist:   create,
+		ErrorIfMissing: !create,
+		Strict:         opt.DefaultStrict,
+		Compression:    opt.NoCompression,
+		Filter:         filter.NewBloomFilter(10),
 	}
 	ldb, err := leveldb.OpenFile(metadataDbPath, &opts)
 	if err != nil {
+		if create && os.IsExist(err) {
+			return nil, makeDbErr(database.ErrDbExists, "block database already exists", err)
+		}
+		if !create && os.IsNotExist(err) {
+			return nil, makeDbErr(database.ErrCorruption, "incomplete block database metadata", err)
+		}
 		return nil, convertErr(err.Error(), err)
 	}
 
@@ -2139,6 +2173,7 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 	// write caching.
 	store, err := newBlockStore(dbPath, network)
 	if err != nil {
+		_ = ldb.Close()
 		return nil, convertErr(err.Error(), err)
 	}
 	cache := newDbCache(ldb, store, defaultCacheSize, defaultFlushSecs)
@@ -2146,5 +2181,12 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 
 	// Perform any reconciliation needed between the block and metadata as
 	// well as database initialization, if needed.
-	return reconcileDB(pdb, create)
+	opened, err := reconcileDB(pdb, create)
+	if err != nil {
+		// Release the metadata lock and any recovery file opened before
+		// the failure, so an operator can repair and reopen in process.
+		_ = pdb.Close()
+		return nil, err
+	}
+	return opened, nil
 }
