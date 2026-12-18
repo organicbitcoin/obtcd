@@ -10,13 +10,11 @@ import (
 	crand "crypto/rand" // for seeding
 	"encoding/base32"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"math/rand"
 	"net"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,6 +30,8 @@ import (
 // peers on the bitcoin network.
 type AddrManager struct {
 	mtx            sync.RWMutex
+	fileMu         sync.Mutex // serializes loads and saves, protects loadErr
+	loadErr        error
 	peersFile      string
 	lookupFunc     func(string) ([]net.IP, error)
 	rand           *rand.Rand
@@ -48,26 +48,6 @@ type AddrManager struct {
 	lamtx          sync.Mutex
 	localAddresses map[string]*localAddress
 	version        int
-}
-
-type serializedKnownAddress struct {
-	Addr        string
-	Src         string
-	Attempts    int
-	TimeStamp   int64
-	LastAttempt int64
-	LastSuccess int64
-	Services    wire.ServiceFlag
-	SrcServices wire.ServiceFlag
-	// no refcount or tried, that is available from context.
-}
-
-type serializedAddrManager struct {
-	Version      int
-	Key          [32]byte
-	Addresses    []*serializedKnownAddress
-	NewBuckets   [newBucketCount][]string // string is NetAddressKey
-	TriedBuckets [triedBucketCount][]string
 }
 
 type localAddress struct {
@@ -352,205 +332,19 @@ out:
 	for {
 		select {
 		case <-dumpAddressTicker.C:
-			a.savePeers()
+			if err := a.savePeers(); err != nil {
+				log.Errorf("Failed to save %s: %v", a.peersFile, err)
+			}
 
 		case <-a.quit:
 			break out
 		}
 	}
-	a.savePeers()
+	if err := a.savePeers(); err != nil {
+		log.Errorf("Failed to save %s: %v", a.peersFile, err)
+	}
 	a.wg.Done()
 	log.Trace("Address handler done")
-}
-
-// savePeers saves all the known addresses to a file so they can be read back
-// in at next run.
-func (a *AddrManager) savePeers() {
-	a.mtx.Lock()
-	defer a.mtx.Unlock()
-
-	// First we make a serialisable datastructure so we can encode it to
-	// json.
-	sam := new(serializedAddrManager)
-	sam.Version = a.version
-	copy(sam.Key[:], a.key[:])
-
-	sam.Addresses = make([]*serializedKnownAddress, len(a.addrIndex))
-	i := 0
-	for k, v := range a.addrIndex {
-		ska := new(serializedKnownAddress)
-		ska.Addr = k
-		ska.TimeStamp = v.na.Timestamp.Unix()
-		ska.Src = NetAddressKey(v.srcAddr)
-		ska.Attempts = v.attempts
-		ska.LastAttempt = v.lastattempt.Unix()
-		ska.LastSuccess = v.lastsuccess.Unix()
-		if a.version > 1 {
-			ska.Services = v.na.Services
-			ska.SrcServices = v.srcAddr.Services
-		}
-		// Tried and refs are implicit in the rest of the structure
-		// and will be worked out from context on unserialisation.
-		sam.Addresses[i] = ska
-		i++
-	}
-	for i := range a.addrNew {
-		sam.NewBuckets[i] = make([]string, len(a.addrNew[i]))
-		j := 0
-		for k := range a.addrNew[i] {
-			sam.NewBuckets[i][j] = k
-			j++
-		}
-	}
-	for i := range a.addrTried {
-		sam.TriedBuckets[i] = make([]string, a.addrTried[i].Len())
-		j := 0
-		for e := a.addrTried[i].Front(); e != nil; e = e.Next() {
-			ka := e.Value.(*KnownAddress)
-			sam.TriedBuckets[i][j] = NetAddressKey(ka.na)
-			j++
-		}
-	}
-
-	w, err := os.Create(a.peersFile)
-	if err != nil {
-		log.Errorf("Error opening file %s: %v", a.peersFile, err)
-		return
-	}
-	enc := json.NewEncoder(w)
-	defer w.Close()
-	if err := enc.Encode(&sam); err != nil {
-		log.Errorf("Failed to encode file %s: %v", a.peersFile, err)
-		return
-	}
-}
-
-// loadPeers loads the known address from the saved file.  If empty, missing, or
-// malformed file, just don't load anything and start fresh
-func (a *AddrManager) loadPeers() {
-	a.mtx.Lock()
-	defer a.mtx.Unlock()
-
-	err := a.deserializePeers(a.peersFile)
-	if err != nil {
-		log.Errorf("Failed to parse file %s: %v", a.peersFile, err)
-		// if it is invalid we nuke the old one unconditionally.
-		err = os.Remove(a.peersFile)
-		if err != nil {
-			log.Warnf("Failed to remove corrupt peers file %s: %v",
-				a.peersFile, err)
-		}
-		a.reset()
-		return
-	}
-	log.Infof("Loaded %d addresses from file '%s'", a.numAddresses(), a.peersFile)
-}
-
-func (a *AddrManager) deserializePeers(filePath string) error {
-
-	_, err := os.Stat(filePath)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	r, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("%s error opening file: %v", filePath, err)
-	}
-	defer r.Close()
-
-	var sam serializedAddrManager
-	dec := json.NewDecoder(r)
-	err = dec.Decode(&sam)
-	if err != nil {
-		return fmt.Errorf("error reading %s: %v", filePath, err)
-	}
-
-	// Since decoding JSON is backwards compatible (i.e., only decodes
-	// fields it understands), we'll only return an error upon seeing a
-	// version past our latest supported version.
-	if sam.Version > serialisationVersion {
-		return fmt.Errorf("unknown version %v in serialized "+
-			"addrmanager", sam.Version)
-	}
-
-	copy(a.key[:], sam.Key[:])
-
-	for _, v := range sam.Addresses {
-		ka := new(KnownAddress)
-
-		// The first version of the serialized address manager was not
-		// aware of the service bits associated with this address, so
-		// we'll assign a default of SFNodeNetwork to it.
-		if sam.Version == 1 {
-			v.Services = wire.SFNodeNetwork
-		}
-		ka.na, err = a.DeserializeNetAddress(v.Addr, v.Services)
-		if err != nil {
-			return fmt.Errorf("failed to deserialize netaddress "+
-				"%s: %v", v.Addr, err)
-		}
-
-		// The first version of the serialized address manager was not
-		// aware of the service bits associated with the source address,
-		// so we'll assign a default of SFNodeNetwork to it.
-		if sam.Version == 1 {
-			v.SrcServices = wire.SFNodeNetwork
-		}
-		ka.srcAddr, err = a.DeserializeNetAddress(v.Src, v.SrcServices)
-		if err != nil {
-			return fmt.Errorf("failed to deserialize netaddress "+
-				"%s: %v", v.Src, err)
-		}
-
-		ka.attempts = v.Attempts
-		ka.lastattempt = time.Unix(v.LastAttempt, 0)
-		ka.lastsuccess = time.Unix(v.LastSuccess, 0)
-		a.addrIndex[NetAddressKey(ka.na)] = ka
-	}
-
-	for i := range sam.NewBuckets {
-		for _, val := range sam.NewBuckets[i] {
-			ka, ok := a.addrIndex[val]
-			if !ok {
-				return fmt.Errorf("newbucket contains %s but "+
-					"none in address list", val)
-			}
-
-			if ka.refs == 0 {
-				a.nNew++
-			}
-			ka.refs++
-			a.addrNew[i][val] = ka
-		}
-	}
-	for i := range sam.TriedBuckets {
-		for _, val := range sam.TriedBuckets[i] {
-			ka, ok := a.addrIndex[val]
-			if !ok {
-				return fmt.Errorf("Newbucket contains %s but "+
-					"none in address list", val)
-			}
-
-			ka.tried = true
-			a.nTried++
-			a.addrTried[i].PushBack(ka)
-		}
-	}
-
-	// Sanity checking.
-	for k, v := range a.addrIndex {
-		if v.refs == 0 && !v.tried {
-			return fmt.Errorf("address %s after serialisation "+
-				"with no references", k)
-		}
-
-		if v.refs > 0 && v.tried {
-			return fmt.Errorf("address %s after serialisation "+
-				"which is both new and tried!", k)
-		}
-	}
-
-	return nil
 }
 
 // DeserializeNetAddress converts a given address string to a *wire.NetAddress.
@@ -580,7 +374,9 @@ func (a *AddrManager) Start() {
 	log.Trace("Starting address manager")
 
 	// Load peers we already know about from file.
-	a.loadPeers()
+	if err := a.loadPeers(); err != nil {
+		log.Errorf("Failed to load %s, continuing in memory: %v", a.peersFile, err)
+	}
 
 	// Start the address ticker to save addresses periodically.
 	a.wg.Add(1)
@@ -708,14 +504,10 @@ func (a *AddrManager) getAddresses() []*wire.NetAddressV2 {
 	return addrs
 }
 
-// reset resets the address manager by reinitialising the random source
-// and allocating fresh empty bucket storage.
-func (a *AddrManager) reset() {
-
+// initBuckets allocates the address index and its empty bucket tables.
+func (a *AddrManager) initBuckets() {
 	a.addrIndex = make(map[string]*KnownAddress)
-
-	// fill key with bytes from a good random source.
-	io.ReadFull(crand.Reader, a.key[:])
+	a.nNew, a.nTried = 0, 0
 	for i := range a.addrNew {
 		a.addrNew[i] = make(map[string]*KnownAddress)
 	}
@@ -1216,6 +1008,7 @@ func New(dataDir string, lookupFunc func(string) ([]net.IP, error)) *AddrManager
 		localAddresses: make(map[string]*localAddress),
 		version:        serialisationVersion,
 	}
-	am.reset()
+	io.ReadFull(crand.Reader, am.key[:])
+	am.initBuckets()
 	return &am
 }
