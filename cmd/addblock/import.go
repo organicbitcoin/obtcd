@@ -215,9 +215,18 @@ func (bi *blockImporter) logProgress() {
 	bi.lastLogTime = now
 }
 
-// processRecords owns the progress counters. Stop and join the reader before
-// returning so the caller can close the input immediately after completion.
+// Read ahead only on seekable input. A pipe may stay open indefinitely
+// after an invalid record, so a speculative read could prevent us from
+// joining the reader and returning the processing error.
 func (bi *blockImporter) processRecords() error {
+	r, ok := bi.r.(io.Seeker)
+	if !ok {
+		return bi.consume(bi.readBlock)
+	}
+	if _, err := r.Seek(0, io.SeekCurrent); err != nil {
+		return bi.consume(bi.readBlock)
+	}
+
 	queue := make(chan importRecord, 2)
 	quit := make(chan struct{})
 	go bi.readHandler(queue, quit)
@@ -227,12 +236,25 @@ func (bi *blockImporter) processRecords() error {
 		}
 	}()
 
-	for record := range queue {
-		if record.err != nil {
-			return fmt.Errorf("error reading from input file: %w", record.err)
+	return bi.consume(func() ([]byte, error) {
+		record := <-queue
+		return record.data, record.err
+	})
+}
+
+// consume processes records in file order. A nil block with no error marks
+// the end of both a closed queue and a synchronous input stream.
+func (bi *blockImporter) consume(next func() ([]byte, error)) error {
+	for {
+		data, err := next()
+		if err != nil {
+			return fmt.Errorf("error reading from input file: %w", err)
+		}
+		if data == nil {
+			return nil
 		}
 		bi.blocksProcessed++
-		imported, err := bi.processBlock(record.data)
+		imported, err := bi.processBlock(data)
 		if err != nil {
 			return err
 		}
@@ -242,7 +264,6 @@ func (bi *blockImporter) processRecords() error {
 		bi.lastHeight = int64(bi.chain.BestSnapshot().Height)
 		bi.logProgress()
 	}
-	return nil
 }
 
 // Import reads and processes blocks in parallel. It publishes one result

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"testing"
 	"testing/iotest"
@@ -240,4 +241,41 @@ func TestImportReadFailure(t *testing.T) {
 	require.EqualValues(t, 1, result.blocksProcessed)
 	require.EqualValues(t, 1, result.blocksImported)
 	require.EqualValues(t, 1, bi.chain.BestSnapshot().Height)
+}
+
+// A producer may leave its pipe open between records. A bad record must
+// terminate the import even when the producer never sends the next header.
+func TestImportOpenPipe(t *testing.T) {
+	for _, kind := range []string{"io", "os"} {
+		t.Run(kind, func(t *testing.T) {
+			addBlockTestConfig(t)
+			var reader io.ReadCloser
+			var writer io.WriteCloser
+			if kind == "io" {
+				reader, writer = io.Pipe()
+			} else {
+				var err error
+				reader, writer, err = os.Pipe()
+				require.NoError(t, err)
+			}
+			defer reader.Close()
+			defer writer.Close()
+			bi, err := newBlockImporter(importDB(t), reader)
+			require.NoError(t, err)
+			done := bi.Import()
+			records := append(importFrame(importBytes(t, block1Hex)), importFrame([]byte{1})...)
+			_, err = writer.Write(records)
+			require.NoError(t, err)
+			select {
+			case got := <-done:
+				require.ErrorIs(t, got.err, io.ErrUnexpectedEOF)
+				require.EqualValues(t, 2, got.blocksProcessed)
+				require.EqualValues(t, 1, got.blocksImported)
+			case <-time.After(3 * time.Second):
+				writer.Close()
+				waitForImport(t, done)
+				t.Fatal("import waited for an additional pipe record after a decoding error")
+			}
+		})
+	}
 }
