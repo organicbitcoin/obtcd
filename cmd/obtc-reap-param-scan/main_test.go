@@ -10,8 +10,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/stretchr/testify/require"
 )
@@ -191,4 +193,22 @@ func TestScanOutputFailures(t *testing.T) {
 	require.Error(t, run(cfg))
 	_, err := parseConfig([]string{"ignored"})
 	require.Error(t, err)
+}
+
+func TestCurrentScenarioUsesNodeDefaults(t *testing.T) {
+	p := reap.DefaultREAPParamsForNet(&chaincfg.ObtcMainNetParams, reap.SortModeStrict)
+	// Stay one below the dust cap so both tiers contribute to the weight.
+	input := strings.Repeat(scanRecord(9, 1), p.DustMaxInputs-1) + strings.Repeat(scanRecord(10, 2000), p.MaxInputs)
+	cfg := scanFixture(t, input)
+	current := scanResult(t, cfg).Scenarios[0]
+	require.Equal(t, "current", current.Name)
+	require.EqualValues(t, p.MaxInputs, current.MaxInputs)
+	require.EqualValues(t, p.DustMaxInputs, current.DustMaxInputs)
+	require.Equal(t, p.WeightBudget, current.WeightBudget)
+	require.Equal(t, float64(p.WeightBudget)*100/4_000_000, current.ReservedBlockWeightPercent)
+	require.EqualValues(t, 1, current.ReapBlockCount)
+	require.Equal(t, reap.EstimateTieredBlueprintWeight(p.DustMaxInputs-1, p.MaxInputs), current.MaxEstimatedWeight)
+	old := scanResult(t, scanFixture(t, input, "--scenarios=explicit:256:1024:200000")).Scenarios[0]
+	require.EqualValues(t, 200000, old.WeightBudget)
+	require.EqualValues(t, 2, old.ReapBlockCount)
 }

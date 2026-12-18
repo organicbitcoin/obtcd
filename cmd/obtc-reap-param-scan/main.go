@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/cmd/internal/reapscan"
 	"github.com/btcsuite/btcd/mining/reap"
 )
@@ -88,9 +89,11 @@ func main() {
 }
 
 func parseConfig(args []string) (*config, error) {
+	current := reap.DefaultREAPParamsForNet(&chaincfg.ObtcMainNetParams, reap.SortModeStrict)
+	defaults := fmt.Sprintf("current:%d:%d:%d", current.MaxInputs, current.DustMaxInputs, current.WeightBudget)
 	cfg := &config{
 		ShardSpan:       4096,
-		Scenarios:       "current:256:1024:200000,normal512:512:1024:200000,normal1024:1024:2048:400000,normal2048:2048:4096:800000",
+		Scenarios:       defaults + ",normal512:512:1024:200000,normal1024:1024:2048:400000,normal2048:2048:4096:800000",
 		ReapStartHeight: 0,
 	}
 	fs := flag.NewFlagSet("obtc-reap-param-scan", flag.ContinueOnError)
@@ -199,7 +202,7 @@ func parseScenarios(raw string) ([]scenario, error) {
 		if err != nil || weightBudget < 0 {
 			return nil, fmt.Errorf("invalid weight_budget in %q", part)
 		}
-		params := reap.DefaultREAPParams(reap.SortModeStrict)
+		params := reap.DefaultREAPParamsForNet(&chaincfg.ObtcMainNetParams, reap.SortModeStrict)
 		params.MaxInputs = maxInputs
 		params.DustMaxInputs = dustMax
 		params.WeightBudget = weightBudget

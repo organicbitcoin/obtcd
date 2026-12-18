@@ -134,6 +134,9 @@ go build -o ./obtc-reap-param-scan ./cmd/obtc-reap-param-scan
   --scenarios=two_tiers:256:1024:200000,single_cap:256:0:200000
 ```
 
+The default `current` scenario reads the OBTC mainnet candidate's input
+caps and weight budget from the node parameters. Use
+`--scenarios=previous:256:1024:200000` to reproduce the earlier baseline.
 A zero dust limit uses a single input cap and the node's single-tier weight
 estimate. A zero weight budget disables that limit. The scanner reuses its
 temporary shards across scenarios. Use `--workdir` for a different scratch
