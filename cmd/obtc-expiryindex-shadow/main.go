@@ -5,10 +5,10 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -20,9 +20,9 @@ import (
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/cmd/internal/rehearsal"
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
-	"github.com/btcsuite/btcd/wire"
 )
 
 type config struct {
@@ -65,29 +65,27 @@ type queryBenchmark struct {
 }
 
 func main() {
-	cfg, err := parseConfig(os.Args[1:])
+	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func command(args []string, stdout, stderr io.Writer) int {
+	cfg, err := parseConfig(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "configuration error: %v\n", err)
+		return 2
 	}
 	res, err := run(cfg)
+	if err == nil {
+		err = rehearsal.Publish(cfg.OutPath, res, stdout)
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "obtc-expiryindex-shadow: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "obtc-expiryindex-shadow: %v\n", err)
+		return 1
 	}
-	body, err := json.MarshalIndent(res, "", "  ")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "marshal result: %v\n", err)
-		os.Exit(1)
-	}
-	body = append(body, '\n')
-	if cfg.OutPath != "" {
-		if err := writeReport(filepath.Clean(cfg.OutPath), body); err != nil {
-			fmt.Fprintf(os.Stderr, "write result: %v\n", err)
-			os.Exit(1)
-		}
-	}
-	fmt.Print(string(body))
+	return 0
 }
 
 func parseConfig(args []string) (*config, error) {
@@ -116,6 +114,12 @@ func parseConfig(args []string) (*config, error) {
 	fs.IntVar(&cfg.BenchmarkHeight, "benchmark-height", 0, "benchmark height; defaults to fork-height + 2016")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	if fs.NArg() != 0 {
+		return nil, errors.New("unexpected positional arguments")
+	}
+	if cfg.ProgressEvery < 0 {
+		return nil, errors.New("--progress-every must be >= 0")
 	}
 	if cfg.SourceDBPath == "" {
 		return nil, errors.New("--source-dbpath is required")
@@ -146,7 +150,7 @@ func run(cfg *config) (report *result, err error) {
 	if err := validateStorage(cfg); err != nil {
 		return nil, err
 	}
-	dbNet, err := resolveDBNet(cfg.DBNet)
+	dbNet, err := rehearsal.DBNet(cfg.DBNet)
 	if err != nil {
 		return nil, err
 	}
@@ -199,6 +203,18 @@ func run(cfg *config) (report *result, err error) {
 		if closeErr := indexDB.Close(); closeErr != nil {
 			report = nil
 			err = errors.Join(err, fmt.Errorf("close shadow db: %w", closeErr))
+			return
+		}
+		// Closing ffldb flushes pending metadata. Measure the files that
+		// remain after the final flush, including all index batches.
+		if err == nil {
+			size, sizeErr := dirSize(indexPath)
+			if sizeErr != nil {
+				report = nil
+				err = fmt.Errorf("measure shadow db: %w", sizeErr)
+				return
+			}
+			report.IndexDBBytes = size
 		}
 	}()
 
@@ -243,10 +259,6 @@ func run(cfg *config) (report *result, err error) {
 	if err != nil {
 		return nil, err
 	}
-	size, err := dirSize(indexPath)
-	if err != nil {
-		return nil, err
-	}
 
 	return &result{
 		ForkHeight:       int32(cfg.ForkHeight),
@@ -257,26 +269,33 @@ func run(cfg *config) (report *result, err error) {
 		IndexStats:       indexStats,
 		QueryBenchmarks:  benchmarks,
 		IndexDBPath:      indexPath,
-		IndexDBBytes:     size,
 		GeneratedAt:      time.Now().UTC(),
 	}, nil
 }
 
 func runBenchmarks(idx *expiryindex.ExpiryIndex, height int32, reapLimit, listLimit int) ([]queryBenchmark, error) {
 	var results []queryBenchmark
+	// Like the expiry scan, read at most one row beyond the requested
+	// prefix to distinguish a full page from a truncated result.
+	probeLimit := reapLimit
+	if probeLimit < math.MaxInt {
+		probeLimit++
+	}
 	start := time.Now()
-	reapCandidates, err := idx.ReapPrefixCandidates(height, reapLimit)
+	reapCandidates, err := idx.ReapPrefixCandidates(height, probeLimit)
 	if err != nil {
 		return nil, fmt.Errorf("reap prefix benchmark: %w", err)
 	}
 	elapsed := time.Since(start)
+	returned := min(len(reapCandidates), reapLimit)
 	results = append(results, queryBenchmark{
 		Name:            "reap_prefix_candidates",
 		Height:          height,
 		Limit:           reapLimit,
-		Results:         len(reapCandidates),
+		Results:         returned,
+		HasMore:         len(reapCandidates) > reapLimit,
 		DurationSeconds: elapsed.Seconds(),
-		RatePerSecond:   rate(len(reapCandidates), elapsed),
+		RatePerSecond:   rate(returned, elapsed),
 	})
 
 	start = time.Now()
@@ -302,23 +321,6 @@ func rate(n int, d time.Duration) float64 {
 		return 0
 	}
 	return float64(n) / d.Seconds()
-}
-
-func resolveDBNet(network string) (wire.BitcoinNet, error) {
-	switch strings.ToLower(strings.TrimSpace(network)) {
-	case "mainnet", "main":
-		return wire.MainNet, nil
-	case "testnet3", "testnet":
-		return wire.TestNet3, nil
-	case "testnet4":
-		return wire.TestNet4, nil
-	case "regtest", "regression":
-		return wire.TestNet, nil
-	case "simnet":
-		return wire.SimNet, nil
-	default:
-		return 0, fmt.Errorf("unsupported --dbnet %q", network)
-	}
 }
 
 func dirSize(path string) (int64, error) {

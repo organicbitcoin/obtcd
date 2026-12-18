@@ -7,8 +7,10 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,17 +53,38 @@ type config struct {
 }
 
 func normalizeAddress(addr, defaultPort string) (string, error) {
-	_, _, err := net.SplitHostPort(addr)
-	if err == nil {
-		return addr, nil
+	if addr == "" || strings.ContainsAny(addr, " \t\r\n/\\?#@") {
+		return "", fmt.Errorf("expected a host and optional port")
 	}
-
-	hostErr, ok := err.(*net.AddrError)
-	if ok && hostErr.Err == "missing port in address" {
+	// Recognize a literal IPv6 address before splitting host and port.
+	// JoinHostPort adds exactly one set of brackets, including for zones.
+	if ip, err := netip.ParseAddr(addr); err == nil && ip.Is6() {
 		return net.JoinHostPort(addr, defaultPort), nil
 	}
-
-	return "", err
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		switch {
+		case strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]"):
+			host = addr[1 : len(addr)-1]
+		case !strings.ContainsAny(addr, ":[]"):
+			host = addr
+		default:
+			return "", err
+		}
+		port = defaultPort
+	}
+	if strings.HasPrefix(addr, "[") {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is6() {
+			return "", fmt.Errorf("invalid bracketed IPv6 address")
+		}
+	} else if strings.ContainsAny(host, "[]%") {
+		return "", fmt.Errorf("invalid host")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return "", fmt.Errorf("expected a port from 1 to 65535")
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 func cleanAndExpandPath(path string) string {
@@ -128,20 +151,22 @@ func networkName(params *chaincfg.Params) string {
 	}
 }
 
-func loadConfig() (*config, error) {
+func loadConfig(args []string) (*config, error) {
 	cfg := &config{
 		RPCCert: defaultRPCCertFile,
 	}
 
 	parser := flags.NewParser(cfg, flags.HelpFlag)
-	_, err := parser.Parse()
+	remaining, err := parser.ParseArgs(args)
 	if err != nil {
 		return nil, err
 	}
 
+	if len(remaining) > 0 {
+		return nil, fmt.Errorf("unexpected positional argument")
+	}
 	if cfg.ShowVersion {
-		fmt.Println("obtc-status version", version())
-		os.Exit(0)
+		return cfg, nil
 	}
 	if cfg.Refresh <= 0 {
 		return nil, fmt.Errorf("--refresh must be positive")
@@ -203,7 +228,9 @@ func loadConfig() (*config, error) {
 		return nil, err
 	}
 
-	cfg.RPCCert = cleanAndExpandPath(cfg.RPCCert)
+	if cfg.RPCCert != "" {
+		cfg.RPCCert = cleanAndExpandPath(cfg.RPCCert)
+	}
 	cfg.DevnetManifest = cleanAndExpandPath(cfg.DevnetManifest)
 	cfg.DevnetScript = cleanAndExpandPath(cfg.DevnetScript)
 	cfg.LabManifest = cleanAndExpandPath(cfg.LabManifest)

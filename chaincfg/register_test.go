@@ -1,12 +1,11 @@
-package chaincfg_test
+package chaincfg
 
 import (
 	"bytes"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
-
-	. "github.com/btcsuite/btcd/chaincfg"
 )
 
 // Define some of the required parameters for a user-registered
@@ -22,7 +21,23 @@ var mockNetParams = Params{
 	HDPublicKeyID:    [4]byte{0x05, 0x06, 0x07, 0x08},
 }
 
+// Use a private copy for this non-parallel test. Register updates the
+// lookup maps as well as the network set. All five must start from the
+// same built-in registrations on subsequent runs in this test process.
+func isolateRegistry[K comparable, V any](t *testing.T, registry *map[K]V) {
+	t.Helper()
+	original := *registry
+	*registry = maps.Clone(original)
+	t.Cleanup(func() { *registry = original })
+}
+
 func TestRegister(t *testing.T) {
+	isolateRegistry(t, &registeredNets)
+	isolateRegistry(t, &pubKeyHashAddrIDs)
+	isolateRegistry(t, &scriptHashAddrIDs)
+	isolateRegistry(t, &bech32SegwitPrefixes)
+	isolateRegistry(t, &hdPrivToPubKeyIDs)
+
 	type registerTest struct {
 		name   string
 		params *Params

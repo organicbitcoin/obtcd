@@ -1,0 +1,232 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/btcjson"
+	"github.com/stretchr/testify/require"
+)
+
+func statusFixture(hash string) *fakeRPCCaller {
+	return &fakeRPCCaller{
+		results: map[string]any{
+			"getblockchaininfo":   btcjson.GetBlockChainInfoResult{Chain: "obtcregtest", Blocks: 144, Headers: 145, BestBlockHash: hash, MedianTime: 1000},
+			"getblockheader":      btcjson.GetBlockHeaderVerboseResult{Hash: hash, Height: 144, Time: 2000},
+			"getchaintips":        []*btcjson.GetChainTipsResult{{Height: 144, Status: "active", Hash: hash}},
+			"getpeerinfo":         []btcjson.GetPeerInfoResult{},
+			"getmempoolinfo":      btcjson.GetMempoolInfoResult{Size: 1},
+			"getexpiryindexstats": btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 123},
+			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: hash},
+			"getreapplan":         btcjson.GetReapPlanResult{Enabled: true, Height: 145},
+		}, errs: make(map[string]error),
+	}
+}
+
+type statusHook struct {
+	*fakeRPCCaller
+	before func(string)
+}
+
+func (s statusHook) Call(ctx context.Context, method string, params []any, result any) error {
+	s.before(method)
+	return s.fakeRPCCaller.Call(ctx, method, params, result)
+}
+
+func TestStatusSnapshotReorg(t *testing.T) {
+	for _, change := range []string{"before tips", "during optional calls", "before final check", "always"} {
+		t.Run(change, func(t *testing.T) {
+			f := statusFixture(strings.Repeat("a", 64))
+			changes, calls, tips := 0, 0, 0
+			after := strings.Repeat("b", 64)
+			hook := statusHook{f, func(method string) {
+				if method == "getblockchaininfo" {
+					calls++
+				}
+				if method == "getchaintips" {
+					tips++
+				}
+				if change != "always" && changes != 0 {
+					return
+				}
+				switch change {
+				case "before tips", "always":
+					if method != "getchaintips" {
+						return
+					}
+				case "during optional calls":
+					if method != "getexpirycommitment" {
+						return
+					}
+				case "before final check":
+					if method != "getblockchaininfo" || calls < 2 {
+						return
+					}
+				}
+				changes++
+				hash := after
+				if changes%2 == 0 {
+					hash = strings.Repeat("a", 64)
+				}
+				f.results = statusFixture(hash).results
+				f.results["getmempoolinfo"] = btcjson.GetMempoolInfoResult{Size: 27}
+			}}
+			c := statusCollector{rpc: hook}
+			got, err := c.Snapshot(context.Background())
+			if change == "always" {
+				require.Error(t, err)
+				require.Nil(t, got)
+				require.Equal(t, 2, tips, "bounded retry")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, after, got.Chain.BestBlockHash)
+			require.Equal(t, after, got.Tips.ActiveHash)
+			require.Equal(t, after, got.ExpiryCommitment.TipHash)
+			require.Equal(t, int64(27), got.Mempool.Transactions)
+			require.Empty(t, got.Warnings)
+			require.Equal(t, 2, tips)
+		})
+	}
+}
+
+func TestStatusInvalidSnapshot(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	for _, test := range []string{"negative height", "empty hash", "no network", "no tips", "duplicate active", "wrong hash", "wrong height", "no active", "nil tip"} {
+		t.Run(test, func(t *testing.T) {
+			f := statusFixture(hash)
+			info := f.results["getblockchaininfo"].(btcjson.GetBlockChainInfoResult)
+			tips := f.results["getchaintips"].([]*btcjson.GetChainTipsResult)
+			switch test {
+			case "negative height":
+				info.Blocks = -1
+			case "empty hash":
+				info.BestBlockHash = ""
+			case "no network":
+				info.Chain = ""
+			case "no tips":
+				tips = nil
+			case "duplicate active":
+				tips = append(tips, tips[0])
+			case "wrong hash":
+				tips[0].Hash = strings.Repeat("b", 64)
+			case "wrong height":
+				tips[0].Height++
+			case "no active":
+				tips[0].Status = "invalid"
+			case "nil tip":
+				tips = append(tips, nil)
+			}
+			f.results["getblockchaininfo"] = info
+			f.results["getchaintips"] = tips
+			server := &statusServer{collector: &statusCollector{rpc: f}, timeout: time.Second}
+			for _, path := range []string{"/", "/status", "/healthz"} {
+				rec := httptest.NewRecorder()
+				server.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+				require.NotContains(t, rec.Body.String(), hash)
+			}
+		})
+	}
+}
+
+func TestStatusSnapshotSections(t *testing.T) {
+	hash := strings.Repeat("c", 64)
+	for _, test := range []string{"disabled", "index behind", "wrong commitment hash", "wrong commitment height", "stale plan", "wrong header", "header unavailable", "headers behind", "future header"} {
+		t.Run(test, func(t *testing.T) {
+			f := statusFixture(hash)
+			switch test {
+			case "disabled":
+				f.results["getexpiryindexstats"] = btcjson.ExpiryIndexStatsResult{Disabled: true}
+				f.results["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{}
+				f.results["getreapplan"] = btcjson.GetReapPlanResult{}
+			case "index behind":
+				f.results["getexpiryindexstats"] = btcjson.ExpiryIndexStatsResult{TipHeight: 143}
+			case "wrong commitment hash":
+				f.results["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: strings.Repeat("d", 64)}
+			case "wrong commitment height":
+				f.results["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 145, TipHash: hash}
+			case "stale plan":
+				f.results["getreapplan"] = btcjson.GetReapPlanResult{Enabled: true, Height: 144}
+			case "wrong header":
+				f.results["getblockheader"] = btcjson.GetBlockHeaderVerboseResult{Hash: "other", Height: 144, Time: 999}
+			case "header unavailable":
+				f.errs["getblockheader"] = errors.New("no header")
+			case "headers behind":
+				info := f.results["getblockchaininfo"].(btcjson.GetBlockChainInfoResult)
+				info.Headers = -1
+				f.results["getblockchaininfo"] = info
+			case "future header":
+				f.results["getblockheader"] = btcjson.GetBlockHeaderVerboseResult{Hash: hash, Height: 144, Time: time.Now().Add(time.Hour).Unix()}
+			}
+			c := statusCollector{rpc: f}
+			got, err := c.Snapshot(context.Background())
+			require.NoError(t, err)
+			switch test {
+			case "disabled":
+				require.Empty(t, got.Warnings)
+				require.True(t, got.ExpiryIndex.Disabled)
+				require.True(t, got.ExpiryCommitment.Available)
+				require.False(t, got.ExpiryCommitment.Enabled)
+				require.False(t, got.ReapPlan.Enabled)
+			case "index behind":
+				require.Len(t, got.Warnings, 1)
+				require.True(t, got.ExpiryIndex.Available)
+				require.Equal(t, int32(143), got.ExpiryIndex.TipHeight)
+			case "wrong commitment hash", "wrong commitment height":
+				require.Len(t, got.Warnings, 1)
+				require.False(t, got.ExpiryCommitment.Available)
+				require.NotEmpty(t, got.ExpiryCommitment.Error)
+			case "stale plan":
+				require.Len(t, got.Warnings, 1)
+				require.False(t, got.ReapPlan.Available)
+				require.NotEmpty(t, got.ReapPlan.Error)
+			case "header unavailable", "wrong header":
+				require.Equal(t, int64(1000), got.Chain.TipTimeUnix)
+				require.Len(t, got.Warnings, 1)
+			case "headers behind":
+				require.Zero(t, got.Chain.HeaderLag)
+			case "future header":
+				require.Zero(t, got.Chain.TipAgeSeconds)
+			}
+		})
+	}
+}
+
+func TestStatusSnapshotFailures(t *testing.T) {
+	failed := errors.New("RPC failed")
+	for _, method := range []string{"getblockchaininfo", "getchaintips", "getpeerinfo", "getmempoolinfo", "final tip", "canceled"} {
+		t.Run(method, func(t *testing.T) {
+			f := statusFixture(strings.Repeat("c", 64))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f.errs[method] = failed
+			hook := statusHook{f, func(name string) {
+				if name == "getreapplan" {
+					if method == "final tip" {
+						f.errs["getblockchaininfo"] = failed
+					}
+					if method == "canceled" {
+						cancel()
+					}
+				}
+			}}
+			c := statusCollector{rpc: hook}
+			got, err := c.Snapshot(ctx)
+			if method == "canceled" {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorIs(t, err, failed)
+			}
+			require.Nil(t, got)
+		})
+	}
+}

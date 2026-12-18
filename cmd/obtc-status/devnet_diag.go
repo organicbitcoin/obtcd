@@ -10,14 +10,18 @@ import (
 	"encoding/hex"
 	"fmt"
 	"html/template"
+	"maps"
+	"math"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/mining/reap"
@@ -34,13 +38,7 @@ type rpcDevnetDiagnosticsSource struct {
 	cfg *config
 
 	mu    sync.RWMutex
-	cache map[string]*cachedDevnetChainState
-}
-
-type cachedDevnetChainState struct {
-	bestHash   string
-	bestHeight int64
-	state      *devnetChainState
+	cache map[string]*devnetChainState
 }
 
 type devnetChainState struct {
@@ -121,6 +119,7 @@ type devnetExpiryIndexData struct {
 	Returned               int
 	PreviewPicked          int
 	MaxInputs              int
+	DustMaxInputs          int
 	WeightBudget           int64
 	Truncated              bool
 	NextCursor             string
@@ -149,7 +148,7 @@ type devnetExpiryIndexRow struct {
 func newRPCDevnetDiagnosticsSource(cfg *config) devnetDiagnosticsSource {
 	return &rpcDevnetDiagnosticsSource{
 		cfg:   cfg,
-		cache: make(map[string]*cachedDevnetChainState),
+		cache: make(map[string]*devnetChainState),
 	}
 }
 
@@ -182,9 +181,9 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 		BlocksRequested: count,
 	}
 
-	for _, block := range state.Blocks {
-		if block.Height < start {
-			continue
+	for _, block := range state.Blocks[start:] {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		item := devnetReapBlockData{
@@ -202,7 +201,8 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 			item.HasREAP = true
 			item.REAPTxID = tx.TxHash().String()
 			item.InputCount = len(tx.TxIn)
-			item.WeightEstimate = reap.EstimateBlueprintWeight(len(tx.TxIn))
+			dustInputs := 0
+			var inputTotal int64
 			item.MarkerPayload = reapMarkerPayload(tx)
 			item.OnChainRefund = totalNonMarkerOutputs(tx)
 
@@ -215,7 +215,7 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 				}
 
 				meta, ok := state.Outputs[txIn.PreviousOutPoint]
-				if !ok {
+				if !ok || meta.CreateHeight >= block.Height {
 					row.SourceAddress = "unresolved"
 					row.ScriptClass = "unknown"
 					item.MissingPrevouts++
@@ -223,6 +223,13 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 					continue
 				}
 
+				if meta.Amount > btcutil.MaxSatoshi-inputTotal {
+					return nil, fmt.Errorf("invalid total REAP input amount at height %d", block.Height)
+				}
+				inputTotal += meta.Amount
+				if meta.Amount > 0 && meta.Amount < expiryParams.ReapDustThresholdSat {
+					dustInputs++
+				}
 				row.SourceKnown = true
 				row.SourceAddress = meta.Address
 				row.ScriptClass = meta.ScriptClass
@@ -237,7 +244,14 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 				item.Rows = append(item.Rows, row)
 			}
 
-			item.TotalsMatch = item.ComputedRefund == item.OnChainRefund
+			if item.MissingPrevouts == 0 {
+				item.TotalsMatch = item.ComputedRefund == item.OnChainRefund
+				if expiryParams.ReapDustMaxInputs > 0 {
+					item.WeightEstimate = reap.EstimateTieredBlueprintWeight(dustInputs, item.InputCount-dustInputs)
+				} else {
+					item.WeightEstimate = reap.EstimateBlueprintWeight(item.InputCount)
+				}
+			}
 			report.BlocksWithREAP++
 			report.TotalExpiredUTXO += len(item.Rows)
 			break
@@ -250,128 +264,191 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 	return report, nil
 }
 
-func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, node devnetNode, startHeight, endHeight int32, limit int) (*devnetExpiryIndexData, error) {
-	if limit < 1 {
-		limit = 1
+// Validate a single, unfiltered listexpiring page. Scan order uses the
+// displayed txid. The miner compares the hash bytes in wire order.
+func validateExpiryPage(result *btcjson.ListExpiringResult, start, end int32, limit int, tip diagnosticTip, ep *chaincfg.ExpiryParams) ([]blockchain.ReapPrefixCandidate, error) {
+	rows := result.ExpiringUTXOs
+	if ep.ListBatchLimit > 0 {
+		limit = min(limit, ep.ListBatchLimit)
 	}
-	if limit > 5000 {
-		limit = 5000
+	if result.StartHeight != start || result.EndHeight != end || result.TotalResults != len(rows) || len(rows) > limit {
+		return nil, fmt.Errorf("listexpiring page does not match the requested range or limit")
 	}
+	if result.NextHeight != nil || result.NextOutpoint != nil {
+		if len(rows) == 0 || result.NextHeight == nil || result.NextOutpoint == nil {
+			return nil, fmt.Errorf("incomplete listexpiring cursor")
+		}
+		last := rows[len(rows)-1]
+		if uint64(*result.NextHeight) != last.ExpiryHeight || *result.NextOutpoint != fmt.Sprintf("%s:%d", last.TxID, last.Vout) {
+			return nil, fmt.Errorf("listexpiring cursor does not match the last row")
+		}
+	}
+	candidates := make([]blockchain.ReapPrefixCandidate, len(rows))
+	for i, r := range rows {
+		op, err := parseResultOutPoint(r.TxID, r.Vout)
+		if err != nil {
+			return nil, fmt.Errorf("listexpiring row %d: %w", i+1, err)
+		}
+		if r.ExpiryHeight < uint64(start) || r.ExpiryHeight > uint64(end) || r.CreateHeight > uint64(tip.height) ||
+			ep.CalculateExpiryKey(int32(r.CreateHeight)) != r.ExpiryHeight || r.BlocksToExpiry != int64(r.ExpiryHeight)-tip.height {
+			return nil, fmt.Errorf("inconsistent expiry heights for %s", op)
+		}
+		if i > 0 {
+			prev := rows[i-1]
+			if r.ExpiryHeight < prev.ExpiryHeight || (r.ExpiryHeight == prev.ExpiryHeight &&
+				(r.TxID < prev.TxID || (r.TxID == prev.TxID && r.Vout <= prev.Vout))) {
+				return nil, fmt.Errorf("listexpiring scan order violated at %s", op)
+			}
+		}
+		candidates[i] = blockchain.ReapPrefixCandidate{OutPoint: op, ExpiryKey: r.ExpiryHeight, Amount: r.AmountSat}
+	}
+	return candidates, nil
+}
 
+// Rank all visible rows and preview only the displayed inputs eligible in
+// the next block. Earlier pages may contain higher priority inputs.
+func (report *devnetExpiryIndexData) preview(ctx context.Context, candidates []blockchain.ReapPrefixCandidate, p reap.REAPParams, activationHeight int32) error {
+	byOutPoint := make(map[wire.OutPoint]*devnetExpiryIndexRow, len(candidates))
+	for i, c := range candidates {
+		byOutPoint[c.OutPoint] = report.ScanRows[i]
+	}
+	slices.SortFunc(candidates, blockchain.CompareReapCandidates)
+	for i, c := range candidates {
+		row := byOutPoint[c.OutPoint]
+		row.StrictRank = i + 1
+		report.StrictRows = append(report.StrictRows, row)
+	}
+	next := int64(report.TipHeight) + 1
+	if next > math.MaxInt32 || next < int64(activationHeight) {
+		return nil
+	}
+	p.DebugEnabled = false
+	eligible := 0
+	for _, c := range candidates {
+		if c.ExpiryKey > uint64(next) {
+			break
+		}
+		eligible++
+	}
+	plan, err := reap.SelectPrefixCandidates(ctx, int32(next), candidates[:eligible], p)
+	if err != nil {
+		return err
+	}
+	for _, op := range plan.Inputs {
+		byOutPoint[op].Picked = true
+	}
+	report.PreviewPicked = len(plan.Inputs)
+	return nil
+}
+
+func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, node devnetNode, startHeight, endHeight int32, limit int) (*devnetExpiryIndexData, error) {
+	limit = min(max(limit, 1), 5000)
 	params, err := diagnosticsNetworkParams(s.cfg)
 	if err != nil {
 		return nil, err
 	}
-	reapParams := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
-
+	ep := chaincfg.GetExpiryParams(params)
+	if ep == nil {
+		return nil, fmt.Errorf("expiry params unavailable for %s", params.Name)
+	}
 	caller, err := newJSONRPCCallerForEndpoint(s.cfg, node.RPCServer)
 	if err != nil {
 		return nil, err
 	}
-
-	var chainInfo btcjson.GetBlockChainInfoResult
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &chainInfo); err != nil {
+	defer caller.httpClient.CloseIdleConnections()
+	tip, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
 		return nil, err
 	}
-
 	if endHeight < 0 {
-		endHeight = chainInfo.Blocks
+		endHeight = int32(tip.height)
 	}
-	if startHeight < 0 {
-		startHeight = 0
-	}
+	startHeight = max(startHeight, 0)
 	if endHeight < startHeight {
 		return nil, fmt.Errorf("end height must be greater than or equal to start height")
 	}
 
 	var result btcjson.ListExpiringResult
-	paramsList := []interface{}{startHeight, endHeight, limit}
-	if err := caller.Call(ctx, "listexpiring", paramsList, &result); err != nil {
+	args := []any{startHeight, endHeight, limit}
+	if err := caller.Call(ctx, "listexpiring", args, &result); err != nil {
 		return nil, err
 	}
-
-	state, err := s.loadChainState(ctx, node, params)
+	after, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
+	}
+	if tip != after {
+		return nil, fmt.Errorf("chain tip changed while loading expiry rows")
+	}
+	candidates, err := validateExpiryPage(&result, startHeight, endHeight, limit, tip, ep)
 	if err != nil {
 		return nil, err
 	}
 
-	rows := make([]*devnetExpiryIndexRow, 0, len(result.ExpiringUTXOs))
-	for idx, utxo := range result.ExpiringUTXOs {
-		op, err := parseResultOutPoint(utxo.TxID, utxo.Vout)
-		if err != nil {
-			return nil, err
-		}
-
-		address := "unresolved"
-		scriptClass := "unknown"
-		if meta, ok := state.Outputs[op]; ok {
-			address = meta.Address
-			scriptClass = meta.ScriptClass
-		}
-
-		rows = append(rows, &devnetExpiryIndexRow{
-			ScanRank:        idx + 1,
-			OutPoint:        formatOutPoint(op),
-			TxID:            utxo.TxID,
-			Vout:            utxo.Vout,
-			Address:         address,
-			ScriptClass:     scriptClass,
-			AmountSat:       utxo.AmountSat,
-			ExpiryHeight:    utxo.ExpiryHeight,
-			CreateHeight:    utxo.CreateHeight,
-			BlocksToExpiry:  utxo.BlocksToExpiry,
-			SelectorHashHex: hex.EncodeToString(op.Hash[:]),
-		})
-	}
-
-	strictRows := append([]*devnetExpiryIndexRow(nil), rows...)
-	sort.Slice(strictRows, func(i, j int) bool {
-		a := strictRows[i]
-		b := strictRows[j]
-		if a.ExpiryHeight != b.ExpiryHeight {
-			return a.ExpiryHeight < b.ExpiryHeight
-		}
-		if a.AmountSat != b.AmountSat {
-			return a.AmountSat < b.AmountSat
-		}
-		if a.SelectorHashHex != b.SelectorHashHex {
-			return a.SelectorHashHex < b.SelectorHashHex
-		}
-		return a.Vout < b.Vout
-	})
-
-	picked := 0
-	for idx, row := range strictRows {
-		row.StrictRank = idx + 1
-		nextWeight := reap.EstimateBlueprintWeight(picked + 1)
-		if picked < reapParams.MaxInputs && (reapParams.WeightBudget <= 0 || nextWeight <= reapParams.WeightBudget) {
-			row.Picked = true
-			picked++
-		}
-	}
-
+	p := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
 	report := &devnetExpiryIndexData{
-		Node:                   node,
-		TipHeight:              chainInfo.Blocks,
-		StartHeight:            result.StartHeight,
-		EndHeight:              result.EndHeight,
-		Limit:                  limit,
-		Returned:               len(rows),
-		PreviewPicked:          picked,
-		MaxInputs:              reapParams.MaxInputs,
-		WeightBudget:           reapParams.WeightBudget,
-		Truncated:              result.NextHeight != nil && result.NextOutpoint != nil,
+		Node: node, TipHeight: int32(tip.height), StartHeight: startHeight, EndHeight: endHeight,
+		Limit: limit, Returned: len(candidates), MaxInputs: p.MaxInputs, DustMaxInputs: p.DustMaxInputs, WeightBudget: p.WeightBudget,
 		ScanOrderDescription:   "expiry_height -> canonical txid string -> vout",
 		StrictOrderDescription: "expiry_height -> amount_sat -> raw hash bytes -> vout",
-		ScanRows:               rows,
-		StrictRows:             strictRows,
 	}
-
-	if result.NextHeight != nil && result.NextOutpoint != nil {
+	if len(candidates) == 0 {
+		return report, nil
+	}
+	if result.NextHeight != nil {
+		report.Truncated = true
 		report.NextCursor = fmt.Sprintf("next_height=%d, start_after=%s", *result.NextHeight, *result.NextOutpoint)
 	}
-
+	state, err := s.stateAtTip(ctx, caller, params, tip)
+	if err != nil {
+		return nil, err
+	}
+	for i, c := range candidates {
+		meta, ok := state.Outputs[c.OutPoint]
+		r := result.ExpiringUTXOs[i]
+		if !ok || meta.Amount != c.Amount || uint64(meta.CreateHeight) != r.CreateHeight {
+			return nil, fmt.Errorf("expiry row does not match source output %s", c.OutPoint)
+		}
+		report.ScanRows = append(report.ScanRows, &devnetExpiryIndexRow{
+			ScanRank: i + 1, OutPoint: c.OutPoint.String(), TxID: r.TxID, Vout: r.Vout,
+			Address: meta.Address, ScriptClass: meta.ScriptClass, AmountSat: r.AmountSat,
+			ExpiryHeight: r.ExpiryHeight, CreateHeight: r.CreateHeight, BlocksToExpiry: r.BlocksToExpiry,
+			SelectorHashHex: hex.EncodeToString(c.OutPoint.Hash[:]),
+		})
+	}
+	if err := report.preview(ctx, candidates, p, ep.EnableAtHeight); err != nil {
+		return nil, err
+	}
 	return report, nil
+}
+
+// diagnosticTip identifies the chain whose blocks and expiry rows can be
+// combined in a report. Height alone cannot distinguish competing tips.
+type diagnosticTip struct {
+	height int64
+	hash   string
+}
+
+func readDiagnosticTip(ctx context.Context, caller rpcCaller, params *chaincfg.Params) (diagnosticTip, error) {
+	var info btcjson.GetBlockChainInfoResult
+	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+		return diagnosticTip{}, err
+	}
+	if info.Chain != params.Name {
+		return diagnosticTip{}, fmt.Errorf("node reports chain %q, expected %q", info.Chain, params.Name)
+	}
+	return chainTipFromInfo(&info)
+}
+
+func chainTipFromInfo(info *btcjson.GetBlockChainInfoResult) (diagnosticTip, error) {
+	if info.Chain == "" || info.Blocks < 0 || len(info.BestBlockHash) != chainhash.MaxHashStringSize {
+		return diagnosticTip{}, fmt.Errorf("invalid chain tip at height %d", info.Blocks)
+	}
+	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
+	if err != nil {
+		return diagnosticTip{}, fmt.Errorf("invalid tip hash: %w", err)
+	}
+	return diagnosticTip{height: int64(info.Blocks), hash: hash.String()}, nil
 }
 
 func (s *rpcDevnetDiagnosticsSource) loadChainState(ctx context.Context, node devnetNode, params *chaincfg.Params) (*devnetChainState, error) {
@@ -379,111 +456,142 @@ func (s *rpcDevnetDiagnosticsSource) loadChainState(ctx context.Context, node de
 	if err != nil {
 		return nil, err
 	}
-
-	var chainInfo btcjson.GetBlockChainInfoResult
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &chainInfo); err != nil {
-		return nil, err
-	}
-
-	cacheKey := node.RPCServer
-
-	s.mu.RLock()
-	cached := s.cache[cacheKey]
-	s.mu.RUnlock()
-	if cached != nil && cached.bestHash == chainInfo.BestBlockHash && cached.bestHeight == int64(chainInfo.Blocks) {
-		return cached.state, nil
-	}
-
-	state, err := buildChainState(ctx, caller, int64(chainInfo.Blocks), chainInfo.BestBlockHash, params)
+	defer caller.httpClient.CloseIdleConnections()
+	tip, err := readDiagnosticTip(ctx, caller, params)
 	if err != nil {
 		return nil, err
 	}
+	return s.stateAtTip(ctx, caller, params, tip)
+}
 
+func (s *rpcDevnetDiagnosticsSource) stateAtTip(ctx context.Context, caller *jsonRPCCaller, params *chaincfg.Params, tip diagnosticTip) (*devnetChainState, error) {
+	key := params.Name + "@" + caller.endpoint
+	s.mu.RLock()
+	cached := s.cache[key]
+	s.mu.RUnlock()
+	if cached != nil && cached.BestHash == tip.hash && cached.BestHeight == tip.height {
+		return cached, nil
+	}
+
+	state, err := buildChainState(ctx, caller, tip, params, cached)
+	if err != nil {
+		return nil, err
+	}
+	after, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
+	}
+	if tip != after {
+		return nil, fmt.Errorf("chain tip changed while loading block history")
+	}
+
+	// Do not replace a snapshot published by another reader during the scan.
 	s.mu.Lock()
-	s.cache[cacheKey] = &cachedDevnetChainState{
-		bestHash:   chainInfo.BestBlockHash,
-		bestHeight: int64(chainInfo.Blocks),
-		state:      state,
+	if s.cache[key] == cached {
+		s.cache[key] = state
 	}
 	s.mu.Unlock()
-
 	return state, nil
 }
 
-func buildChainState(ctx context.Context, caller *jsonRPCCaller, bestHeight int64, bestHash string, params *chaincfg.Params) (*devnetChainState, error) {
-	state := &devnetChainState{
-		BestHeight: bestHeight,
-		BestHash:   bestHash,
-		Outputs:    make(map[wire.OutPoint]devnetOutputMeta),
-	}
-
-	for height := int64(0); height <= bestHeight; height++ {
+// Walk back from a named tip. Only a hash match at the same height allows
+// reuse of cached ancestry. Neither a reorg nor a new block may mutate a
+// report in use by another request.
+func buildChainState(ctx context.Context, caller rpcCaller, tip diagnosticTip, params *chaincfg.Params, cached *devnetChainState) (*devnetChainState, error) {
+	var suffix []devnetChainBlock
+	hash := tip.hash
+	var common int
+	for height := tip.height; height >= 0; height-- {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		var blockHash string
-		if err := caller.Call(ctx, "getblockhash", []interface{}{height}, &blockHash); err != nil {
-			return nil, err
+		if cached != nil && height < int64(len(cached.Blocks)) && cached.Blocks[height].Hash == hash {
+			common = int(height) + 1
+			break
 		}
-
-		msgBlock, err := fetchRawBlock(ctx, caller, blockHash)
+		if height == 0 && hash != params.GenesisHash.String() {
+			return nil, fmt.Errorf("unexpected genesis block for %s", params.Name)
+		}
+		block, err := fetchRawBlock(ctx, caller, hash)
 		if err != nil {
+			return nil, fmt.Errorf("block %d: %w", height, err)
+		}
+		suffix = append(suffix, devnetChainBlock{Height: height, Hash: hash, Timestamp: block.Header.Timestamp, Txs: block.Transactions})
+		hash = block.Header.PrevBlock.String()
+	}
+	slices.Reverse(suffix)
+	state := &devnetChainState{BestHeight: tip.height, BestHash: tip.hash,
+		Blocks:  make([]devnetChainBlock, 0, common+len(suffix)),
+		Outputs: make(map[wire.OutPoint]devnetOutputMeta)}
+	if common > 0 {
+		state.Blocks = append(state.Blocks, cached.Blocks[:common]...)
+	}
+	state.Blocks = append(state.Blocks, suffix...)
+
+	// Include historical outputs so a REAP input can be resolved after it
+	// has been spent. Rebuild on a fork to discard all detached outputs.
+	blocks := state.Blocks
+	if cached != nil && common == len(cached.Blocks) {
+		state.Outputs = maps.Clone(cached.Outputs)
+		blocks = suffix
+	}
+	for _, block := range blocks {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		block := devnetChainBlock{
-			Height:    height,
-			Hash:      blockHash,
-			Timestamp: msgBlock.Header.Timestamp,
-			Txs:       msgBlock.Transactions,
-		}
-		state.Blocks = append(state.Blocks, block)
-
-		for txIndex, tx := range msgBlock.Transactions {
-			isCoinbase := txIndex == 0
-			txID := tx.TxHash().String()
+		for txIndex, tx := range block.Txs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			id := tx.TxHash()
+			txID := id.String()
 			for vout, txOut := range tx.TxOut {
 				if txscript.IsUnspendable(txOut.PkScript) {
 					continue
 				}
-
 				address, class := describePkScript(txOut.PkScript, params)
-				op := wire.OutPoint{Hash: tx.TxHash(), Index: uint32(vout)}
+				op := wire.OutPoint{Hash: id, Index: uint32(vout)}
 				state.Outputs[op] = devnetOutputMeta{
-					Amount:       txOut.Value,
-					PkScript:     append([]byte(nil), txOut.PkScript...),
-					Address:      address,
-					ScriptClass:  class,
-					CreateHeight: height,
-					TxID:         txID,
-					Vout:         uint32(vout),
-					IsCoinbase:   isCoinbase,
+					Amount: txOut.Value, PkScript: bytes.Clone(txOut.PkScript), Address: address,
+					ScriptClass: class, CreateHeight: block.Height, TxID: txID,
+					Vout: op.Index, IsCoinbase: txIndex == 0,
 				}
 			}
 		}
 	}
-
 	return state, nil
 }
 
-func fetchRawBlock(ctx context.Context, caller *jsonRPCCaller, blockHash string) (*wire.MsgBlock, error) {
+func fetchRawBlock(ctx context.Context, caller rpcCaller, blockHash string) (*wire.MsgBlock, error) {
 	var rawHex string
 	if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
 		return nil, err
 	}
-
-	rawBytes, err := hex.DecodeString(strings.TrimSpace(rawHex))
+	data, err := hex.DecodeString(strings.TrimSpace(rawHex))
 	if err != nil {
 		return nil, fmt.Errorf("decode raw block hex: %w", err)
 	}
-
-	var msgBlock wire.MsgBlock
-	if err := msgBlock.Deserialize(bytes.NewReader(rawBytes)); err != nil {
+	reader := bytes.NewReader(data)
+	var block wire.MsgBlock
+	if err := block.Deserialize(reader); err != nil {
 		return nil, fmt.Errorf("deserialize raw block: %w", err)
 	}
-
-	return &msgBlock, nil
+	if reader.Len() != 0 || len(block.Transactions) == 0 {
+		return nil, fmt.Errorf("expected one complete nonempty block")
+	}
+	if block.BlockHash().String() != blockHash {
+		return nil, fmt.Errorf("block does not match requested hash %s", blockHash)
+	}
+	txs := btcutil.NewBlock(&block).Transactions()
+	for _, tx := range txs {
+		if err := blockchain.CheckTransactionSanity(tx); err != nil {
+			return nil, fmt.Errorf("invalid history transaction: %w", err)
+		}
+	}
+	if blockchain.CalcMerkleRoot(txs, false) != block.Header.MerkleRoot {
+		return nil, fmt.Errorf("transaction merkle root mismatch")
+	}
+	return &block, nil
 }
 
 func describePkScript(pkScript []byte, params *chaincfg.Params) (string, string) {
@@ -510,20 +618,22 @@ func diagnosticsNetworkParams(cfg *config) (*chaincfg.Params, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("nil config")
 	}
-	if params, err := networkParams(cfg); err == nil {
+	params, err := networkParams(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.NetworkName == "" || cfg.NetworkName == params.Name {
 		return params, nil
 	}
-
-	switch cfg.NetworkName {
-	case "obtcmainnet72h":
-		return &chaincfg.ObtcMainNet72hParams, nil
-	case "obtctestnet":
-		return &chaincfg.ObtcTestNetParams, nil
-	case "obtcregtest":
-		return &chaincfg.ObtcRegTestParams, nil
-	default:
-		return &chaincfg.ObtcMainNetParams, nil
+	if cfg.ObtcMainNet || cfg.ObtcMainNet72h || cfg.ObtcTestNet || cfg.ObtcRegTest {
+		return nil, fmt.Errorf("network name %q conflicts with selected network %q", cfg.NetworkName, params.Name)
 	}
+	for _, p := range []*chaincfg.Params{&chaincfg.ObtcMainNet72hParams, &chaincfg.ObtcTestNetParams, &chaincfg.ObtcRegTestParams} {
+		if cfg.NetworkName == p.Name {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown network %q", cfg.NetworkName)
 }
 
 func computeExpiryHeight(createHeight int64, expiryParams *chaincfg.ExpiryParams) int64 {
@@ -576,6 +686,9 @@ func reapMarkerPayload(tx *wire.MsgTx) string {
 }
 
 func parseResultOutPoint(txID string, vout uint32) (wire.OutPoint, error) {
+	if len(txID) != chainhash.MaxHashStringSize || txID != strings.ToLower(txID) {
+		return wire.OutPoint{}, fmt.Errorf("expected a full canonical transaction ID")
+	}
 	hash, err := chainhash.NewHashFromStr(txID)
 	if err != nil {
 		return wire.OutPoint{}, err
@@ -942,7 +1055,7 @@ var devnetReapTemplate = template.Must(template.New("devnet-reap").Parse(`<!doct
             <td>{{.InputCount}}</td>
             <td>{{.ComputedTaxTotal}}</td>
             <td>{{.ComputedRefund}}</td>
-            <td>{{if .HasREAP}}{{if .TotalsMatch}}ok{{else}}mismatch{{end}}{{else}}-{{end}}</td>
+            <td>{{if .HasREAP}}{{if .MissingPrevouts}}incomplete{{else if .TotalsMatch}}ok{{else}}mismatch{{end}}{{else}}-{{end}}</td>
           </tr>
           {{end}}
         </tbody>
@@ -963,7 +1076,7 @@ var devnetReapTemplate = template.Must(template.New("devnet-reap").Parse(`<!doct
         <div class="metric"><div class="label">Computed Tax</div><div class="value">{{.ComputedTaxTotal}}</div></div>
         <div class="metric"><div class="label">Computed Refund</div><div class="value">{{.ComputedRefund}}</div></div>
         <div class="metric"><div class="label">On-chain Refund</div><div class="value">{{.OnChainRefund}}</div></div>
-        <div class="metric"><div class="label">Est. Weight</div><div class="value">{{.WeightEstimate}}</div></div>
+        <div class="metric"><div class="label">Est. Weight</div><div class="value">{{if .MissingPrevouts}}unavailable{{else}}{{.WeightEstimate}}{{end}}</div></div>
         <div class="metric"><div class="label">Missing Prevouts</div><div class="value">{{.MissingPrevouts}}</div></div>
       </div>
       <table>
@@ -1082,7 +1195,7 @@ var devnetExpiryIndexTemplate = template.Must(template.New("devnet-expiryindex")
   <main class="page">
     <section class="hero">
       <h1>ExpiryIndex Ordering Validator</h1>
-      <p>This page expands the current <code>listexpiring</code> results in two orders at once: the actual ExpiryIndex or RPC return order, and a deterministic preview of the REAP strict selector ordering. This makes scan order, reordering, and current-page input priority visible at a glance.</p>
+      <p>Compare <code>listexpiring</code> scan order with strict REAP order. The preview applies next-block eligibility and input limits only to the rows on this page. Other rows and block space can change the final selection.</p>
       <div class="toolbar">
         <a href="/">Back to Dashboard</a>
         <a href="/reap">REAP Monitor</a>
@@ -1129,7 +1242,8 @@ var devnetExpiryIndexTemplate = template.Must(template.New("devnet-expiryindex")
       <div class="kpi"><div class="label">Tip Height</div><div class="value">{{.Result.TipHeight}}</div></div>
       <div class="kpi"><div class="label">Returned Rows</div><div class="value">{{.Result.Returned}}</div></div>
       <div class="kpi"><div class="label">Preview Picked</div><div class="value">{{.Result.PreviewPicked}}</div></div>
-      <div class="kpi"><div class="label">Max Inputs</div><div class="value">{{.Result.MaxInputs}}</div></div>
+      <div class="kpi"><div class="label">Normal Input Limit</div><div class="value">{{.Result.MaxInputs}}</div></div>
+      <div class="kpi"><div class="label">Dust Input Limit</div><div class="value">{{.Result.DustMaxInputs}}</div></div>
       <div class="kpi"><div class="label">Weight Budget</div><div class="value">{{.Result.WeightBudget}}</div></div>
     </section>
 

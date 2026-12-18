@@ -398,27 +398,37 @@ func (b *BlockChain) IsDeploymentActive(deploymentID uint32) (bool, error) {
 	return state == ThresholdActive, nil
 }
 
-// initSharedHistoryDeployments binds the Bitcoin voting windows to this
-// chain's own median-time clock without modifying the Bitcoin network globals.
-func (b *BlockChain) initSharedHistoryDeployments() {
-	if chaincfg.ConsensusParamsAtHeight(b.chainParams, 0) == b.chainParams {
-		return
-	}
-	deployments := chaincfg.MainNetParams.Deployments
+// Bind the built-in median-time conditions to this chain. Copying an array
+// of deployments alone still shares the starter and ender pointers, even
+// between separate network parameter copies.
+func (b *BlockChain) bindDeployments(params *chaincfg.Params) *[chaincfg.DefinedDeployments]chaincfg.ConsensusDeployment {
+	deployments := params.Deployments
 	for i := range deployments {
 		d := &deployments[i]
 		if s, ok := d.DeploymentStarter.(*chaincfg.MedianTimeDeploymentStarter); ok {
-			local := chaincfg.NewMedianTimeDeploymentStarter(s.StartTime())
-			local.SynchronizeClock(b)
-			d.DeploymentStarter = local
+			d.DeploymentStarter = chaincfg.NewMedianTimeDeploymentStarter(s.StartTime())
 		}
 		if e, ok := d.DeploymentEnder.(*chaincfg.MedianTimeDeploymentEnder); ok {
-			local := chaincfg.NewMedianTimeDeploymentEnder(e.EndTime())
-			local.SynchronizeClock(b)
-			d.DeploymentEnder = local
+			d.DeploymentEnder = chaincfg.NewMedianTimeDeploymentEnder(e.EndTime())
+		}
+
+		// Preserve clock synchronization for caller-defined conditions.
+		if s, ok := d.DeploymentStarter.(chaincfg.ClockConsensusDeploymentStarter); ok {
+			s.SynchronizeClock(b)
+		}
+		if e, ok := d.DeploymentEnder.(chaincfg.ClockConsensusDeploymentEnder); ok {
+			e.SynchronizeClock(b)
 		}
 	}
-	b.bitcoinDeployments = &deployments
+	return &deployments
+}
+
+func (b *BlockChain) initDeployments() {
+	b.deployments = b.bindDeployments(b.chainParams)
+	if chaincfg.ConsensusParamsAtHeight(b.chainParams, 0) == b.chainParams {
+		return
+	}
+	b.bitcoinDeployments = b.bindDeployments(&chaincfg.MainNetParams)
 	b.bitcoinDeploymentCaches = newThresholdCaches(chaincfg.DefinedDeployments)
 }
 
@@ -431,7 +441,7 @@ func (b *BlockChain) deploymentForNextBlock(prev *blockNode, id uint32) (deploym
 	if params != b.chainParams {
 		return deploymentChecker{&b.bitcoinDeployments[id], params}, &b.bitcoinDeploymentCaches[id]
 	}
-	return deploymentChecker{&params.Deployments[id], params}, &b.deploymentCaches[id]
+	return deploymentChecker{&b.deployments[id], params}, &b.deploymentCaches[id]
 }
 
 // deploymentState returns the current rule change threshold for a given
