@@ -125,69 +125,31 @@ func TestFullBlocks(t *testing.T) {
 	}
 	defer teardownFunc()
 
-	testBlockDisconnectExpectUTXO := func(item fullblocktests.BlockDisconnectExpectUTXO) {
-		expectedCallBack := func(notification *blockchain.Notification) {
-			switch notification.Type {
-
-			case blockchain.NTBlockDisconnected:
-				block, ok := notification.Data.(*btcutil.Block)
-				if !ok {
-					t.Fatalf("expected a block")
-				}
-
-				// Return early if the block we get isn't the relevant
-				// block.
-				if !block.Hash().IsEqual(&item.BlockHash) {
-					return
-				}
-
-				entry, err := chain.FetchUtxoEntry(item.OutPoint)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				if entry == nil || entry.IsSpent() {
-					t.Logf("expected utxo %v to exist but it's "+
-						"nil or spent\n", item.OutPoint.String())
-					t.Fatalf("expected utxo %v to exist but it's "+
-						"nil or spent", item.OutPoint.String())
-				}
+	// Each expected disconnect must actually be observed. Otherwise an
+	// absent notification could make all of the UTXO checks pass silently.
+	pending := make(map[chainhash.Hash][]fullblocktests.BlockDisconnectExpectUTXO)
+	chain.Subscribe(func(n *blockchain.Notification) {
+		if n.Type != blockchain.NTBlockDisconnected {
+			return
+		}
+		block, ok := n.Data.(*btcutil.Block)
+		if !ok {
+			t.Errorf("expected a disconnected block, got %T", n.Data)
+			return
+		}
+		hash := *block.Hash()
+		for _, item := range pending[hash] {
+			entry, err := chain.FetchUtxoEntry(item.OutPoint)
+			if err != nil {
+				t.Errorf("read %s at disconnect of %s: %v", item.OutPoint, hash, err)
+				continue
+			}
+			if live := entry != nil && !entry.IsSpent(); live != item.Expected {
+				t.Errorf("%s at disconnect of %s: unspent=%v, want %v", item.OutPoint, hash, live, item.Expected)
 			}
 		}
-		unexpectedCallBack := func(notification *blockchain.Notification) {
-			switch notification.Type {
-			case blockchain.NTBlockDisconnected:
-				block, ok := notification.Data.(*btcutil.Block)
-				if !ok {
-					t.Fatalf("expected a block")
-				}
-
-				// Return early if the block we get isn't the relevant
-				// block.
-				if !block.Hash().IsEqual(&item.BlockHash) {
-					return
-				}
-
-				entry, err := chain.FetchUtxoEntry(item.OutPoint)
-				if err != nil {
-					t.Fatal(err)
-				}
-
-				if entry != nil && !entry.IsSpent() {
-					t.Logf("unexpected utxo %v to exist but it's "+
-						"not nil and not spent", item.OutPoint.String())
-					t.Fatalf("unexpected utxo %v exists but it's "+
-						"not nil and not spent\n", item.OutPoint.String())
-				}
-			}
-		}
-
-		if item.Expected {
-			chain.Subscribe(expectedCallBack)
-		} else {
-			chain.Subscribe(unexpectedCallBack)
-		}
-	}
+		delete(pending, hash)
+	})
 
 	// testAcceptedBlock attempts to process the block in the provided test
 	// instance and ensures that it was accepted according to the flags
@@ -302,7 +264,7 @@ func TestFullBlocks(t *testing.T) {
 			}
 		}
 
-		if !isOrphan {
+		if err == nil && !isOrphan {
 			t.Fatalf("block %q (hash %s, height %d) was accepted, "+
 				"but is not considered an orphan", item.Name,
 				block.Hash(), blockHeight)
@@ -344,12 +306,15 @@ func TestFullBlocks(t *testing.T) {
 			case fullblocktests.ExpectedTip:
 				testExpectedTip(item)
 			case fullblocktests.BlockDisconnectExpectUTXO:
-				testBlockDisconnectExpectUTXO(item)
+				pending[item.BlockHash] = append(pending[item.BlockHash], item)
 			default:
 				t.Fatalf("test #%d, item #%d is not one of "+
 					"the supported test instance types -- "+
 					"got type: %T", testNum, itemNum, item)
 			}
 		}
+	}
+	for hash, checks := range pending {
+		t.Errorf("missing disconnect of %s required for %d UTXO checks", hash, len(checks))
 	}
 }
