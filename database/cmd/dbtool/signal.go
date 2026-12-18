@@ -5,78 +5,37 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"io"
 	"os"
 	"os/signal"
+
+	"github.com/btcsuite/btcd/database"
 )
 
-// interruptChannel is used to receive SIGINT (Ctrl+C) signals.
-var interruptChannel chan os.Signal
-
-// addHandlerChannel is used to add an interrupt handler to the list of handlers
-// to be invoked on SIGINT (Ctrl+C) signals.
-var addHandlerChannel = make(chan func())
-
-// mainInterruptHandler listens for SIGINT (Ctrl+C) signals on the
-// interruptChannel and invokes the registered interruptCallbacks accordingly.
-// It also listens for callback registration.  It must be run as a goroutine.
-func mainInterruptHandler() {
-	// interruptCallbacks is a list of callbacks to invoke when a
-	// SIGINT (Ctrl+C) is received.
-	var interruptCallbacks []func()
-
-	// isShutdown is a flag which is used to indicate whether or not
-	// the shutdown signal has already been received and hence any future
-	// attempts to add a new interrupt handler should invoke them
-	// immediately.
-	var isShutdown bool
-
-	for {
-		select {
-		case <-interruptChannel:
-			// Ignore more than one shutdown signal.
-			if isShutdown {
-				log.Infof("Received SIGINT (Ctrl+C).  " +
-					"Already shutting down...")
-				continue
-			}
-
-			isShutdown = true
-			log.Infof("Received SIGINT (Ctrl+C).  Shutting down...")
-
-			// Run handlers in LIFO order.
-			for i := range interruptCallbacks {
-				idx := len(interruptCallbacks) - 1 - i
-				callback := interruptCallbacks[idx]
-				callback()
-			}
-
-			// Signal the main goroutine to shutdown.
-			go func() {
-				shutdownChannel <- nil
-			}()
-
-		case handler := <-addHandlerChannel:
-			// The shutdown signal has already been received, so
-			// just invoke and new handlers immediately.
-			if isShutdown {
-				handler()
-			}
-
-			interruptCallbacks = append(interruptCallbacks, handler)
-		}
+func (cmd *importCmd) importFile(target dbTarget) (importStats, error) {
+	file, err := os.Open(cmd.InFile)
+	if err != nil {
+		return importStats{}, err
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	return cmd.importStream(ctx, file, target)
 }
 
-// addInterruptHandler adds a handler to call when a SIGINT (Ctrl+C) is
-// received.
-func addInterruptHandler(handler func()) {
-	// Create the channel and start the main interrupt handler which invokes
-	// all other callbacks and exits if not already done.
-	if interruptChannel == nil {
-		interruptChannel = make(chan os.Signal, 1)
-		signal.Notify(interruptChannel, os.Interrupt)
-		go mainInterruptHandler()
+// Closing the input on interrupt also wakes a blocked pipe read. The
+// import loop owns the database and finishes its current update before
+// closing it. Wait for the input close on both paths.
+func (cmd *importCmd) importStream(ctx context.Context, file io.ReadCloser, target dbTarget) (importStats, error) {
+	closed := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() { closed <- file.Close() })
+	stats, err := cmd.importBlocks(ctx, file, target.net, func() (database.DB, error) {
+		cmd.cfg.log.Infof("Loading block database from '%s'", target.path)
+		return target.open(true)
+	})
+	if stop() {
+		return stats, errors.Join(err, ctx.Err(), file.Close())
 	}
-
-	addHandlerChannel <- handler
+	return stats, errors.Join(ctx.Err(), err, <-closed)
 }
