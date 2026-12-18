@@ -2617,17 +2617,26 @@ func handleGetNodeAddresses(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	return addresses, nil
 }
 
+// pingWaitMicros uses the nonce and send time from one peer snapshot.
+// A new ping or pong may arrive while the RPC response is being built.
+func pingWaitMicros(stats *peer.StatsSnap, now time.Time) float64 {
+	if stats.LastPingNonce == 0 || stats.LastPingTime.IsZero() || !now.After(stats.LastPingTime) {
+		return 0
+	}
+	return float64(now.Sub(stats.LastPingTime)) / float64(time.Microsecond)
+}
+
 // handleGetPeerInfo implements the getpeerinfo command.
 func handleGetPeerInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	peers := s.cfg.ConnMgr.ConnectedPeers()
 	syncPeerID := s.cfg.SyncMgr.SyncPeerID()
 	infos := make([]*btcjson.GetPeerInfoResult, 0, len(peers))
 	for _, p := range peers {
-		statsSnap := p.ToPeer().StatsSnapshot()
+		remote := p.ToPeer()
+		statsSnap := remote.StatsSnapshot()
 		info := &btcjson.GetPeerInfoResult{
 			ID:             statsSnap.ID,
 			Addr:           statsSnap.Addr,
-			AddrLocal:      p.ToPeer().LocalAddr().String(),
 			Services:       fmt.Sprintf("%08d", uint64(statsSnap.Services)),
 			RelayTxes:      !p.IsTxRelayDisabled(),
 			LastSend:       statsSnap.LastSend.Unix(),
@@ -2636,6 +2645,7 @@ func handleGetPeerInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 			BytesRecv:      statsSnap.BytesRecv,
 			ConnTime:       statsSnap.ConnTime.Unix(),
 			PingTime:       float64(statsSnap.LastPingMicros),
+			PingWait:       pingWaitMicros(statsSnap, time.Now()),
 			TimeOffset:     statsSnap.TimeOffset,
 			Version:        statsSnap.Version,
 			SubVer:         statsSnap.UserAgent,
@@ -2644,13 +2654,11 @@ func handleGetPeerInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 			CurrentHeight:  statsSnap.LastBlock,
 			BanScore:       int32(p.BanScore()),
 			FeeFilter:      p.FeeFilter(),
-			SyncNode:       statsSnap.ID == syncPeerID,
+			SyncNode:       syncPeerID != 0 && statsSnap.ID == syncPeerID,
 			V2Connection:   statsSnap.V2Connection,
 		}
-		if p.ToPeer().LastPingNonce() != 0 {
-			wait := float64(time.Since(statsSnap.LastPingTime).Nanoseconds())
-			// We actually want microseconds.
-			info.PingWait = wait / 1000
+		if local := remote.LocalAddr(); local != nil {
+			info.AddrLocal = local.String()
 		}
 		infos = append(infos, info)
 	}
