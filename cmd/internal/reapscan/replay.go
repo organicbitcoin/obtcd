@@ -32,35 +32,39 @@ type Block struct {
 	EstimatedWeight  int64  `json:"-"`
 }
 
-type selection struct {
+// Selection tracks both input tiers for one projected block. Its zero value
+// is an empty block. Use the same validated parameters for all its inputs.
+type Selection struct {
 	dust   int
 	normal int
 }
 
-func (s selection) weight(p reap.REAPParams) int64 {
+// Weight returns the estimated weight for the selected prefix.
+func (s Selection) Weight(p reap.REAPParams) int64 {
 	if p.DustMaxInputs == 0 {
 		return reap.EstimateBlueprintWeight(s.dust + s.normal)
 	}
 	return reap.EstimateTieredBlueprintWeight(s.dust, s.normal)
 }
 
-// take selects a prefix of one identical group. Both tiers stop as soon
-// as either cap is reached. The node always allows the first candidate
-// even if its estimated weight alone exceeds the budget.
-func (s *selection) take(dust bool, count int64, p reap.REAPParams) int64 {
+// Take selects a prefix of an identical group and reports its dust tier.
+// Both tiers stop as soon as either cap is reached. The first candidate is
+// always allowed even if its estimated weight alone exceeds the budget.
+func (s *Selection) Take(amount, count int64, p reap.REAPParams) (picked int64, dust bool) {
+	dust = amount > 0 && amount < p.DustThresholdSat
 	limit := p.MaxInputs - s.normal
 	if p.DustMaxInputs == 0 {
 		limit -= s.dust
 	} else if s.dust >= p.DustMaxInputs || s.normal >= p.MaxInputs {
-		return 0
+		return 0, dust
 	} else if dust {
 		limit = p.DustMaxInputs - s.dust
 	}
 	high := int(min(count, int64(limit)))
 	if high <= 0 {
-		return 0
+		return 0, dust
 	}
-	next := func(n int) selection {
+	next := func(n int) Selection {
 		updated := *s
 		if dust {
 			updated.dust += n
@@ -69,11 +73,11 @@ func (s *selection) take(dust bool, count int64, p reap.REAPParams) int64 {
 		}
 		return updated
 	}
-	if p.WeightBudget > 0 && next(high).weight(p) > p.WeightBudget {
+	if p.WeightBudget > 0 && next(high).Weight(p) > p.WeightBudget {
 		low := 0
 		for low < high {
 			mid := low + (high-low)/2 + 1
-			if next(mid).weight(p) <= p.WeightBudget {
+			if next(mid).Weight(p) <= p.WeightBudget {
 				low = mid
 			} else {
 				high = mid - 1
@@ -84,7 +88,7 @@ func (s *selection) take(dust bool, count int64, p reap.REAPParams) int64 {
 		}
 	}
 	*s = next(high)
-	return int64(high)
+	return int64(high), dust
 }
 
 // Replay visits groups in height and amount order. Expiries before start
@@ -100,11 +104,10 @@ func (s *Snapshot) Replay(start uint64, p reap.REAPParams, emit func(Block) erro
 
 	process := func() error {
 		block.ReapHeight = current
-		var selected selection
+		var selected Selection
 		for len(backlog) > 0 {
 			head := &backlog[0]
-			dust := head.amount > 0 && head.amount < p.DustThresholdSat
-			n := selected.take(dust, head.count, p)
+			n, dust := selected.Take(head.amount, head.count, p)
 			if n == 0 {
 				break
 			}
@@ -134,7 +137,7 @@ func (s *Snapshot) Replay(start uint64, p reap.REAPParams, emit func(Block) erro
 		}
 		block.DustInputs = int64(selected.dust)
 		block.NormalInputs = int64(selected.normal)
-		block.EstimatedWeight = selected.weight(p)
+		block.EstimatedWeight = selected.Weight(p)
 		block.RemainingBacklog = remaining
 		if current == math.MaxUint64 && remaining > 0 {
 			return errors.New("REAP height overflow")

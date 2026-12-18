@@ -153,35 +153,7 @@ func run(cfg *config) error {
 	}
 
 	if cfg.InputPath != "" {
-		snapshotHeight, snapshotHash, err := snapshotFromFile(cfg.InputPath)
-		if err != nil {
-			return err
-		}
-		if cfg.AggregatePreview {
-			blocksPath, summaryPath := aggregatePreviewPaths(cfg.OutDir, snapshotHeight, snapshotHash)
-			_, err := writeAggregatePreviewFiles(cfg.InputPath, cfg.Network, params, snapshotHeight,
-				snapshotHash, blocksPath, summaryPath, aggregatePreviewOptions{
-					WorkDir:         aggregateWorkDir(cfg),
-					ShardSpan:       uint64(cfg.PreviewShardSpan),
-					ReapStartHeight: aggregateReapStartHeight(cfg),
-				})
-			if err != nil {
-				return fmt.Errorf("write aggregate preview: %w", err)
-			}
-			fmt.Printf("preview_blocks=%s\npreview_summary=%s\n", blocksPath, summaryPath)
-			return nil
-		}
-		rows, err := loadUTXORows(cfg.InputPath)
-		if err != nil {
-			return fmt.Errorf("load input: %w", err)
-		}
-		detailPath, summaryPath := previewPaths(cfg.OutDir, snapshotHeight, snapshotHash)
-		_, err = writePreviewFiles(rows, cfg.Network, params, snapshotHeight, snapshotHash, detailPath, summaryPath)
-		if err != nil {
-			return fmt.Errorf("write preview: %w", err)
-		}
-		fmt.Printf("preview_detail=%s\npreview_summary=%s\n", detailPath, summaryPath)
-		return nil
+		return generatePreview(cfg, params, cfg.InputPath, nil)
 	}
 
 	var utxoPath string
@@ -213,32 +185,7 @@ func run(cfg *config) error {
 	if cfg.NoPreview {
 		return nil
 	}
-	if cfg.AggregatePreview || cfg.Source == "btcd-db" {
-		blocksPath, summaryPath := aggregatePreviewPaths(cfg.OutDir, manifest.SnapshotHeight, manifest.SnapshotHash)
-		_, err := writeAggregatePreviewFiles(utxoPath, cfg.Network, params, manifest.SnapshotHeight,
-			manifest.SnapshotHash, blocksPath, summaryPath, aggregatePreviewOptions{
-				WorkDir:         aggregateWorkDir(cfg),
-				ShardSpan:       uint64(cfg.PreviewShardSpan),
-				ReapStartHeight: aggregateReapStartHeight(cfg),
-			})
-		if err != nil {
-			return fmt.Errorf("write aggregate preview: %w", err)
-		}
-		fmt.Printf("preview_blocks=%s\npreview_summary=%s\n", blocksPath, summaryPath)
-		return nil
-	}
-
-	rows, err := loadUTXORows(utxoPath)
-	if err != nil {
-		return fmt.Errorf("reload exported UTXO snapshot: %w", err)
-	}
-	detailPath, summaryPath := previewPaths(cfg.OutDir, manifest.SnapshotHeight, manifest.SnapshotHash)
-	_, err = writePreviewFiles(rows, cfg.Network, params, manifest.SnapshotHeight, manifest.SnapshotHash, detailPath, summaryPath)
-	if err != nil {
-		return fmt.Errorf("write preview: %w", err)
-	}
-	fmt.Printf("preview_detail=%s\npreview_summary=%s\n", detailPath, summaryPath)
-	return nil
+	return generatePreview(cfg, params, utxoPath, manifest)
 }
 
 func exportOnline(cfg *config) (string, *exportManifest, error) {
@@ -439,21 +386,6 @@ func validateManifest(manifest *exportManifest) error {
 	return fmt.Errorf("export integrity check failed: %s", strings.Join(problems, "; "))
 }
 
-func snapshotFromRows(rows []utxoRow) (int32, string, error) {
-	if len(rows) == 0 {
-		return 0, "empty", nil
-	}
-	height := rows[0].SnapshotHeight
-	hash := rows[0].SnapshotHash
-	for i, row := range rows[1:] {
-		if row.SnapshotHeight != height || row.SnapshotHash != hash {
-			return 0, "", fmt.Errorf("input contains mixed snapshots: row 0 is %d/%s, row %d is %d/%s",
-				height, hash, i+1, row.SnapshotHeight, row.SnapshotHash)
-		}
-	}
-	return height, hash, nil
-}
-
 func utxoPathFor(outDir string, height int32, hash string) string {
 	return filepath.Join(outDir, fmt.Sprintf("utxo-expiry-snapshot-%d-%s.jsonl.gz", height, cleanHash(hash)))
 }
@@ -481,12 +413,12 @@ func aggregateWorkDir(cfg *config) string {
 	return cfg.OutDir
 }
 
-func aggregateReapStartHeight(cfg *config) uint64 {
+func reapStartHeight(cfg *config) uint64 {
 	if cfg.ReapStartHeight >= 0 {
 		return uint64(cfg.ReapStartHeight)
 	}
 	if cfg.ForkHeight >= 0 {
-		return uint64(cfg.ForkHeight + 2016)
+		return uint64(cfg.ForkHeight) + 2016
 	}
 	return 0
 }

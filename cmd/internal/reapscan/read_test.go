@@ -4,7 +4,9 @@
 package reapscan
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -19,7 +21,10 @@ func TestSnapshotRead(t *testing.T) {
 	input := snapshotFile(t, []Row{sampleRow(0, 0), sampleRow(8, math.MaxInt64)})
 	meta, err := Read(input, nil)
 	require.NoError(t, err)
-	require.Equal(t, Metadata{Height: 3, Hash: "tag", Rows: 2, AmountSat: math.MaxInt64}, meta)
+	contents, err := os.ReadFile(input)
+	require.NoError(t, err)
+	require.Equal(t, Metadata{Height: 3, Hash: "tag", Rows: 2, AmountSat: math.MaxInt64,
+		FileSHA256: fmt.Sprintf("%x", sha256.Sum256(contents))}, meta)
 	failure := errors.New("visitor stopped")
 	_, err = Read(input, func(Row) error { return failure })
 	require.ErrorIs(t, err, failure)

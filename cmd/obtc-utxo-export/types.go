@@ -4,23 +4,13 @@
 
 package main
 
-import "time"
+import (
+	"time"
 
-type utxoRow struct {
-	TxID                  string `json:"txid"`
-	Vout                  uint32 `json:"vout"`
-	Outpoint              string `json:"outpoint"`
-	AmountSat             int64  `json:"amount_sat"`
-	CreateHeight          uint64 `json:"create_height"`
-	ExpiryHeight          uint64 `json:"expiry_height"`
-	BlocksToExpiry        int64  `json:"blocks_to_expiry"`
-	SnapshotHeight        int32  `json:"snapshot_height"`
-	SnapshotHash          string `json:"snapshot_hash"`
-	IsCoinbase            bool   `json:"is_coinbase"`
-	ScriptType            string `json:"script_type"`
-	ScriptPubKeyLength    int    `json:"script_pubkey_length"`
-	ScriptPubKeySHA256Hex string `json:"script_pubkey_sha256"`
-}
+	"github.com/btcsuite/btcd/cmd/internal/reapscan"
+)
+
+type utxoRow = reapscan.Row
 
 type exportManifest struct {
 	Network                      string    `json:"network"`
@@ -103,6 +93,7 @@ type reapBucketSummary struct {
 }
 
 type reapPreviewSummary struct {
+	ReapStartHeight     uint64              `json:"reap_start_height"`
 	Network             string              `json:"network"`
 	SnapshotHeight      int32               `json:"snapshot_height"`
 	SnapshotHash        string              `json:"snapshot_hash"`
@@ -132,19 +123,7 @@ type reapPreviewParams struct {
 	WeightBudget     int64 `json:"weight_budget"`
 }
 
-type reapAggregateBlock struct {
-	ReapHeight       uint64 `json:"reap_height"`
-	ExpiredInputs    int64  `json:"expired_inputs"`
-	ExpiredAmountSat int64  `json:"expired_amount_sat"`
-	SelectedInputs   int64  `json:"selected_inputs"`
-	TaxTotalSat      int64  `json:"tax_total_sat"`
-	RefundTotalSat   int64  `json:"refund_total_sat"`
-	DustTaxSat       int64  `json:"dust_tax_sat"`
-	NormalTaxSat     int64  `json:"normal_tax_sat"`
-	DustInputs       int64  `json:"dust_inputs"`
-	NormalInputs     int64  `json:"normal_inputs"`
-	RemainingBacklog int64  `json:"remaining_backlog"`
-}
+type reapAggregateBlock = reapscan.Block
 
 type reapAggregateSummary struct {
 	Network             string            `json:"network"`

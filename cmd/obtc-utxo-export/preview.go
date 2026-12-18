@@ -5,10 +5,8 @@
 package main
 
 import (
-	"compress/gzip"
-	"encoding/json"
 	"fmt"
-	"io"
+	"math"
 	"os"
 	"slices"
 	"time"
@@ -20,69 +18,114 @@ import (
 	"github.com/btcsuite/btcd/mining/reap"
 )
 
-func loadUTXORows(path string) ([]utxoRow, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return nil, err
-	}
-	defer gz.Close()
-
-	dec := json.NewDecoder(gz)
-	var rows []utxoRow
-	for {
-		var row utxoRow
-		if err := dec.Decode(&row); err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, err
+// generatePreview reads each snapshot once. Both modes use the identity
+// and totals verified during that same pass.
+func generatePreview(cfg *config, params *chaincfg.Params, input string, manifest *exportManifest) error {
+	var (
+		rows     []utxoRow
+		snapshot *reapscan.Snapshot
+		meta     reapscan.Metadata
+		err      error
+	)
+	aggregate := cfg.AggregatePreview || (manifest != nil && manifest.Source == "btcd-db")
+	if aggregate {
+		dir, err := os.MkdirTemp(aggregateWorkDir(cfg), "obtc-reap-aggregate-*")
+		if err != nil {
+			return err
 		}
-		rows = append(rows, row)
+		defer os.RemoveAll(dir)
+		snapshot, err = reapscan.Shard(input, dir, uint64(cfg.PreviewShardSpan))
+		if err != nil {
+			return fmt.Errorf("shard input: %w", err)
+		}
+		meta = snapshot.Metadata
+	} else {
+		meta, err = reapscan.Read(input, func(row utxoRow) error {
+			rows = append(rows, row)
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("load input: %w", err)
+		}
 	}
-	return rows, nil
+	if manifest != nil {
+		// An empty stream has no rows from which to infer the chain tip.
+		if meta.Rows == 0 {
+			meta.Height, meta.Hash = manifest.SnapshotHeight, manifest.SnapshotHash
+		}
+		if meta.Height != manifest.SnapshotHeight || meta.Hash != manifest.SnapshotHash ||
+			meta.Rows != manifest.RowCount || meta.AmountSat != manifest.SumAmountSat ||
+			meta.FileSHA256 != manifest.FileSHA256 {
+			return fmt.Errorf("exported snapshot does not match manifest")
+		}
+	}
+
+	paths, label := previewPaths, "preview_detail"
+	if aggregate {
+		paths, label = aggregatePreviewPaths, "preview_blocks"
+	}
+	records, summary := paths(cfg.OutDir, meta.Height, meta.Hash)
+	for _, path := range []string{records, summary} {
+		if err := reapscan.CheckOutput(input, path); err != nil {
+			return fmt.Errorf("preview output %s: %w", path, err)
+		}
+	}
+	if aggregate {
+		snapshot.Metadata = meta
+		p := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
+		err = writeAggregatePreviewFiles(snapshot, cfg, p, records, summary)
+	} else {
+		err = writePreviewFiles(rows, cfg.Network, params, meta.Height, meta.Hash, records, summary, reapStartHeight(cfg))
+	}
+	if err != nil {
+		return fmt.Errorf("write preview: %w", err)
+	}
+	fmt.Printf("%s=%s\npreview_summary=%s\n", label, records, summary)
+	return nil
 }
 
 func writePreviewFiles(rows []utxoRow, network string, params *chaincfg.Params,
-	snapshotHeight int32, snapshotHash, detailPath, summaryPath string) (*reapPreviewSummary, error) {
-
+	snapshotHeight int32, snapshotHash, detailPath, summaryPath string, start uint64) error {
 	writer, err := newJSONLGzipWriter(detailPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer writer.Abort()
 
-	summary, err := buildPreview(rows, network, params, snapshotHeight, snapshotHash, func(detail reapPreviewDetail) error {
+	summary, err := buildPreview(rows, network, params, snapshotHeight, snapshotHash, start, func(detail reapPreviewDetail) error {
 		return writer.WriteJSON(detail)
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := writer.Close(); err != nil {
-		return nil, err
+		return err
 	}
 	summary.DetailSHA256 = writer.SHA256()
 	summary.DetailFileSHA256 = writer.FileSHA256()
-	if err := reapscan.WriteJSON(summaryPath, summary); err != nil {
-		return nil, err
+	return reapscan.WriteJSON(summaryPath, summary)
+}
+
+func previewParameters(p reap.REAPParams) reapPreviewParams {
+	return reapPreviewParams{
+		TaxNumerator:     p.TaxNum,
+		TaxDenominator:   p.TaxDen,
+		DustThresholdSat: p.DustThresholdSat,
+		MaxInputs:        p.MaxInputs,
+		DustMaxInputs:    p.DustMaxInputs,
+		WeightBudget:     p.WeightBudget,
 	}
-	return summary, nil
 }
 
 func buildPreview(rows []utxoRow, network string, params *chaincfg.Params,
-	snapshotHeight int32, snapshotHash string, emit func(reapPreviewDetail) error) (*reapPreviewSummary, error) {
+	snapshotHeight int32, snapshotHash string, start uint64, emit func(reapPreviewDetail) error) (*reapPreviewSummary, error) {
 
 	if params == nil {
 		params = &chaincfg.ObtcMainNetParams
 	}
 	p := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
-	if p.TaxDen <= 0 {
-		return nil, fmt.Errorf("invalid REAP tax denominator: %d", p.TaxDen)
+	if err := p.Validate(); err != nil {
+		return nil, err
 	}
 
 	candidates, err := orderedPreviewCandidates(rows)
@@ -91,19 +134,13 @@ func buildPreview(rows []utxoRow, network string, params *chaincfg.Params,
 	}
 
 	summary := &reapPreviewSummary{
-		Network:        network,
-		SnapshotHeight: snapshotHeight,
-		SnapshotHash:   snapshotHash,
-		GeneratedAt:    time.Now().UTC(),
-		UTXORowCount:   len(rows),
-		Params: reapPreviewParams{
-			TaxNumerator:     p.TaxNum,
-			TaxDenominator:   p.TaxDen,
-			DustThresholdSat: p.DustThresholdSat,
-			MaxInputs:        p.MaxInputs,
-			DustMaxInputs:    p.DustMaxInputs,
-			WeightBudget:     p.WeightBudget,
-		},
+		Network:         network,
+		SnapshotHeight:  snapshotHeight,
+		SnapshotHash:    snapshotHash,
+		GeneratedAt:     time.Now().UTC(),
+		UTXORowCount:    len(rows),
+		ReapStartHeight: start,
+		Params:          previewParameters(p),
 	}
 
 	if len(rows) == 0 {
@@ -111,14 +148,18 @@ func buildPreview(rows []utxoRow, network string, params *chaincfg.Params,
 	}
 
 	next := 0
-	height := candidates[0].ExpiryKey
+	height := start
 	for first := 0; first < len(candidates); {
 		height = max(height, candidates[first].ExpiryKey)
 		for next < len(candidates) && candidates[next].ExpiryKey <= height {
 			next++
 		}
 		backlog := candidates[first:next]
-		detail, picked := selectPreviewInputs(height, backlog, p)
+		detail, err := selectPreviewInputs(height, backlog, p)
+		if err != nil {
+			return nil, err
+		}
+		picked := detail.SelectedInputCount
 		if picked == 0 {
 			return nil, fmt.Errorf("unable to select REAP inputs at height %d with backlog=%d", height, len(backlog))
 		}
@@ -129,38 +170,34 @@ func buildPreview(rows []utxoRow, network string, params *chaincfg.Params,
 			return nil, err
 		}
 		appendSummary(summary, detail)
-		height++
+		if first < len(candidates) {
+			if height == math.MaxUint64 {
+				return nil, fmt.Errorf("REAP height overflow")
+			}
+			height++
+		}
 	}
 
 	buildBuckets(summary)
 	return summary, nil
 }
 
-func selectPreviewInputs(height uint64, backlog []previewCandidate, p reap.REAPParams) (reapPreviewDetail, int) {
+func selectPreviewInputs(height uint64, backlog []previewCandidate, p reap.REAPParams) (reapPreviewDetail, error) {
 	detail := reapPreviewDetail{ReapHeight: height}
-	dustCount := 0
-	normalCount := 0
-
-	for i, row := range backlog {
-		dust := isDust(row.Amount, p.DustThresholdSat)
-		if !canSelectPreviewCandidate(dust, dustCount, normalCount, p) {
-			return detail, i
+	var selected reapscan.Selection
+	for _, row := range backlog {
+		picked, dust := selected.Take(row.Amount, 1, p)
+		if picked == 0 {
+			break
 		}
-		nextWeight := estimatePreviewNextWeight(dust, dustCount, normalCount, len(detail.SelectedInputs), p)
-		if p.WeightBudget > 0 && nextWeight > p.WeightBudget && len(detail.SelectedInputs) > 0 {
-			return detail, i
+		refund, tax, err := p.SplitAmount(row.Amount)
+		if err != nil {
+			return reapPreviewDetail{}, err
 		}
-
-		tax := taxForAmount(row.Amount, p)
-		refund := row.Amount - tax
 		if dust {
-			tax = row.Amount
-			refund = 0
-			dustCount++
 			detail.DustTaxSat += tax
 			detail.DustInputs++
 		} else {
-			normalCount++
 			detail.NormalTaxSat += tax
 			detail.NormalInputs++
 		}
@@ -175,13 +212,10 @@ func selectPreviewInputs(height uint64, backlog []previewCandidate, p reap.REAPP
 			RefundSat:    refund,
 			Dust:         dust,
 		})
-		detail.SelectedInputCount = len(detail.SelectedInputs)
-		detail.EstWeight = estimatePreviewPlanWeight(dustCount, normalCount, len(detail.SelectedInputs), p)
-		if previewTierLimitReached(dustCount, normalCount, p) {
-			return detail, i + 1
-		}
 	}
-	return detail, len(backlog)
+	detail.SelectedInputCount = len(detail.SelectedInputs)
+	detail.EstWeight = selected.Weight(p)
+	return detail, nil
 }
 
 func appendSummary(summary *reapPreviewSummary, detail reapPreviewDetail) {
@@ -220,7 +254,7 @@ func buildBucket(heights []reapHeightSummary, width uint64) []reapBucketSummary 
 	var cur *reapBucketSummary
 	for _, h := range heights {
 		start := (h.ReapHeight / width) * width
-		end := start + width - 1
+		end := start + min(width-1, math.MaxUint64-start)
 		if cur == nil || cur.StartHeight != start {
 			buckets = append(buckets, reapBucketSummary{StartHeight: start, EndHeight: end})
 			cur = &buckets[len(buckets)-1]
@@ -241,7 +275,12 @@ type previewCandidate struct {
 
 func orderedPreviewCandidates(rows []utxoRow) ([]previewCandidate, error) {
 	candidates := make([]previewCandidate, len(rows))
+	var total int64
 	for i, row := range rows {
+		if row.AmountSat < 0 || row.AmountSat > math.MaxInt64-total {
+			return nil, fmt.Errorf("invalid amount or total in UTXO row %d", i+1)
+		}
+		total += row.AmountSat
 		c := &candidates[i]
 		if row.TxID == "" {
 			return nil, fmt.Errorf("missing txid in UTXO row %d", i+1)
@@ -279,56 +318,4 @@ func compareUTXORowsExportOrder(a, b utxoRow) int {
 	default:
 		return 0
 	}
-}
-
-func isDust(amount, threshold int64) bool {
-	return threshold > 0 && amount > 0 && amount < threshold
-}
-
-func taxForAmount(amount int64, p reap.REAPParams) int64 {
-	if amount <= 0 || p.TaxNum <= 0 || p.TaxDen <= 0 {
-		return 0
-	}
-	return (amount * p.TaxNum) / p.TaxDen
-}
-
-func canSelectPreviewCandidate(dust bool, dustCount, normalCount int, p reap.REAPParams) bool {
-	if p.DustMaxInputs <= 0 {
-		return dustCount+normalCount < p.MaxInputs
-	}
-	if dustCount >= p.DustMaxInputs || normalCount >= p.MaxInputs {
-		return false
-	}
-	if dust {
-		return dustCount < p.DustMaxInputs
-	}
-	return normalCount < p.MaxInputs
-}
-
-func previewTierLimitReached(dustCount, normalCount int, p reap.REAPParams) bool {
-	if p.DustMaxInputs <= 0 {
-		return dustCount+normalCount >= p.MaxInputs
-	}
-	return dustCount >= p.DustMaxInputs || normalCount >= p.MaxInputs
-}
-
-func estimatePreviewNextWeight(dust bool, dustCount, normalCount, inputCount int, p reap.REAPParams) int64 {
-	if p.DustMaxInputs <= 0 {
-		return reap.EstimateBlueprintWeight(inputCount + 1)
-	}
-	nextDust := dustCount
-	nextNormal := normalCount
-	if dust {
-		nextDust++
-	} else {
-		nextNormal++
-	}
-	return reap.EstimateTieredBlueprintWeight(nextDust, nextNormal)
-}
-
-func estimatePreviewPlanWeight(dustCount, normalCount, inputCount int, p reap.REAPParams) int64 {
-	if p.DustMaxInputs <= 0 {
-		return reap.EstimateBlueprintWeight(inputCount)
-	}
-	return reap.EstimateTieredBlueprintWeight(dustCount, normalCount)
 }

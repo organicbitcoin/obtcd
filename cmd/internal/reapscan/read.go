@@ -7,6 +7,8 @@ package reapscan
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,10 +37,11 @@ type Row struct {
 
 // Metadata identifies the snapshot and bounds all projected amounts.
 type Metadata struct {
-	Height    int32
-	Hash      string
-	Rows      int64
-	AmountSat int64
+	Height     int32
+	Hash       string
+	Rows       int64
+	AmountSat  int64
+	FileSHA256 string
 }
 
 func (m *Metadata) add(r Row) error {
@@ -71,7 +74,8 @@ func Read(path string, visit func(Row) error) (Metadata, error) {
 		return meta, err
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	digest := sha256.New()
+	gz, err := gzip.NewReader(io.TeeReader(f, digest))
 	if err != nil {
 		return meta, err
 	}
@@ -84,6 +88,7 @@ func Read(path string, visit func(Row) error) (Metadata, error) {
 		row := Row{SnapshotHeight: -1, AmountSat: -1, ExpiryHeight: math.MaxUint64}
 		err := dec.Decode(&row)
 		if err == io.EOF {
+			meta.FileSHA256 = hex.EncodeToString(digest.Sum(nil))
 			return meta, nil
 		}
 		if err != nil {
