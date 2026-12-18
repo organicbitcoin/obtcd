@@ -6,8 +6,6 @@ package main
 
 import (
 	"compress/gzip"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/cmd/internal/reapscan"
 	"github.com/btcsuite/btcd/mining/reap"
 )
 
@@ -52,50 +51,26 @@ func loadUTXORows(path string) ([]utxoRow, error) {
 func writePreviewFiles(rows []utxoRow, network string, params *chaincfg.Params,
 	snapshotHeight int32, snapshotHash, detailPath, summaryPath string) (*reapPreviewSummary, error) {
 
-	detailFile, err := os.Create(detailPath)
+	writer, err := newJSONLGzipWriter(detailPath)
 	if err != nil {
 		return nil, err
 	}
-	defer detailFile.Close()
-
-	detailRawHash := sha256.New()
-	detailFileHash := sha256.New()
-	cw := &countingWriter{w: detailFile, hash: detailFileHash}
-	gz := gzip.NewWriter(cw)
-	gz.Name = detailPath
-	gz.ModTime = time.Unix(0, 0)
+	defer writer.Abort()
 
 	summary, err := buildPreview(rows, network, params, snapshotHeight, snapshotHash, func(detail reapPreviewDetail) error {
-		line, err := json.Marshal(detail)
-		if err != nil {
-			return err
-		}
-		line = append(line, '\n')
-		if _, err := detailRawHash.Write(line); err != nil {
-			return err
-		}
-		_, err = gz.Write(line)
-		return err
+		return writer.WriteJSON(detail)
 	})
-	if closeErr := gz.Close(); err == nil && closeErr != nil {
-		err = closeErr
-	}
 	if err != nil {
 		return nil, err
 	}
-
-	summary.DetailSHA256 = hex.EncodeToString(detailRawHash.Sum(nil))
-	summary.DetailFileSHA256 = hex.EncodeToString(detailFileHash.Sum(nil))
-
-	summaryBytes, err := json.MarshalIndent(summary, "", "  ")
-	if err != nil {
+	if err := writer.Close(); err != nil {
 		return nil, err
 	}
-	summaryBytes = append(summaryBytes, '\n')
-	if err := os.WriteFile(summaryPath, summaryBytes, 0600); err != nil {
+	summary.DetailSHA256 = writer.SHA256()
+	summary.DetailFileSHA256 = writer.FileSHA256()
+	if err := reapscan.WriteJSON(summaryPath, summary); err != nil {
 		return nil, err
 	}
-
 	return summary, nil
 }
 

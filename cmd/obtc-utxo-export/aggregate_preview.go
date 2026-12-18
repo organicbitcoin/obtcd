@@ -192,6 +192,8 @@ func replayAggregateShards(shards map[uint64]aggregateShardInfo, network string,
 		return nil, err
 	}
 
+	defer writer.Abort()
+
 	summary := &reapAggregateSummary{
 		Network:         network,
 		SnapshotHeight:  snapshotHeight,
@@ -255,7 +257,6 @@ func replayAggregateShards(shards map[uint64]aggregateShardInfo, network string,
 	for _, shardID := range shardIDs {
 		groupsByHeight, statsByHeight, err := loadAggregateShard(shards[shardID].Path)
 		if err != nil {
-			_ = writer.Close()
 			return nil, err
 		}
 		heights := make([]uint64, 0, len(groupsByHeight))
@@ -289,7 +290,6 @@ func replayAggregateShards(shards map[uint64]aggregateShardInfo, network string,
 					startStats = aggregateHeightStats{}
 				}
 				if err := processHeight(currentHeight, expired); err != nil {
-					_ = writer.Close()
 					return nil, err
 				}
 				currentHeight++
@@ -308,7 +308,6 @@ func replayAggregateShards(shards map[uint64]aggregateShardInfo, network string,
 				startStats = aggregateHeightStats{}
 			}
 			if err := processHeight(currentHeight, expired); err != nil {
-				_ = writer.Close()
 				return nil, err
 			}
 			currentHeight++
@@ -318,7 +317,6 @@ func replayAggregateShards(shards map[uint64]aggregateShardInfo, network string,
 		currentHeight = opts.ReapStartHeight
 		haveHeight = true
 		if err := processHeight(currentHeight, startStats); err != nil {
-			_ = writer.Close()
 			return nil, err
 		}
 		currentHeight++
@@ -326,7 +324,6 @@ func replayAggregateShards(shards map[uint64]aggregateShardInfo, network string,
 	}
 	for backlogCount > 0 {
 		if err := processHeight(currentHeight, aggregateHeightStats{}); err != nil {
-			_ = writer.Close()
 			return nil, err
 		}
 		currentHeight++

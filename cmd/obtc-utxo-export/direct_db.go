@@ -85,6 +85,8 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 		return "", nil, err
 	}
 
+	defer writer.Abort()
+
 	manifest := &exportManifest{
 		Network:             cfg.Network,
 		Source:              "btcd-db",
@@ -121,11 +123,10 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 		}
 		return nil
 	})
-	closeErr := writer.Close()
 	if err != nil {
 		return "", nil, err
 	}
-	if closeErr != nil {
+	if closeErr := writer.Close(); closeErr != nil {
 		return "", nil, closeErr
 	}
 

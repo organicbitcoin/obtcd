@@ -5,7 +5,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/cmd/internal/reapscan"
 	"github.com/btcsuite/btcd/rpcclient"
 )
 
@@ -286,6 +286,8 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 		return "", nil, err
 	}
 
+	defer writer.Abort()
+
 	manifest := &exportManifest{
 		Network:         cfg.Network,
 		Source:          "rpc-expiryindex",
@@ -306,7 +308,6 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	for {
 		result, err := client.ListExpiring(&scanHeight, &end, &pageSize, cursor)
 		if err != nil {
-			_ = writer.Close()
 			return "", nil, fmt.Errorf("listexpiring height=%d cursor=%v: %w", scanHeight, cursorValue(cursor), err)
 		}
 		manifest.Pages++
@@ -324,7 +325,6 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 			}
 			updateManifestForRow(manifest, previous, row, true)
 			if err := writer.WriteJSON(row); err != nil {
-				_ = writer.Close()
 				return "", nil, err
 			}
 			previous = &row
@@ -336,14 +336,14 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 		cursor = result.NextOutpoint
 	}
 
-	if err := writer.Close(); err != nil {
-		return "", nil, err
-	}
-	finishedAt := time.Now().UTC()
 	finalInfo, err := client.GetBlockChainInfo()
 	if err != nil {
 		return "", nil, fmt.Errorf("final getblockchaininfo: %w", err)
 	}
+	if err := writer.Close(); err != nil {
+		return "", nil, err
+	}
+	finishedAt := time.Now().UTC()
 	manifest.FinalHeight = finalInfo.Blocks
 	manifest.FinalHash = finalInfo.BestBlockHash
 	manifest.SnapshotStable = finalInfo.Blocks == chainInfo.Blocks &&
@@ -415,12 +415,7 @@ func rpcClient(cfg *config) (*rpcclient.Client, error) {
 }
 
 func writeManifest(path string, manifest *exportManifest) error {
-	body, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return err
-	}
-	body = append(body, '\n')
-	return os.WriteFile(path, body, 0600)
+	return reapscan.WriteJSON(path, manifest)
 }
 
 func validateManifest(manifest *exportManifest) error {
