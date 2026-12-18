@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -39,8 +38,10 @@ type AddrManager struct {
 	addrIndex      map[string]*KnownAddress // address key to ka for all addrs.
 	addrNew        [newBucketCount]map[string]*KnownAddress
 	addrTried      [triedBucketCount]*list.List
-	started        int32
-	shutdown       int32
+	lifecycleMu    sync.Mutex
+	started        bool
+	shutdown       bool
+	stopErr        error // written by the handler before wg.Done
 	wg             sync.WaitGroup
 	quit           chan struct{}
 	nTried         int
@@ -326,6 +327,7 @@ func (a *AddrManager) getTriedBucket(netAddr *wire.NetAddressV2) int {
 // addressHandler is the main handler for the address manager.  It must be run
 // as a goroutine.
 func (a *AddrManager) addressHandler() {
+	defer a.wg.Done()
 	dumpAddressTicker := time.NewTicker(dumpAddressInterval)
 	defer dumpAddressTicker.Stop()
 out:
@@ -340,10 +342,10 @@ out:
 			break out
 		}
 	}
-	if err := a.savePeers(); err != nil {
-		log.Errorf("Failed to save %s: %v", a.peersFile, err)
+	a.stopErr = a.savePeers()
+	if a.stopErr != nil {
+		log.Errorf("Failed to save %s: %v", a.peersFile, a.stopErr)
 	}
-	a.wg.Done()
 	log.Trace("Address handler done")
 }
 
@@ -366,10 +368,13 @@ func (a *AddrManager) DeserializeNetAddress(addr string,
 // Start begins the core address handler which manages a pool of known
 // addresses, timeouts, and interval based writes.
 func (a *AddrManager) Start() {
-	// Already started?
-	if atomic.AddInt32(&a.started, 1) != 1 {
+	// Serialize the initial load and wg.Add with shutdown.
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.started || a.shutdown {
 		return
 	}
+	a.started = true
 
 	log.Trace("Starting address manager")
 
@@ -383,18 +388,19 @@ func (a *AddrManager) Start() {
 	go a.addressHandler()
 }
 
-// Stop gracefully shuts down the address manager by stopping the main handler.
+// Stop gracefully shuts down the address manager. All callers wait for
+// the final save and receive its result. Start after Stop has no effect.
 func (a *AddrManager) Stop() error {
-	if atomic.AddInt32(&a.shutdown, 1) != 1 {
-		log.Warnf("Address manager is already in the process of " +
-			"shutting down")
-		return nil
+	a.lifecycleMu.Lock()
+	if !a.shutdown {
+		a.shutdown = true
+		log.Infof("Address manager shutting down")
+		close(a.quit)
 	}
+	a.lifecycleMu.Unlock()
 
-	log.Infof("Address manager shutting down")
-	close(a.quit)
 	a.wg.Wait()
-	return nil
+	return a.stopErr
 }
 
 // AddAddresses adds new addresses to the address manager.  It enforces a max
