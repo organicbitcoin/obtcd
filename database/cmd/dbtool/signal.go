@@ -21,7 +21,11 @@ func (cmd *importCmd) importFile(target dbTarget) (importStats, error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	return cmd.importStream(ctx, file, target)
+	input, err := prepareImportInput(ctx, file)
+	if err != nil {
+		return importStats{}, errors.Join(err, file.Close())
+	}
+	return cmd.importStream(ctx, input, target)
 }
 
 // Closing the input on interrupt also wakes a blocked pipe read. The
