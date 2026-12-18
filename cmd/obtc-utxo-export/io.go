@@ -9,79 +9,78 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"hash"
 	"io"
 	"os"
-	"time"
+	"path/filepath"
 )
 
-type countingWriter struct {
-	w    io.Writer
-	hash hash.Hash
-	n    int64
-}
-
-func (w *countingWriter) Write(p []byte) (int, error) {
-	if w.hash != nil {
-		_, _ = w.hash.Write(p)
-	}
-	n, err := w.w.Write(p)
-	w.n += int64(n)
-	return n, err
-}
-
+// A snapshot becomes visible only after Close finishes the gzip stream.
+// Callers defer Abort to discard a partial export on any earlier failure.
 type jsonlGzipWriter struct {
-	file      *os.File
-	gz        *gzip.Writer
-	rawHash   hash.Hash
-	fileHash  hash.Hash
-	path      string
-	rowCount  int64
-	byteCount int64
+	file     *os.File
+	gz       *gzip.Writer
+	rawHash  hash.Hash
+	fileHash hash.Hash
+	path     string
+	err      error
 }
 
 func newJSONLGzipWriter(path string) (*jsonlGzipWriter, error) {
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(filepath.Dir(path), ".obtc-export-*")
 	if err != nil {
 		return nil, err
 	}
 	fileHash := sha256.New()
-	cw := &countingWriter{w: f, hash: fileHash}
-	gz := gzip.NewWriter(cw)
-	gz.Name = path
-	gz.ModTime = time.Unix(0, 0)
+	// Leave the gzip name and timestamp unset for path-independent hashes.
 	return &jsonlGzipWriter{
-		file:     f,
-		gz:       gz,
-		rawHash:  sha256.New(),
-		fileHash: fileHash,
-		path:     path,
+		file:    f,
+		gz:      gzip.NewWriter(io.MultiWriter(f, fileHash)),
+		rawHash: sha256.New(), fileHash: fileHash, path: path,
 	}, nil
 }
 
-func (w *jsonlGzipWriter) WriteJSON(v interface{}) error {
+func (w *jsonlGzipWriter) WriteJSON(v any) error {
+	if w.file == nil {
+		return os.ErrClosed
+	}
+	if w.err != nil {
+		return w.err
+	}
 	line, err := json.Marshal(v)
-	if err != nil {
-		return err
+	if err == nil {
+		line = append(line, '\n')
+		if _, err = w.gz.Write(line); err == nil {
+			_, _ = w.rawHash.Write(line)
+		}
 	}
-	line = append(line, '\n')
-	if _, err := w.rawHash.Write(line); err != nil {
-		return err
+	w.err = err
+	return err
+}
+
+func (w *jsonlGzipWriter) Abort() {
+	if w.file != nil {
+		_ = w.file.Close()
+		_ = os.Remove(w.file.Name())
+		w.file = nil
 	}
-	if _, err := w.gz.Write(line); err != nil {
-		return err
-	}
-	w.rowCount++
-	w.byteCount += int64(len(line))
-	return nil
 }
 
 func (w *jsonlGzipWriter) Close() error {
-	if err := w.gz.Close(); err != nil {
-		_ = w.file.Close()
-		return err
+	if w.file == nil {
+		return os.ErrClosed
 	}
-	return w.file.Close()
+	f := w.file
+	w.file = nil
+	err := errors.Join(w.err, w.gz.Close(), f.Close())
+	if err == nil {
+		err = os.Rename(f.Name(), w.path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
 func (w *jsonlGzipWriter) SHA256() string {
