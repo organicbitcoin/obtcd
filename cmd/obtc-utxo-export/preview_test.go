@@ -166,11 +166,11 @@ func TestRowFromDirectUTXOSkipsImmatureCoinbase(t *testing.T) {
 }
 
 func TestResolveDirectEndHeightRejectsInvertedRange(t *testing.T) {
-	_, err := resolveDirectEndHeight(&config{
+	_, err := (&config{
 		StartHeight:  200,
 		EndHeight:    199,
 		EndHeightSet: true,
-	}, 100, 144)
+	}).scanEnd(100, 144)
 	if err == nil {
 		t.Fatal("expected inverted range error")
 	}

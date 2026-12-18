@@ -50,6 +50,9 @@ type config struct {
 
 func main() {
 	cfg, err := parseConfig(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
 		os.Exit(2)
@@ -98,8 +101,23 @@ func parseConfig(args []string) (*config, error) {
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
-	if cfg.EndHeight >= 0 {
-		cfg.EndHeightSet = true
+	if fs.NArg() != 0 {
+		return nil, errors.New("unexpected positional arguments")
+	}
+	params, err := resolveParams(cfg.Network)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Network = params.Name
+	if cfg.InputPath != "" && cfg.NoPreview {
+		return nil, errors.New("--input requires preview output")
+	}
+	cfg.EndHeightSet = cfg.EndHeight >= 0
+	if cfg.ForkHeight < -1 || cfg.ForkHeight > math.MaxInt32 {
+		return nil, errors.New("--fork-height is outside the chain height range")
+	}
+	if err := cfg.validateRange(); err != nil {
+		return nil, err
 	}
 	cfg.Source = strings.ToLower(strings.TrimSpace(cfg.Source))
 	if cfg.Source == "direct-db" {
@@ -130,9 +148,6 @@ func parseConfig(args []string) (*config, error) {
 	}
 	if cfg.PageSize < 0 {
 		return nil, errors.New("--page-size must be >= 0")
-	}
-	if cfg.StartHeight < 0 {
-		return nil, errors.New("--start-height must be >= 0")
 	}
 	if cfg.PreviewShardSpan <= 0 {
 		return nil, errors.New("--preview-shard-span must be > 0")
@@ -222,9 +237,6 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	endHeight, err := resolveEndHeight(cfg, chainInfo, stats)
 	if err != nil {
 		return "", nil, err
-	}
-	if endHeight < cfg.StartHeight {
-		return "", nil, fmt.Errorf("end height %d is below start height %d", endHeight, cfg.StartHeight)
 	}
 
 	utxoPath := utxoPathFor(cfg.OutDir, chainInfo.Blocks, chainInfo.BestBlockHash)
@@ -329,17 +341,48 @@ func updateManifestForRow(manifest *exportManifest, previous *utxoRow, row utxoR
 
 func resolveEndHeight(cfg *config, chainInfo *btcjson.GetBlockChainInfoResult,
 	stats *btcjson.ExpiryIndexStatsResult) (int, error) {
+	var window uint64
+	if stats.NetworkParams != nil {
+		window = stats.NetworkParams.WindowBlocks
+	}
+	return cfg.scanEnd(chainInfo.Blocks, window)
+}
+
+func (cfg *config) validateRange() error {
+	if cfg.StartHeight < 0 || cfg.StartHeight > math.MaxInt32 {
+		return errors.New("--start-height is outside the chain height range")
+	}
+	if cfg.EndHeight < -1 || cfg.EndHeight > math.MaxInt32 {
+		return errors.New("--end-height is outside the chain height range")
+	}
+	if cfg.EndHeightSet && cfg.EndHeight < cfg.StartHeight {
+		return fmt.Errorf("end height %d is below start height %d", cfg.EndHeight, cfg.StartHeight)
+	}
+	return nil
+}
+
+// Both the RPC cursor and the export manifest use signed 32-bit heights.
+func (cfg *config) scanEnd(tip int32, window uint64) (int, error) {
+	if err := cfg.validateRange(); err != nil {
+		return 0, err
+	}
+	if tip < 0 {
+		return 0, fmt.Errorf("negative snapshot height %d", tip)
+	}
 	if cfg.EndHeightSet {
 		return cfg.EndHeight, nil
 	}
-	if stats.NetworkParams == nil || stats.NetworkParams.WindowBlocks == 0 {
+	if window == 0 {
 		return 0, errors.New("--end-height is required when expiry network params are unavailable")
 	}
-	end := int64(chainInfo.Blocks) + int64(stats.NetworkParams.WindowBlocks)
-	if end > math.MaxInt32 {
-		return 0, fmt.Errorf("computed end height %d exceeds int32 RPC parameter range", end)
+	if window > uint64(math.MaxInt32-tip) {
+		return 0, errors.New("computed end height exceeds the chain height range")
 	}
-	return int(end), nil
+	end := int(tip) + int(window)
+	if end < cfg.StartHeight {
+		return 0, fmt.Errorf("end height %d is below start height %d", end, cfg.StartHeight)
+	}
+	return end, nil
 }
 
 func rpcClient(cfg *config) (*rpcclient.Client, error) {

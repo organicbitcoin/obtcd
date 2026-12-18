@@ -72,7 +72,7 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 			snapshot.Hash, utxoStateHash)
 	}
 
-	endHeight, err := resolveDirectEndHeight(cfg, snapshot.Height, expiryParams.WindowBlocks)
+	endHeight, err := cfg.scanEnd(snapshot.Height, expiryParams.WindowBlocks)
 	if err != nil {
 		return "", nil, err
 	}
@@ -186,21 +186,6 @@ func rowFromDirectUTXO(entry blockchain.UTXOSnapshotEntry, snapshotHeight int32,
 		ScriptPubKeyLength:    len(entry.PkScript),
 		ScriptPubKeySHA256Hex: hex.EncodeToString(scriptHash[:]),
 	}, true, false, nil
-}
-
-func resolveDirectEndHeight(cfg *config, snapshotHeight int32, windowBlocks uint64) (int, error) {
-	if cfg.EndHeightSet {
-		if cfg.EndHeight < cfg.StartHeight {
-			return 0, fmt.Errorf("end height %d is below start height %d",
-				cfg.EndHeight, cfg.StartHeight)
-		}
-		return cfg.EndHeight, nil
-	}
-	end := int64(snapshotHeight) + int64(windowBlocks)
-	if end > int64(^uint(0)>>1) {
-		return 0, fmt.Errorf("computed end height %d overflows int", end)
-	}
-	return int(end), nil
 }
 
 func resolveDBNet(network string) (wire.BitcoinNet, error) {
