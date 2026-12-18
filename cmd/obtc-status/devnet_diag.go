@@ -437,7 +437,11 @@ func readDiagnosticTip(ctx context.Context, caller rpcCaller, params *chaincfg.P
 	if info.Chain != params.Name {
 		return diagnosticTip{}, fmt.Errorf("node reports chain %q, expected %q", info.Chain, params.Name)
 	}
-	if info.Blocks < 0 || len(info.BestBlockHash) != chainhash.MaxHashStringSize {
+	return chainTipFromInfo(&info)
+}
+
+func chainTipFromInfo(info *btcjson.GetBlockChainInfoResult) (diagnosticTip, error) {
+	if info.Chain == "" || info.Blocks < 0 || len(info.BestBlockHash) != chainhash.MaxHashStringSize {
 		return diagnosticTip{}, fmt.Errorf("invalid chain tip at height %d", info.Blocks)
 	}
 	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
