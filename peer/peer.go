@@ -536,12 +536,20 @@ func (p *Peer) UpdateLastAnnouncedBlock(blkHash *chainhash.Hash) {
 	p.statsMtx.Unlock()
 }
 
+// inventoryKey compares announcements by content, including when a peer
+// and the local node allocated separate vectors for the same object.
+// The witness bit only selects the encoding for a subsequent getdata.
+func inventoryKey(iv wire.InvVect) wire.InvVect {
+	iv.Type &^= wire.InvWitnessFlag
+	return iv
+}
+
 // AddKnownInventory adds the passed inventory to the cache of known inventory
 // for the peer.
 //
 // This function is safe for concurrent access.
 func (p *Peer) AddKnownInventory(invVect *wire.InvVect) {
-	p.knownInventory.Add(invVect)
+	p.knownInventory.Add(inventoryKey(*invVect))
 }
 
 // StatsSnapshot returns a snapshot of the current peer flags and statistics.
@@ -1729,11 +1737,16 @@ out:
 			// No handshake?  They'll find out soon enough.
 			if p.VersionKnown() {
 				// If this is a new block, then we'll blast it
-				// out immediately, sipping the inv trickle
+				// out immediately, skipping the inv trickle
 				// queue.
 				if iv.Type == wire.InvTypeBlock ||
 					iv.Type == wire.InvTypeWitnessBlock {
 
+					// Several copies may already have been queued.
+					if p.knownInventory.Contains(inventoryKey(*iv)) {
+						continue
+					}
+					p.AddKnownInventory(iv)
 					invMsg := wire.NewMsgInvSizeHint(1)
 					invMsg.AddInvVect(iv)
 					waiting = queuePacket(outMsg{msg: invMsg},
@@ -1760,7 +1773,7 @@ out:
 
 				// Don't send inventory that became known after
 				// the initial check.
-				if p.knownInventory.Contains(iv) {
+				if p.knownInventory.Contains(inventoryKey(*iv)) {
 					continue
 				}
 
@@ -1966,7 +1979,7 @@ func (p *Peer) QueueMessageWithEncoding(msg wire.Message, doneChan chan<- struct
 func (p *Peer) QueueInventory(invVect *wire.InvVect) {
 	// Don't add the inventory to the send queue if the peer is already
 	// known to have it.
-	if p.knownInventory.Contains(invVect) {
+	if p.knownInventory.Contains(inventoryKey(*invVect)) {
 		return
 	}
 
@@ -1977,7 +1990,9 @@ func (p *Peer) QueueInventory(invVect *wire.InvVect) {
 		return
 	}
 
-	p.outputInvChan <- invVect
+	// Keep the queued value independent of the caller's vector.
+	queued := *invVect
+	p.outputInvChan <- &queued
 }
 
 // Connected returns whether or not the peer is currently connected.
