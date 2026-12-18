@@ -83,3 +83,78 @@ func TestOutboundLookupIsolation(t *testing.T) {
 		})
 	}
 }
+
+// A query sent to a handler that has exited must terminate on its own.
+// Each case uses a private, unbuffered queue just like a running server.
+func TestStoppedPeerQueries(t *testing.T) {
+	for _, op := range []string{"count", "group", "peers", "targets", "connect", "remove-id", "remove-address", "disconnect-id", "disconnect-address"} {
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			s := &server{query: make(chan interface{}), quit: make(chan struct{})}
+			cm := &rpcConnManager{server: s}
+			const addr = "127.0.0.1:18602"
+			started := make(chan struct{})
+			done := make(chan interface{}, 1)
+			go func() {
+				close(started)
+				switch op {
+				case "count":
+					done <- cm.ConnectedCount()
+				case "group":
+					done <- s.OutboundGroupCount("local")
+				case "peers":
+					done <- cm.ConnectedPeers()
+				case "targets":
+					done <- cm.PersistentPeers()
+				case "connect":
+					done <- cm.Connect(addr, true)
+				case "remove-id":
+					done <- cm.RemoveByID(1)
+				case "remove-address":
+					done <- cm.RemoveByAddr(addr)
+				case "disconnect-id":
+					done <- cm.DisconnectByID(1)
+				case "disconnect-address":
+					done <- cm.DisconnectByAddr(addr)
+				}
+			}()
+			<-started
+			close(s.quit)
+			select {
+			case result := <-done:
+				switch op {
+				case "count", "group", "peers", "targets":
+					require.Empty(t, result)
+				default:
+					err, ok := result.(error)
+					require.True(t, ok)
+					require.Error(t, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("query still waiting for a stopped peer handler")
+			}
+		})
+	}
+}
+
+// Once the handler has accepted a query, it must finish the exchange.
+// In particular, its reply must never be stranded on an unbuffered send.
+func TestAcceptedPeerQueryAtShutdown(t *testing.T) {
+	s := &server{query: make(chan interface{}), quit: make(chan struct{})}
+	done := make(chan int32, 1)
+	go func() { done <- s.ConnectedCount() }()
+	var msg getConnCountMsg
+	select {
+	case q := <-s.query:
+		msg = q.(getConnCountMsg)
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not receive query")
+	}
+	close(s.quit)
+	select {
+	case msg.reply <- 7:
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller abandoned an accepted query")
+	}
+	require.Equal(t, int32(7), <-done)
+}

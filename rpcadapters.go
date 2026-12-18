@@ -86,11 +86,13 @@ func (cm *rpcConnManager) Connect(addr string, permanent bool) error {
 		return err
 	}
 	replyChan := make(chan error)
-	cm.server.query <- connectNodeMsg{
+	if err := cm.server.submitPeerQuery(connectNodeMsg{
 		addr:      addr,
 		dst:       dst,
 		permanent: permanent,
 		reply:     replyChan,
+	}); err != nil {
+		return err
 	}
 	return <-replyChan
 }
@@ -103,9 +105,11 @@ func (cm *rpcConnManager) Connect(addr string, permanent bool) error {
 // rpcserverConnManager interface implementation.
 func (cm *rpcConnManager) RemoveByID(id int32) error {
 	replyChan := make(chan error)
-	cm.server.query <- removeNodeMsg{
+	if err := cm.server.submitPeerQuery(removeNodeMsg{
 		id:    id,
 		reply: replyChan,
+	}); err != nil {
+		return err
 	}
 	return <-replyChan
 }
@@ -118,9 +122,11 @@ func (cm *rpcConnManager) RemoveByID(id int32) error {
 // rpcserverConnManager interface implementation.
 func (cm *rpcConnManager) RemoveByAddr(addr string) error {
 	replyChan := make(chan error)
-	cm.server.query <- removeNodeMsg{
+	if err := cm.server.submitPeerQuery(removeNodeMsg{
 		addr:  addr,
 		reply: replyChan,
+	}); err != nil {
+		return err
 	}
 	return <-replyChan
 }
@@ -133,9 +139,11 @@ func (cm *rpcConnManager) RemoveByAddr(addr string) error {
 // rpcserverConnManager interface implementation.
 func (cm *rpcConnManager) DisconnectByID(id int32) error {
 	replyChan := make(chan error)
-	cm.server.query <- disconnectNodeMsg{
+	if err := cm.server.submitPeerQuery(disconnectNodeMsg{
 		cmp:   func(sp *serverPeer) bool { return sp.ID() == id },
 		reply: replyChan,
+	}); err != nil {
+		return err
 	}
 	return <-replyChan
 }
@@ -148,9 +156,11 @@ func (cm *rpcConnManager) DisconnectByID(id int32) error {
 // rpcserverConnManager interface implementation.
 func (cm *rpcConnManager) DisconnectByAddr(addr string) error {
 	replyChan := make(chan error)
-	cm.server.query <- disconnectNodeMsg{
+	if err := cm.server.submitPeerQuery(disconnectNodeMsg{
 		cmp:   func(sp *serverPeer) bool { return sp.Addr() == addr },
 		reply: replyChan,
+	}); err != nil {
+		return err
 	}
 	return <-replyChan
 }
@@ -178,7 +188,9 @@ func (cm *rpcConnManager) NetTotals() (uint64, uint64) {
 // rpcserverConnManager interface implementation.
 func (cm *rpcConnManager) ConnectedPeers() []rpcserverPeer {
 	replyChan := make(chan []*serverPeer)
-	cm.server.query <- getPeersMsg{reply: replyChan}
+	if err := cm.server.submitPeerQuery(getPeersMsg{reply: replyChan}); err != nil {
+		return nil
+	}
 	serverPeers := <-replyChan
 
 	// Convert to RPC server peers.
@@ -196,7 +208,9 @@ func (cm *rpcConnManager) ConnectedPeers() []rpcserverPeer {
 // rpcserverConnManager interface implementation.
 func (cm *rpcConnManager) PersistentPeers() []persistentPeerInfo {
 	reply := make(chan []persistentPeerInfo)
-	cm.server.query <- getAddedNodesMsg{reply: reply}
+	if err := cm.server.submitPeerQuery(getAddedNodesMsg{reply: reply}); err != nil {
+		return nil
+	}
 	return <-reply
 }
 

@@ -2084,6 +2084,18 @@ func (s *server) connectOutbound(addr string, dst net.Addr, permanent bool) {
 	go s.connManager.Connect(req)
 }
 
+// submitPeerQuery hands a query to the peer handler or stops waiting when
+// the server exits. The channel is unbuffered and only the active handler
+// receives from it, so a successful send always has exactly one reply.
+func (s *server) submitPeerQuery(msg interface{}) error {
+	select {
+	case s.query <- msg:
+		return nil
+	case <-s.quit:
+		return errors.New("peer handler is shutting down")
+	}
+}
+
 // handleQuery is the central handler for all queries and commands from other
 // goroutines related to peer state.
 func (s *server) handleQuery(state *peerState, querymsg interface{}) {
@@ -2445,7 +2457,6 @@ cleanup:
 		case <-s.peerHeightsUpdate:
 		case <-s.relayInv:
 		case <-s.broadcast:
-		case <-s.query:
 		default:
 			break cleanup
 		}
@@ -2483,7 +2494,9 @@ func (s *server) BroadcastMessage(msg wire.Message, exclPeers ...*serverPeer) {
 func (s *server) ConnectedCount() int32 {
 	replyChan := make(chan int32)
 
-	s.query <- getConnCountMsg{reply: replyChan}
+	if err := s.submitPeerQuery(getConnCountMsg{reply: replyChan}); err != nil {
+		return 0
+	}
 
 	return <-replyChan
 }
@@ -2492,7 +2505,9 @@ func (s *server) ConnectedCount() int32 {
 // outbound group key.
 func (s *server) OutboundGroupCount(key string) int {
 	replyChan := make(chan int)
-	s.query <- getOutboundGroup{key: key, reply: replyChan}
+	if err := s.submitPeerQuery(getOutboundGroup{key: key, reply: replyChan}); err != nil {
+		return 0
+	}
 	return <-replyChan
 }
 
