@@ -165,47 +165,45 @@ type wsNotificationManager struct {
 // in or quit channels are closed, and closes out before returning, without
 // waiting to send any variables still remaining in the queue.
 func queueHandler(in <-chan interface{}, out chan<- interface{}, quit <-chan struct{}) {
+	defer close(out)
 	var q []interface{}
-	var dequeue chan<- interface{}
-	skipQueue := out
-	var next interface{}
-out:
+	head := 0
 	for {
+		var dequeue chan<- interface{}
+		var next interface{}
+		if len(q) > 0 {
+			dequeue = out
+			next = q[head]
+		}
 		select {
 		case n, ok := <-in:
 			if !ok {
-				// Sender closed input channel.
-				break out
+				return
 			}
-
-			// Either send to out immediately if skipQueue is
-			// non-nil (queue is empty) and reader is ready,
-			// or append to the queue and send later.
-			select {
-			case skipQueue <- n:
-			default:
-				q = append(q, n)
-				dequeue = out
-				skipQueue = nil
-				next = q[0]
-			}
-
-		case dequeue <- next:
-			copy(q, q[1:])
-			q[len(q)-1] = nil // avoid leak
-			q = q[:len(q)-1]
 			if len(q) == 0 {
-				dequeue = nil
-				skipQueue = out
-			} else {
-				next = q[0]
+				// Bypass the queue if a reader is already waiting.
+				select {
+				case out <- n:
+					continue
+				default:
+				}
 			}
-
+			q = append(q, n)
+		case dequeue <- next:
+			q[head] = nil
+			head++
+			// Reclaim the prefix only after removing at least as many
+			// items as we have left. Each move is paid for by a dequeue.
+			if head >= len(q)-head {
+				n := copy(q, q[head:])
+				clear(q[n:])
+				q = q[:n]
+				head = 0
+			}
 		case <-quit:
-			break out
+			return
 		}
 	}
-	close(out)
 }
 
 // queueHandler maintains a queue of notifications and notification handler
@@ -284,11 +282,10 @@ type wsClientFilter struct {
 	unspent map[wire.OutPoint]struct{}
 }
 
-// newWSClientFilter creates a new, empty wsClientFilter struct to be used
-// for a websocket client.
+// newWSClientFilter installs a validated set of addresses and outpoints.
 //
 // NOTE: This extension was ported from github.com/decred/dcrd
-func newWSClientFilter(addresses []string, unspentOutPoints []wire.OutPoint, params *chaincfg.Params) *wsClientFilter {
+func newWSClientFilter(addresses []btcutil.Address, unspentOutPoints []*wire.OutPoint) *wsClientFilter {
 	filter := &wsClientFilter{
 		pubKeyHashes:        map[[ripemd160.Size]byte]struct{}{},
 		scriptHashes:        map[[ripemd160.Size]byte]struct{}{},
@@ -298,11 +295,11 @@ func newWSClientFilter(addresses []string, unspentOutPoints []wire.OutPoint, par
 		unspent:             make(map[wire.OutPoint]struct{}, len(unspentOutPoints)),
 	}
 
-	for _, s := range addresses {
-		filter.addAddressStr(s, params)
+	for _, addr := range addresses {
+		filter.addAddress(addr)
 	}
 	for i := range unspentOutPoints {
-		filter.addUnspentOutPoint(&unspentOutPoints[i])
+		filter.addUnspentOutPoint(unspentOutPoints[i])
 	}
 
 	return filter
@@ -337,21 +334,6 @@ func (f *wsClientFilter) addAddress(a btcutil.Address) {
 	}
 
 	f.otherAddresses[a.EncodeAddress()] = struct{}{}
-}
-
-// addAddressStr parses an address from a string and then adds it to the
-// wsClientFilter using addAddress.
-//
-// NOTE: This extension was ported from github.com/decred/dcrd
-func (f *wsClientFilter) addAddressStr(s string, params *chaincfg.Params) {
-	// If address can't be decoded, no point in saving it since it should also
-	// impossible to create the address from an inspected transaction output
-	// script.
-	a, err := btcutil.DecodeAddress(s, params)
-	if err != nil {
-		return
-	}
-	f.addAddress(a)
 }
 
 // existsAddress returns true if the passed address has been added to the
@@ -653,6 +635,15 @@ func (m *wsNotificationManager) UnregisterBlockUpdates(wsc *wsClient) {
 	m.queueRegistration(wsc, (*notificationUnregisterBlocks)(wsc))
 }
 
+// spendingInputs excludes the null outpoint encoded by a coinbase.
+// Both live notifications and historical rescans still check its outputs.
+func spendingInputs(tx *wire.MsgTx) []*wire.TxIn {
+	if blockchain.IsCoinBaseTx(tx) {
+		return nil
+	}
+	return tx.TxIn
+}
+
 // subscribedClients returns the set of all websocket client quit channels that
 // are registered to receive notifications regarding tx, either due to tx
 // spending a watched output or outputting to a watched address.  Matching
@@ -666,7 +657,7 @@ func (m *wsNotificationManager) subscribedClients(tx *btcutil.Tx,
 	subscribed := make(map[chan struct{}]struct{})
 
 	msgTx := tx.MsgTx()
-	for _, input := range msgTx.TxIn {
+	for _, input := range spendingInputs(msgTx) {
 		for quitChan, wsc := range clients {
 			wsc.Lock()
 			filter := wsc.filterData
@@ -1148,7 +1139,7 @@ func (m *wsNotificationManager) notifyForTxIns(ops map[wire.OutPoint]map[chan st
 
 	txHex := ""
 	wscNotified := make(map[chan struct{}]struct{})
-	for _, txIn := range tx.MsgTx().TxIn {
+	for _, txIn := range spendingInputs(tx.MsgTx()) {
 		prevOut := &txIn.PreviousOutPoint
 		if cmap, ok := ops[*prevOut]; ok {
 			if txHex == "" {
@@ -1841,8 +1832,7 @@ cleanup:
 
 // outHandler handles all outgoing messages for the websocket connection.  It
 // must be run as a goroutine.  It uses a buffered channel to serialize output
-// messages while allowing the sender to continue running asynchronously.  It
-// must be run as a goroutine.
+// messages while allowing the sender to continue running asynchronously.
 func (c *wsClient) outHandler() {
 out:
 	for {
@@ -1851,12 +1841,12 @@ out:
 		select {
 		case r := <-c.sendChan:
 			err := c.conn.WriteMessage(websocket.TextMessage, r.msg)
+			if r.doneChan != nil {
+				r.doneChan <- err == nil
+			}
 			if err != nil {
 				c.Disconnect()
 				break out
-			}
-			if r.doneChan != nil {
-				r.doneChan <- true
 			}
 
 		case <-c.quit:
@@ -2060,29 +2050,23 @@ func handleWebsocketHelp(wsc *wsClient, icmd interface{}) (interface{}, error) {
 //
 // NOTE: This extension is ported from github.com/decred/dcrd
 func handleLoadTxFilter(wsc *wsClient, icmd interface{}) (interface{}, error) {
-	cmd := icmd.(*btcjson.LoadTxFilterCmd)
-
-	outPoints := make([]wire.OutPoint, len(cmd.OutPoints))
-	for i := range cmd.OutPoints {
-		hash, err := chainhash.NewHashFromStr(cmd.OutPoints[i].Hash)
-		if err != nil {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCInvalidParameter,
-				Message: err.Error(),
-			}
-		}
-		outPoints[i] = wire.OutPoint{
-			Hash:  *hash,
-			Index: cmd.OutPoints[i].Index,
-		}
+	cmd, ok := icmd.(*btcjson.LoadTxFilterCmd)
+	if !ok || cmd == nil {
+		return nil, btcjson.ErrRPCInternal
+	}
+	addresses, err := decodeWSAddresses(cmd.Addresses, wsc.server.cfg.ChainParams)
+	if err != nil {
+		return nil, err
 	}
 
-	params := wsc.server.cfg.ChainParams
+	outPoints, err := deserializeOutpoints(cmd.OutPoints, btcjson.ErrRPCInvalidParameter)
+	if err != nil {
+		return nil, err
+	}
 
 	wsc.Lock()
 	if cmd.Reload || wsc.filterData == nil {
-		wsc.filterData = newWSClientFilter(cmd.Addresses, outPoints,
-			params)
+		wsc.filterData = newWSClientFilter(addresses, outPoints)
 		wsc.Unlock()
 	} else {
 		// A concurrent reload may replace filterData after releasing
@@ -2091,11 +2075,11 @@ func handleLoadTxFilter(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		wsc.Unlock()
 
 		filter.mu.Lock()
-		for _, a := range cmd.Addresses {
-			filter.addAddressStr(a, params)
+		for _, a := range addresses {
+			filter.addAddress(a)
 		}
 		for i := range outPoints {
-			filter.addUnspentOutPoint(&outPoints[i])
+			filter.addUnspentOutPoint(outPoints[i])
 		}
 		filter.mu.Unlock()
 	}
@@ -2131,7 +2115,7 @@ func handleNotifySpent(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		return nil, btcjson.ErrRPCInternal
 	}
 
-	outpoints, err := deserializeOutpoints(cmd.OutPoints)
+	outpoints, err := deserializeOutpoints(cmd.OutPoints, btcjson.ErrRPCDecodeHexString)
 	if err != nil {
 		return nil, err
 	}
@@ -2168,14 +2152,12 @@ func handleNotifyReceived(wsc *wsClient, icmd interface{}) (interface{}, error) 
 		return nil, btcjson.ErrRPCInternal
 	}
 
-	// Decode addresses to validate input, but the strings slice is used
-	// directly if these are all ok.
-	err := checkAddressValidity(cmd.Addresses, wsc.server.cfg.ChainParams)
+	addresses, err := watchAddressKeys(cmd.Addresses, wsc.server.cfg.ChainParams)
 	if err != nil {
 		return nil, err
 	}
 
-	wsc.server.ntfnMgr.RegisterTxOutAddressRequests(wsc, cmd.Addresses)
+	wsc.server.ntfnMgr.RegisterTxOutAddressRequests(wsc, addresses)
 	return nil, nil
 }
 
@@ -2187,7 +2169,7 @@ func handleStopNotifySpent(wsc *wsClient, icmd interface{}) (interface{}, error)
 		return nil, btcjson.ErrRPCInternal
 	}
 
-	outpoints, err := deserializeOutpoints(cmd.OutPoints)
+	outpoints, err := deserializeOutpoints(cmd.OutPoints, btcjson.ErrRPCDecodeHexString)
 	if err != nil {
 		return nil, err
 	}
@@ -2207,50 +2189,74 @@ func handleStopNotifyReceived(wsc *wsClient, icmd interface{}) (interface{}, err
 		return nil, btcjson.ErrRPCInternal
 	}
 
-	// Decode addresses to validate input, but the strings slice is used
-	// directly if these are all ok.
-	err := checkAddressValidity(cmd.Addresses, wsc.server.cfg.ChainParams)
+	addresses, err := watchAddressKeys(cmd.Addresses, wsc.server.cfg.ChainParams)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, addr := range cmd.Addresses {
+	for _, addr := range addresses {
 		wsc.server.ntfnMgr.UnregisterTxOutAddressRequest(wsc, addr)
 	}
 
 	return nil, nil
 }
 
-// checkAddressValidity checks the validity of each address in the passed
-// string slice. It does this by attempting to decode each address using the
-// current active network parameters. If any single address fails to decode
-// properly, the function returns an error. Otherwise, nil is returned.
-func checkAddressValidity(addrs []string, params *chaincfg.Params) error {
-	for _, addr := range addrs {
-		_, err := btcutil.DecodeAddress(addr, params)
-		if err != nil {
-			return &btcjson.RPCError{
-				Code: btcjson.ErrRPCInvalidAddressOrKey,
-				Message: fmt.Sprintf("Invalid address or key: %v",
-					addr),
-			}
+// Decode the whole batch before changing a subscription or replacing a
+// filter. A recognized witness prefix can belong to a different network.
+func decodeWSAddresses(text []string, params *chaincfg.Params) ([]btcutil.Address, error) {
+	addrs := make([]btcutil.Address, 0, len(text))
+	for _, s := range text {
+		addr, err := btcutil.DecodeAddress(s, params)
+		if err != nil || !addr.IsForNet(params) {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidAddressOrKey,
+				fmt.Sprintf("Invalid address or key: %v", s))
 		}
+		addrs = append(addrs, addr)
 	}
-	return nil
+	return addrs, nil
 }
 
-// deserializeOutpoints deserializes each serialized outpoint.
-func deserializeOutpoints(serializedOuts []btcjson.OutPoint) ([]*wire.OutPoint, error) {
-	outpoints := make([]*wire.OutPoint, 0, len(serializedOuts))
-	for i := range serializedOuts {
-		blockHash, err := chainhash.NewHashFromStr(serializedOuts[i].Hash)
-		if err != nil {
-			return nil, rpcDecodeHexError(serializedOuts[i].Hash)
-		}
-		index := serializedOuts[i].Index
-		outpoints = append(outpoints, wire.NewOutPoint(blockHash, index))
+// Address subscriptions and legacy rescans use the same keys as
+// notifyForTxOuts. Keep typed keys in loadtxfilter so it can still
+// distinguish exact public keys from public key hashes.
+func watchAddressKeys(text []string, params *chaincfg.Params) ([]string, error) {
+	addrs, err := decodeWSAddresses(text, params)
+	if err != nil {
+		return nil, err
 	}
+	keys := make([]string, 0, len(addrs))
+	seen := make(map[string]struct{}, len(addrs))
+	for _, addr := range addrs {
+		key := addr.EncodeAddress()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
 
+// deserializeOutpoints validates the entire request and collapses duplicates
+// in first-seen order. loadtxfilter uses a different RPC error code from
+// notifyspent, stopnotifyspent and rescan for an invalid hash.
+func deserializeOutpoints(points []btcjson.OutPoint, code btcjson.RPCErrorCode) ([]*wire.OutPoint, error) {
+	outpoints := make([]*wire.OutPoint, 0, len(points))
+	seen := make(map[wire.OutPoint]struct{}, len(points))
+	for _, point := range points {
+		hash, err := chainhash.NewHashFromStr(point.Hash)
+		if err != nil || point.Hash == "" {
+			rpcErr := rpcDecodeHexError(point.Hash)
+			rpcErr.Code = code
+			return nil, rpcErr
+		}
+		op := wire.OutPoint{Hash: *hash, Index: point.Index}
+		if _, ok := seen[op]; ok {
+			continue
+		}
+		seen[op] = struct{}{}
+		outpoints = append(outpoints, &op)
+	}
 	return outpoints, nil
 }
 
@@ -2312,7 +2318,7 @@ func rescanBlock(wsc *wsClient, lookups *rescanKeys, blk *btcutil.Block) {
 
 		// We'll start by iterating over the transaction's inputs to
 		// determine if it spends an outpoint/script in our filter list.
-		for _, txin := range tx.MsgTx().TxIn {
+		for _, txin := range spendingInputs(tx.MsgTx()) {
 			// If it spends an outpoint, we'll dispatch a spend
 			// notification for the transaction.
 			if _, ok := lookups.unspent[txin.PreviousOutPoint]; ok {
@@ -2355,7 +2361,7 @@ func rescanBlock(wsc *wsClient, lookups *rescanKeys, blk *btcutil.Block) {
 
 			// If it is, we'll also dispatch a spend notification
 			// for this transaction if we haven't already.
-			if _, ok := lookups.addrs[addr.String()]; ok {
+			if _, ok := lookups.addrs[addr.EncodeAddress()]; ok {
 				if spentNotified {
 					continue
 				}
@@ -2383,7 +2389,7 @@ func rescanBlock(wsc *wsClient, lookups *rescanKeys, blk *btcutil.Block) {
 				txout.PkScript, wsc.server.cfg.ChainParams)
 
 			for _, addr := range addrs {
-				if _, ok := lookups.addrs[addr.String()]; !ok {
+				if _, ok := lookups.addrs[addr.EncodeAddress()]; !ok {
 					continue
 				}
 
@@ -2439,20 +2445,14 @@ func rescanBlockFilter(filter *wsClientFilter, matches map[wire.OutPoint]struct{
 		// to the result.  It shouldn't be added twice.
 		added := false
 
-		// Scan inputs if not a coinbase transaction.
-		if !blockchain.IsCoinBaseTx(msgTx) {
-			for _, input := range msgTx.TxIn {
-				op := input.PreviousOutPoint
-				if _, ok := matches[op]; !ok && !filter.existsUnspentOutPoint(&op) {
-					continue
-				}
-				if !added {
-					transactions = append(
-						transactions,
-						txHexString(msgTx))
-					added = true
-				}
+		for _, input := range spendingInputs(msgTx) {
+			op := input.PreviousOutPoint
+			if _, ok := matches[op]; !ok && !filter.existsUnspentOutPoint(&op) {
+				continue
 			}
+			transactions = append(transactions, txHexString(msgTx))
+			added = true
+			break
 		}
 
 		// Scan outputs.
@@ -2594,7 +2594,7 @@ func descendantBlock(prevHash *chainhash.Hash, curBlock *btcutil.Block) error {
 // amount of memory that we'll allocate to a given rescan. Every so often,
 // we'll send back a rescan progress notification to the websockets client. The
 // final block and block hash that we've scanned will be returned.
-func scanBlockChunks(wsc *wsClient, cmd *btcjson.RescanCmd, lookups *rescanKeys, minBlock,
+func scanBlockChunks(wsc *wsClient, addresses []string, lookups *rescanKeys, minBlock,
 	maxBlock int32, startHash *chainhash.Hash) (
 	*btcutil.Block, *chainhash.Hash, error) {
 
@@ -2663,7 +2663,7 @@ fetchRange:
 			// Enqueue both watches before allowing the next block through.
 			n := wsc.server.ntfnMgr
 			registered := n.RegisterSpentRequests(wsc, lookups.unspentSlice()) &&
-				n.RegisterTxOutAddressRequests(wsc, cmd.Addresses)
+				n.RegisterTxOutAddressRequests(wsc, addresses)
 			close(pauseGuard)
 			if !registered {
 				return nil, nil, nil
@@ -2772,18 +2772,15 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		return nil, btcjson.ErrRPCInternal
 	}
 
-	outpoints := make([]*wire.OutPoint, 0, len(cmd.OutPoints))
-	for i := range cmd.OutPoints {
-		cmdOutpoint := &cmd.OutPoints[i]
-		blockHash, err := chainhash.NewHashFromStr(cmdOutpoint.Hash)
-		if err != nil {
-			return nil, rpcDecodeHexError(cmdOutpoint.Hash)
-		}
-		outpoint := wire.NewOutPoint(blockHash, cmdOutpoint.Index)
-		outpoints = append(outpoints, outpoint)
+	outpoints, err := deserializeOutpoints(cmd.OutPoints, btcjson.ErrRPCDecodeHexString)
+	if err != nil {
+		return nil, err
 	}
-
-	numAddrs := len(cmd.Addresses)
+	addresses, err := watchAddressKeys(cmd.Addresses, wsc.server.cfg.ChainParams)
+	if err != nil {
+		return nil, err
+	}
+	numAddrs := len(addresses)
 	if numAddrs == 1 {
 		rpcsLog.Info("Beginning rescan for 1 address")
 	} else {
@@ -2795,7 +2792,7 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		addrs:   map[string]struct{}{},
 		unspent: map[wire.OutPoint]struct{}{},
 	}
-	for _, addrStr := range cmd.Addresses {
+	for _, addrStr := range addresses {
 		lookups.addrs[addrStr] = struct{}{}
 	}
 	for _, outpoint := range outpoints {
@@ -2845,7 +2842,7 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		// which will notify the clients of any address deposits or output
 		// spends.
 		lastBlock, lastBlockHash, err = scanBlockChunks(
-			wsc, cmd, &lookups, minBlock, maxBlock, minBlockHash,
+			wsc, addresses, &lookups, minBlock, maxBlock, minBlockHash,
 		)
 		if err != nil {
 			return nil, err

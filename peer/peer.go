@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -470,13 +471,10 @@ type Peer struct {
 
 	wireEncoding wire.MessageEncoding
 
-	knownInventory     lru.Cache
-	prevGetBlocksMtx   sync.Mutex
-	prevGetBlocksBegin *chainhash.Hash
-	prevGetBlocksStop  *chainhash.Hash
-	prevGetHdrsMtx     sync.Mutex
-	prevGetHdrsBegin   *chainhash.Hash
-	prevGetHdrsStop    *chainhash.Hash
+	knownInventory lru.Cache
+	locatorMu      sync.Mutex
+	prevGetBlocks  locatorRequest
+	prevGetHdrs    locatorRequest
 
 	// These fields keep track of statistics for the peer and are protected
 	// by the statsMtx mutex.
@@ -490,6 +488,7 @@ type Peer struct {
 	lastPingTime       time.Time // Time we sent last ping.
 	lastPingMicros     int64     // Time for last ping to return.
 
+	outputMu      sync.RWMutex // serializes the final drain with queue producers
 	stallControl  chan stallControlMsg
 	outputQueue   chan outMsg
 	sendQueue     chan outMsg
@@ -536,12 +535,20 @@ func (p *Peer) UpdateLastAnnouncedBlock(blkHash *chainhash.Hash) {
 	p.statsMtx.Unlock()
 }
 
+// inventoryKey compares announcements by content, including when a peer
+// and the local node allocated separate vectors for the same object.
+// The witness bit only selects the encoding for a subsequent getdata.
+func inventoryKey(iv wire.InvVect) wire.InvVect {
+	iv.Type &^= wire.InvWitnessFlag
+	return iv
+}
+
 // AddKnownInventory adds the passed inventory to the cache of known inventory
 // for the peer.
 //
 // This function is safe for concurrent access.
 func (p *Peer) AddKnownInventory(invVect *wire.InvVect) {
-	p.knownInventory.Add(invVect)
+	p.knownInventory.Add(inventoryKey(*invVect))
 }
 
 // StatsSnapshot returns a snapshot of the current peer flags and statistics.
@@ -911,93 +918,86 @@ func (p *Peer) PushAddrV2Msg(addrs []*wire.NetAddressV2) (
 	return m.AddrList, nil
 }
 
-// PushGetBlocksMsg sends a getblocks message for the provided block locator
-// and stop hash.  It will ignore back-to-back duplicate requests.
-//
-// This function is safe for concurrent access.
-func (p *Peer) PushGetBlocksMsg(locator blockchain.BlockLocator, stopHash *chainhash.Hash) error {
-	// Extract the begin hash from the block locator, if one was specified,
-	// to use for filtering duplicate getblocks requests.
-	var beginHash *chainhash.Hash
-	if len(locator) > 0 {
-		beginHash = locator[0]
-	}
+// locatorRequest records the last validated request of one kind.
+// The message and the history share a snapshot of the caller's hashes.
+type locatorRequest struct {
+	hashes []chainhash.Hash
+	stop   chainhash.Hash
+}
 
-	// Filter duplicate getblocks requests.
-	p.prevGetBlocksMtx.Lock()
-	isDuplicate := p.prevGetBlocksStop != nil && p.prevGetBlocksBegin != nil &&
-		beginHash != nil && stopHash.IsEqual(p.prevGetBlocksStop) &&
-		beginHash.IsEqual(p.prevGetBlocksBegin)
-	p.prevGetBlocksMtx.Unlock()
+type locatorMessage interface {
+	wire.Message
+	AddBlockLocatorHash(*chainhash.Hash) error
+}
 
-	if isDuplicate {
-		log.Tracef("Filtering duplicate [getblocks] with begin "+
-			"hash %v, stop hash %v", beginHash, stopHash)
-		return nil
-	}
+// pushLocatorRequest checks the wire limits before recording a request.
+// Empty locators are direct lookups and can be repeated.
+func (p *Peer) pushLocatorRequest(prev *locatorRequest, msg locatorMessage,
+	locator blockchain.BlockLocator, stop chainhash.Hash) error {
 
-	// Construct the getblocks request and queue it to be sent.
-	msg := wire.NewMsgGetBlocks(stopHash)
+	// One extra entry lets the wire message report its normal limit
+	// error without allocating for an arbitrarily large locator.
+	size := min(len(locator), wire.MaxBlockLocatorsPerMsg+1)
+	hashes := make([]chainhash.Hash, 0, size)
 	for _, hash := range locator {
-		err := msg.AddBlockLocatorHash(hash)
-		if err != nil {
+		if hash == nil {
+			return errors.New("missing block locator hash")
+		}
+		hashes = append(hashes, *hash)
+		if err := msg.AddBlockLocatorHash(&hashes[len(hashes)-1]); err != nil {
 			return err
 		}
 	}
-	p.QueueMessage(msg, nil)
 
-	// Update the previous getblocks request information for filtering
-	// duplicates.
-	p.prevGetBlocksMtx.Lock()
-	p.prevGetBlocksBegin = beginHash
-	p.prevGetBlocksStop = stopHash
-	p.prevGetBlocksMtx.Unlock()
+	// Check and reserve the request together. Never hold the history
+	// lock while waiting for space in the send queue.
+	p.locatorMu.Lock()
+	duplicate := len(hashes) > 0 && prev.stop == stop && slices.Equal(prev.hashes, hashes)
+	if !duplicate {
+		*prev = locatorRequest{hashes: hashes, stop: stop}
+	}
+	p.locatorMu.Unlock()
+	if !duplicate {
+		p.QueueMessage(msg, nil)
+	}
 	return nil
 }
 
-// PushGetHeadersMsg sends a getblocks message for the provided block locator
-// and stop hash.  It will ignore back-to-back duplicate requests.
+// ResetSyncRequestHistory starts a fresh round of block discovery.
+// A peer selected again after a handoff may have new inventory even
+// when the local locator is unchanged. Keep known inventory intact.
+//
+// This function is safe for concurrent access.
+func (p *Peer) ResetSyncRequestHistory() {
+	p.locatorMu.Lock()
+	p.prevGetBlocks = locatorRequest{}
+	p.prevGetHdrs = locatorRequest{}
+	p.locatorMu.Unlock()
+}
+
+// PushGetBlocksMsg sends a getblocks message for the provided block locator
+// and stop hash. It ignores consecutive identical nonempty requests.
+//
+// This function is safe for concurrent access.
+func (p *Peer) PushGetBlocksMsg(locator blockchain.BlockLocator, stopHash *chainhash.Hash) error {
+	if stopHash == nil {
+		return errors.New("missing getblocks stop hash")
+	}
+	msg := wire.NewMsgGetBlocks(stopHash)
+	return p.pushLocatorRequest(&p.prevGetBlocks, msg, locator, msg.HashStop)
+}
+
+// PushGetHeadersMsg sends a getheaders message for the provided block locator
+// and stop hash. It ignores consecutive identical nonempty requests.
 //
 // This function is safe for concurrent access.
 func (p *Peer) PushGetHeadersMsg(locator blockchain.BlockLocator, stopHash *chainhash.Hash) error {
-	// Extract the begin hash from the block locator, if one was specified,
-	// to use for filtering duplicate getheaders requests.
-	var beginHash *chainhash.Hash
-	if len(locator) > 0 {
-		beginHash = locator[0]
+	if stopHash == nil {
+		return errors.New("missing getheaders stop hash")
 	}
-
-	// Filter duplicate getheaders requests.
-	p.prevGetHdrsMtx.Lock()
-	isDuplicate := p.prevGetHdrsStop != nil && p.prevGetHdrsBegin != nil &&
-		beginHash != nil && stopHash.IsEqual(p.prevGetHdrsStop) &&
-		beginHash.IsEqual(p.prevGetHdrsBegin)
-	p.prevGetHdrsMtx.Unlock()
-
-	if isDuplicate {
-		log.Tracef("Filtering duplicate [getheaders] with begin hash %v",
-			beginHash)
-		return nil
-	}
-
-	// Construct the getheaders request and queue it to be sent.
 	msg := wire.NewMsgGetHeaders()
 	msg.HashStop = *stopHash
-	for _, hash := range locator {
-		err := msg.AddBlockLocatorHash(hash)
-		if err != nil {
-			return err
-		}
-	}
-	p.QueueMessage(msg, nil)
-
-	// Update the previous getheaders request information for filtering
-	// duplicates.
-	p.prevGetHdrsMtx.Lock()
-	p.prevGetHdrsBegin = beginHash
-	p.prevGetHdrsStop = stopHash
-	p.prevGetHdrsMtx.Unlock()
-	return nil
+	return p.pushLocatorRequest(&p.prevGetHdrs, msg, locator, msg.HashStop)
 }
 
 // PushRejectMsg sends a reject message for the provided command, reject code,
@@ -1729,11 +1729,16 @@ out:
 			// No handshake?  They'll find out soon enough.
 			if p.VersionKnown() {
 				// If this is a new block, then we'll blast it
-				// out immediately, sipping the inv trickle
+				// out immediately, skipping the inv trickle
 				// queue.
 				if iv.Type == wire.InvTypeBlock ||
 					iv.Type == wire.InvTypeWitnessBlock {
 
+					// Several copies may already have been queued.
+					if p.knownInventory.Contains(inventoryKey(*iv)) {
+						continue
+					}
+					p.AddKnownInventory(iv)
 					invMsg := wire.NewMsgInvSizeHint(1)
 					invMsg.AddInvVect(iv)
 					waiting = queuePacket(outMsg{msg: invMsg},
@@ -1760,7 +1765,7 @@ out:
 
 				// Don't send inventory that became known after
 				// the initial check.
-				if p.knownInventory.Contains(iv) {
+				if p.knownInventory.Contains(inventoryKey(*iv)) {
 					continue
 				}
 
@@ -1795,22 +1800,31 @@ out:
 			msg.doneChan <- struct{}{}
 		}
 	}
-cleanup:
-	for {
-		select {
-		case msg := <-p.outputQueue:
-			if msg.doneChan != nil {
-				msg.doneChan <- struct{}{}
-			}
-		case <-p.outputInvChan:
-			// Just drain channel
-		// sendDoneQueue is buffered so doesn't need draining.
-		default:
-			break cleanup
+	p.drainOutput()
+	log.Tracef("Peer queue handler done for %s", p)
+}
+
+// drainOutput completes messages left at disconnect. The queue handler
+// owns this cleanup after negotiation, and the startup path owns it if
+// negotiation fails before the handler starts.
+func (p *Peer) drainOutput() {
+	// Disconnect has closed quit, so blocked producers can return and
+	// new calls will see a disconnected peer. Wait for in-flight sends
+	// before draining, without holding the lock while notifying callers.
+	p.outputMu.Lock()
+	close(p.outputQueue)
+	close(p.outputInvChan)
+	p.outputMu.Unlock()
+
+	for msg := range p.outputQueue {
+		if msg.doneChan != nil {
+			msg.doneChan <- struct{}{}
 		}
 	}
+	for range p.outputInvChan {
+		// Release references to any inventory left in the queue.
+	}
 	close(p.queueQuit)
-	log.Tracef("Peer queue handler done for %s", p)
 }
 
 // shouldLogWriteError returns whether or not the passed error, which is
@@ -1944,18 +1958,20 @@ func (p *Peer) QueueMessage(msg wire.Message, doneChan chan<- struct{}) {
 func (p *Peer) QueueMessageWithEncoding(msg wire.Message, doneChan chan<- struct{},
 	encoding wire.MessageEncoding) {
 
-	// Avoid risk of deadlock if goroutine already exited.  The goroutine
-	// we will be sending to hangs around until it knows for a fact that
-	// it is marked as disconnected and *then* it drains the channels.
-	if !p.Connected() {
-		if doneChan != nil {
-			go func() {
-				doneChan <- struct{}{}
-			}()
+	p.outputMu.RLock()
+	defer p.outputMu.RUnlock()
+	if p.Connected() {
+		select {
+		case p.outputQueue <- outMsg{msg: msg, encoding: encoding, doneChan: doneChan}:
+			return
+		case <-p.quit:
 		}
-		return
 	}
-	p.outputQueue <- outMsg{msg: msg, encoding: encoding, doneChan: doneChan}
+
+	// Only the sender or the queue owns completion, never both.
+	if doneChan != nil {
+		go func() { doneChan <- struct{}{} }()
+	}
 }
 
 // QueueInventory adds the passed inventory to the inventory send queue which
@@ -1966,18 +1982,22 @@ func (p *Peer) QueueMessageWithEncoding(msg wire.Message, doneChan chan<- struct
 func (p *Peer) QueueInventory(invVect *wire.InvVect) {
 	// Don't add the inventory to the send queue if the peer is already
 	// known to have it.
-	if p.knownInventory.Contains(invVect) {
+	if p.knownInventory.Contains(inventoryKey(*invVect)) {
 		return
 	}
 
-	// Avoid risk of deadlock if goroutine already exited.  The goroutine
-	// we will be sending to hangs around until it knows for a fact that
-	// it is marked as disconnected and *then* it drains the channels.
+	p.outputMu.RLock()
+	defer p.outputMu.RUnlock()
 	if !p.Connected() {
 		return
 	}
 
-	p.outputInvChan <- invVect
+	// Keep the queued value independent of the caller's vector.
+	queued := *invVect
+	select {
+	case p.outputInvChan <- &queued:
+	case <-p.quit:
+	}
 }
 
 // Connected returns whether or not the peer is currently connected.
@@ -2409,6 +2429,10 @@ func (p *Peer) start() error {
 			p.Disconnect()
 			return err
 		}
+	case <-p.quit:
+		// Release queued messages even if a negotiation callback is
+		// still running. Its one result fits in negotiateErr.
+		return errors.New("peer disconnected during negotiation")
 	case <-time.After(negotiateTimeout):
 		p.Disconnect()
 		return errors.New("protocol negotiation timeout")
@@ -2451,6 +2475,7 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 		if err != nil {
 			log.Errorf("Cannot create remote net address: %v", err)
 			p.Disconnect()
+			go p.drainOutput()
 			return
 		}
 
@@ -2465,6 +2490,7 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 		if err := p.start(); err != nil {
 			log.Debugf("Cannot start peer %v: %v", p, err)
 			p.Disconnect()
+			p.drainOutput()
 		}
 	}()
 }

@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/limits"
 	"github.com/btcsuite/btclog"
+	flags "github.com/jessevdk/go-flags"
 )
 
 const (
@@ -59,10 +61,13 @@ func loadBlockDB() (database.DB, error) {
 
 // realMain is the real main function for the utility.  It is necessary to work
 // around the fact that deferred functions do not run when os.Exit() is called.
-func realMain() error {
+func realMain() (err error) {
 	// Load configuration and parse command line.
 	tcfg, _, err := loadConfig()
 	if err != nil {
+		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
+			return nil
+		}
 		return err
 	}
 	cfg = tcfg
@@ -75,14 +80,6 @@ func realMain() error {
 	blockchain.UseLogger(backendLogger.Logger("CHAN"))
 	indexers.UseLogger(backendLogger.Logger("INDX"))
 
-	// Load the block database.
-	db, err := loadBlockDB()
-	if err != nil {
-		log.Errorf("Failed to load database: %v", err)
-		return err
-	}
-	defer db.Close()
-
 	fi, err := os.Open(cfg.InFile)
 	if err != nil {
 		log.Errorf("Failed to open file %v: %v", cfg.InFile, err)
@@ -90,12 +87,22 @@ func realMain() error {
 	}
 	defer fi.Close()
 
-	// Create a block importer for the database and input file and start it.
-	// The done channel returned from start will contain an error if
-	// anything went wrong.
+	// Load the block database.
+	db, err := loadBlockDB()
+	if err != nil {
+		log.Errorf("Failed to load database: %v", err)
+		return err
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			log.Errorf("Failed to close database: %v", closeErr)
+			err = errors.Join(err, closeErr)
+		}
+	}()
+
 	importer, err := newBlockImporter(db, fi)
 	if err != nil {
-		log.Errorf("Failed create block importer: %v", err)
+		log.Errorf("Failed to create block importer: %v", err)
 		return err
 	}
 
@@ -118,7 +125,7 @@ func realMain() error {
 }
 
 func main() {
-	// up some limits.
+	// Set the process resource limits.
 	if err := limits.SetLimits(); err != nil {
 		os.Exit(1)
 	}
