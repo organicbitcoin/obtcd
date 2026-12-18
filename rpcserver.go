@@ -556,6 +556,21 @@ func messageToHex(msg wire.Message) (string, error) {
 	return hex.EncodeToString(buf.Bytes()), nil
 }
 
+// decodeNodeAddress also checks the active network. DecodeAddress can
+// recognize witness prefixes registered for any of the supported networks.
+func decodeNodeAddress(encoded string, params *chaincfg.Params) (btcutil.Address, error) {
+	addr, err := btcutil.DecodeAddress(encoded, params)
+	if err != nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidAddressOrKey,
+			"Invalid address or key: "+err.Error())
+	}
+	if !addr.IsForNet(params) {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidAddressOrKey,
+			"Invalid address: "+encoded+" is for the wrong network")
+	}
+	return addr, nil
+}
+
 // handleCreateRawTransaction handles createrawtransaction commands.
 func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.CreateRawTransactionCmd)
@@ -607,18 +622,10 @@ func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 		}
 		total += satoshi
 
-		// Decode the provided address.
-		addr, err := btcutil.DecodeAddress(encodedAddr, params)
+		addr, err := decodeNodeAddress(encodedAddr, params)
 		if err != nil {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCInvalidAddressOrKey,
-				Message: "Invalid address or key: " + err.Error(),
-			}
+			return nil, err
 		}
-
-		// Ensure the address is one of the supported types and that
-		// the network encoded with the address matches the network the
-		// server is currently on.
 		switch addr.(type) {
 		case *btcutil.AddressPubKeyHash, *btcutil.AddressScriptHash,
 			*btcutil.AddressWitnessPubKeyHash, *btcutil.AddressWitnessScriptHash,
@@ -627,13 +634,6 @@ func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 			return nil, &btcjson.RPCError{
 				Code:    btcjson.ErrRPCInvalidAddressOrKey,
 				Message: "Invalid address or key",
-			}
-		}
-		if !addr.IsForNet(params) {
-			return nil, &btcjson.RPCError{
-				Code: btcjson.ErrRPCInvalidAddressOrKey,
-				Message: "Invalid address: " + encodedAddr +
-					" is for the wrong network",
 			}
 		}
 
@@ -3187,13 +3187,24 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		}
 	}
 
-	// Attempt to decode the supplied address.
 	params := s.cfg.ChainParams
-	addr, err := btcutil.DecodeAddress(c.Address, params)
+	addr, err := decodeNodeAddress(c.Address, params)
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInvalidAddressOrKey,
-			Message: "Invalid address or key: " + err.Error(),
+		return nil, err
+	}
+
+	// Match canonical encodings, including uppercase Bech32 addresses.
+	// Raw transaction hex is never filtered.
+	verbose := c.Verbose == nil || *c.Verbose != 0
+	var filterAddrMap map[string]struct{}
+	if verbose && c.FilterAddrs != nil {
+		filterAddrMap = make(map[string]struct{}, len(*c.FilterAddrs))
+		for _, raw := range *c.FilterAddrs {
+			match, err := decodeNodeAddress(raw, params)
+			if err != nil {
+				return nil, err
+			}
+			filterAddrMap[match.EncodeAddress()] = struct{}{}
 		}
 	}
 
@@ -3338,18 +3349,8 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		}
 	}
 
-	// When not in verbose mode, simply return a list of serialized txns.
-	if c.Verbose != nil && *c.Verbose == 0 {
+	if !verbose {
 		return hexTxns, nil
-	}
-
-	// Normalize the provided filter addresses (if any) to ensure there are
-	// no duplicates.
-	filterAddrMap := make(map[string]struct{})
-	if c.FilterAddrs != nil && len(*c.FilterAddrs) > 0 {
-		for _, addr := range *c.FilterAddrs {
-			filterAddrMap[addr] = struct{}{}
-		}
 	}
 
 	// The verbose flag is set, so generate the JSON object and return it.
@@ -3652,7 +3653,7 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 	c := cmd.(*btcjson.ValidateAddressCmd)
 
 	result := btcjson.ValidateAddressChainResult{}
-	addr, err := btcutil.DecodeAddress(c.Address, s.cfg.ChainParams)
+	addr, err := decodeNodeAddress(c.Address, s.cfg.ChainParams)
 	if err != nil {
 		// Return the default value (false) for IsValid.
 		return result, nil
@@ -3672,6 +3673,12 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		result.IsWitness = btcjson.Bool(false)
 
 	case *btcutil.AddressWitnessPubKeyHash:
+		result.IsScript = btcjson.Bool(false)
+		result.IsWitness = btcjson.Bool(true)
+		result.WitnessVersion = btcjson.Int32(int32(addr.WitnessVersion()))
+		result.WitnessProgram = btcjson.String(hex.EncodeToString(addr.WitnessProgram()))
+
+	case *btcutil.AddressTaproot:
 		result.IsScript = btcjson.Bool(false)
 		result.IsWitness = btcjson.Bool(true)
 		result.WitnessVersion = btcjson.Int32(int32(addr.WitnessVersion()))
