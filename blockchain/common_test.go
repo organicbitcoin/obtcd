@@ -370,19 +370,7 @@ func newFakeChain(params *chaincfg.Params) *BlockChain {
 		deploymentCaches:    newThresholdCaches(chaincfg.DefinedDeployments),
 	}
 
-	for _, deployment := range params.Deployments {
-		deploymentStarter := deployment.DeploymentStarter
-		if clockStarter, ok := deploymentStarter.(chaincfg.ClockConsensusDeploymentStarter); ok {
-			clockStarter.SynchronizeClock(b)
-		}
-
-		deploymentEnder := deployment.DeploymentEnder
-		if clockEnder, ok := deploymentEnder.(chaincfg.ClockConsensusDeploymentEnder); ok {
-			clockEnder.SynchronizeClock(b)
-		}
-	}
-
-	b.initSharedHistoryDeployments()
+	b.initDeployments()
 	return b
 }
 

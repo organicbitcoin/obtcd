@@ -179,6 +179,9 @@ type BlockChain struct {
 	warningCaches    []thresholdStateCache
 	deploymentCaches []thresholdStateCache
 
+	// Own the synchronized conditions without changing the configured network.
+	deployments *[chaincfg.DefinedDeployments]chaincfg.ConsensusDeployment
+
 	// Bitcoin and OBTC deployment windows have separate caches so a reorg
 	// across the fork can query either rule set in any order.
 	bitcoinDeployments      *[chaincfg.DefinedDeployments]chaincfg.ConsensusDeployment
@@ -1907,8 +1910,9 @@ type Config struct {
 	// This field can be nil if the caller does not desire the behavior.
 	Interrupt <-chan struct{}
 
-	// ChainParams identifies which chain parameters the chain is associated
-	// with.
+	// ChainParams identifies the associated network. Built-in median-time
+	// conditions are bound independently for each chain. Callers providing
+	// custom mutable clock conditions must supply a separate instance per chain.
 	//
 	// This field is required.
 	ChainParams *chaincfg.Params
@@ -2032,21 +2036,7 @@ func New(config *Config) (*BlockChain, error) {
 		pruneTarget:         config.Prune,
 	}
 
-	// Ensure all the deployments are synchronized with our clock if
-	// needed.
-	for _, deployment := range b.chainParams.Deployments {
-		deploymentStarter := deployment.DeploymentStarter
-		if clockStarter, ok := deploymentStarter.(chaincfg.ClockConsensusDeploymentStarter); ok {
-			clockStarter.SynchronizeClock(&b)
-		}
-
-		deploymentEnder := deployment.DeploymentEnder
-		if clockEnder, ok := deploymentEnder.(chaincfg.ClockConsensusDeploymentEnder); ok {
-			clockEnder.SynchronizeClock(&b)
-		}
-	}
-
-	b.initSharedHistoryDeployments()
+	b.initDeployments()
 
 	// Initialize the chain state from the passed database.  When the db
 	// does not yet contain any chain state, both it and the chain state
