@@ -88,6 +88,7 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 	defer writer.Abort()
 
 	manifest := &exportManifest{
+		PartialRange:        cfg.partialRange(snapshot.Height, endHeight, expiryParams.WindowBlocks),
 		Network:             cfg.Network,
 		Source:              "btcd-db",
 		SnapshotHeight:      snapshot.Height,
@@ -117,7 +118,9 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 			}
 			return err
 		}
-		updateManifestForRow(manifest, nil, row, true)
+		if err := updateManifestForRow(manifest, nil, row, true); err != nil {
+			return err
+		}
 		if err := writer.WriteJSON(row); err != nil {
 			return err
 		}

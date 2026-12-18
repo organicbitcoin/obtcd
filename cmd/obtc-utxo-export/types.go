@@ -13,6 +13,7 @@ import (
 type utxoRow = reapscan.Row
 
 type exportManifest struct {
+	PartialRange                 bool      `json:"partial_range,omitempty"`
 	Network                      string    `json:"network"`
 	Source                       string    `json:"source"`
 	SnapshotHeight               int32     `json:"snapshot_height"`

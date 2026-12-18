@@ -190,9 +190,6 @@ func run(cfg *config) error {
 	}
 	fmt.Printf("utxo_snapshot=%s\nmanifest=%s\n", utxoPath, manifestPath)
 
-	if err := validateManifest(manifest); err != nil {
-		return err
-	}
 	if !manifest.SnapshotStable && !cfg.AllowMovingTip {
 		return fmt.Errorf("chain tip changed during export: started %d/%s ended %d/%s",
 			manifest.SnapshotHeight, manifest.SnapshotHash, manifest.FinalHeight, manifest.FinalHash)
@@ -215,12 +212,18 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("getblockchaininfo: %w", err)
 	}
+	if err := checkExportTip(chainInfo, cfg.Network); err != nil {
+		return "", nil, err
+	}
 	stats, err := client.GetExpiryIndexStats()
 	if err != nil {
 		return "", nil, fmt.Errorf("getexpiryindexstats: %w", err)
 	}
 	if stats.Disabled {
 		return "", nil, errors.New("expiry index is disabled")
+	}
+	if stats.TotalUTXOs < 0 {
+		return "", nil, errors.New("negative expiry index count")
 	}
 	if stats.TipHeight != chainInfo.Blocks {
 		return "", nil, fmt.Errorf("expiry index tip %d does not match chain height %d", stats.TipHeight, chainInfo.Blocks)
@@ -247,7 +250,12 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 
 	defer writer.Abort()
 
+	// Full-index counts apply only when the scan covers every possible
+	// expiry. An explicit range is also allowed on older nodes that do
+	// not report a window.
+	partial := stats.NetworkParams == nil || cfg.partialRange(chainInfo.Blocks, endHeight, stats.NetworkParams.WindowBlocks)
 	manifest := &exportManifest{
+		PartialRange:    partial,
 		Network:         cfg.Network,
 		Source:          "rpc-expiryindex",
 		SnapshotHeight:  chainInfo.Blocks,
@@ -260,53 +268,28 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 		OutputFile:      utxoPath,
 	}
 
-	var previous *utxoRow
-	scanHeight := int32(cfg.StartHeight)
-	end := int32(endHeight)
-	var cursor *string
-	for {
-		result, err := client.ListExpiring(&scanHeight, &end, &pageSize, cursor)
-		if err != nil {
-			return "", nil, fmt.Errorf("listexpiring height=%d cursor=%v: %w", scanHeight, cursorValue(cursor), err)
-		}
-		manifest.Pages++
-		for _, item := range result.ExpiringUTXOs {
-			row := utxoRow{
-				TxID:           item.TxID,
-				Vout:           item.Vout,
-				Outpoint:       fmt.Sprintf("%s:%d", item.TxID, item.Vout),
-				AmountSat:      item.AmountSat,
-				CreateHeight:   item.CreateHeight,
-				ExpiryHeight:   item.ExpiryHeight,
-				BlocksToExpiry: item.BlocksToExpiry,
-				SnapshotHeight: chainInfo.Blocks,
-				SnapshotHash:   chainInfo.BestBlockHash,
-			}
-			updateManifestForRow(manifest, previous, row, true)
-			if err := writer.WriteJSON(row); err != nil {
-				return "", nil, err
-			}
-			previous = &row
-		}
-		if result.NextHeight == nil || result.NextOutpoint == nil {
-			break
-		}
-		scanHeight = *result.NextHeight
-		cursor = result.NextOutpoint
+	if err := scanExpiryPages(client, manifest, writer); err != nil {
+		return "", nil, err
 	}
 
 	finalInfo, err := client.GetBlockChainInfo()
 	if err != nil {
 		return "", nil, fmt.Errorf("final getblockchaininfo: %w", err)
 	}
-	if err := writer.Close(); err != nil {
+	if err := checkExportTip(finalInfo, cfg.Network); err != nil {
 		return "", nil, err
 	}
-	finishedAt := time.Now().UTC()
 	manifest.FinalHeight = finalInfo.Blocks
 	manifest.FinalHash = finalInfo.BestBlockHash
 	manifest.SnapshotStable = finalInfo.Blocks == chainInfo.Blocks &&
 		finalInfo.BestBlockHash == chainInfo.BestBlockHash
+	if err := validateManifest(manifest); err != nil {
+		return "", nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return "", nil, err
+	}
+	finishedAt := time.Now().UTC()
 	manifest.ExportFinishedAt = finishedAt
 	manifest.DurationSeconds = finishedAt.Sub(startedAt).Seconds()
 	manifest.SHA256 = writer.SHA256()
@@ -315,7 +298,10 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	return utxoPath, manifest, nil
 }
 
-func updateManifestForRow(manifest *exportManifest, previous *utxoRow, row utxoRow, amountKnown bool) {
+func updateManifestForRow(manifest *exportManifest, previous *utxoRow, row utxoRow, amountKnown bool) error {
+	if row.AmountSat < 0 || row.AmountSat > math.MaxInt64-manifest.SumAmountSat {
+		return fmt.Errorf("invalid amount or overflowing total at export row %d", manifest.RowCount+1)
+	}
 	manifest.RowCount++
 	manifest.SumAmountSat += row.AmountSat
 	if !amountKnown {
@@ -328,7 +314,7 @@ func updateManifestForRow(manifest *exportManifest, previous *utxoRow, row utxoR
 		manifest.LastExpiryHeight = row.ExpiryHeight
 	}
 	if previous == nil {
-		return
+		return nil
 	}
 	cmp := compareUTXORowsExportOrder(*previous, row)
 	if cmp == 0 {
@@ -337,6 +323,7 @@ func updateManifestForRow(manifest *exportManifest, previous *utxoRow, row utxoR
 	if cmp > 0 {
 		manifest.OrderViolationCount++
 	}
+	return nil
 }
 
 func resolveEndHeight(cfg *config, chainInfo *btcjson.GetBlockChainInfoResult,
@@ -408,9 +395,14 @@ func writeManifest(path string, manifest *exportManifest) error {
 	return reapscan.WriteJSON(path, manifest)
 }
 
+func (cfg *config) partialRange(tip int32, end int, window uint64) bool {
+	return cfg.StartHeight != 0 || window == 0 || end < int(tip) || uint64(end-int(tip)) < window
+}
+
 func validateManifest(manifest *exportManifest) error {
 	var problems []string
-	if manifest.StatsTotalUTXOs >= 0 && manifest.RowCount != int64(manifest.StatsTotalUTXOs) {
+	if manifest.SnapshotStable && !manifest.PartialRange && manifest.StatsTotalUTXOs >= 0 &&
+		manifest.RowCount != int64(manifest.StatsTotalUTXOs) {
 		problems = append(problems, fmt.Sprintf("row_count=%d stats_total_utxos=%d",
 			manifest.RowCount, manifest.StatsTotalUTXOs))
 	}
@@ -477,13 +469,6 @@ func cleanHash(hash string) string {
 		}
 		return '-'
 	}, hash)
-}
-
-func cursorValue(cursor *string) string {
-	if cursor == nil {
-		return ""
-	}
-	return *cursor
 }
 
 func defaultRPCServer(network string) string {
