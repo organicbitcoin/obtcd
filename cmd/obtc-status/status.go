@@ -75,7 +75,8 @@ func newJSONRPCCallerForEndpoint(cfg *config, endpoint string) (*jsonRPCCaller, 
 }
 
 func (c *jsonRPCCaller) Call(ctx context.Context, method string, params []interface{}, result interface{}) error {
-	req, err := btcjson.NewRequest(btcjson.RpcVersion1, 1, method, params)
+	const requestID = 1
+	req, err := btcjson.NewRequest(btcjson.RpcVersion1, requestID, method, params)
 	if err != nil {
 		return err
 	}
@@ -123,8 +124,20 @@ func (c *jsonRPCCaller) Call(ctx context.Context, method string, params []interf
 	if rpcResp.Error != nil {
 		return rpcResp.Error
 	}
+	// Successful responses must echo the numeric request ID. A null
+	// value cannot populate a required status field. Unmarshalling it
+	// directly into a Go struct would silently keep zero or stale values.
+	if rpcResp.ID == nil {
+		return fmt.Errorf("%s: missing response ID", method)
+	}
+	if id, ok := (*rpcResp.ID).(float64); !ok || id != requestID {
+		return fmt.Errorf("%s: unexpected response ID", method)
+	}
 	if result == nil {
 		return nil
+	}
+	if len(rpcResp.Result) == 0 || bytes.Equal(rpcResp.Result, []byte("null")) {
+		return fmt.Errorf("%s: missing RPC result", method)
 	}
 
 	return json.Unmarshal(rpcResp.Result, result)
