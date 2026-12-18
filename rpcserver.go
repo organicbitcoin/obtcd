@@ -985,12 +985,13 @@ func handleGetAddedNodeInfo(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	// filter the list of peers per the specified address (if any).
 	peers := s.cfg.ConnMgr.PersistentPeers()
 	if c.Node != nil {
-		node := *c.Node
+		node := normalizeAddress(*c.Node, s.cfg.ChainParams.DefaultPort)
 		found := false
 		for i, peer := range peers {
-			if peer.ToPeer().Addr() == node {
+			if peer.address == node || peer.resolved == node {
 				peers = peers[i : i+1]
 				found = true
+				break
 			}
 		}
 		if !found {
@@ -1006,7 +1007,7 @@ func handleGetAddedNodeInfo(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	if !c.DNS {
 		results := make([]string, 0, len(peers))
 		for _, peer := range peers {
-			results = append(results, peer.ToPeer().Addr())
+			results = append(results, peer.address)
 		}
 		return results, nil
 	}
@@ -1014,20 +1015,20 @@ func handleGetAddedNodeInfo(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	// With the dns flag, the result is an array of JSON objects which
 	// include the result of DNS lookups for each peer.
 	results := make([]*btcjson.GetAddedNodeInfoResult, 0, len(peers))
-	for _, rpcPeer := range peers {
+	for _, peer := range peers {
 		// Set the "address" of the peer which could be an ip address
 		// or a domain name.
-		peer := rpcPeer.ToPeer()
+		connectedHost, _, _ := net.SplitHostPort(peer.resolved)
 		var result btcjson.GetAddedNodeInfoResult
-		result.AddedNode = peer.Addr()
-		result.Connected = btcjson.Bool(peer.Connected())
+		result.AddedNode = peer.address
+		result.Connected = btcjson.Bool(peer.connected)
 
 		// Split the address into host and port portions so we can do
 		// a DNS lookup against the host.  When no port is specified in
 		// the address, just use the address as the host.
-		host, _, err := net.SplitHostPort(peer.Addr())
+		host, _, err := net.SplitHostPort(peer.address)
 		if err != nil {
-			host = peer.Addr()
+			host = peer.address
 		}
 
 		var ipList []string
@@ -1056,8 +1057,8 @@ func handleGetAddedNodeInfo(s *rpcServer, cmd interface{}, closeChan <-chan stru
 			var addr btcjson.GetAddedNodeInfoResultAddr
 			addr.Address = ip
 			addr.Connected = "false"
-			if ip == host && peer.Connected() {
-				addr.Connected = directionString(peer.Inbound())
+			if peer.connected && (ip == host || ip == connectedHost) {
+				addr.Connected = directionString(false)
 			}
 			addrs = append(addrs, addr)
 		}
@@ -5095,7 +5096,7 @@ type rpcserverConnManager interface {
 
 	// PersistentPeers returns an array consisting of all the persistent
 	// peers.
-	PersistentPeers() []rpcserverPeer
+	PersistentPeers() []persistentPeerInfo
 
 	// BroadcastMessage sends the provided message to all currently
 	// connected peers.

@@ -234,6 +234,11 @@ type server struct {
 	timeSource           blockchain.MedianTimeSource
 	services             wire.ServiceFlag
 
+	// Persistent targets outlive their current socket. They are registered
+	// during construction or by the peer handler, which is the only
+	// goroutine accessing this map once the server starts.
+	persistentRequests map[*connmgr.ConnReq]string
+
 	// The following fields are used for optional indexes.  They will be nil
 	// if the associated index is not enabled.  These fields are set during
 	// initial creation of the server and never changed afterwards, so they
@@ -1759,6 +1764,15 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		return false
 	}
 
+	// A handshake may finish after an operator removed and even
+	// re-added the same address. Only the current request may join.
+	if sp.persistent {
+		if _, ok := s.persistentRequests[sp.connReq]; !ok {
+			sp.Disconnect()
+			return false
+		}
+	}
+
 	// Disconnect peers with unwanted user agents.
 	if sp.HasUndesiredUserAgent(s.agentBlacklist, s.agentWhitelist) {
 		sp.Disconnect()
@@ -1877,7 +1891,11 @@ func (s *server) handleDonePeerMsg(state *peerState, sp *serverPeer) {
 	if !sp.Inbound() {
 		switch {
 		case sp.persistent:
-			s.connManager.Disconnect(sp.connReq.ID())
+			// Explicit removal has already retired the request. Only
+			// an ordinary loss should schedule a reconnect.
+			if _, ok := s.persistentRequests[sp.connReq]; ok {
+				s.connManager.Disconnect(sp.connReq.ID())
+			}
 
 		// If this isn't a persistent peer, but we failed a v2
 		// handshake, then we'll disconnect, but trigger a reconnect so
@@ -2014,8 +2032,16 @@ type getOutboundGroup struct {
 	reply chan int
 }
 
+// persistentPeerInfo is a snapshot of a configured outbound target,
+// including targets waiting for their first dial or a retry.
+type persistentPeerInfo struct {
+	address   string
+	resolved  string
+	connected bool
+}
+
 type getAddedNodesMsg struct {
-	reply chan []*serverPeer
+	reply chan []persistentPeerInfo
 }
 
 type disconnectNodeMsg struct {
@@ -2030,8 +2056,31 @@ type connectNodeMsg struct {
 }
 
 type removeNodeMsg struct {
-	cmp   func(*serverPeer) bool
+	id    int32
+	addr  string
 	reply chan error
+}
+
+func (s *server) persistentRequest(addr string) *connmgr.ConnReq {
+	for req, name := range s.persistentRequests {
+		if addr == name || addr == req.Addr.String() {
+			return req
+		}
+	}
+	return nil
+}
+
+// connectOutbound records the original target before starting the dial.
+// RPCs can list or remove it immediately, including by its configured name.
+func (s *server) connectOutbound(addr string, dst net.Addr, permanent bool) {
+	req := &connmgr.ConnReq{Addr: dst, Permanent: permanent}
+	if permanent {
+		if s.persistentRequests == nil {
+			s.persistentRequests = make(map[*connmgr.ConnReq]string)
+		}
+		s.persistentRequests[req] = addr
+	}
+	go s.connManager.Connect(req)
 }
 
 // handleQuery is the central handler for all queries and commands from other
@@ -2064,41 +2113,42 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			msg.reply <- errors.New("max peers reached")
 			return
 		}
-		for _, peer := range state.persistentPeers {
-			if peer.Addr() == msg.addr {
-				if msg.permanent {
-					msg.reply <- errors.New("peer already connected")
-				} else {
-					msg.reply <- errors.New("peer exists as a permanent peer")
-				}
-				return
-			}
-		}
-
 		netAddr, err := addrStringToNetAddr(msg.addr)
 		if err != nil {
 			msg.reply <- err
 			return
 		}
-
-		// TODO: if too many, nuke a non-perm peer.
-		go s.connManager.Connect(&connmgr.ConnReq{
-			Addr:      netAddr,
-			Permanent: msg.permanent,
-		})
+		if s.persistentRequest(msg.addr) != nil || s.persistentRequest(netAddr.String()) != nil {
+			if msg.permanent {
+				msg.reply <- errors.New("peer already added")
+			} else {
+				msg.reply <- errors.New("peer exists as a permanent peer")
+			}
+			return
+		}
+		s.connectOutbound(msg.addr, netAddr, msg.permanent)
 		msg.reply <- nil
+
 	case removeNodeMsg:
-		found := disconnectPeer(state.persistentPeers, msg.cmp, func(sp *serverPeer) {
-			// Keep group counts ok since we remove from
-			// the list now.
+		var req *connmgr.ConnReq
+		if msg.addr != "" {
+			req = s.persistentRequest(msg.addr)
+		} else if sp := state.persistentPeers[msg.id]; sp != nil {
+			req = sp.connReq
+		}
+		if req == nil {
+			msg.reply <- errors.New("peer not found")
+			return
+		}
+		delete(s.persistentRequests, req)
+		s.connManager.RemoveRequest(req)
+		disconnectPeer(state.persistentPeers, func(sp *serverPeer) bool {
+			return sp.connReq == req
+		}, func(sp *serverPeer) {
 			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
 		})
+		msg.reply <- nil
 
-		if found {
-			msg.reply <- nil
-		} else {
-			msg.reply <- errors.New("peer not found")
-		}
 	case getOutboundGroup:
 		count, ok := state.outboundGroups[msg.key]
 		if ok {
@@ -2108,12 +2158,19 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 		}
 	// Request a list of the persistent (added) peers.
 	case getAddedNodesMsg:
-		// Respond with a slice of the relevant peers.
-		peers := make([]*serverPeer, 0, len(state.persistentPeers))
+		online := make(map[*connmgr.ConnReq]bool, len(state.persistentPeers))
 		for _, sp := range state.persistentPeers {
-			peers = append(peers, sp)
+			online[sp.connReq] = sp.Connected()
 		}
-		msg.reply <- peers
+		targets := make([]persistentPeerInfo, 0, len(s.persistentRequests))
+		for req, addr := range s.persistentRequests {
+			targets = append(targets, persistentPeerInfo{
+				address: addr, resolved: req.Addr.String(), connected: online[req],
+			})
+		}
+		sort.Slice(targets, func(i, j int) bool { return targets[i].address < targets[j].address })
+		msg.reply <- targets
+
 	case disconnectNodeMsg:
 		// Check inbound peers. We pass a nil callback since we don't
 		// require any additional actions on disconnect for inbound peers.
@@ -3136,10 +3193,9 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 			return nil, err
 		}
 
-		go s.connManager.Connect(&connmgr.ConnReq{
-			Addr:      netAddr,
-			Permanent: true,
-		})
+		if s.persistentRequest(netAddr.String()) == nil {
+			s.connectOutbound(addr, netAddr, true)
+		}
 	}
 
 	if !cfg.DisableRPC {

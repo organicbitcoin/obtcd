@@ -96,7 +96,7 @@ func (cm *rpcConnManager) Connect(addr string, permanent bool) error {
 func (cm *rpcConnManager) RemoveByID(id int32) error {
 	replyChan := make(chan error)
 	cm.server.query <- removeNodeMsg{
-		cmp:   func(sp *serverPeer) bool { return sp.ID() == id },
+		id:    id,
 		reply: replyChan,
 	}
 	return <-replyChan
@@ -111,7 +111,7 @@ func (cm *rpcConnManager) RemoveByID(id int32) error {
 func (cm *rpcConnManager) RemoveByAddr(addr string) error {
 	replyChan := make(chan error)
 	cm.server.query <- removeNodeMsg{
-		cmp:   func(sp *serverPeer) bool { return sp.Addr() == addr },
+		addr:  addr,
 		reply: replyChan,
 	}
 	return <-replyChan
@@ -186,17 +186,10 @@ func (cm *rpcConnManager) ConnectedPeers() []rpcserverPeer {
 //
 // This function is safe for concurrent access and is part of the
 // rpcserverConnManager interface implementation.
-func (cm *rpcConnManager) PersistentPeers() []rpcserverPeer {
-	replyChan := make(chan []*serverPeer)
-	cm.server.query <- getAddedNodesMsg{reply: replyChan}
-	serverPeers := <-replyChan
-
-	// Convert to generic peers.
-	peers := make([]rpcserverPeer, 0, len(serverPeers))
-	for _, sp := range serverPeers {
-		peers = append(peers, (*rpcPeer)(sp))
-	}
-	return peers
+func (cm *rpcConnManager) PersistentPeers() []persistentPeerInfo {
+	reply := make(chan []persistentPeerInfo)
+	cm.server.query <- getAddedNodesMsg{reply: reply}
+	return <-reply
 }
 
 // BroadcastMessage sends the provided message to all currently connected peers.
