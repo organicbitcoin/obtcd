@@ -10,14 +10,18 @@ import (
 	"encoding/hex"
 	"fmt"
 	"html/template"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/mining/reap"
@@ -34,13 +38,7 @@ type rpcDevnetDiagnosticsSource struct {
 	cfg *config
 
 	mu    sync.RWMutex
-	cache map[string]*cachedDevnetChainState
-}
-
-type cachedDevnetChainState struct {
-	bestHash   string
-	bestHeight int64
-	state      *devnetChainState
+	cache map[string]*devnetChainState
 }
 
 type devnetChainState struct {
@@ -149,7 +147,7 @@ type devnetExpiryIndexRow struct {
 func newRPCDevnetDiagnosticsSource(cfg *config) devnetDiagnosticsSource {
 	return &rpcDevnetDiagnosticsSource{
 		cfg:   cfg,
-		cache: make(map[string]*cachedDevnetChainState),
+		cache: make(map[string]*devnetChainState),
 	}
 }
 
@@ -374,116 +372,167 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 	return report, nil
 }
 
+// diagnosticTip identifies the chain whose blocks and expiry rows can be
+// combined in a report. Height alone cannot distinguish competing tips.
+type diagnosticTip struct {
+	height int64
+	hash   string
+}
+
+func readDiagnosticTip(ctx context.Context, caller rpcCaller, params *chaincfg.Params) (diagnosticTip, error) {
+	var info btcjson.GetBlockChainInfoResult
+	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+		return diagnosticTip{}, err
+	}
+	if info.Chain != params.Name {
+		return diagnosticTip{}, fmt.Errorf("node reports chain %q, expected %q", info.Chain, params.Name)
+	}
+	if info.Blocks < 0 || len(info.BestBlockHash) != chainhash.MaxHashStringSize {
+		return diagnosticTip{}, fmt.Errorf("invalid chain tip at height %d", info.Blocks)
+	}
+	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
+	if err != nil {
+		return diagnosticTip{}, fmt.Errorf("invalid tip hash: %w", err)
+	}
+	return diagnosticTip{height: int64(info.Blocks), hash: hash.String()}, nil
+}
+
 func (s *rpcDevnetDiagnosticsSource) loadChainState(ctx context.Context, node devnetNode, params *chaincfg.Params) (*devnetChainState, error) {
 	caller, err := newJSONRPCCallerForEndpoint(s.cfg, node.RPCServer)
 	if err != nil {
 		return nil, err
 	}
-
-	var chainInfo btcjson.GetBlockChainInfoResult
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &chainInfo); err != nil {
-		return nil, err
-	}
-
-	cacheKey := node.RPCServer
-
-	s.mu.RLock()
-	cached := s.cache[cacheKey]
-	s.mu.RUnlock()
-	if cached != nil && cached.bestHash == chainInfo.BestBlockHash && cached.bestHeight == int64(chainInfo.Blocks) {
-		return cached.state, nil
-	}
-
-	state, err := buildChainState(ctx, caller, int64(chainInfo.Blocks), chainInfo.BestBlockHash, params)
+	defer caller.httpClient.CloseIdleConnections()
+	tip, err := readDiagnosticTip(ctx, caller, params)
 	if err != nil {
 		return nil, err
 	}
+	return s.stateAtTip(ctx, caller, params, tip)
+}
 
+func (s *rpcDevnetDiagnosticsSource) stateAtTip(ctx context.Context, caller *jsonRPCCaller, params *chaincfg.Params, tip diagnosticTip) (*devnetChainState, error) {
+	key := params.Name + "@" + caller.endpoint
+	s.mu.RLock()
+	cached := s.cache[key]
+	s.mu.RUnlock()
+	if cached != nil && cached.BestHash == tip.hash && cached.BestHeight == tip.height {
+		return cached, nil
+	}
+
+	state, err := buildChainState(ctx, caller, tip, params, cached)
+	if err != nil {
+		return nil, err
+	}
+	after, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
+	}
+	if tip != after {
+		return nil, fmt.Errorf("chain tip changed while loading block history")
+	}
+
+	// Do not replace a snapshot published by another reader during the scan.
 	s.mu.Lock()
-	s.cache[cacheKey] = &cachedDevnetChainState{
-		bestHash:   chainInfo.BestBlockHash,
-		bestHeight: int64(chainInfo.Blocks),
-		state:      state,
+	if s.cache[key] == cached {
+		s.cache[key] = state
 	}
 	s.mu.Unlock()
-
 	return state, nil
 }
 
-func buildChainState(ctx context.Context, caller *jsonRPCCaller, bestHeight int64, bestHash string, params *chaincfg.Params) (*devnetChainState, error) {
-	state := &devnetChainState{
-		BestHeight: bestHeight,
-		BestHash:   bestHash,
-		Outputs:    make(map[wire.OutPoint]devnetOutputMeta),
-	}
-
-	for height := int64(0); height <= bestHeight; height++ {
+// Walk back from a named tip. Only a hash match at the same height allows
+// reuse of cached ancestry. Neither a reorg nor a new block may mutate a
+// report in use by another request.
+func buildChainState(ctx context.Context, caller rpcCaller, tip diagnosticTip, params *chaincfg.Params, cached *devnetChainState) (*devnetChainState, error) {
+	var suffix []devnetChainBlock
+	hash := tip.hash
+	var common int
+	for height := tip.height; height >= 0; height-- {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		var blockHash string
-		if err := caller.Call(ctx, "getblockhash", []interface{}{height}, &blockHash); err != nil {
-			return nil, err
+		if cached != nil && height < int64(len(cached.Blocks)) && cached.Blocks[height].Hash == hash {
+			common = int(height) + 1
+			break
 		}
-
-		msgBlock, err := fetchRawBlock(ctx, caller, blockHash)
+		if height == 0 && hash != params.GenesisHash.String() {
+			return nil, fmt.Errorf("unexpected genesis block for %s", params.Name)
+		}
+		block, err := fetchRawBlock(ctx, caller, hash)
 		if err != nil {
+			return nil, fmt.Errorf("block %d: %w", height, err)
+		}
+		suffix = append(suffix, devnetChainBlock{Height: height, Hash: hash, Timestamp: block.Header.Timestamp, Txs: block.Transactions})
+		hash = block.Header.PrevBlock.String()
+	}
+	slices.Reverse(suffix)
+	state := &devnetChainState{BestHeight: tip.height, BestHash: tip.hash,
+		Blocks:  make([]devnetChainBlock, 0, common+len(suffix)),
+		Outputs: make(map[wire.OutPoint]devnetOutputMeta)}
+	if common > 0 {
+		state.Blocks = append(state.Blocks, cached.Blocks[:common]...)
+	}
+	state.Blocks = append(state.Blocks, suffix...)
+
+	// Include historical outputs so a REAP input can be resolved after it
+	// has been spent. Rebuild on a fork to discard all detached outputs.
+	blocks := state.Blocks
+	if cached != nil && common == len(cached.Blocks) {
+		state.Outputs = maps.Clone(cached.Outputs)
+		blocks = suffix
+	}
+	for _, block := range blocks {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		block := devnetChainBlock{
-			Height:    height,
-			Hash:      blockHash,
-			Timestamp: msgBlock.Header.Timestamp,
-			Txs:       msgBlock.Transactions,
-		}
-		state.Blocks = append(state.Blocks, block)
-
-		for txIndex, tx := range msgBlock.Transactions {
-			isCoinbase := txIndex == 0
-			txID := tx.TxHash().String()
+		for txIndex, tx := range block.Txs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			id := tx.TxHash()
+			txID := id.String()
 			for vout, txOut := range tx.TxOut {
 				if txscript.IsUnspendable(txOut.PkScript) {
 					continue
 				}
-
 				address, class := describePkScript(txOut.PkScript, params)
-				op := wire.OutPoint{Hash: tx.TxHash(), Index: uint32(vout)}
+				op := wire.OutPoint{Hash: id, Index: uint32(vout)}
 				state.Outputs[op] = devnetOutputMeta{
-					Amount:       txOut.Value,
-					PkScript:     append([]byte(nil), txOut.PkScript...),
-					Address:      address,
-					ScriptClass:  class,
-					CreateHeight: height,
-					TxID:         txID,
-					Vout:         uint32(vout),
-					IsCoinbase:   isCoinbase,
+					Amount: txOut.Value, PkScript: bytes.Clone(txOut.PkScript), Address: address,
+					ScriptClass: class, CreateHeight: block.Height, TxID: txID,
+					Vout: op.Index, IsCoinbase: txIndex == 0,
 				}
 			}
 		}
 	}
-
 	return state, nil
 }
 
-func fetchRawBlock(ctx context.Context, caller *jsonRPCCaller, blockHash string) (*wire.MsgBlock, error) {
+func fetchRawBlock(ctx context.Context, caller rpcCaller, blockHash string) (*wire.MsgBlock, error) {
 	var rawHex string
 	if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
 		return nil, err
 	}
-
-	rawBytes, err := hex.DecodeString(strings.TrimSpace(rawHex))
+	data, err := hex.DecodeString(strings.TrimSpace(rawHex))
 	if err != nil {
 		return nil, fmt.Errorf("decode raw block hex: %w", err)
 	}
-
-	var msgBlock wire.MsgBlock
-	if err := msgBlock.Deserialize(bytes.NewReader(rawBytes)); err != nil {
+	reader := bytes.NewReader(data)
+	var block wire.MsgBlock
+	if err := block.Deserialize(reader); err != nil {
 		return nil, fmt.Errorf("deserialize raw block: %w", err)
 	}
-
-	return &msgBlock, nil
+	if reader.Len() != 0 || len(block.Transactions) == 0 {
+		return nil, fmt.Errorf("expected one complete nonempty block")
+	}
+	if block.BlockHash().String() != blockHash {
+		return nil, fmt.Errorf("block does not match requested hash %s", blockHash)
+	}
+	txs := btcutil.NewBlock(&block).Transactions()
+	if blockchain.CalcMerkleRoot(txs, false) != block.Header.MerkleRoot {
+		return nil, fmt.Errorf("transaction merkle root mismatch")
+	}
+	return &block, nil
 }
 
 func describePkScript(pkScript []byte, params *chaincfg.Params) (string, string) {
@@ -510,20 +559,22 @@ func diagnosticsNetworkParams(cfg *config) (*chaincfg.Params, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("nil config")
 	}
-	if params, err := networkParams(cfg); err == nil {
+	params, err := networkParams(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.NetworkName == "" || cfg.NetworkName == params.Name {
 		return params, nil
 	}
-
-	switch cfg.NetworkName {
-	case "obtcmainnet72h":
-		return &chaincfg.ObtcMainNet72hParams, nil
-	case "obtctestnet":
-		return &chaincfg.ObtcTestNetParams, nil
-	case "obtcregtest":
-		return &chaincfg.ObtcRegTestParams, nil
-	default:
-		return &chaincfg.ObtcMainNetParams, nil
+	if cfg.ObtcMainNet || cfg.ObtcMainNet72h || cfg.ObtcTestNet || cfg.ObtcRegTest {
+		return nil, fmt.Errorf("network name %q conflicts with selected network %q", cfg.NetworkName, params.Name)
 	}
+	for _, p := range []*chaincfg.Params{&chaincfg.ObtcMainNet72hParams, &chaincfg.ObtcTestNetParams, &chaincfg.ObtcRegTestParams} {
+		if cfg.NetworkName == p.Name {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown network %q", cfg.NetworkName)
 }
 
 func computeExpiryHeight(createHeight int64, expiryParams *chaincfg.ExpiryParams) int64 {
