@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"time"
@@ -91,8 +92,9 @@ func (c *jsonRPCCaller) Call(ctx context.Context, method string, params []interf
 		scheme = "https"
 	}
 
+	endpoint := url.URL{Scheme: scheme, Host: c.endpoint}
 	httpReq, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, scheme+"://"+c.endpoint, bytes.NewReader(body),
+		ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body),
 	)
 	if err != nil {
 		return err
