@@ -92,8 +92,18 @@ func createConnectedSyncPeer(t *testing.T, params *chaincfg.Params,
 
 	t.Helper()
 
+	return createSyncPeerWithListeners(t, params, remoteHeight, remoteServices,
+		addr, peerpkg.MessageListeners{})
+}
+
+func createSyncPeerWithListeners(t *testing.T, params *chaincfg.Params,
+	remoteHeight int32, remoteServices wire.ServiceFlag, addr string,
+	listeners peerpkg.MessageListeners) (*peerpkg.Peer, *peerpkg.Peer) {
+
+	t.Helper()
 	localCfg := newPeerConfig(params, wire.SFNodeNetwork|wire.SFNodeWitness, 0)
 	remoteCfg := newPeerConfig(params, remoteServices, remoteHeight)
+	remoteCfg.Listeners = listeners
 
 	inbound := peerpkg.NewInboundPeer(remoteCfg)
 	outbound, err := peerpkg.NewOutboundPeer(localCfg, addr)

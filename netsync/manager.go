@@ -1164,31 +1164,34 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	lastBlock := -1
 	invVects := imsg.inv.InvList
 	for i := len(invVects) - 1; i >= 0; i-- {
-		if invVects[i].Type == wire.InvTypeBlock {
+		if invVects[i].Type&^wire.InvWitnessFlag == wire.InvTypeBlock {
 			lastBlock = i
 			break
 		}
 	}
 
 	syncPeer := sm.syncPeer.Load()
+	witness := peer.IsWitnessEnabled()
+	current := sm.current()
+
 	// If this inv contains a block announcement, and this isn't coming from
 	// our current sync peer or we're current, then update the last
 	// announced block for this peer. We'll use this information later to
 	// update the heights of peers based on blocks we've accepted that they
 	// previously announced.
-	if lastBlock != -1 && (peer != syncPeer || sm.current()) {
+	if lastBlock != -1 && (peer != syncPeer || current) {
 		peer.UpdateLastAnnouncedBlock(&invVects[lastBlock].Hash)
 	}
 
 	// Ignore invs from peers that aren't the sync if we are not current.
 	// Helps prevent fetching a mass of orphans.
-	if peer != syncPeer && !sm.current() {
+	if peer != syncPeer && !current {
 		return
 	}
 
 	// If our chain is current and a peer announces a block we already
 	// know of, then update their current block height.
-	if lastBlock != -1 && sm.current() {
+	if lastBlock != -1 && current {
 		blkHeight, err := sm.chain.BlockHeightByHash(&invVects[lastBlock].Hash)
 		if err == nil {
 			peer.UpdateLastBlockHeight(blkHeight)
@@ -1200,12 +1203,11 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	// Finally, attempt to detect potential stalls due to long side chains
 	// we already have and request more blocks to prevent them.
 	for i, iv := range invVects {
-		// Ignore unsupported inventory types.
-		switch iv.Type {
-		case wire.InvTypeBlock:
-		case wire.InvTypeTx:
-		case wire.InvTypeWitnessBlock:
-		case wire.InvTypeWitnessTx:
+		// The witness flag affects the encoding of a request, not the
+		// identity of the block or transaction being announced.
+		kind := iv.Type &^ wire.InvWitnessFlag
+		switch kind {
+		case wire.InvTypeBlock, wire.InvTypeTx:
 		default:
 			continue
 		}
@@ -1228,7 +1230,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			continue
 		}
 		if !haveInv {
-			if iv.Type == wire.InvTypeTx {
+			if kind == wire.InvTypeTx {
 				// Skip the transaction if it has already been
 				// rejected.
 				if _, exists := sm.rejectedTxns[iv.Hash]; exists {
@@ -1236,11 +1238,11 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 				}
 			}
 
-			// Ignore invs block invs from non-witness enabled
+			// Ignore block invs from non-witness enabled
 			// peers, as after segwit activation we only want to
 			// download from peers that can provide us full witness
 			// data for blocks.
-			if !peer.IsWitnessEnabled() && iv.Type == wire.InvTypeBlock {
+			if !witness && kind == wire.InvTypeBlock {
 				continue
 			}
 
@@ -1249,7 +1251,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			continue
 		}
 
-		if iv.Type == wire.InvTypeBlock {
+		if kind == wire.InvTypeBlock {
 			// The block is an orphan block that we already have.
 			// When the existing orphan was processed, it requested
 			// the missing parent blocks.  When this scenario
@@ -1292,57 +1294,37 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 
 	// Request as much as possible at once.  Anything that won't fit into
 	// the request will be requested on the next inv message.
-	numRequested := 0
 	gdmsg := wire.NewMsgGetData()
-	requestQueue := state.requestQueue
-	for len(requestQueue) != 0 {
-		iv := requestQueue[0]
-		requestQueue[0] = nil
-		requestQueue = requestQueue[1:]
+	for len(state.requestQueue) > 0 && len(gdmsg.InvList) < wire.MaxInvPerMsg {
+		iv := state.requestQueue[0]
+		state.requestQueue[0] = nil
+		state.requestQueue = state.requestQueue[1:]
 
-		switch iv.Type {
-		case wire.InvTypeWitnessBlock:
-			fallthrough
+		kind := iv.Type &^ wire.InvWitnessFlag
+		switch kind {
 		case wire.InvTypeBlock:
-			// Request the block if there is not already a pending
-			// request.
-			if _, exists := sm.requestedBlocks[iv.Hash]; !exists {
-				sm.requestedBlocks.add(state, state.requestedBlocks,
-					iv.Hash, maxRequestedBlocks)
-
-				if peer.IsWitnessEnabled() {
-					iv.Type = wire.InvTypeWitnessBlock
-				}
-
-				gdmsg.AddInvVect(iv)
-				numRequested++
+			if _, exists := sm.requestedBlocks[iv.Hash]; exists {
+				continue
 			}
-
-		case wire.InvTypeWitnessTx:
-			fallthrough
+			sm.requestedBlocks.add(state, state.requestedBlocks,
+				iv.Hash, maxRequestedBlocks)
 		case wire.InvTypeTx:
-			// Request the transaction if there is not already a
-			// pending request.
-			if _, exists := sm.requestedTxns[iv.Hash]; !exists {
-				sm.requestedTxns.add(state, state.requestedTxns,
-					iv.Hash, maxRequestedTxns)
-
-				// If the peer is capable, request the txn
-				// including all witness data.
-				if peer.IsWitnessEnabled() {
-					iv.Type = wire.InvTypeWitnessTx
-				}
-
-				gdmsg.AddInvVect(iv)
-				numRequested++
+			if _, exists := sm.requestedTxns[iv.Hash]; exists {
+				continue
 			}
+			sm.requestedTxns.add(state, state.requestedTxns,
+				iv.Hash, maxRequestedTxns)
+		default:
+			continue
 		}
 
-		if numRequested >= wire.MaxInvPerMsg {
-			break
+		// Choose the encoding from the negotiated capabilities.
+		// Leave the received announcement intact.
+		if witness {
+			kind |= wire.InvWitnessFlag
 		}
+		gdmsg.AddInvVect(wire.NewInvVect(kind, &iv.Hash))
 	}
-	state.requestQueue = requestQueue
 	if len(gdmsg.InvList) > 0 {
 		peer.QueueMessage(gdmsg, nil)
 	}
