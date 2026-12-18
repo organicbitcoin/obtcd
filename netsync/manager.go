@@ -156,23 +156,49 @@ type peerSyncState struct {
 	requestedBlocks map[chainhash.Hash]struct{}
 }
 
-// limitAdd is a helper function for maps that require a maximum limit by
-// evicting a random value if adding the new value would cause it to
-// overflow the maximum allowed.
-func limitAdd(m map[chainhash.Hash]struct{}, hash chainhash.Hash, limit int) {
-	if len(m)+1 > limit {
-		// Remove a random entry from the map.  For most compilers, Go's
-		// range statement iterates starting at a random item although
-		// that is not 100% guaranteed by the spec.  The iteration order
-		// is not important here because an adversary would have to be
-		// able to pull off preimage attacks on the hashing function in
-		// order to target eviction of specific entries anyways.
-		for txHash := range m {
-			delete(m, txHash)
-			break
+// limitAdd inserts a value into a bounded map and reports any eviction.
+// Refreshing an existing entry does not need additional space.
+func limitAdd[V any](m map[chainhash.Hash]V, hash chainhash.Hash,
+	value V, limit int) (chainhash.Hash, bool) {
+
+	if limit <= 0 {
+		return chainhash.Hash{}, false
+	}
+	var evicted chainhash.Hash
+	var dropped bool
+	if len(m) >= limit {
+		if _, exists := m[hash]; !exists {
+			for key := range m {
+				evicted, dropped = key, true
+				delete(m, key)
+				break
+			}
 		}
 	}
-	m[hash] = struct{}{}
+	m[hash] = value
+	return evicted, dropped
+}
+
+// requestOwners records which peer currently suppresses duplicate requests.
+// A previous peer can still have an outstanding response after a stall or
+// eviction. Its local entry lets us recognize that response when it arrives.
+type requestOwners map[chainhash.Hash]*peerSyncState
+
+func (o requestOwners) release(state *peerSyncState, hash chainhash.Hash) {
+	if o[hash] == state {
+		delete(o, hash)
+	}
+}
+
+func (o requestOwners) add(state *peerSyncState, local map[chainhash.Hash]struct{},
+	hash chainhash.Hash, limit int) {
+
+	// Evict locally first so the two maps need not lose different
+	// entries when both reach their limit on the same request.
+	if evicted, ok := limitAdd(local, hash, struct{}{}, limit); ok {
+		o.release(state, evicted)
+	}
+	limitAdd(o, hash, state, limit)
 }
 
 // SyncManager is used to communicate block related messages with peers. The
@@ -200,8 +226,8 @@ type SyncManager struct {
 
 	// These fields should only be accessed from the blockHandler thread
 	rejectedTxns     map[chainhash.Hash]struct{}
-	requestedTxns    map[chainhash.Hash]struct{}
-	requestedBlocks  map[chainhash.Hash]struct{}
+	requestedTxns    requestOwners
+	requestedBlocks  requestOwners
 	peerStates       map[*peerpkg.Peer]*peerSyncState
 	lastProgressTime time.Time
 
@@ -342,11 +368,6 @@ func (sm *SyncManager) startSync() {
 
 	// Start syncing from the best peer if one was selected.
 	if bestPeer != nil {
-		// Clear the requestedBlocks if the sync peer changes, otherwise
-		// we may ignore blocks we need that the last sync peer failed
-		// to send.
-		sm.requestedBlocks = make(map[chainhash.Hash]struct{})
-
 		locator, err := sm.chain.LatestBlockLocator()
 		if err != nil {
 			log.Errorf("Failed to get block locator for the "+
@@ -574,22 +595,14 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 	}
 }
 
-// clearRequestedState wipes all expected transactions and blocks from the sync
-// manager's requested maps that were requested under a peer's sync state, This
-// allows them to be rerequested by a subsequent sync peer.
+// clearRequestedState makes this peer's requests eligible for retry.
+// Keep local entries to recognize replies that are already in flight.
 func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
-	// Remove requested transactions from the global map so that they will
-	// be fetched from elsewhere next time we get an inv.
 	for txHash := range state.requestedTxns {
-		delete(sm.requestedTxns, txHash)
+		sm.requestedTxns.release(state, txHash)
 	}
-
-	// Remove requested blocks from the global map so that they will be
-	// fetched from elsewhere next time we get an inv.
-	// TODO: we could possibly here check which peers have these blocks
-	// and request them now to speed things up a little.
 	for blockHash := range state.requestedBlocks {
-		delete(sm.requestedBlocks, blockHash)
+		sm.requestedBlocks.release(state, blockHash)
 	}
 }
 
@@ -635,11 +648,12 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	// interoperability.
 	txHash := tmsg.tx.Hash()
 
-	// Ignore transactions that we have already rejected.  Do not
-	// send a reject message here because if the transaction was already
-	// rejected, the transaction was unsolicited.
+	// A copy from another peer might already have been rejected.
+	// Finish this peer's own request even when skipping processing.
+	delete(state.requestedTxns, *txHash)
+	sm.requestedTxns.release(state, *txHash)
 	if _, exists = sm.rejectedTxns[*txHash]; exists {
-		log.Debugf("Ignoring unsolicited previously rejected "+
+		log.Debugf("Ignoring previously rejected "+
 			"transaction %v from %s", txHash, peer)
 		return
 	}
@@ -649,17 +663,10 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	acceptedTxs, err := sm.txMemPool.ProcessTransaction(tmsg.tx,
 		true, true, mempool.Tag(peer.ID()))
 
-	// Remove transaction from request maps. Either the mempool/chain
-	// already knows about it and as such we shouldn't have any more
-	// instances of trying to fetch it, or we failed to insert and thus
-	// we'll retry next time we get an inv.
-	delete(state.requestedTxns, *txHash)
-	delete(sm.requestedTxns, *txHash)
-
 	if err != nil {
 		// Do not request this transaction again until a new block
 		// has been processed.
-		limitAdd(sm.rejectedTxns, *txHash, maxRejectedTxns)
+		limitAdd(sm.rejectedTxns, *txHash, struct{}{}, maxRejectedTxns)
 
 		// When the error is a rule error, it means the transaction was
 		// simply rejected as opposed to something actually going wrong,
@@ -749,7 +756,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// so we shouldn't have any more instances of trying to fetch it, or we
 	// will fail the insert and thus we'll retry next time we get an inv.
 	delete(state.requestedBlocks, *blockHash)
-	delete(sm.requestedBlocks, *blockHash)
+	sm.requestedBlocks.release(state, *blockHash)
 
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
@@ -940,8 +947,8 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 		if !haveInv {
 			syncPeerState := sm.peerStates[syncPeer]
 
-			sm.requestedBlocks[*node.hash] = struct{}{}
-			syncPeerState.requestedBlocks[*node.hash] = struct{}{}
+			sm.requestedBlocks.add(syncPeerState, syncPeerState.requestedBlocks,
+				*node.hash, maxRequestedBlocks)
 
 			// If we're fetching from a witness enabled peer
 			// post-fork, then ensure that we receive all the
@@ -1080,24 +1087,13 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		return
 	}
 	for _, inv := range nfmsg.notFound.InvList {
-		// verify the hash was actually announced by the peer
-		// before deleting from the global requested maps.
 		switch inv.Type {
-		case wire.InvTypeWitnessBlock:
-			fallthrough
-		case wire.InvTypeBlock:
-			if _, exists := state.requestedBlocks[inv.Hash]; exists {
-				delete(state.requestedBlocks, inv.Hash)
-				delete(sm.requestedBlocks, inv.Hash)
-			}
-
-		case wire.InvTypeWitnessTx:
-			fallthrough
-		case wire.InvTypeTx:
-			if _, exists := state.requestedTxns[inv.Hash]; exists {
-				delete(state.requestedTxns, inv.Hash)
-				delete(sm.requestedTxns, inv.Hash)
-			}
+		case wire.InvTypeWitnessBlock, wire.InvTypeBlock:
+			delete(state.requestedBlocks, inv.Hash)
+			sm.requestedBlocks.release(state, inv.Hash)
+		case wire.InvTypeWitnessTx, wire.InvTypeTx:
+			delete(state.requestedTxns, inv.Hash)
+			sm.requestedTxns.release(state, inv.Hash)
 		}
 	}
 }
@@ -1311,8 +1307,8 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			// Request the block if there is not already a pending
 			// request.
 			if _, exists := sm.requestedBlocks[iv.Hash]; !exists {
-				limitAdd(sm.requestedBlocks, iv.Hash, maxRequestedBlocks)
-				limitAdd(state.requestedBlocks, iv.Hash, maxRequestedBlocks)
+				sm.requestedBlocks.add(state, state.requestedBlocks,
+					iv.Hash, maxRequestedBlocks)
 
 				if peer.IsWitnessEnabled() {
 					iv.Type = wire.InvTypeWitnessBlock
@@ -1328,8 +1324,8 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			// Request the transaction if there is not already a
 			// pending request.
 			if _, exists := sm.requestedTxns[iv.Hash]; !exists {
-				limitAdd(sm.requestedTxns, iv.Hash, maxRequestedTxns)
-				limitAdd(state.requestedTxns, iv.Hash, maxRequestedTxns)
+				sm.requestedTxns.add(state, state.requestedTxns,
+					iv.Hash, maxRequestedTxns)
 
 				// If the peer is capable, request the txn
 				// including all witness data.
@@ -1712,8 +1708,8 @@ func New(config *Config) (*SyncManager, error) {
 		txMemPool:       config.TxMemPool,
 		chainParams:     config.ChainParams,
 		rejectedTxns:    make(map[chainhash.Hash]struct{}),
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
+		requestedTxns:   make(requestOwners),
+		requestedBlocks: make(requestOwners),
 		peerStates:      make(map[*peerpkg.Peer]*peerSyncState),
 		progressLogger:  newBlockProgressLogger("Processed", log),
 		msgChan:         make(chan interface{}, config.MaxPeers*3),

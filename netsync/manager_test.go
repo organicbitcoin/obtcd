@@ -53,8 +53,8 @@ func newTestSyncManager(t *testing.T, params *chaincfg.Params) *SyncManager {
 		chain:           createNetsyncTestChain(t, params),
 		chainParams:     params,
 		rejectedTxns:    make(map[chainhash.Hash]struct{}),
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
+		requestedTxns:   make(requestOwners),
+		requestedBlocks: make(requestOwners),
 		peerStates:      make(map[*peerpkg.Peer]*peerSyncState),
 		progressLogger:  newBlockProgressLogger("Processed", log),
 		headerList:      list.New(),
@@ -216,8 +216,8 @@ func TestHandleDonePeerMsgPromotesBackupPeerAndClearsRequestedState(t *testing.T
 
 	txHash := chainhash.Hash{0x01}
 	blockHash := chainhash.Hash{0x02}
-	sm.requestedTxns[txHash] = struct{}{}
-	sm.requestedBlocks[blockHash] = struct{}{}
+	sm.requestedTxns[txHash] = syncState
+	sm.requestedBlocks[blockHash] = syncState
 	syncState.requestedTxns[txHash] = struct{}{}
 	syncState.requestedBlocks[blockHash] = struct{}{}
 
@@ -250,8 +250,8 @@ func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
 
 	txHash := chainhash.Hash{0x03}
 	blockHash := chainhash.Hash{0x04}
-	sm.requestedTxns[txHash] = struct{}{}
-	sm.requestedBlocks[blockHash] = struct{}{}
+	sm.requestedTxns[txHash] = stalledState
+	sm.requestedBlocks[blockHash] = stalledState
 	stalledState.requestedTxns[txHash] = struct{}{}
 	stalledState.requestedBlocks[blockHash] = struct{}{}
 
