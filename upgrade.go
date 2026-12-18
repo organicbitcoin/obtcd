@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -171,80 +172,74 @@ func upgradeDBPaths() error {
 	return removeEmptyLegacyDirectory(oldDbRoot)
 }
 
-// upgradeDataPaths moves the application data from its location prior to btcd
-// version 0.3.3 to its new location.
+// upgradeDataPaths moves the pre-0.3.3 application files before startup
+// creates or reads the default configuration. An existing installation
+// always takes precedence. Check both source types before moving either.
 func upgradeDataPaths() error {
-	// No need to migrate if the old and new home paths are the same.
-	oldHomePath, err := legacyHome()
-	if err != nil || oldHomePath == "" {
+	oldHome, err := legacyHome()
+	if err != nil || oldHome == "" {
 		return err
 	}
-	newHomePath := defaultHomeDir
-	if oldHomePath == newHomePath {
+	newHome := defaultHomeDir
+	if !filepath.IsAbs(newHome) || oldHome == newHome {
 		return nil
 	}
-
-	// Only migrate if the old path exists and the new one doesn't.
-	if fileExists(oldHomePath) && !fileExists(newHomePath) {
-		// Create the new path.
-		btcdLog.Infof("Migrating application home path from '%s' to '%s'",
-			oldHomePath, newHomePath)
-		err := os.MkdirAll(newHomePath, 0700)
-		if err != nil {
-			return err
-		}
-
-		// Move old btcd.conf into new location if needed.
-		oldConfPath := filepath.Join(oldHomePath, defaultConfigFilename)
-		newConfPath := filepath.Join(newHomePath, defaultConfigFilename)
-		if fileExists(oldConfPath) && !fileExists(newConfPath) {
-			err := os.Rename(oldConfPath, newConfPath)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Move old data directory into new location if needed.
-		oldDataPath := filepath.Join(oldHomePath, defaultDataDirname)
-		newDataPath := filepath.Join(newHomePath, defaultDataDirname)
-		if fileExists(oldDataPath) && !fileExists(newDataPath) {
-			err := os.Rename(oldDataPath, newDataPath)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Remove the old home if it is empty or show a warning if not.
-		ohpEmpty, err := dirEmpty(oldHomePath)
-		if err != nil {
-			return err
-		}
-		if ohpEmpty {
-			err := os.Remove(oldHomePath)
-			if err != nil {
-				return err
-			}
-		} else {
-			btcdLog.Warnf("Not removing '%s' since it contains files "+
-				"not created by this application.  You may "+
-				"want to manually move them or delete them.",
-				oldHomePath)
-		}
+	if _, err := os.Lstat(newHome); !os.IsNotExist(err) {
+		return err
 	}
 
-	return nil
+	oldConf := filepath.Join(oldHome, defaultConfigFilename)
+	info, err := os.Lstat(oldConf)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	haveConf := err == nil
+	if haveConf && !info.Mode().IsRegular() {
+		return fmt.Errorf("expected a regular configuration file at %q", oldConf)
+	}
+	oldData := filepath.Join(oldHome, defaultDataDirname)
+	haveData, err := legacyDirectory(oldData)
+	if err != nil || (!haveConf && !haveData) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(newHome), 0700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(newHome, 0700); err != nil {
+		return err
+	}
+
+	// Keep the original configuration until the data directory is in
+	// place. If either step fails, remove only our new entries so the
+	// operator can correct the problem and retry.
+	newConf := filepath.Join(newHome, defaultConfigFilename)
+	if haveConf {
+		if err := os.Link(oldConf, newConf); err != nil {
+			return errors.Join(err, os.Remove(newHome))
+		}
+	}
+	if haveData {
+		newData := filepath.Join(newHome, defaultDataDirname)
+		if err := os.Rename(oldData, newData); err != nil {
+			if haveConf {
+				err = errors.Join(err, os.Remove(newConf))
+			}
+			return errors.Join(err, os.Remove(newHome))
+		}
+	}
+	if haveConf {
+		if err := os.Remove(oldConf); err != nil {
+			return err
+		}
+	}
+	return removeEmptyLegacyDirectory(oldHome)
 }
 
-// doUpgrades performs upgrades to btcd as new versions require it.
+// doUpgrades handles databases only after resolving the configured data
+// root. An isolated node must leave the default installation alone.
 func doUpgrades() error {
-	// Do not relocate the default installation when starting an isolated
-	// node with a different data root.
-	if filepath.Dir(cfg.DataDir) != filepath.Clean(defaultDataDir) {
+	if cfg.ConfigFile != defaultConfigFile || filepath.Dir(cfg.DataDir) != filepath.Clean(defaultDataDir) {
 		return nil
 	}
-	err := upgradeDBPaths()
-	if err != nil {
-		return err
-	}
-	return upgradeDataPaths()
+	return upgradeDBPaths()
 }
