@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -179,12 +180,13 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 		// messages the netaddresses in addrmanager are *immutable*,
 		// if we need to change them then we replace the pointer with a
 		// new copy so that we don't have to copy every na for getaddr.
-		if netAddr.Timestamp.After(ka.na.Timestamp) ||
-			(ka.na.Services&netAddr.Services) !=
-				netAddr.Services {
+		newer := netAddr.Timestamp.After(ka.na.Timestamp)
+		if newer || ka.na.Services&netAddr.Services != netAddr.Services {
 
 			naCopy := *ka.na
-			naCopy.Timestamp = netAddr.Timestamp
+			if newer {
+				naCopy.Timestamp = netAddr.Timestamp
+			}
 			naCopy.AddService(netAddr.Services)
 			ka.mtx.Lock()
 			ka.na = &naCopy
@@ -212,7 +214,8 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 		// updated elsewhere in the addrmanager code and would otherwise
 		// change the actual netaddress on the peer.
 		netAddrCopy := *netAddr
-		ka = &KnownAddress{na: &netAddrCopy, srcAddr: srcAddr}
+		srcAddrCopy := *srcAddr
+		ka = &KnownAddress{na: &netAddrCopy, srcAddr: &srcAddrCopy}
 		a.addrIndex[addr] = ka
 		a.nNew++
 		// XXX time penalty?
@@ -226,7 +229,7 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 	}
 
 	// Enforce max addresses.
-	if len(a.addrNew[bucket]) > newBucketSize {
+	if len(a.addrNew[bucket]) >= newBucketSize {
 		log.Tracef("new bucket is full, expiring old")
 		a.expireNew(bucket)
 	}
@@ -248,10 +251,12 @@ func (a *AddrManager) expireNew(bucket int) {
 	// those away, but we keep track of oldest in the initial traversal and
 	// use that information instead.
 	var oldest *KnownAddress
+	removed := false
 	for k, v := range a.addrNew[bucket] {
 		if v.isBad() {
 			log.Tracef("expiring bad address %v", k)
 			delete(a.addrNew[bucket], k)
+			removed = true
 			v.refs--
 			if v.refs == 0 {
 				a.nNew--
@@ -266,7 +271,7 @@ func (a *AddrManager) expireNew(bucket int) {
 		}
 	}
 
-	if oldest != nil {
+	if !removed && oldest != nil {
 		key := NetAddressKey(oldest.na)
 		log.Tracef("expiring oldest address %v", key)
 
@@ -631,7 +636,7 @@ func (a *AddrManager) AddAddressByIP(addrIP string) error {
 	if ip == nil {
 		return fmt.Errorf("invalid ip address %s", addr)
 	}
-	port, err := strconv.ParseUint(portStr, 10, 0)
+	port, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil {
 		return fmt.Errorf("invalid port %s: %v", portStr, err)
 	}
@@ -803,7 +808,6 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 	// Use a 50% chance for choosing between tried and new table entries.
 	if a.nTried > 0 && (a.nNew == 0 || a.rand.Intn(2) == 0) {
 		// Tried entry.
-		large := 1 << 30
 		factor := 1.0
 		for {
 			// pick a random bucket.
@@ -819,8 +823,8 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 				e = e.Next()
 			}
 			ka := e.Value.(*KnownAddress)
-			randval := a.rand.Intn(large)
-			if float64(randval) < (factor * ka.chance() * float64(large)) {
+			randval := a.rand.Intn(addressChanceScale)
+			if float64(randval) < (factor * ka.chance() * addressChanceScale) {
 				log.Tracef("Selected %v from tried bucket",
 					NetAddressKey(ka.na))
 				return ka
@@ -830,7 +834,6 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 	} else {
 		// new node.
 		// XXX use a closure/function to avoid repeating this.
-		large := 1 << 30
 		factor := 1.0
 		for {
 			// Pick a random bucket.
@@ -844,11 +847,12 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 			for _, value := range a.addrNew[bucket] {
 				if nth == 0 {
 					ka = value
+					break
 				}
 				nth--
 			}
-			randval := a.rand.Intn(large)
-			if float64(randval) < (factor * ka.chance() * float64(large)) {
+			randval := a.rand.Intn(addressChanceScale)
+			if float64(randval) < (factor * ka.chance() * addressChanceScale) {
 				log.Tracef("Selected %v from new bucket",
 					NetAddressKey(ka.na))
 				return ka
@@ -877,7 +881,9 @@ func (a *AddrManager) Attempt(addr *wire.NetAddressV2) {
 	// set last tried time to now
 	now := time.Now()
 	ka.mtx.Lock()
-	ka.attempts++
+	if ka.attempts < math.MaxInt {
+		ka.attempts++
+	}
 	ka.lastattempt = now
 	ka.mtx.Unlock()
 }
@@ -1034,11 +1040,13 @@ func (a *AddrManager) AddLocalAddress(na *wire.NetAddressV2, priority AddressPri
 	key := NetAddressKey(na)
 	la, ok := a.localAddresses[key]
 	if !ok || la.score < priority {
+		naCopy := *na
 		if ok {
+			la.na = &naCopy
 			la.score = priority + 1
 		} else {
 			a.localAddresses[key] = &localAddress{
-				na:    na,
+				na:    &naCopy,
 				score: priority,
 			}
 		}
@@ -1166,6 +1174,9 @@ func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.N
 	var bestAddress *wire.NetAddressV2
 	for _, la := range a.localAddresses {
 		reach := getReachabilityFrom(la.na, remoteAddr)
+		if reach == 0 {
+			continue
+		}
 		if reach > bestreach ||
 			(reach == bestreach && la.score > bestscore) {
 			bestreach = reach
@@ -1199,7 +1210,8 @@ func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.N
 		)
 	}
 
-	return bestAddress
+	result := *bestAddress
+	return &result
 }
 
 // New returns a new bitcoin address manager.
