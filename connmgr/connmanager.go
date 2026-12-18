@@ -65,6 +65,7 @@ type ConnReq struct {
 	conn       net.Conn
 	state      ConnState
 	dialing    bool
+	retry      *retryRequest
 	stateMtx   sync.RWMutex
 	retryCount uint32
 }
@@ -72,6 +73,7 @@ type ConnReq struct {
 // updateState updates the state of the connection request.
 func (c *ConnReq) updateState(state ConnState) {
 	c.stateMtx.Lock()
+	c.stopRetry()
 	c.state = state
 	// Registration leaves the initial dial reserved. Release it only
 	// when the handler processes its result or cancels the request.
@@ -89,8 +91,18 @@ func (c *ConnReq) beginDial() bool {
 	if c.dialing || (c.state != ConnPending && c.state != ConnFailing) {
 		return false
 	}
+	c.stopRetry()
 	c.dialing = true
 	return true
+}
+
+// stopRetry invalidates both a running timer and an expiration already
+// sent to the handler. The caller must hold stateMtx.
+func (c *ConnReq) stopRetry() {
+	if c.retry != nil {
+		c.retry.timer.Stop()
+		c.retry = nil
+	}
 }
 
 // closeConn releases an established connection. Only the connection
@@ -230,6 +242,50 @@ type ConnManager struct {
 	quit           chan struct{}
 }
 
+// Each expiration belongs to a particular attempt, not just a connection
+// ID. A manual retry can succeed while the old timer is still pending.
+type retryRequest struct {
+	c       *ConnReq
+	timer   *time.Timer
+	replace bool
+}
+
+// scheduleRetry sends expirations through the connection handler so they
+// are ordered with removal, dial results and shutdown.
+func (cm *ConnManager) scheduleRetry(c *ConnReq, delay time.Duration, replace bool) {
+	c.stateMtx.Lock()
+	defer c.stateMtx.Unlock()
+	if c.dialing {
+		// A manual retry already picked up the failed request.
+		return
+	}
+	c.stopRetry()
+	req := &retryRequest{c: c, replace: replace}
+	c.retry = req
+	req.timer = time.AfterFunc(delay, func() {
+		select {
+		case cm.requests <- req:
+		case <-cm.quit:
+		}
+	})
+}
+
+// take consumes a live expiration. A replacement retires the old ID
+// before another caller can try to reuse it.
+func (r *retryRequest) take() bool {
+	c := r.c
+	c.stateMtx.Lock()
+	defer c.stateMtx.Unlock()
+	if c.retry != r {
+		return false
+	}
+	c.retry = nil
+	if r.replace {
+		c.state = ConnCanceled
+	}
+	return true
+}
+
 // retryConn schedules another dial for the same registered request.
 func (cm *ConnManager) retryConn(c *ConnReq) {
 	if atomic.LoadInt32(&cm.stop) != 0 {
@@ -241,9 +297,7 @@ func (cm *ConnManager) retryConn(c *ConnReq) {
 		d = maxRetryDuration
 	}
 	log.Debugf("Retrying connection to %v in %v", c, d)
-	time.AfterFunc(d, func() {
-		cm.Connect(c)
-	})
+	cm.scheduleRetry(c, d, false)
 }
 
 // handleFailedConn retries permanent requests and replaces a failed
@@ -260,16 +314,9 @@ func (cm *ConnManager) handleFailedConn(c *ConnReq) {
 			log.Debugf("Max failed connection attempts reached: [%d] "+
 				"-- retrying connection in: %v", maxFailedAttempts,
 				cm.cfg.RetryDuration)
-			theId := c.id
-			time.AfterFunc(cm.cfg.RetryDuration, func() {
-				cm.Remove(theId)
-				cm.NewConnReq()
-			})
+			cm.scheduleRetry(c, cm.cfg.RetryDuration, true)
 		} else {
-			go func(theId uint64) {
-				cm.Remove(theId)
-				cm.NewConnReq()
-			}(c.id)
+			cm.scheduleRetry(c, 0, true)
 		}
 	}
 }
@@ -302,6 +349,17 @@ out:
 				connReq.updateState(ConnPending)
 				pending[msg.c.id] = connReq
 				close(msg.done)
+
+			case *retryRequest:
+				if !msg.take() {
+					continue
+				}
+				if msg.replace {
+					delete(pending, msg.c.ID())
+					go cm.NewConnReq()
+				} else {
+					go cm.Connect(msg.c)
+				}
 
 			case handleConnected:
 				connReq := msg.c
