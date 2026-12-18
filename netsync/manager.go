@@ -327,13 +327,13 @@ func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoi
 	return nextCheckpoint
 }
 
-// startSync will choose the best peer among the available candidate peers to
-// download/sync the blockchain from.  When syncing is already running, it
-// simply returns. Peer heights and limited service ranges may have changed
-// since the last selection.
+// startSync chooses an eligible peer without interrupting an active
+// download. Once caught up, a higher peer can take over immediately,
+// even if the previous source remains connected.
 func (sm *SyncManager) startSync() {
-	// Return now if we're already syncing.
-	if sm.syncPeer.Load() != nil {
+	active := sm.syncPeer.Load()
+	best := sm.chain.BestSnapshot()
+	if active != nil && (sm.phase != syncByInv || active.LastBlock() > best.Height) {
 		return
 	}
 
@@ -346,7 +346,6 @@ func (sm *SyncManager) startSync() {
 		return
 	}
 
-	best := sm.chain.BestSnapshot()
 	var higherPeers, equalPeers []*peerpkg.Peer
 	for peer := range sm.peerStates {
 		if !peer.Connected() {
@@ -377,6 +376,9 @@ func (sm *SyncManager) startSync() {
 		higherPeers = append(higherPeers, peer)
 	}
 
+	if active != nil && len(higherPeers) == 0 {
+		return
+	}
 	if sm.chain.IsCurrent() && len(higherPeers) == 0 {
 		log.Infof("Caught up to block %s(%d)", best.Hash.String(), best.Height)
 		return
@@ -793,15 +795,21 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// If we are not in headers first mode, it's a good time to periodically
 	// flush the blockchain cache because we don't expect new blocks immediately.
-	// After that, there is nothing more to do.
 	if sm.phase == syncByInv {
 		if err := sm.chain.FlushUtxoCache(blockchain.FlushPeriodic); err != nil {
 			log.Errorf("Error while flushing the blockchain cache: %v", err)
 		}
-		return
 	}
+	sm.continueSync()
+}
 
+// continueSync accounts for a connected block from either a peer or a
+// local submission. A better source may have joined during the download.
+func (sm *SyncManager) continueSync() {
 	sm.advanceHeaderBlocks()
+	if len(sm.peerStates) > 1 && sm.syncPeer.Load() != nil {
+		sm.startSync()
+	}
 }
 
 // advanceHeaderBlocks reconciles a verified header batch with the active
@@ -1333,7 +1341,7 @@ out:
 				_, isOrphan, err := sm.chain.ProcessBlock(
 					msg.block, msg.flags)
 				if err == nil && !isOrphan {
-					sm.advanceHeaderBlocks()
+					sm.continueSync()
 				}
 				msg.reply <- processBlockResponse{
 					isOrphan: isOrphan,

@@ -174,3 +174,68 @@ func TestStallAtTipKeepsConnection(t *testing.T) {
 	require.Contains(t, sm.peerStates, p)
 	require.True(t, sm.current())
 }
+
+// A peer that has served its entire advertised range can remain
+// connected while a second route to a higher chain becomes available.
+func TestSyncContinuesWithHigherPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		early, local bool
+		height       int32
+		services     wire.ServiceFlag
+		switchPeer   bool
+	}{
+		{"higher-arrives-after", false, false, 6, syncServices, true},
+		{"higher-waits-during-download", true, false, 6, syncServices, true},
+		{"local-finishes-download", true, true, 6, syncServices, true},
+		{"equal", false, false, 1, syncServices, false},
+		{"behind", false, false, 0, syncServices, false},
+		{"outside-service-range", false, false, wire.NodeNetworkLimitedBlockThreshold + 2,
+			wire.SFNodeNetworkLimited | wire.SFNodeWitness, false},
+		{"no-block-service", false, false, 6, wire.SFNodeWitness, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm, blocks := checkpointManager(t, false)
+			old, first := observeSyncPeer(t, sm.chainParams, 1, syncServices)
+			next, second := observeSyncPeer(t, sm.chainParams, tc.height, tc.services)
+			sm.Start()
+			sm.NewPeer(old)
+			require.Equal(t, old.ID(), sm.SyncPeerID())
+			require.Equal(t, sm.chainParams.GenesisHash, nextRequest(t, first.blocks).BlockLocatorHashes[0])
+			if tc.early {
+				sm.NewPeer(next)
+				require.Equal(t, old.ID(), sm.SyncPeerID(), "do not interrupt a download")
+			}
+			if tc.local {
+				orphan, err := sm.ProcessBlock(blocks[0], blockchain.BFNone)
+				require.NoError(t, err)
+				require.False(t, orphan)
+			} else {
+				msg := wire.NewMsgInv()
+				require.NoError(t, msg.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, blocks[0].Hash())))
+				sm.QueueInv(msg, old)
+				requireBlockRequests(t, first, blocks[0])
+				done := make(chan struct{}, 1)
+				sm.QueueBlock(blocks[0], old, done)
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("block not processed")
+				}
+			}
+			require.Equal(t, int32(1), sm.chain.BestSnapshot().Height)
+			if !tc.early {
+				sm.NewPeer(next)
+			}
+			if tc.switchPeer {
+				require.Equal(t, next.ID(), sm.SyncPeerID())
+				req := nextRequest(t, second.blocks)
+				require.Equal(t, blocks[0].Hash(), req.BlockLocatorHashes[0])
+				require.Equal(t, zeroHash, req.HashStop)
+			} else {
+				require.Equal(t, old.ID(), sm.SyncPeerID())
+			}
+			require.True(t, old.Connected())
+		})
+	}
+}
