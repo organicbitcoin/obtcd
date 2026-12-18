@@ -197,94 +197,18 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		return nil
 	}
 
+	// Check compatibility before resetting any expiry index state.
+	if err := checkPruning(db, cfg); err != nil {
+		btcdLog.Errorf("%v", err)
+		return err
+	}
+
 	if cfg.ReindexExpiry {
 		btcdLog.Warnf("Resetting ExpiryIndex state due to --reindex-expiry")
 		if err := expiryindex.ReindexExpiryIndex(db); err != nil {
 			btcdLog.Errorf("%v", err)
 			return err
 		}
-	}
-
-	// Check if the database had previously been pruned.  If it had been, it's
-	// not possible to newly generate the tx index and addr index.
-	var beenPruned bool
-	db.View(func(dbTx database.Tx) error {
-		beenPruned, err = dbTx.BeenPruned()
-		return err
-	})
-	if err != nil {
-		btcdLog.Errorf("%v", err)
-		return err
-	}
-	if beenPruned && cfg.Prune == 0 {
-		err = fmt.Errorf("--prune cannot be disabled as the node has been "+
-			"previously pruned. You must delete the files in the datadir: \"%s\" "+
-			"and sync from the beginning to disable pruning", cfg.DataDir)
-		btcdLog.Errorf("%v", err)
-		return err
-	}
-	if beenPruned && cfg.TxIndex {
-		err = fmt.Errorf("--txindex cannot be enabled as the node has been "+
-			"previously pruned. You must delete the files in the datadir: \"%s\" "+
-			"and sync from the beginning to enable the desired index", cfg.DataDir)
-		btcdLog.Errorf("%v", err)
-		return err
-	}
-	if beenPruned && cfg.AddrIndex {
-		err = fmt.Errorf("--addrindex cannot be enabled as the node has been "+
-			"previously pruned. You must delete the files in the datadir: \"%s\" "+
-			"and sync from the beginning to enable the desired index", cfg.DataDir)
-		btcdLog.Errorf("%v", err)
-		return err
-	}
-	// If we've previously been pruned and the cfindex isn't present, it means that the
-	// user wants to enable the cfindex after the node has already synced up and been
-	// pruned.
-	if beenPruned && !indexers.CfIndexInitialized(db) && !cfg.NoCFilters {
-		err = fmt.Errorf("compact filters cannot be enabled as the node has been "+
-			"previously pruned. You must delete the files in the datadir: \"%s\" "+
-			"and sync from the beginning to enable the desired index. You may "+
-			"use the --nocfilters flag to start the node up without the compact "+
-			"filters", cfg.DataDir)
-		btcdLog.Errorf("%v", err)
-		return err
-	}
-	// If the user wants to disable the cfindex and is pruned or has enabled pruning, force
-	// the user to either drop the cfindex manually or restart the node without the --nocfilters
-	// flag.
-	if (beenPruned || cfg.Prune != 0) && indexers.CfIndexInitialized(db) && cfg.NoCFilters {
-		err = fmt.Errorf("--nocfilters flag was given but the compact filters have " +
-			"previously been enabled on this node and the index data currently " +
-			"exists in the database. The node has also been previously pruned and " +
-			"the database would be left in an inconsistent state if the compact " +
-			"filters don't get indexed now. To disable compact filters, please drop the " +
-			"index completely with the --dropcfindex flag and restart the node. " +
-			"To keep the compact filters, restart the node without the --nocfilters " +
-			"flag")
-		btcdLog.Errorf("%v", err)
-		return err
-	}
-
-	// Enforce removal of txindex and addrindex if user requested pruning.
-	// This is to require explicit action from the user before removing
-	// indexes that won't be useful when block files are pruned.
-	//
-	// NOTE: The order is important here because dropping the tx index also
-	// drops the address index since it relies on it.  We explicitly make the
-	// user drop both indexes if --addrindex was enabled previously.
-	if cfg.Prune != 0 && indexers.AddrIndexInitialized(db) {
-		err = fmt.Errorf("--prune flag may not be given when the address index " +
-			"has been initialized. Please drop the address index with the " +
-			"--dropaddrindex flag before enabling pruning")
-		btcdLog.Errorf("%v", err)
-		return err
-	}
-	if cfg.Prune != 0 && indexers.TxIndexInitialized(db) {
-		err = fmt.Errorf("--prune flag may not be given when the transaction index " +
-			"has been initialized. Please drop the transaction index with the " +
-			"--droptxindex flag before enabling pruning")
-		btcdLog.Errorf("%v", err)
-		return err
 	}
 
 	// The config file is already created if it did not exist and the log
@@ -333,35 +257,60 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	return nil
 }
 
-// removeRegressionDB removes the existing regression test database if running
-// in regression test mode and it already exists.
+// checkPruning reads the pruning flag and the existing indexes in a single
+// view. Failure to open the view must not be interpreted as a fresh node.
+func checkPruning(db database.DB, c *config) error {
+	return db.View(func(tx database.Tx) error {
+		pruned, err := tx.BeenPruned()
+		if err != nil {
+			return err
+		}
+		if !pruned && c.Prune == 0 {
+			return nil
+		}
+		indexes := indexers.InitializedIndexes(tx)
+		switch {
+		case pruned && c.Prune == 0:
+			return errors.New("--prune cannot be disabled on a previously pruned database")
+		case pruned && c.TxIndex:
+			return errors.New("--txindex cannot be enabled on a previously pruned database")
+		case pruned && c.AddrIndex:
+			return errors.New("--addrindex cannot be enabled on a previously pruned database")
+		case pruned && !indexes.CfIndex && !c.NoCFilters:
+			return errors.New("compact filters require unpruned history to initialize, use --nocfilters with this database")
+		case indexes.CfIndex && c.NoCFilters:
+			return errors.New("pruning requires maintaining the existing compact filter index, remove --nocfilters or run --dropcfindex first")
+		// Dropping the transaction index also drops the address index.
+		// Require an explicit decision about the latter first.
+		case indexes.AddrIndex:
+			return errors.New("--prune requires removing the existing address index with --dropaddrindex first")
+		case indexes.TxIndex:
+			return errors.New("--prune requires removing the existing transaction index with --droptxindex first")
+		}
+		return nil
+	})
+}
+
+// removeRegressionDB clears the legacy regtest database on startup.
 func removeRegressionDB(dbPath string) error {
-	// Don't do anything if not in regression test mode.
 	if !cfg.RegressionTest {
 		return nil
 	}
-
-	// Remove the old regression test database if it already exists.
 	fi, err := os.Stat(dbPath)
-	if err == nil {
-		btcdLog.Infof("Removing regression test database from '%s'", dbPath)
-		if fi.IsDir() {
-			err := os.RemoveAll(dbPath)
-			if err != nil {
-				return err
-			}
-		} else {
-			err := os.Remove(dbPath)
-			if err != nil {
-				return err
-			}
-		}
+	if os.IsNotExist(err) {
+		return nil
 	}
-
-	return nil
+	if err != nil {
+		return err
+	}
+	btcdLog.Infof("Removing regression test database from '%s'", dbPath)
+	if fi.IsDir() {
+		return os.RemoveAll(dbPath)
+	}
+	return os.Remove(dbPath)
 }
 
-// dbPath returns the path to the block database given a database type.
+// blockDbPath returns the path to the block database given a database type.
 func blockDbPath(dbType string) string {
 	// The database name is based on the database type.
 	dbName := blockDbNamePrefix + "_" + dbType
@@ -495,15 +444,19 @@ func loadBlockDB() (database.DB, error) {
 
 	// The regression test is special in that it needs a clean database for
 	// each run, so remove it now if it already exists.
-	removeRegressionDB(dbPath)
+	if err := removeRegressionDB(dbPath); err != nil {
+		return nil, fmt.Errorf("reset regression database: %w", err)
+	}
 
 	btcdLog.Infof("Loading block database from '%s'", dbPath)
-	if reuseMainNetDBForObtcMainNet72h() && !fileExists(dbPath) {
-		return nil, fmt.Errorf("obtcmainnet72h mainnet database does not exist at %s",
-			dbPath)
-	}
 	db, err := database.Open(cfg.DbType, dbPath, blockDbNetwork())
 	if err != nil {
+		// An existing directory alone does not imply a usable ffldb.
+		// Never fall through to Create on the shared mainnet path.
+		if reuseMainNetDBForObtcMainNet72h() {
+			return nil, fmt.Errorf("open obtcmainnet72h mainnet database %q: %w", dbPath, err)
+		}
+
 		// Return the error if it's not because the database doesn't
 		// exist.
 		if dbErr, ok := err.(database.Error); !ok || dbErr.ErrorCode !=
