@@ -548,6 +548,21 @@ func messageToHex(msg wire.Message) (string, error) {
 	return hex.EncodeToString(buf.Bytes()), nil
 }
 
+// decodeNodeAddress also checks the active network. DecodeAddress can
+// recognize witness prefixes registered for any of the supported networks.
+func decodeNodeAddress(encoded string, params *chaincfg.Params) (btcutil.Address, error) {
+	addr, err := btcutil.DecodeAddress(encoded, params)
+	if err != nil {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidAddressOrKey,
+			"Invalid address or key: "+err.Error())
+	}
+	if !addr.IsForNet(params) {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidAddressOrKey,
+			"Invalid address: "+encoded+" is for the wrong network")
+	}
+	return addr, nil
+}
+
 // handleCreateRawTransaction handles createrawtransaction commands.
 func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.CreateRawTransactionCmd)
@@ -581,41 +596,36 @@ func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 	// Add all transaction outputs to the transaction after performing
 	// some validity checks.
 	params := s.cfg.ChainParams
+	var total btcutil.Amount
 	for encodedAddr, amount := range c.Amounts {
-		// Ensure amount is in the valid range for monetary amounts.
-		if amount <= 0 || amount*btcutil.SatoshiPerBitcoin > btcutil.MaxSatoshi {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCType,
-				Message: "Invalid amount",
-			}
+		// Check the conversion in both directions. Multiplying a valid
+		// eight-decimal amount by 1e8 can introduce a rounding error.
+		if amount <= 0 || amount > btcutil.MaxSatoshi/btcutil.SatoshiPerBitcoin {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCType, "Invalid amount")
 		}
+		satoshi, err := btcutil.NewAmount(amount)
+		if err != nil || satoshi <= 0 || satoshi.ToBTC() != amount {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCType,
+				"Amount must represent a whole number of satoshis")
+		}
+		if satoshi > btcutil.MaxSatoshi-total {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCType,
+				"Total output amount out of range")
+		}
+		total += satoshi
 
-		// Decode the provided address.
-		addr, err := btcutil.DecodeAddress(encodedAddr, params)
+		addr, err := decodeNodeAddress(encodedAddr, params)
 		if err != nil {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCInvalidAddressOrKey,
-				Message: "Invalid address or key: " + err.Error(),
-			}
+			return nil, err
 		}
-
-		// Ensure the address is one of the supported types and that
-		// the network encoded with the address matches the network the
-		// server is currently on.
 		switch addr.(type) {
-		case *btcutil.AddressPubKeyHash:
-		case *btcutil.AddressScriptHash:
+		case *btcutil.AddressPubKeyHash, *btcutil.AddressScriptHash,
+			*btcutil.AddressWitnessPubKeyHash, *btcutil.AddressWitnessScriptHash,
+			*btcutil.AddressTaproot:
 		default:
 			return nil, &btcjson.RPCError{
 				Code:    btcjson.ErrRPCInvalidAddressOrKey,
 				Message: "Invalid address or key",
-			}
-		}
-		if !addr.IsForNet(params) {
-			return nil, &btcjson.RPCError{
-				Code: btcjson.ErrRPCInvalidAddressOrKey,
-				Message: "Invalid address: " + encodedAddr +
-					" is for the wrong network",
 			}
 		}
 
@@ -623,13 +633,6 @@ func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 		pkScript, err := txscript.PayToAddrScript(addr)
 		if err != nil {
 			context := "Failed to generate pay-to-address script"
-			return nil, internalRPCError(err.Error(), context)
-		}
-
-		// Convert the amount to satoshi.
-		satoshi, err := btcutil.NewAmount(amount)
-		if err != nil {
-			context := "Failed to convert amount"
 			return nil, internalRPCError(err.Error(), context)
 		}
 
@@ -1104,6 +1107,14 @@ func getDifficultyRatio(bits uint32, params *chaincfg.Params) float64 {
 // handleGetBlock implements the getblock command.
 func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetBlockCmd)
+	verbosity := 1
+	if c.Verbosity != nil {
+		verbosity = *c.Verbosity
+	}
+	if verbosity < 0 || verbosity > 2 {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			"Verbosity must be 0, 1, or 2")
+	}
 
 	// Load the raw block bytes from the database.
 	hash, err := chainhash.NewHashFromStr(c.Hash)
@@ -1112,7 +1123,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	}
 	// FetchBlock returns borrowed bytes. Finish encoding or decoding while
 	// the view is open and keep only data owned by this request.
-	raw := c.Verbosity != nil && *c.Verbosity == 0
+	raw := verbosity == 0
 	var serialized string
 	var blk *btcutil.Block
 	var blockSize int
@@ -1175,7 +1186,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		NextHash:      nextHashString,
 	}
 
-	if c.Verbosity == nil || *c.Verbosity == 1 {
+	if verbosity == 1 {
 		transactions := blk.Transactions()
 		txNames := make([]string, len(transactions))
 		for i, tx := range transactions {
@@ -2604,17 +2615,26 @@ func handleGetNodeAddresses(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	return addresses, nil
 }
 
+// pingWaitMicros uses the nonce and send time from one peer snapshot.
+// A new ping or pong may arrive while the RPC response is being built.
+func pingWaitMicros(stats *peer.StatsSnap, now time.Time) float64 {
+	if stats.LastPingNonce == 0 || stats.LastPingTime.IsZero() || !now.After(stats.LastPingTime) {
+		return 0
+	}
+	return float64(now.Sub(stats.LastPingTime)) / float64(time.Microsecond)
+}
+
 // handleGetPeerInfo implements the getpeerinfo command.
 func handleGetPeerInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	peers := s.cfg.ConnMgr.ConnectedPeers()
 	syncPeerID := s.cfg.SyncMgr.SyncPeerID()
 	infos := make([]*btcjson.GetPeerInfoResult, 0, len(peers))
 	for _, p := range peers {
-		statsSnap := p.ToPeer().StatsSnapshot()
+		remote := p.ToPeer()
+		statsSnap := remote.StatsSnapshot()
 		info := &btcjson.GetPeerInfoResult{
 			ID:             statsSnap.ID,
 			Addr:           statsSnap.Addr,
-			AddrLocal:      p.ToPeer().LocalAddr().String(),
 			Services:       fmt.Sprintf("%08d", uint64(statsSnap.Services)),
 			RelayTxes:      !p.IsTxRelayDisabled(),
 			LastSend:       statsSnap.LastSend.Unix(),
@@ -2623,6 +2643,7 @@ func handleGetPeerInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 			BytesRecv:      statsSnap.BytesRecv,
 			ConnTime:       statsSnap.ConnTime.Unix(),
 			PingTime:       float64(statsSnap.LastPingMicros),
+			PingWait:       pingWaitMicros(statsSnap, time.Now()),
 			TimeOffset:     statsSnap.TimeOffset,
 			Version:        statsSnap.Version,
 			SubVer:         statsSnap.UserAgent,
@@ -2631,13 +2652,11 @@ func handleGetPeerInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 			CurrentHeight:  statsSnap.LastBlock,
 			BanScore:       int32(p.BanScore()),
 			FeeFilter:      p.FeeFilter(),
-			SyncNode:       statsSnap.ID == syncPeerID,
+			SyncNode:       syncPeerID != 0 && statsSnap.ID == syncPeerID,
 			V2Connection:   statsSnap.V2Connection,
 		}
-		if p.ToPeer().LastPingNonce() != 0 {
-			wait := float64(time.Since(statsSnap.LastPingTime).Nanoseconds())
-			// We actually want microseconds.
-			info.PingWait = wait / 1000
+		if local := remote.LocalAddr(); local != nil {
+			info.AddrLocal = local.String()
 		}
 		infos = append(infos, info)
 	}
@@ -2981,13 +3000,14 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 		// because a coinbase input has no addresses and so would never
 		// match a non-empty filter.
 		if len(filterAddrMap) != 0 {
-			return nil, nil
+			return []btcjson.VinPrevOut{}, nil
 		}
 
 		txIn := mtx.TxIn[0]
 		vinList := make([]btcjson.VinPrevOut, 1)
 		vinList[0].Coinbase = hex.EncodeToString(txIn.SignatureScript)
 		vinList[0].Sequence = txIn.Sequence
+		vinList[0].Witness = txIn.Witness.ToHexStrings()
 		return vinList, nil
 	}
 
@@ -3163,13 +3183,24 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		}
 	}
 
-	// Attempt to decode the supplied address.
 	params := s.cfg.ChainParams
-	addr, err := btcutil.DecodeAddress(c.Address, params)
+	addr, err := decodeNodeAddress(c.Address, params)
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInvalidAddressOrKey,
-			Message: "Invalid address or key: " + err.Error(),
+		return nil, err
+	}
+
+	// Match canonical encodings, including uppercase Bech32 addresses.
+	// Raw transaction hex is never filtered.
+	verbose := c.Verbose == nil || *c.Verbose != 0
+	var filterAddrMap map[string]struct{}
+	if verbose && c.FilterAddrs != nil {
+		filterAddrMap = make(map[string]struct{}, len(*c.FilterAddrs))
+		for _, raw := range *c.FilterAddrs {
+			match, err := decodeNodeAddress(raw, params)
+			if err != nil {
+				return nil, err
+			}
+			filterAddrMap[match.EncodeAddress()] = struct{}{}
 		}
 	}
 
@@ -3314,18 +3345,8 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		}
 	}
 
-	// When not in verbose mode, simply return a list of serialized txns.
-	if c.Verbose != nil && *c.Verbose == 0 {
+	if !verbose {
 		return hexTxns, nil
-	}
-
-	// Normalize the provided filter addresses (if any) to ensure there are
-	// no duplicates.
-	filterAddrMap := make(map[string]struct{})
-	if c.FilterAddrs != nil && len(*c.FilterAddrs) > 0 {
-		for _, addr := range *c.FilterAddrs {
-			filterAddrMap[addr] = struct{}{}
-		}
 	}
 
 	// The verbose flag is set, so generate the JSON object and return it.
@@ -3336,23 +3357,22 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		// be the case when it was lookup up from the database).
 		// Otherwise, use the existing deserialized transaction.
 		rtx := &addressTxns[i]
-		var mtx *wire.MsgTx
-		if rtx.tx == nil {
-			// Deserialize the transaction.
-			mtx = new(wire.MsgTx)
-			err := mtx.Deserialize(bytes.NewReader(rtx.txBytes))
+		tx := rtx.tx
+		if tx == nil {
+			tx, err = decodeRPCTransaction(rtx.txBytes)
 			if err != nil {
-				context := "Failed to deserialize transaction"
-				return nil, internalRPCError(err.Error(),
-					context)
+				return nil, internalRPCError(err.Error(), "Failed to deserialize transaction")
 			}
-		} else {
-			mtx = rtx.tx.MsgTx()
 		}
-
+		mtx := tx.MsgTx()
 		result := &srtList[i]
 		result.Hex = hexTxns[i]
 		result.Txid = mtx.TxHash().String()
+		result.Hash = mtx.WitnessHash().String()
+		// The address search API exposes these metrics as decimal strings.
+		result.Size = strconv.Itoa(len(result.Hex) / 2)
+		result.Vsize = strconv.FormatInt(mempool.GetTxVirtualSize(tx), 10)
+		result.Weight = strconv.FormatInt(blockchain.GetTransactionWeight(tx), 10)
 		result.Vin, err = createVinListPrevOut(s, mtx, params, vinExtra,
 			filterAddrMap)
 		if err != nil {
@@ -3628,7 +3648,7 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 	c := cmd.(*btcjson.ValidateAddressCmd)
 
 	result := btcjson.ValidateAddressChainResult{}
-	addr, err := btcutil.DecodeAddress(c.Address, s.cfg.ChainParams)
+	addr, err := decodeNodeAddress(c.Address, s.cfg.ChainParams)
 	if err != nil {
 		// Return the default value (false) for IsValid.
 		return result, nil
@@ -3648,6 +3668,12 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		result.IsWitness = btcjson.Bool(false)
 
 	case *btcutil.AddressWitnessPubKeyHash:
+		result.IsScript = btcjson.Bool(false)
+		result.IsWitness = btcjson.Bool(true)
+		result.WitnessVersion = btcjson.Int32(int32(addr.WitnessVersion()))
+		result.WitnessProgram = btcjson.String(hex.EncodeToString(addr.WitnessProgram()))
+
+	case *btcutil.AddressTaproot:
 		result.IsScript = btcjson.Bool(false)
 		result.IsWitness = btcjson.Bool(true)
 		result.WitnessVersion = btcjson.Int32(int32(addr.WitnessVersion()))
