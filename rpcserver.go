@@ -3005,13 +3005,14 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 		// because a coinbase input has no addresses and so would never
 		// match a non-empty filter.
 		if len(filterAddrMap) != 0 {
-			return nil, nil
+			return []btcjson.VinPrevOut{}, nil
 		}
 
 		txIn := mtx.TxIn[0]
 		vinList := make([]btcjson.VinPrevOut, 1)
 		vinList[0].Coinbase = hex.EncodeToString(txIn.SignatureScript)
 		vinList[0].Sequence = txIn.Sequence
+		vinList[0].Witness = txIn.Witness.ToHexStrings()
 		return vinList, nil
 	}
 
@@ -3361,23 +3362,22 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		// be the case when it was lookup up from the database).
 		// Otherwise, use the existing deserialized transaction.
 		rtx := &addressTxns[i]
-		var mtx *wire.MsgTx
-		if rtx.tx == nil {
-			// Deserialize the transaction.
-			mtx = new(wire.MsgTx)
-			err := mtx.Deserialize(bytes.NewReader(rtx.txBytes))
+		tx := rtx.tx
+		if tx == nil {
+			tx, err = decodeRPCTransaction(rtx.txBytes)
 			if err != nil {
-				context := "Failed to deserialize transaction"
-				return nil, internalRPCError(err.Error(),
-					context)
+				return nil, internalRPCError(err.Error(), "Failed to deserialize transaction")
 			}
-		} else {
-			mtx = rtx.tx.MsgTx()
 		}
-
+		mtx := tx.MsgTx()
 		result := &srtList[i]
 		result.Hex = hexTxns[i]
 		result.Txid = mtx.TxHash().String()
+		result.Hash = mtx.WitnessHash().String()
+		// The address search API exposes these metrics as decimal strings.
+		result.Size = strconv.Itoa(len(result.Hex) / 2)
+		result.Vsize = strconv.FormatInt(mempool.GetTxVirtualSize(tx), 10)
+		result.Weight = strconv.FormatInt(blockchain.GetTransactionWeight(tx), 10)
 		result.Vin, err = createVinListPrevOut(s, mtx, params, vinExtra,
 			filterAddrMap)
 		if err != nil {
