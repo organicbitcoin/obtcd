@@ -164,9 +164,9 @@ var helpDescsEnUS = map[string]string{
 	// GetBlockCmd help.
 	"getblock--synopsis":   "Returns information about a block given its hash.",
 	"getblock-hash":        "The hash of the block",
-	"getblock-verbosity":   "Specifies whether the block data should be returned as a hex-encoded string (0), as parsed data with a slice of TXIDs (1), or as parsed data with parsed transaction data (2) ",
+	"getblock-verbosity":   "Use 0 for serialized block hex, 1 for a block with transaction IDs (default), or 2 for a block with decoded transactions.",
 	"getblock--condition0": "verbosity=0",
-	"getblock--condition1": "verbosity=1",
+	"getblock--condition1": "verbosity=1 or verbosity=2",
 	"getblock--result0":    "Hex-encoded bytes of the serialized block",
 
 	// GetBlockChainInfoCmd help.
@@ -422,10 +422,10 @@ var helpDescsEnUS = map[string]string{
 	"infowalletresult-errors":          "Any current errors",
 
 	// GetHeadersCmd help.
-	"getheaders--synopsis":     "Returns block headers starting with the first known block hash from the request",
-	"getheaders-blocklocators": "JSON array of hex-encoded hashes of blocks.  Headers are returned starting from the first known hash in this list",
-	"getheaders-hashstop":      "Block hash to stop including block headers for; if not found, all headers to the latest known block are returned.",
-	"getheaders--result0":      "Serialized block headers of all located blocks, limited to some arbitrary maximum number of hashes (currently 2000, which matches the wire protocol headers message, but this is not guaranteed)",
+	"getheaders--synopsis":     "Returns serialized block headers after the first locator on the active chain.",
+	"getheaders-blocklocators": "Ordered block hashes. If no locator is on the active chain, start after genesis. An empty array requests only the block named by hashstop.",
+	"getheaders-hashstop":      "Include this block when reached. With locators, an empty or unknown hash allows results up to the tip.",
+	"getheaders--result0":      "Hex-encoded block headers, limited to the headers message maximum (currently 2000).",
 
 	// GetInfoCmd help.
 	"getinfo--synopsis": "Returns a JSON object containing various state info.",

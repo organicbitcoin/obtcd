@@ -1109,6 +1109,14 @@ func getDifficultyRatio(bits uint32, params *chaincfg.Params) float64 {
 // handleGetBlock implements the getblock command.
 func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetBlockCmd)
+	verbosity := 1
+	if c.Verbosity != nil {
+		verbosity = *c.Verbosity
+	}
+	if verbosity < 0 || verbosity > 2 {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
+			"Verbosity must be 0, 1, or 2")
+	}
 
 	// Load the raw block bytes from the database.
 	hash, err := chainhash.NewHashFromStr(c.Hash)
@@ -1117,7 +1125,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	}
 	// FetchBlock returns borrowed bytes. Finish encoding or decoding while
 	// the view is open and keep only data owned by this request.
-	raw := c.Verbosity != nil && *c.Verbosity == 0
+	raw := verbosity == 0
 	var serialized string
 	var blk *btcutil.Block
 	var blockSize int
@@ -1180,7 +1188,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		NextHash:      nextHashString,
 	}
 
-	if c.Verbosity == nil || *c.Verbosity == 1 {
+	if verbosity == 1 {
 		transactions := blk.Transactions()
 		txNames := make([]string, len(transactions))
 		for i, tx := range transactions {
