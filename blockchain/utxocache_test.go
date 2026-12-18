@@ -4,8 +4,10 @@
 package blockchain
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -649,6 +651,29 @@ func TestFlushNeededAfterPrune(t *testing.T) {
 		expected      bool
 	}{
 		{
+			name:          "no records removed",
+			lastFlushHash: branchNodes[4].hash,
+			expected:      false,
+		},
+		{
+			name:          "missing flush marker requests a new checkpoint",
+			lastFlushHash: chainhash.Hash{0xff},
+			delHashes:     []chainhash.Hash{branchNodes[0].hash},
+			expected:      true,
+		},
+		{
+			name:          "unindexed stale block and older indexed block",
+			lastFlushHash: branchNodes[4].hash,
+			delHashes:     []chainhash.Hash{{0xfe}, branchNodes[3].hash},
+			expected:      false,
+		},
+		{
+			name:          "match before unrelated or older blocks",
+			lastFlushHash: branchNodes[4].hash,
+			delHashes:     []chainhash.Hash{branchNodes[4].hash, {0xfe}, branchNodes[3].hash},
+			expected:      true,
+		},
+		{
 			name: "deleted block up to height 9, last flush hash at block 10",
 			delHashes: func() []chainhash.Hash {
 				delBlockHashes := make([]chainhash.Hash, 0, 9)
@@ -745,6 +770,43 @@ func TestFlushNeededAfterPrune(t *testing.T) {
 	}
 }
 
+// Record exactly the hashes reported by successful prune transactions.
+// A UTXO checkpoint constrains how far we can prune. It need not be the
+// first block in the surviving files.
+type pruneTestDB struct {
+	database.DB
+	deleted map[chainhash.Hash]bool
+}
+
+type pruneTestTx struct {
+	database.Tx
+	deleted []chainhash.Hash
+}
+
+func (tx *pruneTestTx) PruneBlocks(size uint64) ([]chainhash.Hash, error) {
+	removed, err := tx.Tx.PruneBlocks(size)
+	if err == nil {
+		tx.deleted = append(tx.deleted, removed...)
+	}
+	return removed, err
+}
+
+func (db *pruneTestDB) Update(fn func(database.Tx) error) error {
+	var deleted []chainhash.Hash
+	err := db.DB.Update(func(tx database.Tx) error {
+		wrapped := &pruneTestTx{Tx: tx}
+		err := fn(wrapped)
+		deleted = wrapped.deleted
+		return err
+	})
+	if err == nil {
+		for _, hash := range deleted {
+			db.deleted[hash] = true
+		}
+	}
+	return err
+}
+
 func TestFlushOnPrune(t *testing.T) {
 	chain, tearDown, err := chainSetup("TestFlushOnPrune", &chaincfg.MainNetParams)
 	if err != nil {
@@ -760,18 +822,17 @@ func TestFlushOnPrune(t *testing.T) {
 	maxBlockFileSize := uint32(8192)
 	chain.pruneTarget = uint64(maxBlockFileSize) * 2
 
-	// Read blocks from the file.
 	blocks, err := loadBlocks("blk_0_to_14131.dat")
-	if err != nil {
-		t.Fatalf("failed to read block from file. %v", err)
-	}
+	require.NoError(t, err)
+	require.Len(t, blocks, 14132)
 
+	var staleBlock *btcutil.Block
 	syncBlocks := func() {
 		// Modify block 1 to be a different hash.  This is to artificially
 		// create a stale branch in the chain.
 		staleMsgBlock := blocks[1].MsgBlock().Copy()
 		staleMsgBlock.Header.Nonce = 0
-		staleBlock := btcutil.NewBlock(staleMsgBlock)
+		staleBlock = btcutil.NewBlock(staleMsgBlock)
 
 		// Add the stale block here to create a chain view like so. The
 		// block will be the main chain at first but become stale as we
@@ -798,71 +859,82 @@ func TestFlushOnPrune(t *testing.T) {
 		}
 	}
 
-	// Sync the chain.
-	ffldb.TstRunWithMaxBlockFileSize(chain.db, maxBlockFileSize, syncBlocks)
+	db := &pruneTestDB{DB: chain.db, deleted: make(map[chainhash.Hash]bool)}
+	chain.db = db
+	ffldb.TstRunWithMaxBlockFileSize(db.DB, maxBlockFileSize, syncBlocks)
+	require.Equal(t, *blocks[len(blocks)-1].Hash(), chain.BestSnapshot().Hash)
+	require.True(t, db.deleted[*staleBlock.Hash()])
+	require.True(t, db.deleted[*blocks[0].Hash()])
+	require.False(t, db.deleted[chain.utxoCache.lastFlushHash])
+	require.NoError(t, assertConsistencyState(chain, &chain.utxoCache.lastFlushHash))
 
-	// Function that errors out if the block that should exist doesn't exist.
-	shouldExist := func(dbTx database.Tx, blockHash *chainhash.Hash) error {
-		bytes, err := dbTx.FetchBlock(blockHash)
+	firstRetained := -1
+	err = chain.db.View(func(tx database.Tx) error {
+		pruned, err := tx.BeenPruned()
 		if err != nil {
 			return err
 		}
-		block, err := btcutil.NewBlockFromBytes(bytes)
-		if err != nil {
-			return fmt.Errorf("didn't find block %v. %v", blockHash, err)
+		if !pruned {
+			return fmt.Errorf("prune marker missing")
 		}
-
-		if !block.Hash().IsEqual(blockHash) {
-			return fmt.Errorf("expected to find block %v but got %v",
-				blockHash, block.Hash())
-		}
-
-		return nil
-	}
-
-	// Function that errors out if the block that shouldn't exist exists.
-	shouldNotExist := func(dbTx database.Tx, blockHash *chainhash.Hash) error {
-		bytes, err := dbTx.FetchBlock(chaincfg.MainNetParams.GenesisHash)
-		if err == nil {
-			return fmt.Errorf("expected block %s to be pruned", blockHash.String())
-		}
-		if len(bytes) != 0 {
-			return fmt.Errorf("expected block %s to be pruned but got %v",
-				blockHash, bytes)
-		}
-
-		return nil
-	}
-
-	// The below code checks that the correct blocks were pruned.
-	err = chain.db.View(func(dbTx database.Tx) error {
-		exist := false
-		for _, block := range blocks {
-			// Blocks up to the last flush hash should not exist.
-			// The utxocache is big enough so that it shouldn't flush
-			// on it being full.  It should only flush on prunes.
-			if block.Hash().IsEqual(&chain.utxoCache.lastFlushHash) {
-				exist = true
+		journal := tx.Metadata().Bucket(spendJournalBucketName)
+		check := func(block *btcutil.Block, deleted bool) error {
+			hash := block.Hash()
+			has, err := tx.HasBlock(hash)
+			if err != nil {
+				return err
+			}
+			if has == deleted {
+				return fmt.Errorf("block %v presence disagrees with pruning", hash)
 			}
 
-			if exist {
-				err = shouldExist(dbTx, block.Hash())
-				if err != nil {
-					return err
+			data, err := tx.FetchBlock(hash)
+			if deleted {
+				var dbErr database.Error
+				if !errors.As(err, &dbErr) || dbErr.ErrorCode != database.ErrBlockNotFound || len(data) != 0 {
+					return fmt.Errorf("expected pruned block %v to be missing, got %d bytes and %v", hash, len(data), err)
 				}
-			} else {
-				err = shouldNotExist(dbTx, block.Hash())
-				if err != nil {
-					return err
+				if journal.Get(hash[:]) != nil {
+					return fmt.Errorf("spend journal survived prune of %v", hash)
 				}
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			want, err := block.Bytes()
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(data, want) {
+				return fmt.Errorf("retained block %v changed", hash)
+			}
+			return nil
+		}
+		if err := check(staleBlock, true); err != nil {
+			return err
+		}
+		for h, block := range blocks {
+			deleted := db.deleted[*block.Hash()]
+			if !deleted && firstRetained < 0 {
+				firstRetained = h
+			}
+			if deleted && firstRetained >= 0 {
+				return fmt.Errorf("gap at height %d", h)
+			}
+			if err := check(block, deleted); err != nil {
+				return err
 			}
 		}
-
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.Positive(t, firstRetained)
+	require.Equal(t, firstRetained+1, len(db.deleted)) // Includes the stale block.
+	height, err := chain.BlockHeightByHash(&chain.utxoCache.lastFlushHash)
+	require.NoError(t, err)
+	require.LessOrEqual(t, int32(firstRetained), height)
+	t.Logf("first retained height %d, UTXO checkpoint %d, tip %d", firstRetained, height, chain.BestSnapshot().Height)
 }
 
 func TestInitConsistentState(t *testing.T) {
