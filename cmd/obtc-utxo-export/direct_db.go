@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -162,6 +163,15 @@ func rowFromDirectUTXO(entry blockchain.UTXOSnapshotEntry, snapshotHeight int32,
 	if entry.BlockHeight < 0 {
 		return utxoRow{}, false, false, fmt.Errorf("negative UTXO create height for %s: %d",
 			entry.OutPoint, entry.BlockHeight)
+	}
+	if entry.BlockHeight > snapshotHeight {
+		return utxoRow{}, false, false, fmt.Errorf("UTXO create height %d exceeds snapshot height %d", entry.BlockHeight, snapshotHeight)
+	}
+	if entry.Amount < 0 {
+		return utxoRow{}, false, false, fmt.Errorf("negative UTXO amount at height %d", entry.BlockHeight)
+	}
+	if windowBlocks > math.MaxUint64-uint64(entry.BlockHeight) {
+		return utxoRow{}, false, false, fmt.Errorf("UTXO expiry height overflow at height %d", entry.BlockHeight)
 	}
 	if entry.IsCoinBase && snapshotHeight-entry.BlockHeight < coinbaseMaturity {
 		return utxoRow{}, false, true, nil

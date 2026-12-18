@@ -43,11 +43,12 @@ func TestExportConfig(t *testing.T) {
 	for _, network := range []struct {
 		alias, port string
 		params      *chaincfg.Params
+		delay       uint64
 	}{
-		{"obtc-mainnet", "9528", &chaincfg.ObtcMainNetParams},
-		{"obtc-mainnet-72h", "39528", &chaincfg.ObtcMainNet72hParams},
-		{"obtc-testnet", "19528", &chaincfg.ObtcTestNetParams},
-		{"obtc-regtest", "29528", &chaincfg.ObtcRegTestParams},
+		{"obtc-mainnet", "9528", &chaincfg.ObtcMainNetParams, 2016},
+		{"obtc-mainnet-72h", "39528", &chaincfg.ObtcMainNet72hParams, 24},
+		{"obtc-testnet", "19528", &chaincfg.ObtcTestNetParams, 120},
+		{"obtc-regtest", "29528", &chaincfg.ObtcRegTestParams, 12},
 	} {
 		for _, name := range []string{network.params.Name, " " + strings.ToUpper(network.alias) + " "} {
 			cfg, err := parseConfig([]string{"--input=x", "--network=" + name, "--start-height=2147483647", "--end-height=2147483647", "--fork-height=2147483647"})
@@ -55,8 +56,8 @@ func TestExportConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			params, err := resolveParams(cfg.Network)
-			if err != nil || params != network.params || cfg.RPCServer != "127.0.0.1:"+network.port || !cfg.EndHeightSet || reapStartHeight(cfg) != uint64(math.MaxInt32)+2016 {
-				t.Errorf("wrong network or heights for %q: rpc=%q, height=%d", name, cfg.RPCServer, reapStartHeight(cfg))
+			if err != nil || params != network.params || cfg.RPCServer != "127.0.0.1:"+network.port || !cfg.EndHeightSet || reapStartHeight(cfg, network.params) != uint64(math.MaxInt32)+network.delay {
+				t.Errorf("wrong network or heights for %q: rpc=%q, height=%d", name, cfg.RPCServer, reapStartHeight(cfg, network.params))
 			}
 		}
 	}

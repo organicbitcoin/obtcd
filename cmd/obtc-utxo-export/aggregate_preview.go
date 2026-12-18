@@ -12,7 +12,7 @@ import (
 )
 
 func writeAggregatePreviewFiles(snapshot *reapscan.Snapshot, cfg *config,
-	p reap.REAPParams, blocksPath, summaryPath string) error {
+	p reap.REAPParams, blocksPath, summaryPath string, start uint64) error {
 
 	writer, err := newJSONLGzipWriter(blocksPath)
 	if err != nil {
@@ -28,7 +28,7 @@ func writeAggregatePreviewFiles(snapshot *reapscan.Snapshot, cfg *config,
 		UTXORowCount:    snapshot.Rows,
 		BlocksFile:      blocksPath,
 		ShardSpan:       uint64(cfg.PreviewShardSpan),
-		ReapStartHeight: reapStartHeight(cfg),
+		ReapStartHeight: start,
 		Params:          previewParameters(p),
 	}
 

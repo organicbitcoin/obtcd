@@ -70,12 +70,13 @@ func generatePreview(cfg *config, params *chaincfg.Params, input string, manifes
 			return fmt.Errorf("preview output %s: %w", path, err)
 		}
 	}
+	start := reapStartHeight(cfg, params)
 	if aggregate {
 		snapshot.Metadata = meta
 		p := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
-		err = writeAggregatePreviewFiles(snapshot, cfg, p, records, summary)
+		err = writeAggregatePreviewFiles(snapshot, cfg, p, records, summary, start)
 	} else {
-		err = writePreviewFiles(rows, cfg.Network, params, meta.Height, meta.Hash, records, summary, reapStartHeight(cfg))
+		err = writePreviewFiles(rows, cfg.Network, params, meta.Height, meta.Hash, records, summary, start)
 	}
 	if err != nil {
 		return fmt.Errorf("write preview: %w", err)

@@ -96,7 +96,7 @@ func parseConfig(args []string) (*config, error) {
 	fs.BoolVar(&cfg.AggregatePreview, "aggregate-preview", false, "write memory-bounded aggregate REAP preview instead of private txid/vout detail")
 	fs.StringVar(&cfg.PreviewWorkDir, "preview-workdir", "", "temporary directory for aggregate preview shards; defaults to --outdir")
 	fs.IntVar(&cfg.PreviewShardSpan, "preview-shard-span", 4096, "expiry-height span per aggregate preview shard")
-	fs.IntVar(&cfg.ReapStartHeight, "reap-start-height", -1, "first chain height allowed to include REAP; defaults to fork-height+2016 when --fork-height is set")
+	fs.IntVar(&cfg.ReapStartHeight, "reap-start-height", -1, "first chain height allowed to include REAP; defaults to the network activation delay after --fork-height")
 	fs.BoolVar(&cfg.NoPreview, "no-preview", false, "export UTXO snapshot only")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -448,12 +448,15 @@ func aggregateWorkDir(cfg *config) string {
 	return cfg.OutDir
 }
 
-func reapStartHeight(cfg *config) uint64 {
+func reapStartHeight(cfg *config, params *chaincfg.Params) uint64 {
 	if cfg.ReapStartHeight >= 0 {
 		return uint64(cfg.ReapStartHeight)
 	}
 	if cfg.ForkHeight >= 0 {
-		return uint64(cfg.ForkHeight) + 2016
+		// Keep the network's interval when rehearsing a different anchor.
+		expiry := chaincfg.GetExpiryParams(params)
+		delay := expiry.ReapConsensusAtHeight - chaincfg.GetOBTCForkHeight(params)
+		return uint64(cfg.ForkHeight) + uint64(delay)
 	}
 	return 0
 }
