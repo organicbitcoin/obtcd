@@ -65,6 +65,7 @@ type ConnReq struct {
 	conn       net.Conn
 	state      ConnState
 	dialing    bool
+	registered bool
 	retry      *retryRequest
 	stateMtx   sync.RWMutex
 	retryCount uint32
@@ -346,8 +347,12 @@ out:
 
 			case registerPending:
 				connReq := msg.c
-				connReq.updateState(ConnPending)
-				pending[msg.c.id] = connReq
+				connReq.stateMtx.Lock()
+				if connReq.state != ConnCanceled {
+					connReq.registered = true
+					pending[connReq.ID()] = connReq
+				}
+				connReq.stateMtx.Unlock()
 				close(msg.done)
 
 			case *retryRequest:
@@ -553,6 +558,11 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 		}
 	}
 
+	// A caller can withdraw the request before registration.
+	if c.State() == ConnCanceled {
+		return
+	}
+
 	log.Debugf("Attempting to connect to %v", c)
 
 	conn, err := cm.cfg.Dial(c.Addr)
@@ -592,6 +602,21 @@ func (cm *ConnManager) Disconnect(id uint64, options ...ConnOption) {
 	}:
 	case <-cm.quit:
 	}
+}
+
+// RemoveRequest withdraws a request even when its asynchronous Connect
+// has not registered an ID yet. Once registered, the connection handler
+// owns cancellation and socket cleanup as it does for Remove.
+func (cm *ConnManager) RemoveRequest(c *ConnReq) {
+	c.stateMtx.Lock()
+	if !c.registered {
+		c.state = ConnCanceled
+		c.dialing = false
+		c.stateMtx.Unlock()
+		return
+	}
+	c.stateMtx.Unlock()
+	cm.Remove(c.ID())
 }
 
 // Remove removes the connection corresponding to the given connection id from
