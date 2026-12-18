@@ -184,6 +184,9 @@ out:
 // prevent spam, it limits logging to one message every cfg.Progress seconds
 // with duration and totals included.
 func (bi *blockImporter) logProgress() {
+	if cfg.Progress == 0 {
+		return
+	}
 	bi.receivedLogBlocks++
 
 	now := time.Now()
