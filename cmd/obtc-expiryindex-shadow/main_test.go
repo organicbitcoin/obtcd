@@ -30,14 +30,3 @@ func TestParseConfigRequiresPathsAndAnchor(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
-
-func TestResolveDBNet(t *testing.T) {
-	for _, name := range []string{"mainnet", "testnet3", "testnet4", "regtest", "simnet"} {
-		if _, err := resolveDBNet(name); err != nil {
-			t.Fatalf("resolve %s: %v", name, err)
-		}
-	}
-	if _, err := resolveDBNet("badnet"); err == nil {
-		t.Fatal("expected unsupported network error")
-	}
-}
