@@ -47,8 +47,6 @@ func createNetsyncTestChain(t *testing.T, params *chaincfg.Params) *blockchain.B
 func newTestSyncManager(t *testing.T, params *chaincfg.Params) *SyncManager {
 	t.Helper()
 
-	DisableLog()
-
 	return &SyncManager{
 		chain:           createNetsyncTestChain(t, params),
 		chainParams:     params,
