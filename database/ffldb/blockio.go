@@ -65,6 +65,11 @@ const (
 	//  [4:8]  File offset (4 bytes)
 	//  [8:12] Block length (4 bytes)
 	blockLocSize = 12
+
+	// Each flat-file record stores the network and payload length
+	// before the serialized block and its CRC-32 after it.
+	blockRecordHeaderSize = 4 + 4
+	blockRecordOverhead   = blockRecordHeaderSize + crc32.Size
 )
 
 var (
@@ -192,23 +197,25 @@ type blockLocation struct {
 	blockLen     uint32
 }
 
-// deserializeBlockLoc deserializes the passed serialized block location
-// information.  This is data stored into the block index metadata for each
-// block.  The serialized data passed to this function MUST be at least
-// blockLocSize bytes or it will panic.  The error check is avoided here because
-// this information will always be coming from the block index which includes a
-// checksum to detect corruption.  Thus it is safe to use this unchecked here.
-func deserializeBlockLoc(serializedLoc []byte) blockLocation {
-	// The serialized block location format is:
-	//
-	//  [0:4]  Block file (4 bytes)
-	//  [4:8]  File offset (4 bytes)
-	//  [8:12] Block length (4 bytes)
-	return blockLocation{
-		blockFileNum: byteOrder.Uint32(serializedLoc[0:4]),
-		fileOffset:   byteOrder.Uint32(serializedLoc[4:8]),
-		blockLen:     byteOrder.Uint32(serializedLoc[8:12]),
+// deserializeBlockLoc reads the location prefix of an index entry. Its
+// length includes the flat-file record framing, unlike a BlockRegion.
+func deserializeBlockLoc(row []byte) (blockLocation, error) {
+	if len(row) < blockLocSize {
+		str := fmt.Sprintf("short block location in index: %d bytes", len(row))
+		return blockLocation{}, makeDbErr(database.ErrCorruption, str, nil)
 	}
+	loc := blockLocation{
+		blockFileNum: byteOrder.Uint32(row[0:4]),
+		fileOffset:   byteOrder.Uint32(row[4:8]),
+		blockLen:     byteOrder.Uint32(row[8:12]),
+	}
+	if loc.blockLen < blockRecordOverhead || loc.blockLen > maxBlockFileSize ||
+		loc.fileOffset > maxBlockFileSize-loc.blockLen {
+		str := fmt.Sprintf("invalid block location in file %d, offset %d, length %d",
+			loc.blockFileNum, loc.fileOffset, loc.blockLen)
+		return blockLocation{}, makeDbErr(database.ErrCorruption, str, nil)
+	}
+	return loc, nil
 }
 
 // serializeBlockLoc returns the serialization of the passed block location.
@@ -437,7 +444,7 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	// 4 bytes each for block network + 4 bytes for block length +
 	// length of raw block + 4 bytes for checksum.
 	blockLen := uint32(len(rawBlock))
-	fullLen := blockLen + 12
+	fullLen := blockLen + blockRecordOverhead
 
 	// Move to the next block file if adding the new block would exceed the
 	// max allowed size for the current block file.  Also detect overflow
@@ -588,9 +595,16 @@ func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte,
 		return nil, makeDbErr(database.ErrDriverSpecific, str, nil)
 	}
 
-	// The raw block excludes the network, length of the block, and
-	// checksum.
-	return serializedData[8 : n-4], nil
+	// The index and the length stored in the checksummed record must
+	// agree on how many bytes are part of the serialized block.
+	payloadLen := byteOrder.Uint32(serializedData[4:blockRecordHeaderSize])
+	if payloadLen != loc.blockLen-blockRecordOverhead {
+		str := fmt.Sprintf("inconsistent block length for %s: got %d, want %d",
+			hash, payloadLen, loc.blockLen-blockRecordOverhead)
+		return nil, makeDbErr(database.ErrCorruption, str, nil)
+	}
+	end := n - crc32.Size
+	return serializedData[blockRecordHeaderSize:end:end], nil
 }
 
 // readBlockRegion reads the specified amount of data at the provided offset for
@@ -613,7 +627,7 @@ func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32)
 	// Regions are offsets into the actual block, however the serialized
 	// data for a block includes an initial 4 bytes for network + 4 bytes
 	// for block length.  Thus, add 8 bytes to adjust.
-	readOffset := loc.fileOffset + 8 + offset
+	readOffset := loc.fileOffset + blockRecordHeaderSize + offset
 	serializedData := make([]byte, numBytes)
 	_, err = blockFile.file.ReadAt(serializedData, int64(readOffset))
 	blockFile.RUnlock()

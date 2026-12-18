@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -72,7 +73,7 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 			snapshot.Hash, utxoStateHash)
 	}
 
-	endHeight, err := resolveDirectEndHeight(cfg, snapshot.Height, expiryParams.WindowBlocks)
+	endHeight, err := cfg.scanEnd(snapshot.Height, expiryParams.WindowBlocks)
 	if err != nil {
 		return "", nil, err
 	}
@@ -85,7 +86,10 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 		return "", nil, err
 	}
 
+	defer writer.Abort()
+
 	manifest := &exportManifest{
+		PartialRange:        cfg.partialRange(snapshot.Height, endHeight, expiryParams.WindowBlocks),
 		Network:             cfg.Network,
 		Source:              "btcd-db",
 		SnapshotHeight:      snapshot.Height,
@@ -115,17 +119,18 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 			}
 			return err
 		}
-		updateManifestForRow(manifest, nil, row, true)
+		if err := updateManifestForRow(manifest, nil, row, true); err != nil {
+			return err
+		}
 		if err := writer.WriteJSON(row); err != nil {
 			return err
 		}
 		return nil
 	})
-	closeErr := writer.Close()
 	if err != nil {
 		return "", nil, err
 	}
-	if closeErr != nil {
+	if closeErr := writer.Close(); closeErr != nil {
 		return "", nil, closeErr
 	}
 
@@ -159,6 +164,15 @@ func rowFromDirectUTXO(entry blockchain.UTXOSnapshotEntry, snapshotHeight int32,
 		return utxoRow{}, false, false, fmt.Errorf("negative UTXO create height for %s: %d",
 			entry.OutPoint, entry.BlockHeight)
 	}
+	if entry.BlockHeight > snapshotHeight {
+		return utxoRow{}, false, false, fmt.Errorf("UTXO create height %d exceeds snapshot height %d", entry.BlockHeight, snapshotHeight)
+	}
+	if entry.Amount < 0 {
+		return utxoRow{}, false, false, fmt.Errorf("negative UTXO amount at height %d", entry.BlockHeight)
+	}
+	if windowBlocks > math.MaxUint64-uint64(entry.BlockHeight) {
+		return utxoRow{}, false, false, fmt.Errorf("UTXO expiry height overflow at height %d", entry.BlockHeight)
+	}
 	if entry.IsCoinBase && snapshotHeight-entry.BlockHeight < coinbaseMaturity {
 		return utxoRow{}, false, true, nil
 	}
@@ -185,21 +199,6 @@ func rowFromDirectUTXO(entry blockchain.UTXOSnapshotEntry, snapshotHeight int32,
 		ScriptPubKeyLength:    len(entry.PkScript),
 		ScriptPubKeySHA256Hex: hex.EncodeToString(scriptHash[:]),
 	}, true, false, nil
-}
-
-func resolveDirectEndHeight(cfg *config, snapshotHeight int32, windowBlocks uint64) (int, error) {
-	if cfg.EndHeightSet {
-		if cfg.EndHeight < cfg.StartHeight {
-			return 0, fmt.Errorf("end height %d is below start height %d",
-				cfg.EndHeight, cfg.StartHeight)
-		}
-		return cfg.EndHeight, nil
-	}
-	end := int64(snapshotHeight) + int64(windowBlocks)
-	if end > int64(^uint(0)>>1) {
-		return 0, fmt.Errorf("computed end height %d overflows int", end)
-	}
-	return int(end), nil
 }
 
 func resolveDBNet(network string) (wire.BitcoinNet, error) {

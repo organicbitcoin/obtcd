@@ -57,6 +57,15 @@ func TestChainSvrCustomResults(t *testing.T) {
 			expected: `{"coinbase":"021234","sequence":4294967295}`,
 		},
 		{
+			name: "custom vinprevout marshal with coinbase witness",
+			result: &btcjson.VinPrevOut{
+				Coinbase: "021234",
+				Sequence: 4294967295,
+				Witness:  []string{"000102"},
+			},
+			expected: `{"coinbase":"021234","sequence":4294967295,"witness":["000102"]}`,
+		},
+		{
 			name: "custom vinprevout marshal without coinbase",
 			result: &btcjson.VinPrevOut{
 				Txid: "123",
