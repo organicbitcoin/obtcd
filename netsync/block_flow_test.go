@@ -211,3 +211,48 @@ func TestCheckpointRequestWindow(t *testing.T) {
 	require.Equal(t, int32(3), sm.chain.BestSnapshot().Height)
 	require.Empty(t, state.requestedBlocks)
 }
+
+// A full block window plus a pending transaction must cross the
+// per-message boundary on retry without either dropping or duplicating data.
+func TestPendingInventorySplitWindow(t *testing.T) {
+	sm := newTestSyncManager(t, currentSyncParams())
+	newReorgPool(sm, func() int32 { return 0 })
+	source, _ := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	backup, r := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	sm.handleNewPeerMsg(source)
+	sm.handleNewPeerMsg(backup)
+	a, b := sm.peerStates[source], sm.peerStates[backup]
+	expected := make(map[wire.InvVect]struct{}, maxRequestedBlocks+1)
+	var hash chainhash.Hash
+	for i := 1; i <= maxRequestedBlocks; i++ {
+		binary.LittleEndian.PutUint32(hash[:4], uint32(i))
+		sm.requestedBlocks.add(a, a.requestedBlocks, hash, maxRequestedBlocks)
+		sm.requestedBlocks.pending(b, hash)
+		expected[wire.InvVect{Type: wire.InvTypeWitnessBlock, Hash: hash}] = struct{}{}
+	}
+	sm.requestedTxns.add(a, a.requestedTxns, hash, maxRequestedTxns)
+	sm.requestedTxns.pending(b, hash)
+	expected[wire.InvVect{Type: wire.InvTypeWitnessTx, Hash: hash}] = struct{}{}
+	sm.handleDonePeerMsg(source)
+	require.Empty(t, b.requestQueue)
+	require.Len(t, b.requestedBlocks, maxRequestedBlocks)
+	require.Len(t, b.requestedTxns, 1)
+	for _, size := range []int{wire.MaxInvPerMsg, 1} {
+		msg := nextRequest(t, r.data)
+		require.Len(t, msg.InvList, size)
+		for _, iv := range msg.InvList {
+			if _, ok := expected[*iv]; !ok {
+				t.Fatalf("duplicate or unknown inventory %v", iv)
+			}
+			delete(expected, *iv)
+		}
+		sm.handleNotFoundMsg(&notFoundMsg{
+			peer: backup, notFound: &wire.MsgNotFound{InvList: msg.InvList},
+		})
+	}
+	require.Empty(t, expected)
+	require.Empty(t, sm.requestedBlocks)
+	require.Empty(t, sm.requestedTxns)
+	require.Empty(t, b.requestedBlocks)
+	require.Empty(t, b.requestedTxns)
+}
