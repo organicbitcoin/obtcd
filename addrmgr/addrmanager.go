@@ -724,64 +724,55 @@ func (a *AddrManager) reset() {
 	}
 }
 
-// HostToNetAddress returns a netaddress given a host address.  If the address
-// is a Tor .onion address this will be taken care of.  Else if the host is
-// not an IP address it will be resolved (via Tor if required).
+// HostToNetAddress returns the address for a literal host or the first
+// usable IP supplied by the configured resolver. Onion names are handled
+// locally, including when the suffix is upper case.
 func (a *AddrManager) HostToNetAddress(host string, port uint16,
 	services wire.ServiceFlag) (*wire.NetAddressV2, error) {
 
-	var (
-		na *wire.NetAddressV2
-		ip net.IP
-	)
-
-	// Tor v2 address is 16 char base32 + ".onion"
-	if len(host) == wire.TorV2EncodedSize && host[wire.TorV2EncodedSize-6:] == ".onion" {
-		// go base32 encoding uses capitals (as does the rfc
-		// but Tor and bitcoind tend to user lowercase, so we switch
-		// case here.
-		data, err := base32.StdEncoding.DecodeString(
-			strings.ToUpper(host[:wire.TorV2EncodedSize-6]))
-		if err != nil {
-			return nil, err
-		}
-
-		na = wire.NetAddressV2FromBytes(
-			time.Now(), services, data, port,
-		)
-	} else if len(host) == wire.TorV3EncodedSize && host[wire.TorV3EncodedSize-6:] == ".onion" {
-		// Tor v3 addresses are 56 base32 characters with the 6 byte
-		// onion suffix.
-		data, err := base32.StdEncoding.DecodeString(
-			strings.ToUpper(host[:wire.TorV3EncodedSize-6]),
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// The first 32 bytes is the ed25519 public key and is enough
-		// to reconstruct the .onion address.
-		na = wire.NetAddressV2FromBytes(
-			time.Now(), services, data[:wire.TorV3Size], port,
-		)
-	} else if ip = net.ParseIP(host); ip == nil {
-		ips, err := a.lookupFunc(host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("no addresses found for %s", host)
-		}
-		ip = ips[0]
-
-		na = wire.NetAddressV2FromBytes(time.Now(), services, ip, port)
-	} else {
-		// This is an non-nil IP address that was parsed in the else if
-		// above.
-		na = wire.NetAddressV2FromBytes(time.Now(), services, ip, port)
+	if ip := net.ParseIP(host); ip != nil {
+		return wire.NetAddressV2FromBytes(time.Now(), services, ip, port), nil
 	}
 
-	return na, nil
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	if label, ok := strings.CutSuffix(name, ".onion"); ok {
+		if len(name) != wire.TorV2EncodedSize && len(name) != wire.TorV3EncodedSize {
+			return nil, fmt.Errorf("invalid onion address length")
+		}
+		enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+		data, err := enc.DecodeString(strings.ToUpper(label))
+		if err != nil {
+			return nil, err
+		}
+
+		// For v3 only the public key goes on the wire. Reconstruct the
+		// full name to verify the checksum and version before using it.
+		if len(name) == wire.TorV3EncodedSize {
+			if len(data) != wire.TorV3Size+3 {
+				return nil, fmt.Errorf("invalid v3 onion address length")
+			}
+			data = data[:wire.TorV3Size]
+		}
+		na := wire.NetAddressV2FromBytes(time.Now(), services, data, port)
+		if na.Addr == nil || na.Addr.String() != name {
+			return nil, fmt.Errorf("invalid onion address")
+		}
+		return na, nil
+	}
+
+	if host == "" || a.lookupFunc == nil {
+		return nil, fmt.Errorf("cannot resolve host %q", host)
+	}
+	ips, err := a.lookupFunc(host)
+	if err != nil {
+		return nil, err
+	}
+	for _, ip := range ips {
+		if ip.To16() != nil {
+			return wire.NetAddressV2FromBytes(time.Now(), services, ip, port), nil
+		}
+	}
+	return nil, fmt.Errorf("no addresses found for %s", host)
 }
 
 // NetAddressKey returns a string key in the form of ip:port for IPv4 addresses
