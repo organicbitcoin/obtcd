@@ -19,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMapSlice(t *testing.T) {
@@ -865,115 +866,82 @@ func TestFlushOnPrune(t *testing.T) {
 }
 
 func TestInitConsistentState(t *testing.T) {
-	//  Boilerplate for creating a chain.
-	dbName := "TestFlushOnPrune"
-	chain, tearDown, err := chainSetup(dbName, &chaincfg.MainNetParams)
-	if err != nil {
-		panic(fmt.Sprintf("error loading blockchain with database: %v", err))
+	// Drop the database and all in-memory state between runs. Reusing an
+	// existing cache would hide missed replay entries.
+	params := chaincfg.MainNetParams
+	path := filepath.Join(t.TempDir(), "replay")
+	db, err := database.Create(testDbType, path, params.Net)
+	require.NoError(t, err)
+	defer func() {
+		if db != nil {
+			require.NoError(t, db.Close())
+		}
+	}()
+	start := func() *BlockChain {
+		t.Helper()
+		chain, err := New(&Config{
+			DB: db, ChainParams: &params, TimeSource: NewMedianTime(),
+			UtxoCacheMaxSize: 10 << 20,
+		})
+		require.NoError(t, err)
+		return chain
 	}
-	defer tearDown()
-	chain.utxoCache.maxTotalMemoryUsage = 10 * 1024 * 1024
-	chain.utxoCache.cachedEntries.maxTotalMemoryUsage = chain.utxoCache.maxTotalMemoryUsage
-
-	// Read blocks from the file.
+	reopen := func() *BlockChain {
+		t.Helper()
+		require.NoError(t, db.Close())
+		db, err = database.Open(testDbType, path, params.Net)
+		require.NoError(t, err)
+		return start()
+	}
 	blocks, err := loadBlocks("blk_0_to_14131.dat")
-	if err != nil {
-		t.Fatalf("failed to read block from file. %v", err)
-	}
+	require.NoError(t, err)
+	require.Len(t, blocks, 14132)
 
-	// Sync up to height 13,000.  Flush the utxocache at height 11_000.
-	cacheFlushHeight := 9000
-	initialSyncHeight := 12_000
-	for i, block := range blocks {
-		if i == 0 {
-			// Skip the genesis block.
-			continue
+	chain := start()
+	syncRange := func(first, last int) {
+		t.Helper()
+		for i := first; i <= last; i++ {
+			main, orphan, err := chain.ProcessBlock(blocks[i], BFNone)
+			require.NoError(t, err, "block %d", i)
+			require.True(t, main)
+			require.False(t, orphan)
 		}
-
-		isMainChain, _, err := chain.ProcessBlock(block, BFNone)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if !isMainChain {
-			t.Fatalf("expected block %s to be on the main chain", block.Hash())
-		}
-
-		if i == cacheFlushHeight {
-			err = chain.FlushUtxoCache(FlushRequired)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		if i == initialSyncHeight {
-			break
-		}
+		require.Equal(t, int32(last), chain.BestSnapshot().Height)
+		require.Equal(t, *blocks[last].Hash(), chain.BestSnapshot().Hash)
 	}
+	const flushed, initial = 9000, 12000
+	syncRange(1, flushed)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	syncRange(flushed+1, initial)
+	require.NoError(t, assertConsistencyState(chain, blocks[flushed].Hash()))
 
-	// Sanity check.
-	if chain.BestSnapshot().Height != int32(initialSyncHeight) {
-		t.Fatalf("expected the chain to sync up to height %d", initialSyncHeight)
-	}
-
-	// Close the database without flushing the utxocache.  This leaves the
-	// chaintip at height 13,000 but the utxocache consistent state at 11,000.
-	err = chain.db.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	chain.db = nil
-
-	// Re-open the database and pass the re-opened db to internal structs.
-	dbPath := filepath.Join(testDbRoot, dbName)
-	ndb, err := database.Open(testDbType, dbPath, blockDataNet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chain.db = ndb
-	chain.utxoCache.db = ndb
-	chain.index.db = ndb
-
-	// Sanity check to see that the utxo cache was flushed before the
-	// current chain tip.
-	var statusBytes []byte
-	ndb.View(func(dbTx database.Tx) error {
-		statusBytes = dbFetchUtxoStateConsistency(dbTx)
-		return nil
-	})
-	statusHash, err := chainhash.NewHash(statusBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !statusHash.IsEqual(blocks[cacheFlushHeight].Hash()) {
-		t.Fatalf("expected the utxocache to be flushed at "+
-			"block hash %s but got %s",
-			blocks[cacheFlushHeight].Hash(), statusHash)
-	}
-
-	// Call InitConsistentState.  This will make the utxocache catch back
-	// up to the tip.
-	err = chain.InitConsistentState(chain.bestChain.tip(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Sync the reset of the blocks.
-	for i, block := range blocks {
-		if i <= initialSyncHeight {
-			continue
-		}
-		isMainChain, _, err := chain.ProcessBlock(block, BFNone)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if !isMainChain {
-			t.Fatalf("expected block %s to be on the main chain", block.Hash())
+	// Reopen with the on-disk marker behind the tip. Outputs on either
+	// side of that boundary and at the tip must all be available.
+	checkCoinbases := func(heights ...int) {
+		t.Helper()
+		for _, h := range heights {
+			tx := blocks[h].MsgBlock().Transactions[0]
+			entry, err := chain.FetchUtxoEntry(wire.OutPoint{Hash: tx.TxHash()})
+			require.NoError(t, err)
+			require.NotNil(t, entry, "coinbase at %d", h)
+			require.True(t, entry.IsCoinBase())
+			require.False(t, entry.IsSpent())
+			require.Equal(t, int32(h), entry.BlockHeight())
+			require.Equal(t, tx.TxOut[0].Value, entry.Amount())
+			require.Equal(t, tx.TxOut[0].PkScript, entry.PkScript())
 		}
 	}
+	chain = reopen()
+	require.Equal(t, *blocks[initial].Hash(), chain.BestSnapshot().Hash)
+	require.NoError(t, assertConsistencyState(chain, blocks[flushed].Hash()))
+	require.Equal(t, *blocks[flushed].Hash(), chain.utxoCache.lastFlushHash)
+	checkCoinbases(flushed, flushed+1, initial)
 
-	if chain.BestSnapshot().Height != blocks[len(blocks)-1].Height() {
-		t.Fatalf("expected the chain to sync up to height %d",
-			blocks[len(blocks)-1].Height())
-	}
+	last := len(blocks) - 1
+	syncRange(initial+1, last)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	chain = reopen()
+	require.Equal(t, *blocks[last].Hash(), chain.BestSnapshot().Hash)
+	require.NoError(t, assertConsistencyState(chain, blocks[last].Hash()))
+	checkCoinbases(flushed, flushed+1, initial, initial+1, last)
 }

@@ -27,22 +27,9 @@ const (
 	// testDbType is the database backend type to use for the tests.
 	testDbType = "ffldb"
 
-	// testDbRoot is the root directory used to create all test databases.
-	testDbRoot = "testdbs"
-
 	// blockDataNet is the expected network in the test block data.
 	blockDataNet = wire.MainNet
 )
-
-// filesExists returns whether or not the named file or directory exists.
-func fileExists(name string) bool {
-	if _, err := os.Stat(name); err != nil {
-		if os.IsNotExist(err) {
-			return false
-		}
-	}
-	return true
-}
 
 // isSupportedDbType returns whether or not the passed database type is
 // currently supported.
@@ -82,30 +69,22 @@ func chainSetup(dbName string, params *chaincfg.Params) (*blockchain.BlockChain,
 			db.Close()
 		}
 	} else {
-		// Create the root directory for test databases.
-		if !fileExists(testDbRoot) {
-			if err := os.MkdirAll(testDbRoot, 0700); err != nil {
-				err := fmt.Errorf("unable to create test db "+
-					"root: %v", err)
-				return nil, nil, err
-			}
+		// A second test process may be running from this checkout.
+		// Own a unique directory and clean up only that directory.
+		root, err := os.MkdirTemp("", "obtcd-"+filepath.Base(dbName)+"-")
+		if err != nil {
+			return nil, nil, fmt.Errorf("create test directory: %w", err)
 		}
-
-		// Create a new database to store the accepted blocks into.
-		dbPath := filepath.Join(testDbRoot, dbName)
-		_ = os.RemoveAll(dbPath)
+		dbPath := filepath.Join(root, "blocks")
 		ndb, err := database.Create(testDbType, dbPath, blockDataNet)
 		if err != nil {
-			return nil, nil, fmt.Errorf("error creating db: %v", err)
+			os.RemoveAll(root)
+			return nil, nil, fmt.Errorf("create test database: %w", err)
 		}
 		db = ndb
-
-		// Setup a teardown function for cleaning up.  This function is
-		// returned to the caller to be invoked when it is done testing.
 		teardown = func() {
 			db.Close()
-			os.RemoveAll(dbPath)
-			os.RemoveAll(testDbRoot)
+			os.RemoveAll(root)
 		}
 	}
 
