@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -548,6 +549,12 @@ func (cm *ConnManager) listenHandler(listener net.Listener) {
 			}
 			continue
 		}
+		// A listener can complete an accept concurrently with Close.
+		// Do not hand a new socket to the caller during shutdown.
+		if atomic.LoadInt32(&cm.stop) != 0 {
+			conn.Close()
+			break
+		}
 		go cm.cfg.OnAccept(conn)
 	}
 
@@ -566,13 +573,10 @@ func (cm *ConnManager) Start() {
 	cm.wg.Add(1)
 	go cm.connHandler()
 
-	// Start all the listeners so long as the caller requested them and
-	// provided a callback to be invoked when connections are accepted.
-	if cm.cfg.OnAccept != nil {
-		for _, listener := range cm.cfg.Listeners {
-			cm.wg.Add(1)
-			go cm.listenHandler(listener)
-		}
+	// New retains listeners only when OnAccept is configured.
+	for _, listener := range cm.cfg.Listeners {
+		cm.wg.Add(1)
+		go cm.listenHandler(listener)
 	}
 
 	for i := atomic.LoadUint64(&cm.connReqCount); i < uint64(cm.cfg.TargetOutbound); i++ {
@@ -621,6 +625,13 @@ func New(cfg *Config) (*ConnManager, error) {
 		cfg:      *cfg, // Copy so caller can't mutate
 		requests: make(chan interface{}),
 		quit:     make(chan struct{}),
+	}
+	// Own only the listeners that will be served. The caller may
+	// reuse its configuration slice immediately after New returns.
+	if cm.cfg.OnAccept == nil {
+		cm.cfg.Listeners = nil
+	} else {
+		cm.cfg.Listeners = slices.Clone(cfg.Listeners)
 	}
 	return &cm, nil
 }
