@@ -5,6 +5,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -34,81 +35,150 @@ func dirEmpty(dirPath string) (bool, error) {
 func oldBtcdHomeDir() string {
 	// Search for Windows APPDATA first.  This won't exist on POSIX OSes.
 	appData := os.Getenv("APPDATA")
-	if appData != "" {
+	if filepath.IsAbs(appData) {
 		return filepath.Join(appData, "btcd")
 	}
 
 	// Fall back to standard HOME directory that works for most POSIX OSes.
 	home := os.Getenv("HOME")
-	if home != "" {
+	if filepath.IsAbs(home) {
 		return filepath.Join(home, ".btcd")
 	}
 
-	// In the worst case, use the current directory.
-	return "."
+	// A relative fallback could point at an unrelated working tree.
+	return ""
 }
 
-// upgradeDBPathNet moves the database for a specific network from its
-// location prior to btcd version 0.2.0 and uses heuristics to ascertain the old
-// database type to rename to the new format.
-func upgradeDBPathNet(oldDbPath, netName string) error {
-	// Prior to version 0.2.0, the database was named the same thing for
-	// both sqlite and leveldb.  Use heuristics to figure out the type
-	// of the database and move it to the new path and name introduced with
-	// version 0.2.0 accordingly.
-	fi, err := os.Stat(oldDbPath)
+// legacyDirectory reports whether the given path is a real directory.
+// Never traverse a link when looking for files to migrate automatically.
+func legacyDirectory(path string) (bool, error) {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("expected a legacy directory at %q", path)
+	}
+	return true, nil
+}
+
+// removeEmptyLegacyDirectory leaves backups and unrecognized entries in
+// place. A concurrent addition also makes the non-recursive removal fail.
+func removeEmptyLegacyDirectory(path string) error {
+	empty, err := dirEmpty(path)
+	if err != nil {
+		return err
+	}
+	if !empty {
+		return nil
+	}
+	return os.Remove(path)
+}
+
+// moveLegacyEntry never replaces an existing destination. For a regular
+// file, publish a second name before removing the old one. If a previous
+// migration stopped between those steps, resume by checking file identity.
+func moveLegacyEntry(src, dst string, info os.FileInfo) error {
+	existing, err := os.Lstat(dst)
 	if err == nil {
-		oldDbType := "sqlite"
-		if fi.IsDir() {
-			oldDbType = "leveldb"
+		if info.Mode().IsRegular() && os.SameFile(info, existing) {
+			return os.Remove(src)
 		}
+		return fmt.Errorf("cannot move %q to %q: %w", src, dst, os.ErrExist)
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if info.IsDir() {
+		return os.Rename(src, dst)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("unsupported legacy file %q", src)
+	}
+	if err := os.Link(src, dst); err != nil {
+		return err
+	}
+	return os.Remove(src)
+}
 
-		// The new database name is based on the database type and
-		// resides in a directory named after the network type.
-		newDbRoot := filepath.Join(filepath.Dir(cfg.DataDir), netName)
-		newDbName := blockDbNamePrefix + "_" + oldDbType
-		if oldDbType == "sqlite" {
-			newDbName = newDbName + ".db"
-		}
-		newDbPath := filepath.Join(newDbRoot, newDbName)
+// upgradeDBPathNet moves one pre-0.2.0 database. LevelDB used a directory
+// and SQLite used a regular file with the same old name.
+func upgradeDBPathNet(oldDbPath, netName string) error {
+	fi, err := os.Lstat(oldDbPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var name string
+	switch {
+	case fi.IsDir():
+		name = blockDbNamePrefix + "_leveldb"
+	case fi.Mode().IsRegular():
+		name = blockDbNamePrefix + "_sqlite.db"
+	default:
+		return fmt.Errorf("unsupported legacy database %q", oldDbPath)
+	}
+	root := filepath.Join(filepath.Dir(cfg.DataDir), netName)
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return err
+	}
+	return moveLegacyEntry(oldDbPath, filepath.Join(root, name), fi)
+}
 
-		// Create the new path if needed.
-		err = os.MkdirAll(newDbRoot, 0700)
-		if err != nil {
-			return err
-		}
+// A configured home may be a symlink to a different installation. Only
+// migrate entries in a legacy directory with an unambiguous location.
+func legacyHome() (string, error) {
+	home := oldBtcdHomeDir()
+	if home == "" {
+		return "", nil
+	}
+	info, err := os.Lstat(home)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", nil
+	}
+	return home, nil
+}
 
-		// Move and rename the old database.
-		err := os.Rename(oldDbPath, newDbPath)
-		if err != nil {
-			return err
+func upgradeDBPaths() error {
+	home, err := legacyHome()
+	if err != nil || home == "" {
+		return err
+	}
+	oldDbRoot := filepath.Join(home, "db")
+	if ok, err := legacyDirectory(oldDbRoot); err != nil || !ok {
+		return err
+	}
+	for _, db := range []struct{ name, network string }{
+		{"btcd.db", "mainnet"},
+		{"btcd_testnet.db", "testnet"},
+		{"btcd_regtest.db", "regtest"},
+	} {
+		if err := upgradeDBPathNet(filepath.Join(oldDbRoot, db.name), db.network); err != nil {
+			return fmt.Errorf("migrate %s database: %w", db.network, err)
 		}
 	}
-
-	return nil
-}
-
-// upgradeDBPaths moves the databases from their locations prior to btcd
-// version 0.2.0 to their new locations.
-func upgradeDBPaths() error {
-	// Prior to version 0.2.0, the databases were in the "db" directory and
-	// their names were suffixed by "testnet" and "regtest" for their
-	// respective networks.  Check for the old database and update it to the
-	// new path introduced with version 0.2.0 accordingly.
-	oldDbRoot := filepath.Join(oldBtcdHomeDir(), "db")
-	upgradeDBPathNet(filepath.Join(oldDbRoot, "btcd.db"), "mainnet")
-	upgradeDBPathNet(filepath.Join(oldDbRoot, "btcd_testnet.db"), "testnet")
-	upgradeDBPathNet(filepath.Join(oldDbRoot, "btcd_regtest.db"), "regtest")
-
-	// Remove the old db directory.
-	return os.RemoveAll(oldDbRoot)
+	return removeEmptyLegacyDirectory(oldDbRoot)
 }
 
 // upgradeDataPaths moves the application data from its location prior to btcd
 // version 0.3.3 to its new location.
 func upgradeDataPaths() error {
 	// No need to migrate if the old and new home paths are the same.
-	oldHomePath := oldBtcdHomeDir()
+	oldHomePath, err := legacyHome()
+	if err != nil || oldHomePath == "" {
+		return err
+	}
 	newHomePath := defaultHomeDir
 	if oldHomePath == newHomePath {
 		return nil
@@ -167,6 +237,11 @@ func upgradeDataPaths() error {
 
 // doUpgrades performs upgrades to btcd as new versions require it.
 func doUpgrades() error {
+	// Do not relocate the default installation when starting an isolated
+	// node with a different data root.
+	if filepath.Dir(cfg.DataDir) != filepath.Clean(defaultDataDir) {
+		return nil
+	}
 	err := upgradeDBPaths()
 	if err != nil {
 		return err
