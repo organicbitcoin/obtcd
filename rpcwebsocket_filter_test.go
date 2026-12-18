@@ -206,7 +206,7 @@ func TestRescanFilterMatchesWithinRequest(t *testing.T) {
 	script, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
 	watched := wire.OutPoint{Hash: chainhash.Hash{0xab}, Index: 1}
-	filter := newWSClientFilter([]string{addr.String()}, []wire.OutPoint{watched}, params)
+	filter := newWSClientFilter([]btcutil.Address{addr}, []*wire.OutPoint{&watched})
 	matches := make(map[wire.OutPoint]struct{})
 	one := wire.NewMsgTx(1)
 	one.AddTxIn(wire.NewTxIn(&watched, nil, nil))

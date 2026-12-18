@@ -44,14 +44,3 @@ func TestRehearsalParamsUseMainNet72hActivation(t *testing.T) {
 		t.Fatal("expected fixed anchor mismatch error")
 	}
 }
-
-func TestResolveDBNet(t *testing.T) {
-	for _, name := range []string{"mainnet", "testnet3", "testnet4", "regtest", "simnet"} {
-		if _, err := resolveDBNet(name); err != nil {
-			t.Fatalf("resolve %s: %v", name, err)
-		}
-	}
-	if _, err := resolveDBNet("unknown"); err == nil {
-		t.Fatal("expected unsupported network error")
-	}
-}

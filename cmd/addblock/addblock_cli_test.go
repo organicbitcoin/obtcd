@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -39,12 +38,6 @@ const (
 		"000000000000000000000000000000000000000000000000000"
 )
 
-var (
-	addblockBuildOnce sync.Once
-	addblockBinary    string
-	addblockBuildErr  error
-)
-
 func TestAddBlockCLISmoke(t *testing.T) {
 	addblockPath := buildAddBlockBinary(t)
 
@@ -67,6 +60,9 @@ func TestAddBlockCLISmoke(t *testing.T) {
 	}
 
 	stdout := string(output)
+	if strings.Contains(stdout, "in the last") {
+		t.Fatalf("progress output despite --progress=0: %s", stdout)
+	}
 	if !strings.Contains(stdout, "2 imported") {
 		t.Fatalf("expected import summary to mention 2 imported blocks, got:\n%s", stdout)
 	}
@@ -99,28 +95,18 @@ func TestAddBlockCLISmoke(t *testing.T) {
 func buildAddBlockBinary(t *testing.T) string {
 	t.Helper()
 
-	addblockBuildOnce.Do(func() {
-		repoRoot := repoRootFromAddBlock(t)
-		outputPath := filepath.Join(t.TempDir(), "addblock")
-		if runtime.GOOS == "windows" {
-			outputPath += ".exe"
-		}
-
-		cmd := exec.Command("go", "build", "-o", outputPath, "./cmd/addblock")
-		cmd.Dir = repoRoot
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			addblockBuildErr = execBuildError(err, output)
-			return
-		}
-
-		addblockBinary = outputPath
-	})
-
-	if addblockBuildErr != nil {
-		t.Fatal(addblockBuildErr)
+	// The binary belongs to this test's TempDir and is removed when
+	// this invocation ends, including between go test -count runs.
+	outputPath := filepath.Join(t.TempDir(), "addblock")
+	if runtime.GOOS == "windows" {
+		outputPath += ".exe"
 	}
-	return addblockBinary
+	cmd := exec.Command("go", "build", "-o", outputPath, "./cmd/addblock")
+	cmd.Dir = repoRootFromAddBlock(t)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building addblock: %v\n%s", err, out)
+	}
+	return outputPath
 }
 
 func repoRootFromAddBlock(t *testing.T) string {
@@ -176,20 +162,4 @@ func writeBootstrapFile(t *testing.T, path string, blocks []*btcutil.Block) {
 	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
-}
-
-func execBuildError(err error, output []byte) error {
-	if len(output) == 0 {
-		return err
-	}
-	return &cliBuildError{cause: err, output: string(output)}
-}
-
-type cliBuildError struct {
-	cause  error
-	output string
-}
-
-func (e *cliBuildError) Error() string {
-	return e.cause.Error() + ": " + e.output
 }

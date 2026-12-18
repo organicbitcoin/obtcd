@@ -5,10 +5,11 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/cmd/internal/rehearsal"
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
@@ -84,67 +86,57 @@ func (c rehearsalChain) FindPreviousCheckpoint() (blockchain.HeaderCtx, error) {
 	return nil, nil
 }
 
+// Simulated headers have fixed spacing. Keep their actual difficulty bits
+// in height order so both ASERT anchors are available in constant time.
 type rehearsalNode struct {
 	height    int32
-	bits      uint32
 	timestamp int64
-	parent    *rehearsalNode
+	spacing   int64
+	bits      []uint32
 }
 
-func (n *rehearsalNode) Height() int32 {
-	return n.height
-}
-
-func (n *rehearsalNode) Bits() uint32 {
-	return n.bits
-}
-
-func (n *rehearsalNode) Timestamp() int64 {
-	return n.timestamp
-}
-
-func (n *rehearsalNode) Parent() blockchain.HeaderCtx {
-	if n == nil || n.parent == nil {
-		return nil
-	}
-	return n.parent
-}
+func (n *rehearsalNode) Height() int32                { return n.height }
+func (n *rehearsalNode) Bits() uint32                 { return n.bits[len(n.bits)-1] }
+func (n *rehearsalNode) Timestamp() int64             { return n.timestamp }
+func (n *rehearsalNode) Parent() blockchain.HeaderCtx { return n.RelativeAncestorCtx(1) }
 
 func (n *rehearsalNode) RelativeAncestorCtx(distance int32) blockchain.HeaderCtx {
-	node := n
-	for i := int32(0); node != nil && i < distance; i++ {
-		node = node.parent
-	}
-	if node == nil {
+	if n == nil || distance < 0 || int(distance) >= len(n.bits) {
 		return nil
 	}
-	return node
+	if distance == 0 {
+		return n
+	}
+	return &rehearsalNode{
+		height:    n.height - distance,
+		timestamp: n.timestamp - int64(distance)*n.spacing,
+		spacing:   n.spacing,
+		bits:      n.bits[:len(n.bits)-int(distance)],
+	}
 }
 
 func main() {
-	cfg, err := parseConfig(os.Args[1:])
+	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func command(args []string, stdout, stderr io.Writer) int {
+	cfg, err := parseConfig(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "configuration error: %v\n", err)
+		return 2
 	}
 	res, err := run(cfg)
+	if err == nil {
+		err = rehearsal.Publish(cfg.OutPath, res, stdout)
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "obtc-fork-rehearsal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "obtc-fork-rehearsal: %v\n", err)
+		return 1
 	}
-	body, err := json.MarshalIndent(res, "", "  ")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "marshal result: %v\n", err)
-		os.Exit(1)
-	}
-	body = append(body, '\n')
-	if cfg.OutPath != "" {
-		if err := os.WriteFile(filepath.Clean(cfg.OutPath), body, 0600); err != nil {
-			fmt.Fprintf(os.Stderr, "write result: %v\n", err)
-			os.Exit(1)
-		}
-	}
-	fmt.Print(string(body))
+	return 0
 }
 
 func parseConfig(args []string) (*config, error) {
@@ -168,26 +160,51 @@ func parseConfig(args []string) (*config, error) {
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	if fs.NArg() != 0 {
+		return nil, errors.New("unexpected positional arguments")
+	}
 	if cfg.DBPath == "" {
 		return nil, errors.New("--dbpath is required")
-	}
-	if cfg.ForkHeight < 0 {
-		return nil, errors.New("--fork-height is required")
 	}
 	if strings.TrimSpace(cfg.ForkHash) == "" {
 		return nil, errors.New("--fork-hash is required")
 	}
-	if cfg.Blocks < 1 {
-		return nil, errors.New("--blocks must be >= 1")
-	}
-	if cfg.BTCNextBits > uint(^uint32(0)) {
-		return nil, errors.New("--btc-next-bits exceeds uint32")
+	if _, err := cfg.params(); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }
 
+func (cfg *config) params() (*chaincfg.Params, error) {
+	if cfg.ForkHeight < 0 || cfg.ForkHeight > math.MaxInt32 {
+		return nil, errors.New("--fork-height must be a nonnegative chain height")
+	}
+	if cfg.Blocks < 1 || cfg.Blocks > math.MaxInt32-cfg.ForkHeight {
+		return nil, errors.New("--blocks must be positive and keep the simulation tip in range")
+	}
+	if cfg.BTCNextBits > math.MaxUint32 {
+		return nil, errors.New("--btc-next-bits exceeds uint32")
+	}
+	return rehearsalParams(cfg.Network, int32(cfg.ForkHeight))
+}
+
 func run(cfg *config) (*result, error) {
-	dbNet, err := resolveDBNet(cfg.DBNet)
+	params, err := cfg.params()
+	if err != nil {
+		return nil, err
+	}
+	if err := rehearsal.ValidateStorage(cfg.DBPath, "", cfg.OutPath); err != nil {
+		return nil, err
+	}
+	header, err := readAnchor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return simulate(cfg, params, header)
+}
+
+func readAnchor(cfg *config) (header *wire.BlockHeader, err error) {
+	dbNet, err := rehearsal.DBNet(cfg.DBNet)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +212,12 @@ func run(cfg *config) (*result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	defer db.Close()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			header = nil
+			err = errors.Join(err, fmt.Errorf("close source db: %w", closeErr))
+		}
+	}()
 
 	expectedHash, err := chainhash.NewHashFromStr(strings.TrimSpace(cfg.ForkHash))
 	if err != nil {
@@ -214,67 +236,86 @@ func run(cfg *config) (*result, error) {
 		return nil, fmt.Errorf("read fork anchor header: %w", err)
 	}
 
-	params, err := rehearsalParams(cfg.Network, int32(cfg.ForkHeight))
-	if err != nil {
-		return nil, err
+	if anchorHeader.BlockHash() != *actualHash {
+		return nil, errors.New("anchor header does not match the height index")
 	}
+	return anchorHeader, nil
+}
+
+func simulate(cfg *config, params *chaincfg.Params, anchorHeader *wire.BlockHeader) (*result, error) {
+	// Header timestamps serialize as unsigned seconds. Check the entire
+	// interval before allocating history or doing any difficulty work.
+	spacing := int64(params.TargetTimePerBlock / time.Second)
+	stamp := anchorHeader.Timestamp.Unix()
+	if cfg.Blocks < 1 || stamp < 0 || stamp > math.MaxUint32 || spacing <= 0 ||
+		int64(cfg.Blocks) > (math.MaxUint32-stamp)/spacing {
+		return nil, errors.New("simulation exceeds the block header timestamp range")
+	}
+
 	chain := rehearsalChain{params: params}
-	anchorNode := &rehearsalNode{
+	history := make([]uint32, 1, cfg.Blocks+1)
+	history[0] = anchorHeader.Bits
+	anchor := &rehearsalNode{
 		height:    int32(cfg.ForkHeight),
-		bits:      anchorHeader.Bits,
-		timestamp: anchorHeader.Timestamp.Unix(),
+		timestamp: stamp,
+		spacing:   spacing,
+		bits:      history,
 	}
-
-	last := anchorNode
-	for i := 1; i <= cfg.Blocks; i++ {
-		nextTime := anchorHeader.Timestamp.Add(time.Duration(i) * params.TargetTimePerBlock)
-		bits, err := blockchain.CalcNextRequiredDifficultyForHeader(last, nextTime, chain)
-		if err != nil {
-			return nil, fmt.Errorf("calculate difficulty at height %d: %w", last.height+1, err)
-		}
-		header := &wire.BlockHeader{
-			Version:   4,
-			Bits:      bits,
-			Timestamp: nextTime,
-		}
-		if err := blockchain.CheckBlockHeaderContext(header, last, 0, chain, true); err != nil {
-			return nil, fmt.Errorf("validate OBTC header at height %d: %w", last.height+1, err)
-		}
-		last = &rehearsalNode{
-			height:    last.height + 1,
-			bits:      bits,
-			timestamp: nextTime.Unix(),
-			parent:    last,
-		}
-	}
-
 	btcNextBits := uint32(cfg.BTCNextBits)
 	if btcNextBits == 0 {
 		btcNextBits = anchorHeader.Bits
 	}
-	badHeader := &wire.BlockHeader{
-		Version:   4,
-		Bits:      btcNextBits,
-		Timestamp: anchorHeader.Timestamp.Add(params.TargetTimePerBlock),
-	}
-	rejectErr := blockchain.CheckBlockHeaderContext(badHeader, anchorNode, 0, chain, true)
-	if rejectErr == nil {
-		return nil, fmt.Errorf("BTC H+1 bits %08x were not rejected by fork DAA", btcNextBits)
-	}
 
+	last := anchor
+	var firstBits uint32
+	var rejectErr error
+	for i := 1; i <= cfg.Blocks; i++ {
+		nextTime := time.Unix(last.timestamp+spacing, 0).UTC()
+		bits, err := blockchain.CalcNextRequiredDifficultyForHeader(last, nextTime, chain)
+		if err != nil {
+			return nil, fmt.Errorf("calculate difficulty at height %d: %w", last.height+1, err)
+		}
+		header := &wire.BlockHeader{Version: 4, Bits: bits, Timestamp: nextTime}
+		if err := blockchain.CheckBlockHeaderContext(header, last, blockchain.BFNone, chain, true); err != nil {
+			return nil, fmt.Errorf("validate OBTC header at height %d: %w", last.height+1, err)
+		}
+		if i == 1 {
+			firstBits = bits
+			if bits != params.ForkDAAForkResetBits {
+				return nil, fmt.Errorf("H+1 bits %08x differ from fork reset %08x", bits, params.ForkDAAForkResetBits)
+			}
+			// Keep the control header identical except for its difficulty.
+			control := *header
+			control.Bits = btcNextBits
+			rejectErr = blockchain.CheckBlockHeaderContext(&control, anchor, blockchain.BFNone, chain, true)
+			var rule blockchain.RuleError
+			if rejectErr == nil {
+				return nil, fmt.Errorf("BTC H+1 bits %08x were not rejected by fork DAA", btcNextBits)
+			}
+			if !errors.As(rejectErr, &rule) || rule.ErrorCode != blockchain.ErrUnexpectedDifficulty {
+				return nil, fmt.Errorf("unexpected BTC H+1 rejection: %w", rejectErr)
+			}
+		}
+		last = &rehearsalNode{
+			height:    last.height + 1,
+			timestamp: nextTime.Unix(),
+			spacing:   spacing,
+			bits:      append(last.bits, bits),
+		}
+	}
 	return &result{
 		ForkHeight:               int32(cfg.ForkHeight),
-		ForkHash:                 expectedHash.String(),
+		ForkHash:                 anchorHeader.BlockHash().String(),
 		AnchorBits:               anchorHeader.Bits,
 		AnchorTime:               anchorHeader.Timestamp,
 		FirstOBTCHeight:          int32(cfg.ForkHeight) + 1,
-		FirstOBTCBits:            params.ForkDAAForkResetBits,
+		FirstOBTCBits:            firstBits,
 		BTCNextBitsChecked:       btcNextBits,
 		BTCNextRejected:          true,
 		BTCNextRejectError:       rejectErr.Error(),
 		SimulatedBlocks:          cfg.Blocks,
 		SimulationTipHeight:      last.height,
-		SimulationTipBits:        last.bits,
+		SimulationTipBits:        last.Bits(),
 		ForkDAABootstrapEnd:      params.ForkDAABootstrapEndHeight,
 		ForkDAABootstrapHalfLife: params.ForkDAABootstrapHalfLife.String(),
 		ForkDAANormalHalfLife:    params.ForkDAANormalHalfLife.String(),
@@ -283,6 +324,10 @@ func run(cfg *config) (*result, error) {
 }
 
 func rehearsalParams(network string, forkHeight int32) (*chaincfg.Params, error) {
+	const bootstrapBlocks = chaincfg.ObtcMainNetActivationHeight - chaincfg.ObtcMainNetForkHeight
+	if forkHeight < 0 || forkHeight > math.MaxInt32-bootstrapBlocks {
+		return nil, errors.New("fork bootstrap interval is outside the chain height range")
+	}
 	if strings.EqualFold(strings.TrimSpace(network), "obtcmainnet72h") {
 		if forkHeight != chaincfg.ObtcMainNet72hForkHeight {
 			return nil, fmt.Errorf("obtcmainnet72h fork height got %d want %d",
@@ -299,26 +344,6 @@ func rehearsalParams(network string, forkHeight int32) (*chaincfg.Params, error)
 	params := chaincfg.ObtcMainNetParams
 	params.PowLimit = new(big.Int).Set(chaincfg.ObtcMainNetParams.PowLimit)
 	params.ForkDAAStartHeight = forkHeight + 1
-	params.ForkDAABootstrapEndHeight = forkHeight + 2016
-	params.ForkDAAForkResetBits = params.PowLimitBits
-	params.ForkDAABootstrapHalfLife = time.Hour
-	params.ForkDAANormalHalfLife = 48 * time.Hour
+	params.ForkDAABootstrapEndHeight = forkHeight + bootstrapBlocks
 	return &params, nil
-}
-
-func resolveDBNet(network string) (wire.BitcoinNet, error) {
-	switch strings.ToLower(strings.TrimSpace(network)) {
-	case "mainnet", "main":
-		return wire.MainNet, nil
-	case "testnet3", "testnet":
-		return wire.TestNet3, nil
-	case "testnet4":
-		return wire.TestNet4, nil
-	case "regtest", "regression":
-		return wire.TestNet, nil
-	case "simnet":
-		return wire.SimNet, nil
-	default:
-		return 0, fmt.Errorf("unsupported --dbnet %q", network)
-	}
 }
