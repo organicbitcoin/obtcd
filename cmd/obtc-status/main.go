@@ -6,46 +6,64 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"os"
+
+	flags "github.com/jessevdk/go-flags"
 )
 
-func main() {
-	cfg, err := loadConfig()
-	if err != nil {
-		log.Fatal(err)
-	}
+func main() { os.Exit(runStatus(os.Args[1:], os.Stdout, os.Stderr, http.ListenAndServe)) }
 
+func runStatus(args []string, out, errOut io.Writer, serve func(string, http.Handler) error) int {
+	cfg, err := loadConfig(args)
+	if err != nil {
+		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
+			fmt.Fprintln(out, err)
+			return 0
+		}
+		fmt.Fprintln(errOut, err)
+		return 2
+	}
+	if cfg.ShowVersion {
+		fmt.Fprintln(out, "obtc-status version", version())
+		return 0
+	}
+	logger := log.New(errOut, "", log.LstdFlags)
 	var handler http.Handler
 	if cfg.TestnetLab {
 		server, err := newTestnetLabServer(cfg)
 		if err != nil {
-			log.Fatal(err)
+			logger.Print(err)
+			return 1
 		}
 		handler = server.routes()
 
-		log.Printf("Starting obtc-status Testnet Lab dashboard on http://%s", cfg.Listen)
-		log.Printf("Lab manifest: %s", cfg.LabManifest)
-		log.Printf("Lab script: %s", cfg.LabScript)
-		log.Printf("JSON endpoint: http://%s/status", cfg.Listen)
-		log.Printf("Alerts endpoint: http://%s/alerts", cfg.Listen)
-		log.Printf("Health endpoint: http://%s/healthz", cfg.Listen)
+		logger.Printf("Starting obtc-status Testnet Lab dashboard on http://%s", cfg.Listen)
+		logger.Printf("Lab manifest: %s", cfg.LabManifest)
+		logger.Printf("Lab script: %s", cfg.LabScript)
+		logger.Printf("JSON endpoint: http://%s/status", cfg.Listen)
+		logger.Printf("Alerts endpoint: http://%s/alerts", cfg.Listen)
+		logger.Printf("Health endpoint: http://%s/healthz", cfg.Listen)
 	} else if cfg.Devnet {
 		server, err := newDevnetServer(cfg)
 		if err != nil {
-			log.Fatal(err)
+			logger.Print(err)
+			return 1
 		}
 		handler = server.routes()
 
-		log.Printf("Starting obtc-status Devnet dashboard on http://%s", cfg.Listen)
-		log.Printf("Devnet manifest: %s", cfg.DevnetManifest)
-		log.Printf("Devnet script: %s", cfg.DevnetScript)
-		log.Printf("JSON endpoint: http://%s/status", cfg.Listen)
-		log.Printf("Health endpoint: http://%s/healthz", cfg.Listen)
+		logger.Printf("Starting obtc-status Devnet dashboard on http://%s", cfg.Listen)
+		logger.Printf("Devnet manifest: %s", cfg.DevnetManifest)
+		logger.Printf("Devnet script: %s", cfg.DevnetScript)
+		logger.Printf("JSON endpoint: http://%s/status", cfg.Listen)
+		logger.Printf("Health endpoint: http://%s/healthz", cfg.Listen)
 	} else {
 		rpcCaller, err := newJSONRPCCaller(cfg)
 		if err != nil {
-			log.Fatal(err)
+			logger.Print(err)
+			return 1
 		}
 
 		server := &statusServer{
@@ -58,13 +76,15 @@ func main() {
 		}
 		handler = server.routes()
 
-		log.Printf("Starting obtc-status on http://%s", cfg.Listen)
-		log.Printf("Reading node status from %s", cfg.RPCServer)
-		log.Printf("JSON endpoint: http://%s/status", cfg.Listen)
-		log.Printf("Health endpoint: http://%s/healthz", cfg.Listen)
+		logger.Printf("Starting obtc-status on http://%s", cfg.Listen)
+		logger.Printf("Reading node status from %s", cfg.RPCServer)
+		logger.Printf("JSON endpoint: http://%s/status", cfg.Listen)
+		logger.Printf("Health endpoint: http://%s/healthz", cfg.Listen)
 	}
 
-	if err := http.ListenAndServe(cfg.Listen, handler); err != nil {
-		log.Fatal(fmt.Errorf("obtc-status listen failed: %w", err))
+	if err := serve(cfg.Listen, handler); err != nil {
+		logger.Printf("obtc-status listen failed: %v", err)
+		return 1
 	}
+	return 0
 }

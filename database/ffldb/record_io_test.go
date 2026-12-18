@@ -1,0 +1,146 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package ffldb
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"testing"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/database"
+	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
+)
+
+type partialRecord struct {
+	filer
+	at int
+}
+
+func (f *partialRecord) WriteAt(data []byte, offset int64) (int, error) {
+	f.at--
+	if f.at == 0 {
+		data = data[:len(data)-1]
+	}
+	return f.filer.WriteAt(data, offset)
+}
+
+func TestFlatFileShortWrite(t *testing.T) {
+	for i, phase := range []string{"network", "length", "payload", "checksum"} {
+		t.Run(phase, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			store := f.db.store
+			open := store.openWriteFileFunc
+			store.openWriteFileFunc = func(n uint32) (filer, error) {
+				file, err := open(n)
+				if err != nil {
+					return nil, err
+				}
+				if n == recoveryBlocks {
+					return &partialRecord{file, i + 1}, nil
+				}
+				return file, nil
+			}
+			msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+			msg.Header.Nonce = recoveryBlocks
+			extra := btcutil.NewBlock(msg)
+			err := f.db.Update(func(tx database.Tx) error { return tx.StoreBlock(extra) })
+			store.openWriteFileFunc = open
+			require.ErrorIs(t, err, io.ErrShortWrite)
+			require.NoFileExists(t, blockFilePath(f.path, recoveryBlocks))
+			f.checkCurrent(t, false)
+			f.reopen(t)
+			f.checkCurrent(t, false)
+			require.NoError(t, f.db.Update(func(tx database.Tx) error { return tx.StoreBlock(extra) }))
+			f.reopen(t)
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				raw, err := tx.FetchBlock(extra.Hash())
+				require.NoError(t, err)
+				want, err := extra.Bytes()
+				require.NoError(t, err)
+				require.Equal(t, want, raw)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestFlatFileRollover(t *testing.T) {
+	for _, scenario := range []string{"last number", "close"} {
+		t.Run(scenario, func(t *testing.T) {
+			path := t.TempDir()
+			store, err := newBlockStore(path, chaincfg.ObtcRegTestParams.Net)
+			require.NoError(t, err)
+			wc := store.writeCursor
+			wc.curOffset = store.maxBlockFileSize
+			failure := errors.New("close before rollover")
+			if scenario == "last number" {
+				wc.curFileNum = math.MaxUint32
+			} else {
+				wc.curFile.file = recoveryFileError{&mockFile{maxSize: -1}, "close", failure}
+			}
+			previous := wc.curFileNum
+			_, err = store.writeBlock([]byte{1})
+			if wc.curFile.file != nil {
+				_ = wc.curFile.file.Close()
+			}
+			require.Error(t, err)
+			if scenario == "close" {
+				require.ErrorIs(t, err, failure)
+			}
+			require.Equal(t, previous, wc.curFileNum)
+			require.Equal(t, store.maxBlockFileSize, wc.curOffset)
+			require.NoFileExists(t, blockFilePath(path, previous+1))
+		})
+	}
+}
+
+func TestFlatFileCloseErrors(t *testing.T) {
+	for _, scenario := range []string{"handles", "handles and flush", "handles and flush and metadata"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			handle := f.db
+			f.db = nil
+			write := errors.New("writer close")
+			pending := []error{write}
+			syncFail := scenario != "handles"
+			if syncFail {
+				pending = append(pending, errSyncFail)
+			}
+			if scenario == "handles and flush and metadata" {
+				require.NoError(t, handle.cache.ldb.Close())
+				pending = append(pending, leveldb.ErrClosed)
+			}
+			writer := &mockFile{maxSize: -1, forceSyncErr: syncFail}
+			handle.store.writeCursor.curFile.file = recoveryFileError{writer, "close", write}
+			var readers []*mockFile
+			for i := range 2 {
+				fail := fmt.Errorf("reader %d close", i)
+				pending = append(pending, fail)
+				reader := &mockFile{maxSize: -1}
+				readers = append(readers, reader)
+				handle.store.openBlockFiles[uint32(i)] = &lockableFile{file: recoveryFileError{reader, "close", fail}}
+			}
+			err := handle.Close()
+			require.True(t, writer.closed)
+			for _, reader := range readers {
+				require.True(t, reader.closed)
+			}
+			for _, failure := range pending {
+				require.ErrorIs(t, err, failure)
+			}
+			var problem database.Error
+			require.ErrorAs(t, handle.Close(), &problem)
+			require.Equal(t, database.ErrDbNotOpen, problem.ErrorCode)
+			reopened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			require.NoError(t, err)
+			f.db = reopened.(*db)
+			f.checkCurrent(t, false)
+		})
+	}
+}

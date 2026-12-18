@@ -140,6 +140,16 @@ type pauseMsg struct {
 	unpause <-chan struct{}
 }
 
+// syncPhase distinguishes an unverified header batch from the blocks
+// requested after the entire batch has linked to a checkpoint.
+type syncPhase uint8
+
+const (
+	syncByInv syncPhase = iota
+	syncHeaders
+	syncHeaderBlocks
+)
+
 // headerNode is used as a node in a list of headers that are linked together
 // between checkpoints.
 type headerNode struct {
@@ -150,29 +160,89 @@ type headerNode struct {
 // peerSyncState stores additional information that the SyncManager tracks
 // about a peer.
 type peerSyncState struct {
-	syncCandidate   bool
+	id              int32
 	requestQueue    []*wire.InvVect
 	requestedTxns   map[chainhash.Hash]struct{}
 	requestedBlocks map[chainhash.Hash]struct{}
 }
 
-// limitAdd is a helper function for maps that require a maximum limit by
-// evicting a random value if adding the new value would cause it to
-// overflow the maximum allowed.
-func limitAdd(m map[chainhash.Hash]struct{}, hash chainhash.Hash, limit int) {
-	if len(m)+1 > limit {
-		// Remove a random entry from the map.  For most compilers, Go's
-		// range statement iterates starting at a random item although
-		// that is not 100% guaranteed by the spec.  The iteration order
-		// is not important here because an adversary would have to be
-		// able to pull off preimage attacks on the hashing function in
-		// order to target eviction of specific entries anyways.
-		for txHash := range m {
-			delete(m, txHash)
-			break
+func newPeerSyncState() *peerSyncState {
+	return &peerSyncState{
+		requestedTxns:   make(map[chainhash.Hash]struct{}),
+		requestedBlocks: make(map[chainhash.Hash]struct{}),
+	}
+}
+
+// limitAdd inserts a value into a bounded map and reports any eviction.
+// Refreshing an existing entry does not need additional space.
+func limitAdd[V any](m map[chainhash.Hash]V, hash chainhash.Hash,
+	value V, limit int) (chainhash.Hash, bool) {
+
+	if limit <= 0 {
+		return chainhash.Hash{}, false
+	}
+	var evicted chainhash.Hash
+	var dropped bool
+	if len(m) >= limit {
+		if _, exists := m[hash]; !exists {
+			for key := range m {
+				evicted, dropped = key, true
+				delete(m, key)
+				break
+			}
 		}
 	}
-	m[hash] = struct{}{}
+	m[hash] = value
+	return evicted, dropped
+}
+
+// Keep one alternate announcement per pending request. Only the ID
+// is needed, so a disconnected alternate cannot keep peer state alive.
+type pendingRequest struct {
+	owner     *peerSyncState
+	alternate int32
+}
+
+// A previous peer may still send a reply after a stall or eviction.
+// Its local entry remains valid until the response is accounted for.
+type requestOwners map[chainhash.Hash]pendingRequest
+
+func (o requestOwners) pending(state *peerSyncState, hash chainhash.Hash) bool {
+	req, ok := o[hash]
+	if ok && req.owner != state {
+		req.alternate = state.id
+		o[hash] = req
+	}
+	return ok
+}
+
+// release returns the alternate source only when releasing the owner.
+// A notfound from the alternate itself withdraws its earlier offer.
+func (o requestOwners) release(state *peerSyncState, hash chainhash.Hash) int32 {
+	req, ok := o[hash]
+	if !ok {
+		return 0
+	}
+	if req.owner == state {
+		delete(o, hash)
+		return req.alternate
+	}
+	if req.alternate == state.id {
+		req.alternate = 0
+		o[hash] = req
+	}
+	return 0
+}
+
+func (o requestOwners) add(state *peerSyncState, local map[chainhash.Hash]struct{},
+	hash chainhash.Hash, limit int) {
+
+	// Evict locally first so the two maps need not lose different
+	// entries when both reach their limit on the same request.
+	if evicted, ok := limitAdd(local, hash, struct{}{}, limit); ok {
+		o.release(state, evicted)
+	}
+	limitAdd(o, hash, pendingRequest{owner: state}, limit)
 }
 
 // SyncManager is used to communicate block related messages with peers. The
@@ -200,35 +270,58 @@ type SyncManager struct {
 
 	// These fields should only be accessed from the blockHandler thread
 	rejectedTxns     map[chainhash.Hash]struct{}
-	requestedTxns    map[chainhash.Hash]struct{}
-	requestedBlocks  map[chainhash.Hash]struct{}
+	requestedTxns    requestOwners
+	requestedBlocks  requestOwners
 	peerStates       map[*peerpkg.Peer]*peerSyncState
 	lastProgressTime time.Time
 
 	// The following fields are used for headers-first mode.
-	headersFirstMode bool
-	headerList       *list.List
-	startHeader      *list.Element
-	nextCheckpoint   *chaincfg.Checkpoint
+	disableCheckpoints bool
+	phase              syncPhase
+	headerList         *list.List
+	startHeader        *list.Element
+	nextCheckpoint     *chaincfg.Checkpoint
 
 	// An optional fee estimator.
 	feeEstimator *mempool.FeeEstimator
 }
 
-// resetHeaderState sets the headers-first mode state to values appropriate for
-// syncing from a new peer.
-func (sm *SyncManager) resetHeaderState(newestHash *chainhash.Hash, newestHeight int32) {
-	sm.headersFirstMode = false
+// resetHeaderState discards the previous peer's download plan.
+func (sm *SyncManager) resetHeaderState() {
+	sm.phase = syncByInv
 	sm.headerList.Init()
 	sm.startHeader = nil
+	sm.nextCheckpoint = nil
+}
 
-	// When there is a next checkpoint, add an entry for the latest known
-	// block into the header pool.  This allows the next downloaded header
-	// to prove it links to the chain properly.
-	if sm.nextCheckpoint != nil {
-		node := headerNode{height: newestHeight, hash: newestHash}
-		sm.headerList.PushBack(&node)
+// requestFromTip starts a round of synchronization. The locator, first
+// header and next checkpoint must all refer to the same tip, which can
+// change while waiting for a peer or between rounds.
+func (sm *SyncManager) requestFromTip(peer *peerpkg.Peer, best *blockchain.BestState) {
+	sm.resetHeaderState()
+	locator := sm.chain.BlockLocatorFromHash(&best.Hash)
+	checkpoint := sm.findNextHeaderCheckpoint(best.Height)
+
+	// A shorter peer can provide blocks but cannot complete the header
+	// chain to the checkpoint. Use ordinary block validation in that case.
+	if checkpoint == nil || peer.LastBlock() < checkpoint.Height ||
+		sm.chainParams == &chaincfg.RegressionNetParams {
+
+		if err := peer.PushGetBlocksMsg(locator, &zeroHash); err != nil {
+			log.Warnf("Failed to request blocks from %s: %v", peer, err)
+		}
+		return
 	}
+
+	if err := peer.PushGetHeadersMsg(locator, checkpoint.Hash); err != nil {
+		log.Warnf("Failed to request headers from %s: %v", peer, err)
+		return
+	}
+	sm.nextCheckpoint = checkpoint
+	sm.phase = syncHeaders
+	sm.headerList.PushBack(&headerNode{height: best.Height, hash: &best.Hash})
+	log.Infof("Downloading headers for blocks %d to %d from peer %s",
+		best.Height+1, checkpoint.Height, peer.Addr())
 }
 
 // findNextHeaderCheckpoint returns the next checkpoint after the passed height.
@@ -236,6 +329,9 @@ func (sm *SyncManager) resetHeaderState(newestHash *chainhash.Hash, newestHeight
 // later than the final checkpoint or some other reason such as disabled
 // checkpoints.
 func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoint {
+	if sm.disableCheckpoints {
+		return nil
+	}
 	checkpoints := sm.chain.Checkpoints()
 	if len(checkpoints) == 0 {
 		return nil
@@ -259,13 +355,13 @@ func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoi
 	return nextCheckpoint
 }
 
-// startSync will choose the best peer among the available candidate peers to
-// download/sync the blockchain from.  When syncing is already running, it
-// simply returns.  It also examines the candidates for any which are no longer
-// candidates and removes them as needed.
+// startSync chooses an eligible peer without interrupting an active
+// download. Once caught up, a higher peer can take over immediately,
+// even if the previous source remains connected.
 func (sm *SyncManager) startSync() {
-	// Return now if we're already syncing.
-	if sm.syncPeer.Load() != nil {
+	active := sm.syncPeer.Load()
+	best := sm.chain.BestSnapshot()
+	if active != nil && (sm.phase != syncByInv || active.LastBlock() > best.Height) {
 		return
 	}
 
@@ -278,15 +374,10 @@ func (sm *SyncManager) startSync() {
 		return
 	}
 
-	best := sm.chain.BestSnapshot()
 	var higherPeers, equalPeers []*peerpkg.Peer
-	for peer, state := range sm.peerStates {
+	for peer := range sm.peerStates {
 		if !peer.Connected() {
 			log.Debugf("peer %v is disconnected, skipping", peer)
-			continue
-		}
-
-		if !state.syncCandidate {
 			continue
 		}
 
@@ -295,22 +386,14 @@ func (sm *SyncManager) startSync() {
 			continue
 		}
 
-		// Remove sync candidate peers that are no longer candidates due
-		// to passing their latest known block.  NOTE: The < is
-		// intentional as opposed to <=.  While technically the peer
-		// doesn't have a later block when it's equal, it will likely
-		// have one soon so it is a reasonable choice.  It also allows
-		// the case where both are at 0 such as during regression test.
-		if peer.LastBlock() < best.Height {
-			state.syncCandidate = false
+		// A peer can catch up or move outside its advertised service
+		// range while another peer is syncing. Compare a single height
+		// snapshot with our current tip, including equal-height backups.
+		gap := int64(peer.LastBlock()) - int64(best.Height)
+		if gap < 0 || !sm.canServeSyncRange(peer, gap) {
 			continue
 		}
-
-		// If the peer is at the same height as us, we'll add it a set
-		// of backup peers in case we do not find one with a higher
-		// height. If we are synced up with all of our peers, all of
-		// them will be in this set.
-		if peer.LastBlock() == best.Height {
+		if gap == 0 {
 			equalPeers = append(equalPeers, peer)
 			continue
 		}
@@ -321,6 +404,9 @@ func (sm *SyncManager) startSync() {
 		higherPeers = append(higherPeers, peer)
 	}
 
+	if active != nil && len(higherPeers) == 0 {
+		return
+	}
 	if sm.chain.IsCurrent() && len(higherPeers) == 0 {
 		log.Infof("Caught up to block %s(%d)", best.Hash.String(), best.Height)
 		return
@@ -342,50 +428,12 @@ func (sm *SyncManager) startSync() {
 
 	// Start syncing from the best peer if one was selected.
 	if bestPeer != nil {
-		// Clear the requestedBlocks if the sync peer changes, otherwise
-		// we may ignore blocks we need that the last sync peer failed
-		// to send.
-		sm.requestedBlocks = make(map[chainhash.Hash]struct{})
-
-		locator, err := sm.chain.LatestBlockLocator()
-		if err != nil {
-			log.Errorf("Failed to get block locator for the "+
-				"latest block: %v", err)
-			return
-		}
-
 		log.Infof("Syncing to block height %d from peer %v",
 			bestPeer.LastBlock(), bestPeer.Addr())
-
-		// When the current height is less than a known checkpoint we
-		// can use block headers to learn about which blocks comprise
-		// the chain up to the checkpoint and perform less validation
-		// for them.  This is possible since each header contains the
-		// hash of the previous header and a merkle root.  Therefore if
-		// we validate all of the received headers link together
-		// properly and the checkpoint hashes match, we can be sure the
-		// hashes for the blocks in between are accurate.  Further, once
-		// the full blocks are downloaded, the merkle root is computed
-		// and compared against the value in the header which proves the
-		// full block hasn't been tampered with.
-		//
-		// Once we have passed the final checkpoint, or checkpoints are
-		// disabled, use standard inv messages learn about the blocks
-		// and fully validate them.  Finally, regression test mode does
-		// not support the headers-first approach so do normal block
-		// downloads when in regression test mode.
-		if sm.nextCheckpoint != nil &&
-			best.Height < sm.nextCheckpoint.Height &&
-			sm.chainParams != &chaincfg.RegressionNetParams {
-
-			bestPeer.PushGetHeadersMsg(locator, sm.nextCheckpoint.Hash)
-			sm.headersFirstMode = true
-			log.Infof("Downloading headers for blocks %d to "+
-				"%d from peer %s", best.Height+1,
-				sm.nextCheckpoint.Height, bestPeer.Addr())
-		} else {
-			bestPeer.PushGetBlocksMsg(locator, &zeroHash)
-		}
+		// A previous attempt with this peer may have started from
+		// exactly the same tip. Suppress duplicates only within a round.
+		bestPeer.ResetSyncRequestHistory()
+		sm.requestFromTip(bestPeer, best)
 		sm.syncPeer.Store(bestPeer)
 
 		// Reset the last progress time now that we have a non-nil
@@ -397,9 +445,9 @@ func (sm *SyncManager) startSync() {
 	}
 }
 
-// isSyncCandidate returns whether or not the peer is a candidate to consider
-// syncing from.
-func (sm *SyncManager) isSyncCandidate(peer *peerpkg.Peer) bool {
+// canServeSyncRange checks whether a peer offers the blocks between
+// the local tip (exclusive) and its advertised height (inclusive).
+func (sm *SyncManager) canServeSyncRange(peer *peerpkg.Peer, blocksNeeded int64) bool {
 	// Typically a peer is not a candidate for sync if it's not a full node,
 	// however regression test is special in that the regression tool is
 	// not a full node and still needs to be considered a sync candidate.
@@ -419,54 +467,10 @@ func (sm *SyncManager) isSyncCandidate(peer *peerpkg.Peer) bool {
 		return true
 	}
 
-	// If the segwit soft-fork package has activated, then the peer must
-	// also be upgraded.
-	segwitActive, err := sm.chain.IsDeploymentActive(
-		chaincfg.DeploymentSegwit,
-	)
-	if err != nil {
-		log.Errorf("Unable to query for segwit soft-fork state: %v",
-			err)
-	}
-
-	if segwitActive && !peer.IsWitnessEnabled() {
-		return false
-	}
-
-	var (
-		nodeServices = peer.Services()
-		fullNode     = nodeServices.HasFlag(wire.SFNodeNetwork)
-		prunedNode   = nodeServices.HasFlag(wire.SFNodeNetworkLimited)
-	)
-
-	switch {
-	case fullNode:
-		// Node is a sync candidate if it has all the blocks.
-
-	case prunedNode:
-		// Even if the peer is pruned, if they have the node network
-		// limited flag, they are able to serve 2 days worth of blocks
-		// from the current tip. Therefore, check if our chaintip is
-		// within that range.
-		bestHeight := sm.chain.BestSnapshot().Height
-		peerLastBlock := peer.LastBlock()
-
-		// bestHeight+1 as we need the peer to serve us the next block,
-		// not the one we already have.
-		if bestHeight+1 <=
-			peerLastBlock-wire.NodeNetworkLimitedBlockThreshold {
-
-			return false
-		}
-
-	default:
-		// If the peer isn't an archival node, and it's not signaling
-		// NODE_NETWORK_LIMITED, we can't sync off of this node.
-		return false
-	}
-
-	// Candidate if all checks passed.
-	return true
+	services := peer.Services()
+	return services.HasFlag(wire.SFNodeNetwork) ||
+		(services.HasFlag(wire.SFNodeNetworkLimited) &&
+			blocksNeeded <= wire.NodeNetworkLimitedBlockThreshold)
 }
 
 // handleNewPeerMsg deals with new peers that have signalled they may
@@ -478,20 +482,14 @@ func (sm *SyncManager) handleNewPeerMsg(peer *peerpkg.Peer) {
 		return
 	}
 
+	if _, exists := sm.peerStates[peer]; exists {
+		return
+	}
 	log.Infof("New valid peer %s (%s)", peer, peer.UserAgent())
-
-	// Initialize the peer state.
-	isSyncCandidate := sm.isSyncCandidate(peer)
-	sm.peerStates[peer] = &peerSyncState{
-		syncCandidate:   isSyncCandidate,
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
-	}
-
-	// Start syncing by choosing the best candidate if needed.
-	if isSyncCandidate && sm.syncPeer.Load() == nil {
-		sm.startSync()
-	}
+	state := newPeerSyncState()
+	state.id = peer.ID()
+	sm.peerStates[peer] = state
+	sm.startSync()
 }
 
 // handleStallSample will switch to a new sync peer if the current one has
@@ -503,9 +501,12 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
-	// If we don't have an active sync peer, exit early.
+	// A connected peer can become usable without a new connection.
 	syncPeer := sm.syncPeer.Load()
 	if syncPeer == nil {
+		if len(sm.peerStates) > 0 && !sm.chain.IsCurrent() {
+			sm.startSync()
+		}
 		return
 	}
 
@@ -520,10 +521,11 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
-	sm.clearRequestedState(state)
+	retries := sm.clearRequestedState(state)
 
 	disconnectSyncPeer := sm.shouldDCStalledSyncPeer()
 	sm.updateSyncPeer(disconnectSyncPeer)
+	sm.retryInventory(retries)
 }
 
 // shouldDCStalledSyncPeer determines whether or not we should disconnect a
@@ -565,32 +567,72 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	log.Infof("Lost peer %s", peer)
 
-	sm.clearRequestedState(state)
+	retries := sm.clearRequestedState(state)
 
 	if peer == sm.syncPeer.Load() {
 		// Update the sync peer. The server has already disconnected the
 		// peer before signaling to the sync manager.
 		sm.updateSyncPeer(false)
 	}
+	sm.retryInventory(retries)
 }
 
-// clearRequestedState wipes all expected transactions and blocks from the sync
-// manager's requested maps that were requested under a peer's sync state, This
-// allows them to be rerequested by a subsequent sync peer.
-func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
-	// Remove requested transactions from the global map so that they will
-	// be fetched from elsewhere next time we get an inv.
-	for txHash := range state.requestedTxns {
-		delete(sm.requestedTxns, txHash)
-	}
+// Group retries by source so a disconnect or a batch of notfound
+// messages requires just one pass over the connected peers.
+type requestRetries map[int32][]wire.InvVect
 
-	// Remove requested blocks from the global map so that they will be
-	// fetched from elsewhere next time we get an inv.
-	// TODO: we could possibly here check which peers have these blocks
-	// and request them now to speed things up a little.
-	for blockHash := range state.requestedBlocks {
-		delete(sm.requestedBlocks, blockHash)
+func (r requestRetries) add(id int32, kind wire.InvType, hash chainhash.Hash) {
+	if id != 0 {
+		r[id] = append(r[id], wire.InvVect{Type: kind, Hash: hash})
 	}
+}
+
+func (sm *SyncManager) retryInventory(retries requestRetries) {
+	if len(retries) == 0 || sm.phase != syncByInv {
+		return
+	}
+	active := sm.syncPeer.Load()
+	current := sm.current()
+	for peer, state := range sm.peerStates {
+		items := retries[state.id]
+		if len(items) == 0 || !peer.Connected() || (peer != active && !current) {
+			continue
+		}
+		// The chain or pool may have caught up since the announcement.
+		for i := range items {
+			iv := &items[i]
+			if iv.Type == wire.InvTypeTx {
+				if _, rejected := sm.rejectedTxns[iv.Hash]; rejected {
+					continue
+				}
+			}
+			if have, err := sm.haveInventory(iv); err == nil && !have {
+				state.requestQueue = append(state.requestQueue, iv)
+			}
+		}
+		// A departing peer can have both a full transaction window
+		// and a full block window.
+		for len(state.requestQueue) > 0 {
+			sm.sendInventoryRequests(peer, state)
+		}
+	}
+}
+
+// clearRequestedState releases ownership and returns any alternate
+// announcements. Retry after selecting the new source, since a peer
+// that used to be a backup may now be our only eligible sync peer.
+// Keep local entries to recognize replies that are already in flight.
+func (sm *SyncManager) clearRequestedState(state *peerSyncState) requestRetries {
+	retries := make(requestRetries)
+	for txHash := range state.requestedTxns {
+		id := sm.requestedTxns.release(state, txHash)
+		retries.add(id, wire.InvTypeTx, txHash)
+	}
+	for blockHash := range state.requestedBlocks {
+		id := sm.requestedBlocks.release(state, blockHash)
+		retries.add(id, wire.InvTypeBlock, blockHash)
+	}
+	return retries
 }
 
 // updateSyncPeer choose a new sync peer to replace the current one. If
@@ -606,12 +648,7 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 		sm.syncPeer.Load().Disconnect()
 	}
 
-	// Reset any header state before we choose our next active sync peer.
-	if sm.headersFirstMode {
-		best := sm.chain.BestSnapshot()
-		sm.resetHeaderState(&best.Hash, best.Height)
-	}
-
+	sm.resetHeaderState()
 	sm.syncPeer.Store(nil)
 	sm.startSync()
 }
@@ -635,11 +672,12 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	// interoperability.
 	txHash := tmsg.tx.Hash()
 
-	// Ignore transactions that we have already rejected.  Do not
-	// send a reject message here because if the transaction was already
-	// rejected, the transaction was unsolicited.
+	// A copy from another peer might already have been rejected.
+	// Finish this peer's own request even when skipping processing.
+	delete(state.requestedTxns, *txHash)
+	sm.requestedTxns.release(state, *txHash)
 	if _, exists = sm.rejectedTxns[*txHash]; exists {
-		log.Debugf("Ignoring unsolicited previously rejected "+
+		log.Debugf("Ignoring previously rejected "+
 			"transaction %v from %s", txHash, peer)
 		return
 	}
@@ -649,17 +687,10 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	acceptedTxs, err := sm.txMemPool.ProcessTransaction(tmsg.tx,
 		true, true, mempool.Tag(peer.ID()))
 
-	// Remove transaction from request maps. Either the mempool/chain
-	// already knows about it and as such we shouldn't have any more
-	// instances of trying to fetch it, or we failed to insert and thus
-	// we'll retry next time we get an inv.
-	delete(state.requestedTxns, *txHash)
-	delete(sm.requestedTxns, *txHash)
-
 	if err != nil {
 		// Do not request this transaction again until a new block
 		// has been processed.
-		limitAdd(sm.rejectedTxns, *txHash, maxRejectedTxns)
+		limitAdd(sm.rejectedTxns, *txHash, struct{}{}, maxRejectedTxns)
 
 		// When the error is a rule error, it means the transaction was
 		// simply rejected as opposed to something actually going wrong,
@@ -721,27 +752,13 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		}
 	}
 
-	// When in headers-first mode, if the block matches the hash of the
-	// first header in the list of headers that are being fetched, it's
-	// eligible for less validation since the headers have already been
-	// verified to link together and are valid up to the next checkpoint.
-	// Also, remove the list entry for all blocks except the checkpoint
-	// since it is needed to verify the next round of headers links
-	// properly.
-	isCheckpointBlock := false
+	// Only the next block in a fully linked checkpoint batch is
+	// eligible for fast addition. Advance the list after acceptance.
 	behaviorFlags := blockchain.BFNone
-	if sm.headersFirstMode {
-		firstNodeEl := sm.headerList.Front()
-		if firstNodeEl != nil {
-			firstNode := firstNodeEl.Value.(*headerNode)
-			if blockHash.IsEqual(firstNode.hash) {
-				behaviorFlags |= blockchain.BFFastAdd
-				if firstNode.hash.IsEqual(sm.nextCheckpoint.Hash) {
-					isCheckpointBlock = true
-				} else {
-					sm.headerList.Remove(firstNodeEl)
-				}
-			}
+	if sm.phase == syncHeaderBlocks && peer == sm.syncPeer.Load() {
+		first := sm.headerList.Front()
+		if first != nil && blockHash.IsEqual(first.Value.(*headerNode).hash) {
+			behaviorFlags |= blockchain.BFFastAdd
 		}
 	}
 
@@ -749,7 +766,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// so we shouldn't have any more instances of trying to fetch it, or we
 	// will fail the insert and thus we'll retry next time we get an inv.
 	delete(state.requestedBlocks, *blockHash)
-	delete(sm.requestedBlocks, *blockHash)
+	sm.requestedBlocks.release(state, *blockHash)
 
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
@@ -775,6 +792,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		// send it.
 		code, reason := mempool.ErrToRejectErr(err)
 		peer.PushRejectMsg(wire.CmdBlock, code, reason, blockHash, false)
+		sm.advanceHeaderBlocks()
 		return
 	}
 
@@ -812,13 +830,19 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 			}
 		}
 
-		orphanRoot := sm.chain.GetOrphanRoot(blockHash)
-		locator, err := sm.chain.LatestBlockLocator()
-		if err != nil {
-			log.Warnf("Failed to get block locator for the "+
-				"latest block: %v", err)
-		} else {
-			peer.PushGetBlocksMsg(locator, orphanRoot)
+		// A checkpoint batch may arrive out of order. Avoid a second
+		// parent search while its predecessors are still on the way.
+		_, pending := sm.requestedBlocks[header.PrevBlock]
+		if sm.phase != syncHeaderBlocks ||
+			(!pending && !sm.chain.IsKnownOrphan(&header.PrevBlock)) {
+			orphanRoot := sm.chain.GetOrphanRoot(blockHash)
+			locator, err := sm.chain.LatestBlockLocator()
+			if err != nil {
+				log.Warnf("Failed to get block locator for the "+
+					"latest block: %v", err)
+			} else {
+				peer.PushGetBlocksMsg(locator, orphanRoot)
+			}
 		}
 	} else {
 		if peer == sm.syncPeer.Load() {
@@ -853,58 +877,73 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// If we are not in headers first mode, it's a good time to periodically
 	// flush the blockchain cache because we don't expect new blocks immediately.
-	// After that, there is nothing more to do.
-	if !sm.headersFirstMode {
+	if sm.phase == syncByInv {
 		if err := sm.chain.FlushUtxoCache(blockchain.FlushPeriodic); err != nil {
 			log.Errorf("Error while flushing the blockchain cache: %v", err)
 		}
+	}
+	sm.continueSync()
+}
+
+// continueSync accounts for a connected block from either a peer or a
+// local submission. A better source may have joined during the download.
+func (sm *SyncManager) continueSync() {
+	sm.advanceHeaderBlocks()
+	if len(sm.peerStates) > 1 && sm.syncPeer.Load() != nil {
+		sm.startSync()
+	}
+}
+
+// advanceHeaderBlocks reconciles a verified header batch with the active
+// chain. One insertion can connect several earlier orphans and blocks can
+// also arrive through local submission while a request is outstanding.
+func (sm *SyncManager) advanceHeaderBlocks() {
+	if sm.phase != syncHeaderBlocks {
 		return
 	}
-
-	// This is headers-first mode, so if the block is not a checkpoint
-	// request more blocks using the header list when the request queue is
-	// getting short.
-	if !isCheckpointBlock {
-		if sm.startHeader != nil &&
-			len(state.requestedBlocks) < minInFlightBlocks {
-			sm.fetchHeaderBlocks()
+	peer := sm.syncPeer.Load()
+	state := sm.peerStates[peer]
+	best := sm.chain.BestSnapshot()
+	for front := sm.headerList.Front(); front != nil; front = sm.headerList.Front() {
+		node := front.Value.(*headerNode)
+		if node.height > best.Height || !sm.chain.MainChainHasBlock(node.hash) {
+			break
 		}
-		return
-	}
 
-	// This is headers-first mode and the block is a checkpoint.  When
-	// there is a next checkpoint, get the next round of headers by asking
-	// for headers starting from the block after this one up to the next
-	// checkpoint.
-	prevHeight := sm.nextCheckpoint.Height
-	prevHash := sm.nextCheckpoint.Hash
-	sm.nextCheckpoint = sm.findNextHeaderCheckpoint(prevHeight)
-	if sm.nextCheckpoint != nil {
-		locator := blockchain.BlockLocator([]*chainhash.Hash{prevHash})
-		err := peer.PushGetHeadersMsg(locator, sm.nextCheckpoint.Hash)
-		if err != nil {
-			log.Warnf("Failed to send getheaders message to "+
-				"peer %s: %v", peer.Addr(), err)
-			return
+		// Keep per-peer records for outstanding replies to locally
+		// satisfied requests, but stop suppressing retries globally.
+		sm.requestedBlocks.release(state, *node.hash)
+		if sm.startHeader == front {
+			sm.startHeader = front.Next()
 		}
-		log.Infof("Downloading headers for blocks %d to %d from "+
-			"peer %s", prevHeight+1, sm.nextCheckpoint.Height,
-			peer.Addr())
-		return
+		sm.headerList.Remove(front)
+		sm.lastProgressTime = time.Now()
 	}
 
-	// This is headers-first mode, the block is a checkpoint, and there are
-	// no more checkpoints, so switch to normal mode by requesting blocks
-	// from the block after this one up to the end of the chain (zero hash).
-	sm.headersFirstMode = false
-	sm.headerList.Init()
-	log.Infof("Reached the final checkpoint -- switching to normal mode")
-	locator := blockchain.BlockLocator([]*chainhash.Hash{blockHash})
-	err = peer.PushGetBlocksMsg(locator, &zeroHash)
-	if err != nil {
-		log.Warnf("Failed to send getblocks message to peer %s: %v",
-			peer.Addr(), err)
+	first := sm.headerList.Front()
+	if first == nil {
+		sm.requestFromTip(peer, best)
 		return
+	}
+	if sm.startHeader != nil && (first == sm.startHeader ||
+		len(state.requestedBlocks) < minInFlightBlocks) {
+		sm.fetchHeaderBlocks()
+	}
+
+	// A notfound or a rejected block can leave a hole in a batch.
+	// Header mode ignores inv messages, so resume ordinary requests
+	// from the actual chain tip when the next block is unavailable.
+	hash := first.Value.(*headerNode).hash
+	if first == sm.startHeader || sm.requestedBlocks[*hash].owner != nil {
+		return
+	}
+	if have, err := sm.chain.HaveBlock(hash); err != nil || have {
+		return
+	}
+	sm.resetHeaderState()
+	locator := sm.chain.BlockLocatorFromHash(&best.Hash)
+	if err := peer.PushGetBlocksMsg(locator, &zeroHash); err != nil {
+		log.Warnf("Failed to request blocks from %s: %v", peer, err)
 	}
 }
 
@@ -918,44 +957,35 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 	}
 
 	syncPeer := sm.syncPeer.Load()
-	// Build up a getdata request for the list of blocks the headers
-	// describe.  The size hint will be limited to wire.MaxInvPerMsg by
-	// the function, so no need to double check it here.
-	gdmsg := wire.NewMsgGetDataSizeHint(uint(sm.headerList.Len()))
-	numRequested := 0
-	for e := sm.startHeader; e != nil; e = e.Next() {
-		node, ok := e.Value.(*headerNode)
-		if !ok {
-			log.Warn("Header list node type is not a headerNode")
+	state := sm.peerStates[syncPeer]
+	// Bound the whole window, including requests left from the previous
+	// batch. A refill must not evict blocks that are still in flight.
+	slots := maxRequestedBlocks - len(state.requestedBlocks)
+	if slots <= 0 {
+		return
+	}
+	kind := wire.InvTypeBlock
+	if syncPeer.IsWitnessEnabled() {
+		kind = wire.InvTypeWitnessBlock
+	}
+	size := min(slots, sm.headerList.Len())
+	gdmsg := wire.NewMsgGetDataSizeHint(uint(size))
+	for sm.startHeader != nil && len(gdmsg.InvList) < slots {
+		node := sm.startHeader.Value.(*headerNode)
+		sm.startHeader = sm.startHeader.Next()
+		if sm.requestedBlocks[*node.hash].owner == state {
 			continue
 		}
-
-		iv := wire.NewInvVect(wire.InvTypeBlock, node.hash)
+		iv := wire.NewInvVect(kind, node.hash)
 		haveInv, err := sm.haveInventory(iv)
 		if err != nil {
-			log.Warnf("Unexpected failure when checking for "+
-				"existing inventory during header block "+
-				"fetch: %v", err)
+			log.Warnf("Failed to check inventory for block %s: %v",
+				node.hash, err)
 		}
 		if !haveInv {
-			syncPeerState := sm.peerStates[syncPeer]
-
-			sm.requestedBlocks[*node.hash] = struct{}{}
-			syncPeerState.requestedBlocks[*node.hash] = struct{}{}
-
-			// If we're fetching from a witness enabled peer
-			// post-fork, then ensure that we receive all the
-			// witness data in the blocks.
-			if syncPeer.IsWitnessEnabled() {
-				iv.Type = wire.InvTypeWitnessBlock
-			}
-
+			sm.requestedBlocks.add(state, state.requestedBlocks,
+				*node.hash, maxRequestedBlocks)
 			gdmsg.AddInvVect(iv)
-			numRequested++
-		}
-		sm.startHeader = e.Next()
-		if numRequested >= wire.MaxInvPerMsg {
-			break
 		}
 	}
 	if len(gdmsg.InvList) > 0 {
@@ -976,15 +1006,16 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 	// The remote peer is misbehaving if we didn't request headers.
 	msg := hmsg.headers
 	numHeaders := len(msg.Headers)
-	if !sm.headersFirstMode {
+	if sm.phase == syncByInv {
 		log.Warnf("Got %d unrequested headers from %s -- "+
 			"disconnecting", numHeaders, peer.Addr())
 		peer.Disconnect()
 		return
 	}
 
-	// Nothing to do for an empty headers message.
-	if numHeaders == 0 {
+	// A response from a previous sync peer may already be queued.
+	// Once the checkpoint is linked, only block data can advance it.
+	if peer != sm.syncPeer.Load() || sm.phase != syncHeaders || numHeaders == 0 {
 		return
 	}
 
@@ -1044,6 +1075,10 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 		}
 	}
 
+	// Valid, nonempty batches count as progress even before the
+	// first block can be requested.
+	sm.lastProgressTime = time.Now()
+
 	// When this header is a checkpoint, switch to fetching the blocks for
 	// all of the headers since the last checkpoint.
 	if receivedCheckpoint {
@@ -1052,10 +1087,11 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 		// the next header links properly, it must be removed before
 		// fetching the blocks.
 		sm.headerList.Remove(sm.headerList.Front())
+		sm.phase = syncHeaderBlocks
 		log.Infof("Received %v block headers: Fetching blocks",
 			sm.headerList.Len())
 		sm.progressLogger.SetLastLogTime(time.Now())
-		sm.fetchHeaderBlocks()
+		sm.advanceHeaderBlocks()
 		return
 	}
 
@@ -1079,27 +1115,27 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		log.Warnf("Received notfound message from unknown peer %s", peer)
 		return
 	}
+	missingBlock := false
+	retries := make(requestRetries)
 	for _, inv := range nfmsg.notFound.InvList {
-		// verify the hash was actually announced by the peer
-		// before deleting from the global requested maps.
 		switch inv.Type {
-		case wire.InvTypeWitnessBlock:
-			fallthrough
-		case wire.InvTypeBlock:
-			if _, exists := state.requestedBlocks[inv.Hash]; exists {
-				delete(state.requestedBlocks, inv.Hash)
-				delete(sm.requestedBlocks, inv.Hash)
+		case wire.InvTypeWitnessBlock, wire.InvTypeBlock:
+			if sm.requestedBlocks[inv.Hash].owner == state {
+				missingBlock = true
 			}
-
-		case wire.InvTypeWitnessTx:
-			fallthrough
-		case wire.InvTypeTx:
-			if _, exists := state.requestedTxns[inv.Hash]; exists {
-				delete(state.requestedTxns, inv.Hash)
-				delete(sm.requestedTxns, inv.Hash)
-			}
+			delete(state.requestedBlocks, inv.Hash)
+			id := sm.requestedBlocks.release(state, inv.Hash)
+			retries.add(id, wire.InvTypeBlock, inv.Hash)
+		case wire.InvTypeWitnessTx, wire.InvTypeTx:
+			delete(state.requestedTxns, inv.Hash)
+			id := sm.requestedTxns.release(state, inv.Hash)
+			retries.add(id, wire.InvTypeTx, inv.Hash)
 		}
 	}
+	if missingBlock {
+		sm.advanceHeaderBlocks()
+	}
+	sm.retryInventory(retries)
 }
 
 // haveInventory returns whether or not the inventory represented by the passed
@@ -1168,31 +1204,34 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	lastBlock := -1
 	invVects := imsg.inv.InvList
 	for i := len(invVects) - 1; i >= 0; i-- {
-		if invVects[i].Type == wire.InvTypeBlock {
+		if invVects[i].Type&^wire.InvWitnessFlag == wire.InvTypeBlock {
 			lastBlock = i
 			break
 		}
 	}
 
 	syncPeer := sm.syncPeer.Load()
+	witness := peer.IsWitnessEnabled()
+	current := sm.current()
+
 	// If this inv contains a block announcement, and this isn't coming from
 	// our current sync peer or we're current, then update the last
 	// announced block for this peer. We'll use this information later to
 	// update the heights of peers based on blocks we've accepted that they
 	// previously announced.
-	if lastBlock != -1 && (peer != syncPeer || sm.current()) {
+	if lastBlock != -1 && (peer != syncPeer || current) {
 		peer.UpdateLastAnnouncedBlock(&invVects[lastBlock].Hash)
 	}
 
 	// Ignore invs from peers that aren't the sync if we are not current.
 	// Helps prevent fetching a mass of orphans.
-	if peer != syncPeer && !sm.current() {
+	if peer != syncPeer && !current {
 		return
 	}
 
 	// If our chain is current and a peer announces a block we already
 	// know of, then update their current block height.
-	if lastBlock != -1 && sm.current() {
+	if lastBlock != -1 && current {
 		blkHeight, err := sm.chain.BlockHeightByHash(&invVects[lastBlock].Hash)
 		if err == nil {
 			peer.UpdateLastBlockHeight(blkHeight)
@@ -1204,12 +1243,11 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	// Finally, attempt to detect potential stalls due to long side chains
 	// we already have and request more blocks to prevent them.
 	for i, iv := range invVects {
-		// Ignore unsupported inventory types.
-		switch iv.Type {
-		case wire.InvTypeBlock:
-		case wire.InvTypeTx:
-		case wire.InvTypeWitnessBlock:
-		case wire.InvTypeWitnessTx:
+		// The witness flag affects the encoding of a request, not the
+		// identity of the block or transaction being announced.
+		kind := iv.Type &^ wire.InvWitnessFlag
+		switch kind {
+		case wire.InvTypeBlock, wire.InvTypeTx:
 		default:
 			continue
 		}
@@ -1219,7 +1257,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		peer.AddKnownInventory(iv)
 
 		// Ignore inventory when we're in headers-first mode.
-		if sm.headersFirstMode {
+		if sm.phase != syncByInv {
 			continue
 		}
 
@@ -1232,7 +1270,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			continue
 		}
 		if !haveInv {
-			if iv.Type == wire.InvTypeTx {
+			if kind == wire.InvTypeTx {
 				// Skip the transaction if it has already been
 				// rejected.
 				if _, exists := sm.rejectedTxns[iv.Hash]; exists {
@@ -1240,11 +1278,11 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 				}
 			}
 
-			// Ignore invs block invs from non-witness enabled
+			// Ignore block invs from non-witness enabled
 			// peers, as after segwit activation we only want to
 			// download from peers that can provide us full witness
 			// data for blocks.
-			if !peer.IsWitnessEnabled() && iv.Type == wire.InvTypeBlock {
+			if !witness && kind == wire.InvTypeBlock {
 				continue
 			}
 
@@ -1253,7 +1291,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			continue
 		}
 
-		if iv.Type == wire.InvTypeBlock {
+		if kind == wire.InvTypeBlock {
 			// The block is an orphan block that we already have.
 			// When the existing orphan was processed, it requested
 			// the missing parent blocks.  When this scenario
@@ -1294,59 +1332,43 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		}
 	}
 
-	// Request as much as possible at once.  Anything that won't fit into
-	// the request will be requested on the next inv message.
-	numRequested := 0
+	sm.sendInventoryRequests(peer, state)
+}
+
+// sendInventoryRequests sends at most one getdata message.
+func (sm *SyncManager) sendInventoryRequests(peer *peerpkg.Peer, state *peerSyncState) {
+	witness := peer.IsWitnessEnabled()
 	gdmsg := wire.NewMsgGetData()
-	requestQueue := state.requestQueue
-	for len(requestQueue) != 0 {
-		iv := requestQueue[0]
-		requestQueue[0] = nil
-		requestQueue = requestQueue[1:]
+	for len(state.requestQueue) > 0 && len(gdmsg.InvList) < wire.MaxInvPerMsg {
+		iv := state.requestQueue[0]
+		state.requestQueue[0] = nil
+		state.requestQueue = state.requestQueue[1:]
 
-		switch iv.Type {
-		case wire.InvTypeWitnessBlock:
-			fallthrough
+		kind := iv.Type &^ wire.InvWitnessFlag
+		switch kind {
 		case wire.InvTypeBlock:
-			// Request the block if there is not already a pending
-			// request.
-			if _, exists := sm.requestedBlocks[iv.Hash]; !exists {
-				limitAdd(sm.requestedBlocks, iv.Hash, maxRequestedBlocks)
-				limitAdd(state.requestedBlocks, iv.Hash, maxRequestedBlocks)
-
-				if peer.IsWitnessEnabled() {
-					iv.Type = wire.InvTypeWitnessBlock
-				}
-
-				gdmsg.AddInvVect(iv)
-				numRequested++
+			if sm.requestedBlocks.pending(state, iv.Hash) {
+				continue
 			}
-
-		case wire.InvTypeWitnessTx:
-			fallthrough
+			sm.requestedBlocks.add(state, state.requestedBlocks,
+				iv.Hash, maxRequestedBlocks)
 		case wire.InvTypeTx:
-			// Request the transaction if there is not already a
-			// pending request.
-			if _, exists := sm.requestedTxns[iv.Hash]; !exists {
-				limitAdd(sm.requestedTxns, iv.Hash, maxRequestedTxns)
-				limitAdd(state.requestedTxns, iv.Hash, maxRequestedTxns)
-
-				// If the peer is capable, request the txn
-				// including all witness data.
-				if peer.IsWitnessEnabled() {
-					iv.Type = wire.InvTypeWitnessTx
-				}
-
-				gdmsg.AddInvVect(iv)
-				numRequested++
+			if sm.requestedTxns.pending(state, iv.Hash) {
+				continue
 			}
+			sm.requestedTxns.add(state, state.requestedTxns,
+				iv.Hash, maxRequestedTxns)
+		default:
+			continue
 		}
 
-		if numRequested >= wire.MaxInvPerMsg {
-			break
+		// Choose the encoding from the negotiated capabilities.
+		// Leave the received announcement intact.
+		if witness {
+			kind |= wire.InvWitnessFlag
 		}
+		gdmsg.AddInvVect(wire.NewInvVect(kind, &iv.Hash))
 	}
-	state.requestQueue = requestQueue
 	if len(gdmsg.InvList) > 0 {
 		peer.QueueMessage(gdmsg, nil)
 	}
@@ -1408,6 +1430,9 @@ out:
 			case processBlockMsg:
 				_, isOrphan, err := sm.chain.ProcessBlock(
 					msg.block, msg.flags)
+				if err == nil && !isOrphan {
+					sm.continueSync()
+				}
 				msg.reply <- processBlockResponse{
 					isOrphan: isOrphan,
 					err:      err,
@@ -1707,29 +1732,23 @@ func (sm *SyncManager) Pause() chan<- struct{} {
 // block, tx, and inv updates.
 func New(config *Config) (*SyncManager, error) {
 	sm := SyncManager{
-		peerNotifier:    config.PeerNotifier,
-		chain:           config.Chain,
-		txMemPool:       config.TxMemPool,
-		chainParams:     config.ChainParams,
-		rejectedTxns:    make(map[chainhash.Hash]struct{}),
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
-		peerStates:      make(map[*peerpkg.Peer]*peerSyncState),
-		progressLogger:  newBlockProgressLogger("Processed", log),
-		msgChan:         make(chan interface{}, config.MaxPeers*3),
-		headerList:      list.New(),
-		quit:            make(chan struct{}),
-		feeEstimator:    config.FeeEstimator,
+		peerNotifier:       config.PeerNotifier,
+		chain:              config.Chain,
+		txMemPool:          config.TxMemPool,
+		chainParams:        config.ChainParams,
+		disableCheckpoints: config.DisableCheckpoints,
+		rejectedTxns:       make(map[chainhash.Hash]struct{}),
+		requestedTxns:      make(requestOwners),
+		requestedBlocks:    make(requestOwners),
+		peerStates:         make(map[*peerpkg.Peer]*peerSyncState),
+		progressLogger:     newBlockProgressLogger("Processed", log),
+		msgChan:            make(chan interface{}, config.MaxPeers*3),
+		headerList:         list.New(),
+		quit:               make(chan struct{}),
+		feeEstimator:       config.FeeEstimator,
 	}
 
-	best := sm.chain.BestSnapshot()
-	if !config.DisableCheckpoints {
-		// Initialize the next checkpoint based on the current height.
-		sm.nextCheckpoint = sm.findNextHeaderCheckpoint(best.Height)
-		if sm.nextCheckpoint != nil {
-			sm.resetHeaderState(&best.Hash, best.Height)
-		}
-	} else {
+	if config.DisableCheckpoints {
 		log.Info("Checkpoints are disabled")
 	}
 

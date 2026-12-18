@@ -14,9 +14,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +65,11 @@ const (
 	//  [4:8]  File offset (4 bytes)
 	//  [8:12] Block length (4 bytes)
 	blockLocSize = 12
+
+	// Each flat-file record stores the network and payload length
+	// before the serialized block and its CRC-32 after it.
+	blockRecordHeaderSize = 4 + 4
+	blockRecordOverhead   = blockRecordHeaderSize + crc32.Size
 )
 
 var (
@@ -192,23 +197,25 @@ type blockLocation struct {
 	blockLen     uint32
 }
 
-// deserializeBlockLoc deserializes the passed serialized block location
-// information.  This is data stored into the block index metadata for each
-// block.  The serialized data passed to this function MUST be at least
-// blockLocSize bytes or it will panic.  The error check is avoided here because
-// this information will always be coming from the block index which includes a
-// checksum to detect corruption.  Thus it is safe to use this unchecked here.
-func deserializeBlockLoc(serializedLoc []byte) blockLocation {
-	// The serialized block location format is:
-	//
-	//  [0:4]  Block file (4 bytes)
-	//  [4:8]  File offset (4 bytes)
-	//  [8:12] Block length (4 bytes)
-	return blockLocation{
-		blockFileNum: byteOrder.Uint32(serializedLoc[0:4]),
-		fileOffset:   byteOrder.Uint32(serializedLoc[4:8]),
-		blockLen:     byteOrder.Uint32(serializedLoc[8:12]),
+// deserializeBlockLoc reads the location prefix of an index entry. Its
+// length includes the flat-file record framing, unlike a BlockRegion.
+func deserializeBlockLoc(row []byte) (blockLocation, error) {
+	if len(row) < blockLocSize {
+		str := fmt.Sprintf("short block location in index: %d bytes", len(row))
+		return blockLocation{}, makeDbErr(database.ErrCorruption, str, nil)
 	}
+	loc := blockLocation{
+		blockFileNum: byteOrder.Uint32(row[0:4]),
+		fileOffset:   byteOrder.Uint32(row[4:8]),
+		blockLen:     byteOrder.Uint32(row[8:12]),
+	}
+	if loc.blockLen < blockRecordOverhead || loc.blockLen > maxBlockFileSize ||
+		loc.fileOffset > maxBlockFileSize-loc.blockLen {
+		str := fmt.Sprintf("invalid block location in file %d, offset %d, length %d",
+			loc.blockFileNum, loc.fileOffset, loc.blockLen)
+		return blockLocation{}, makeDbErr(database.ErrCorruption, str, nil)
+	}
+	return loc, nil
 }
 
 // serializeBlockLoc returns the serialization of the passed block location.
@@ -324,7 +331,9 @@ func (s *blockStore) deleteFile(fileNum uint32) error {
 		err := fmt.Errorf("attempted to delete open file at %v", filePath)
 		return makeDbErr(database.ErrDriverSpecific, err.Error(), err)
 	}
-	if err := os.Remove(filePath); err != nil {
+	// A rollover can fail before creating its next file. Both rollback
+	// and a resumed prune have already reached their goal if it is absent.
+	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
 		return makeDbErr(database.ErrDriverSpecific, err.Error(), err)
 	}
 
@@ -406,6 +415,9 @@ func (s *blockStore) writeData(data []byte, fieldName string) error {
 	wc := s.writeCursor
 	n, err := wc.curFile.file.WriteAt(data, int64(wc.curOffset))
 	wc.curOffset += uint32(n)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			log.Errorf("%v. Cannot save any more blocks "+
@@ -437,7 +449,7 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	// 4 bytes each for block network + 4 bytes for block length +
 	// length of raw block + 4 bytes for checksum.
 	blockLen := uint32(len(rawBlock))
-	fullLen := blockLen + 12
+	fullLen := blockLen + blockRecordOverhead
 
 	// Move to the next block file if adding the new block would exceed the
 	// max allowed size for the current block file.  Also detect overflow
@@ -451,6 +463,13 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	wc := s.writeCursor
 	finalOffset := wc.curOffset + fullLen
 	if finalOffset < wc.curOffset || finalOffset > s.maxBlockFileSize {
+		// The next number must fit both the serialized cursor and the
+		// native file scan. Never wrap around to file zero.
+		if wc.curFileNum >= min(math.MaxUint32, math.MaxInt) {
+			return blockLocation{}, makeDbErr(database.ErrDriverSpecific,
+				"block file number exhausted", nil)
+		}
+
 		// This is done under the write cursor lock since the curFileNum
 		// field is accessed elsewhere by readers.
 		//
@@ -468,8 +487,14 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 				wc.Unlock()
 				return blockLocation{}, makeDbErr(database.ErrDriverSpecific, "failed to sync completed block file", err)
 			}
-			_ = wc.curFile.file.Close()
+			err := wc.curFile.file.Close()
 			wc.curFile.file = nil
+			if err != nil {
+				wc.curFile.Unlock()
+				wc.Unlock()
+				return blockLocation{}, makeDbErr(database.ErrDriverSpecific,
+					"failed to close completed block file", err)
+			}
 		}
 		wc.curFile.Unlock()
 
@@ -588,9 +613,16 @@ func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte,
 		return nil, makeDbErr(database.ErrDriverSpecific, str, nil)
 	}
 
-	// The raw block excludes the network, length of the block, and
-	// checksum.
-	return serializedData[8 : n-4], nil
+	// The index and the length stored in the checksummed record must
+	// agree on how many bytes are part of the serialized block.
+	payloadLen := byteOrder.Uint32(serializedData[4:blockRecordHeaderSize])
+	if payloadLen != loc.blockLen-blockRecordOverhead {
+		str := fmt.Sprintf("inconsistent block length for %s: got %d, want %d",
+			hash, payloadLen, loc.blockLen-blockRecordOverhead)
+		return nil, makeDbErr(database.ErrCorruption, str, nil)
+	}
+	end := n - crc32.Size
+	return serializedData[blockRecordHeaderSize:end:end], nil
 }
 
 // readBlockRegion reads the specified amount of data at the provided offset for
@@ -613,7 +645,7 @@ func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32)
 	// Regions are offsets into the actual block, however the serialized
 	// data for a block includes an initial 4 bytes for network + 4 bytes
 	// for block length.  Thus, add 8 bytes to adjust.
-	readOffset := loc.fileOffset + 8 + offset
+	readOffset := loc.fileOffset + blockRecordHeaderSize + offset
 	serializedData := make([]byte, numBytes)
 	_, err = blockFile.file.ReadAt(serializedData, int64(readOffset))
 	blockFile.RUnlock()
@@ -663,30 +695,10 @@ func (s *blockStore) syncBlocks() error {
 	return nil
 }
 
-// handleRollback rolls the block files on disk back to the provided file number
-// and offset.  This involves potentially deleting and truncating the files that
-// were partially written.
-//
-// There are effectively two scenarios to consider here:
-//  1. Transient write failures from which recovery is possible
-//  2. More permanent failures such as hard disk death and/or removal
-//
-// In either case, the write cursor will be repositioned to the old block file
-// offset regardless of any other errors that occur while attempting to undo
-// writes.
-//
-// For the first scenario, this will lead to any data which failed to be undone
-// being overwritten and thus behaves as desired as the system continues to run.
-//
-// For the second scenario, the metadata which stores the current write cursor
-// position within the block files will not have been updated yet and thus if
-// the system eventually recovers (perhaps the hard drive is reconnected), it
-// will also lead to any data which failed to be undone being overwritten and
-// thus behaves as desired.
-//
-// Therefore, any errors are simply logged at a warning level rather than being
-// returned since there is nothing more that could be done about it anyways.
-func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
+// handleRollback restores the logical write cursor even if an I/O failure
+// prevents physical cleanup. The caller must report any cleanup error and
+// reconciliation must not publish a partially recovered database.
+func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) error {
 	// Grab the write cursor mutex since it is modified throughout this
 	// function.
 	wc := s.writeCursor
@@ -698,7 +710,7 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
 	// Nothing to do if the rollback point is the same as the current write
 	// cursor.
 	if wc.curFileNum == oldBlockFileNum && wc.curOffset == oldBlockOffset {
-		return
+		return nil
 	}
 
 	// Regardless of any failures that happen below, reposition the write
@@ -716,48 +728,38 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
 	// also moving the write cursor file backwards accordingly.
 	if wc.curFileNum > oldBlockFileNum {
 		wc.curFile.Lock()
-		if wc.curFile.file != nil {
-			_ = wc.curFile.file.Close()
-			wc.curFile.file = nil
+		file := wc.curFile.file
+		wc.curFile.file = nil
+		if file != nil {
+			if err := file.Close(); err != nil {
+				wc.curFile.Unlock()
+				return fmt.Errorf("close block file %d: %w", wc.curFileNum, err)
+			}
 		}
 		wc.curFile.Unlock()
 	}
 	for ; wc.curFileNum > oldBlockFileNum; wc.curFileNum-- {
 		if err := s.deleteFileFunc(wc.curFileNum); err != nil {
-			log.Warnf("ROLLBACK: Failed to delete block file "+
-				"number %d: %v", wc.curFileNum, err)
-			return
+			return fmt.Errorf("delete block file %d: %w", wc.curFileNum, err)
 		}
 	}
 
-	// Open the file for the current write cursor if needed.
 	wc.curFile.Lock()
+	defer wc.curFile.Unlock()
 	if wc.curFile.file == nil {
-		obf, err := s.openWriteFileFunc(wc.curFileNum)
+		file, err := s.openWriteFileFunc(wc.curFileNum)
 		if err != nil {
-			wc.curFile.Unlock()
-			log.Warnf("ROLLBACK: %v", err)
-			return
+			return fmt.Errorf("open block file %d: %w", wc.curFileNum, err)
 		}
-		wc.curFile.file = obf
+		wc.curFile.file = file
 	}
-
-	// Truncate the to the provided rollback offset.
 	if err := wc.curFile.file.Truncate(int64(oldBlockOffset)); err != nil {
-		wc.curFile.Unlock()
-		log.Warnf("ROLLBACK: Failed to truncate file %d: %v",
-			wc.curFileNum, err)
-		return
+		return fmt.Errorf("truncate block file %d: %w", wc.curFileNum, err)
 	}
-
-	// Sync the file to disk.
-	err := wc.curFile.file.Sync()
-	wc.curFile.Unlock()
-	if err != nil {
-		log.Warnf("ROLLBACK: Failed to sync file %d: %v",
-			wc.curFileNum, err)
-		return
+	if err := wc.curFile.file.Sync(); err != nil {
+		return fmt.Errorf("sync block file %d: %w", wc.curFileNum, err)
 	}
+	return nil
 }
 
 // scanBlockFiles searches the database directory for all flat block files to
@@ -766,40 +768,58 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
 // also stored in the metadata.  Thus, it is used to detect unexpected shutdowns
 // in the middle of writes so the block files can be reconciled.
 func scanBlockFiles(dbPath string) (int, int, uint32, error) {
-	firstFile, lastFile, lastFileLen, err := int(-1), int(-1), uint32(0), error(nil)
-
-	files, err := filepath.Glob(filepath.Join(dbPath, "*"+blockFileExtension))
+	// The path is literal, even if it contains pattern characters. File
+	// numbers can exceed the minimum nine-digit padding, so compare them
+	// numerically. A pruned store need not start at file zero.
+	entries, err := os.ReadDir(dbPath)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	sort.Strings(files)
-
-	// Return early if there's no block files.
-	if len(files) == 0 {
-		return firstFile, lastFile, lastFileLen, nil
+	first, last := -1, -1
+	for _, entry := range entries {
+		name := entry.Name()
+		stem, ok := strings.CutSuffix(name, blockFileExtension)
+		if !ok {
+			continue
+		}
+		number, err := strconv.ParseUint(stem, 10, 32)
+		if err != nil || number > math.MaxInt || fmt.Sprintf(blockFilenameTemplate, number) != name {
+			return 0, 0, 0, fmt.Errorf("invalid block file name %q", name)
+		}
+		if entry.IsDir() {
+			return 0, 0, 0, fmt.Errorf("block file %q is a directory", name)
+		}
+		n := int(number)
+		if first < 0 || n < first {
+			first = n
+		}
+		if n > last {
+			last = n
+		}
+	}
+	if last < 0 {
+		return -1, -1, 0, nil
 	}
 
-	// Grab the first and last file's number.
-	firstFile, err = strconv.Atoi(strings.TrimSuffix(filepath.Base(files[0]), blockFileExtension))
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("scanBlockFiles error: %v", err)
-	}
-	lastFile, err = strconv.Atoi(strings.TrimSuffix(filepath.Base(files[len(files)-1]), blockFileExtension))
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("scanBlockFiles error: %v", err)
-	}
-
-	// Get the last file's length.
-	filePath := blockFilePath(dbPath, uint32(lastFile))
-	st, err := os.Stat(filePath)
+	size, err := blockFileSize(dbPath, uint32(last))
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	lastFileLen = uint32(st.Size())
+	log.Tracef("Scan found latest block file #%d with length %d", last, size)
+	return first, last, size, nil
+}
 
-	log.Tracef("Scan found latest block file #%d with length %d", lastFile, lastFileLen)
-
-	return firstFile, lastFile, lastFileLen, err
+// blockFileSize checks that an on-disk length fits the write cursor.
+func blockFileSize(dbPath string, fileNum uint32) (uint32, error) {
+	path := blockFilePath(dbPath, fileNum)
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > math.MaxUint32 {
+		return 0, fmt.Errorf("invalid block file %q with size %d", path, info.Size())
+	}
+	return uint32(info.Size()), nil
 }
 
 // newBlockStore returns a new block store with the current block file number

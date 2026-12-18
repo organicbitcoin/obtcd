@@ -5,19 +5,31 @@
 package database_test
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 )
 
+const failingDriver = "createopenfail"
+
+// The driver registry lives for the process, including repeated test runs.
+// Register a single driver with the same error identity on every run.
 var (
-	// ignoreDbTypes are types which should be ignored when running tests
-	// that iterate all supported DB types.  This allows some tests to add
-	// bogus drivers for testing purposes while still allowing other tests
-	// to easily iterate all supported drivers.
-	ignoreDbTypes = map[string]bool{"createopenfail": true}
+	errOpenDriver         = errors.New("intentional create/open failure")
+	registerFailingDriver = sync.OnceValue(func() error {
+		fail := func(...interface{}) (database.DB, error) {
+			return nil, errOpenDriver
+		}
+		return database.RegisterDriver(database.Driver{
+			DbType: failingDriver,
+			Create: fail,
+			Open:   fail,
+		})
+	})
 )
 
 // checkDbError ensures the passed error is a database.Error with an error code
@@ -73,44 +85,20 @@ func TestAddDuplicateDriver(t *testing.T) {
 	}
 }
 
-// TestCreateOpenFail ensures that errors which occur while opening or closing
-// a database are handled properly.
+// TestCreateOpenFail checks that both entry points propagate the driver's
+// error without replacing it with a new error of the same text.
 func TestCreateOpenFail(t *testing.T) {
-	// bogusCreateDB is a function which acts as a bogus create and open
-	// driver function that intentionally returns a failure which can be
-	// detected.
-	dbType := "createopenfail"
-	openError := fmt.Errorf("failed to create or open database for "+
-		"database type [%v]", dbType)
-	bogusCreateDB := func(args ...interface{}) (database.DB, error) {
-		return nil, openError
+	if err := registerFailingDriver(); err != nil {
+		t.Fatal(err)
 	}
-
-	// Create and add driver that intentionally fails when created or opened
-	// to ensure errors on database open and create are handled properly.
-	driver := database.Driver{
-		DbType: dbType,
-		Create: bogusCreateDB,
-		Open:   bogusCreateDB,
-	}
-	database.RegisterDriver(driver)
-
-	// Ensure creating a database with the new type fails with the expected
-	// error.
-	_, err := database.Create(dbType)
-	if err != openError {
-		t.Errorf("expected error not received - got: %v, want %v", err,
-			openError)
-		return
-	}
-
-	// Ensure opening a database with the new type fails with the expected
-	// error.
-	_, err = database.Open(dbType)
-	if err != openError {
-		t.Errorf("expected error not received - got: %v, want %v", err,
-			openError)
-		return
+	for name, open := range map[string]func(string, ...interface{}) (database.DB, error){
+		"create": database.Create,
+		"open":   database.Open,
+	} {
+		db, err := open(failingDriver)
+		if db != nil || err != errOpenDriver {
+			t.Errorf("%s returned %v, %v, want nil, %v", name, db, err, errOpenDriver)
+		}
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"time"
@@ -75,7 +76,8 @@ func newJSONRPCCallerForEndpoint(cfg *config, endpoint string) (*jsonRPCCaller, 
 }
 
 func (c *jsonRPCCaller) Call(ctx context.Context, method string, params []interface{}, result interface{}) error {
-	req, err := btcjson.NewRequest(btcjson.RpcVersion1, 1, method, params)
+	const requestID = 1
+	req, err := btcjson.NewRequest(btcjson.RpcVersion1, requestID, method, params)
 	if err != nil {
 		return err
 	}
@@ -90,8 +92,9 @@ func (c *jsonRPCCaller) Call(ctx context.Context, method string, params []interf
 		scheme = "https"
 	}
 
+	endpoint := url.URL{Scheme: scheme, Host: c.endpoint}
 	httpReq, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, scheme+"://"+c.endpoint, bytes.NewReader(body),
+		ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body),
 	)
 	if err != nil {
 		return err
@@ -123,8 +126,20 @@ func (c *jsonRPCCaller) Call(ctx context.Context, method string, params []interf
 	if rpcResp.Error != nil {
 		return rpcResp.Error
 	}
+	// Successful responses must echo the numeric request ID. A null
+	// value cannot populate a required status field. Unmarshalling it
+	// directly into a Go struct would silently keep zero or stale values.
+	if rpcResp.ID == nil {
+		return fmt.Errorf("%s: missing response ID", method)
+	}
+	if id, ok := (*rpcResp.ID).(float64); !ok || id != requestID {
+		return fmt.Errorf("%s: unexpected response ID", method)
+	}
 	if result == nil {
 		return nil
+	}
+	if len(rpcResp.Result) == 0 || bytes.Equal(rpcResp.Result, []byte("null")) {
+		return fmt.Errorf("%s: missing RPC result", method)
 	}
 
 	return json.Unmarshal(rpcResp.Result, result)
@@ -215,17 +230,50 @@ type statusCollector struct {
 	rpcServer string
 }
 
+// Sample the best block on both sides of the report. A block can arrive
+// between any two RPC calls, including a reorganization at the same height.
+// Retry once within the existing request deadline.
 func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error) {
+	var info btcjson.GetBlockChainInfoResult
+	if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+		return nil, err
+	}
+	for range 2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, err := chainTipFromInfo(&info); err != nil {
+			return nil, err
+		}
+		snapshot, err := c.snapshotAtTip(ctx, &info)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var after btcjson.GetBlockChainInfoResult
+		if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &after); err != nil {
+			return nil, err
+		}
+		if after.Chain != info.Chain {
+			return nil, fmt.Errorf("node changed networks during status collection")
+		}
+		if after.Blocks == info.Blocks && after.BestBlockHash == info.BestBlockHash &&
+			snapshot.Tips.ActiveHeight == info.Blocks && snapshot.Tips.ActiveHash == info.BestBlockHash {
+			return snapshot, nil
+		}
+		info = after
+	}
+	return nil, fmt.Errorf("inconsistent chain tip during status collection")
+}
+
+func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.GetBlockChainInfoResult) (*statusSnapshot, error) {
 	var (
-		chainInfo   btcjson.GetBlockChainInfoResult
 		peerInfo    []btcjson.GetPeerInfoResult
 		mempoolInfo btcjson.GetMempoolInfoResult
 		chainTips   []*btcjson.GetChainTipsResult
 	)
-
-	if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &chainInfo); err != nil {
-		return nil, err
-	}
 	if err := c.rpc.Call(ctx, "getpeerinfo", nil, &peerInfo); err != nil {
 		return nil, err
 	}
@@ -236,29 +284,38 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 		return nil, err
 	}
 
+	var header btcjson.GetBlockHeaderVerboseResult
 	tipTimeUnix := chainInfo.MedianTime
-	if chainInfo.BestBlockHash != "" {
-		var header btcjson.GetBlockHeaderVerboseResult
-		if err := c.rpc.Call(ctx, "getblockheader", []interface{}{
-			chainInfo.BestBlockHash, true,
-		}, &header); err == nil && header.Time > 0 {
-			tipTimeUnix = header.Time
-		}
+	var warnings []string
+	err := c.rpc.Call(ctx, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)
+	if err == nil && header.Time > 0 && header.Hash == chainInfo.BestBlockHash && header.Height == chainInfo.Blocks {
+		tipTimeUnix = header.Time
+	} else {
+		warnings = append(warnings, "tip header unavailable or inconsistent, using median time")
 	}
-
+	now := time.Now().UTC()
+	var age int64
+	if tipTimeUnix > 0 {
+		age = max(int64(0), now.Unix()-tipTimeUnix)
+	}
+	var lag int32
+	if chainInfo.Headers > chainInfo.Blocks {
+		lag = chainInfo.Headers - chainInfo.Blocks
+	}
 	snapshot := &statusSnapshot{
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: now,
+		Warnings:    warnings,
 		RPCServer:   c.rpcServer,
 		Chain: chainStatus{
 			Name:                 chainInfo.Chain,
 			Blocks:               chainInfo.Blocks,
 			Headers:              chainInfo.Headers,
-			HeaderLag:            chainInfo.Headers - chainInfo.Blocks,
+			HeaderLag:            lag,
 			BestBlockHash:        chainInfo.BestBlockHash,
 			Difficulty:           chainInfo.Difficulty,
 			MedianTimeUnix:       chainInfo.MedianTime,
 			TipTimeUnix:          tipTimeUnix,
-			TipAgeSeconds:        maxInt64(0, time.Now().UTC().Unix()-tipTimeUnix),
+			TipAgeSeconds:        age,
 			InitialBlockDownload: chainInfo.InitialBlockDownload,
 			VerificationProgress: chainInfo.VerificationProgress,
 		},
@@ -289,9 +346,17 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 		}
 	}
 
+	active := false
 	for _, tip := range chainTips {
+		if tip == nil {
+			return nil, fmt.Errorf("empty chain tip entry")
+		}
 		switch tip.Status {
 		case "active":
+			if active {
+				return nil, fmt.Errorf("multiple active chain tips")
+			}
+			active = true
 			snapshot.Tips.ActiveHeight = tip.Height
 			snapshot.Tips.ActiveHash = tip.Hash
 		default:
@@ -299,6 +364,9 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 		}
 	}
 
+	if !active {
+		return nil, fmt.Errorf("missing active chain tip")
+	}
 	c.fillOptionalSections(ctx, snapshot)
 	sort.Strings(snapshot.Warnings)
 	return snapshot, nil
@@ -315,12 +383,18 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ExpiryIndex.TipHeight = expiryStats.TipHeight
 		snapshot.ExpiryIndex.TotalUTXOs = expiryStats.TotalUTXOs
 		snapshot.ExpiryIndex.TotalExpiryKeys = expiryStats.TotalExpiryKeys
+		if !expiryStats.Disabled && expiryStats.TipHeight != snapshot.Chain.Blocks {
+			snapshot.Warnings = append(snapshot.Warnings, "expiry index height differs from chain tip")
+		}
 	}
 
 	var commitment btcjson.GetExpiryCommitmentResult
 	if err := c.rpc.Call(ctx, "getexpirycommitment", nil, &commitment); err != nil {
 		snapshot.ExpiryCommitment.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpirycommitment failed")
+	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || commitment.TipHash != snapshot.Chain.BestBlockHash) {
+		snapshot.ExpiryCommitment.Error = "expiry commitment does not match the chain tip"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
 	} else {
 		snapshot.ExpiryCommitment.Available = true
 		snapshot.ExpiryCommitment.Enabled = commitment.Enabled
@@ -336,6 +410,9 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.rpc.Call(ctx, "getreapplan", nil, &reapPlan); err != nil {
 		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getreapplan failed")
+	} else if reapPlan.Enabled && int64(reapPlan.Height) != int64(snapshot.Chain.Blocks)+1 {
+		snapshot.ReapPlan.Error = "REAP plan does not match the next block height"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
 	} else {
 		snapshot.ReapPlan.Available = true
 		snapshot.ReapPlan.Enabled = reapPlan.Enabled

@@ -25,6 +25,16 @@ go build -o ./obtc-utxo-export ./cmd/obtc-utxo-export
 
 The command scans `listexpiring` from `0` to `snapshot_height + expiry_window`,
 using the node's configured batch limit unless `--page-size` is set.
+The node must report the requested OBTC network. Each unfiltered page must
+be ordered by expiry height, transaction ID and numeric output index. A
+continuation must identify the last returned row.
+
+Use `--start-height` and `--end-height` to limit the inclusive expiry range.
+The manifest marks a restricted or unverified range with `partial_range`.
+`stats_total_utxos` still records the entire index. The exporter checks the
+row count against that value only for a stable, complete scan. Use a
+separate output directory for each range at a given snapshot, since the
+filenames use the snapshot height and hash.
 
 The chain tip is checked before and after export. By default the command fails
 after writing the manifest if the tip changes during export. Use
@@ -73,7 +83,26 @@ anchor height before running direct export.
 ```
 
 Offline mode does not require RPC credentials. It validates that all input rows
-belong to one snapshot before generating preview files.
+belong to one snapshot before generating preview files. Each row needs a
+nonnegative `snapshot_height`, nonempty `snapshot_hash`, `expiry_height` and
+nonnegative `amount_sat`. Record zero values explicitly. Detailed previews
+also need a transaction ID. An empty offline stream uses `0/empty` as its
+identity. A preview run as part of an export takes the empty snapshot's
+identity from the export manifest.
+
+`--reap-start-height` sets the earliest projected REAP block in both modes.
+Earlier expiries enter the initial backlog. If only `--fork-height` is
+provided, the tool uses the network's activation delay from that anchor.
+
+| Network | Delay in blocks |
+| --- | ---: |
+| `obtcmainnet` | 2016 |
+| `obtcmainnet72h` | 24 |
+| `obtctestnet` | 120 |
+| `obtcregtest` | 12 |
+
+With neither flag, the first available expiry starts the projection. An
+explicit `--reap-start-height=0` also selects this behavior.
 
 For full BTC mainnet snapshots, use aggregate preview so the command does not
 load every UTXO into memory and does not emit txid/vout detail:
@@ -88,6 +117,30 @@ load every UTXO into memory and does not emit txid/vout detail:
 
 Direct DB export uses aggregate preview by default unless `--no-preview` is
 set.
+
+## Comparing input limits
+
+The offline parameter scanner accepts the same snapshot. Set a positive
+start height and a comma-separated list of scenarios. The four fields are
+name, maximum normal inputs, maximum dust inputs and weight budget.
+
+```bash
+go build -o ./obtc-reap-param-scan ./cmd/obtc-reap-param-scan
+
+./obtc-reap-param-scan \
+  --input="$SNAPSHOT" \
+  --out=./comparison.json \
+  --reap-start-height="$START_HEIGHT" \
+  --scenarios=two_tiers:256:1024:200000,single_cap:256:0:200000
+```
+
+The default `current` scenario reads the OBTC mainnet candidate's input
+caps and weight budget from the node parameters. Use
+`--scenarios=previous:256:1024:200000` to reproduce the earlier baseline.
+A zero dust limit uses a single input cap and the node's single-tier weight
+estimate. A zero weight budget disables that limit. The scanner reuses its
+temporary shards across scenarios. Use `--workdir` for a different scratch
+directory. The report records the local input path.
 
 ## Outputs
 
@@ -105,4 +158,9 @@ set.
   totals and hashes for the block-level preview.
 
 The manifest `sha256` is computed over the uncompressed JSONL content so the
-same snapshot can be compared across repeated exports.
+same snapshot can be compared across repeated exports. `file_sha256` covers
+the gzip bytes. Gzip output omits the local path and timestamp. Each file
+is first written privately in its destination directory and renamed after
+a successful close. Check both the exit status and the manifest before
+using an export. Multiple output files are published individually. Review
+local paths in reports before sharing aggregate results.
