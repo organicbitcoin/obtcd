@@ -117,6 +117,12 @@ func parseConfig(args []string) (*config, error) {
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	if fs.NArg() != 0 {
+		return nil, errors.New("unexpected positional arguments")
+	}
+	if cfg.ProgressEvery < 0 {
+		return nil, errors.New("--progress-every must be >= 0")
+	}
 	if cfg.SourceDBPath == "" {
 		return nil, errors.New("--source-dbpath is required")
 	}
@@ -199,6 +205,18 @@ func run(cfg *config) (report *result, err error) {
 		if closeErr := indexDB.Close(); closeErr != nil {
 			report = nil
 			err = errors.Join(err, fmt.Errorf("close shadow db: %w", closeErr))
+			return
+		}
+		// Closing ffldb flushes pending metadata. Measure the files that
+		// remain after the final flush, including all index batches.
+		if err == nil {
+			size, sizeErr := dirSize(indexPath)
+			if sizeErr != nil {
+				report = nil
+				err = fmt.Errorf("measure shadow db: %w", sizeErr)
+				return
+			}
+			report.IndexDBBytes = size
 		}
 	}()
 
@@ -243,10 +261,6 @@ func run(cfg *config) (report *result, err error) {
 	if err != nil {
 		return nil, err
 	}
-	size, err := dirSize(indexPath)
-	if err != nil {
-		return nil, err
-	}
 
 	return &result{
 		ForkHeight:       int32(cfg.ForkHeight),
@@ -257,26 +271,33 @@ func run(cfg *config) (report *result, err error) {
 		IndexStats:       indexStats,
 		QueryBenchmarks:  benchmarks,
 		IndexDBPath:      indexPath,
-		IndexDBBytes:     size,
 		GeneratedAt:      time.Now().UTC(),
 	}, nil
 }
 
 func runBenchmarks(idx *expiryindex.ExpiryIndex, height int32, reapLimit, listLimit int) ([]queryBenchmark, error) {
 	var results []queryBenchmark
+	// Like the expiry scan, read at most one row beyond the requested
+	// prefix to distinguish a full page from a truncated result.
+	probeLimit := reapLimit
+	if probeLimit < math.MaxInt {
+		probeLimit++
+	}
 	start := time.Now()
-	reapCandidates, err := idx.ReapPrefixCandidates(height, reapLimit)
+	reapCandidates, err := idx.ReapPrefixCandidates(height, probeLimit)
 	if err != nil {
 		return nil, fmt.Errorf("reap prefix benchmark: %w", err)
 	}
 	elapsed := time.Since(start)
+	returned := min(len(reapCandidates), reapLimit)
 	results = append(results, queryBenchmark{
 		Name:            "reap_prefix_candidates",
 		Height:          height,
 		Limit:           reapLimit,
-		Results:         len(reapCandidates),
+		Results:         returned,
+		HasMore:         len(reapCandidates) > reapLimit,
 		DurationSeconds: elapsed.Seconds(),
-		RatePerSecond:   rate(len(reapCandidates), elapsed),
+		RatePerSecond:   rate(returned, elapsed),
 	})
 
 	start = time.Now()

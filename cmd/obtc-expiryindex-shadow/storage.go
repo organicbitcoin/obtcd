@@ -83,6 +83,13 @@ func validateStorage(cfg *config) error {
 		if containsPath(source, out) || containsPath(index, out) || containsPath(out, index) {
 			return errors.New("report path must be outside both databases")
 		}
+		parent, err := os.Stat(filepath.Dir(cfg.OutPath))
+		if err != nil {
+			return fmt.Errorf("report path parent: %w", err)
+		}
+		if !parent.IsDir() {
+			return errors.New("report path parent is not a directory")
+		}
 		if info, err := os.Lstat(filepath.Clean(cfg.OutPath)); err == nil {
 			if !info.Mode().IsRegular() {
 				return errors.New("existing report must be a regular file")
