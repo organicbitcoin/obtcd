@@ -80,8 +80,7 @@ func normalizePlan(plan REAPPlan, view *blockchain.UtxoViewpoint,
 	}
 
 	normalized := plan
-	normalized.TaxTotal = 0
-	normalized.RefundTotal = 0
+	var totals amountTotals
 	dustCount := 0
 	normalCount := 0
 
@@ -92,14 +91,9 @@ func normalizePlan(plan REAPPlan, view *blockchain.UtxoViewpoint,
 		}
 
 		amt := entry.Amount()
-		tax := taxForValue(amt, p)
-		refund := amt - tax
-		if refund < 0 {
-			return REAPPlan{}, fmt.Errorf("negative refund amount")
+		if _, err := totals.add(amt, p); err != nil {
+			return REAPPlan{}, err
 		}
-		refund, tax = applyDustRule(amt, refund, tax, p.DustThresholdSat)
-		normalized.TaxTotal += tax
-		normalized.RefundTotal += refund
 		if isDustTierAmount(amt, p.DustThresholdSat) {
 			dustCount++
 		} else {
@@ -107,6 +101,8 @@ func normalizePlan(plan REAPPlan, view *blockchain.UtxoViewpoint,
 		}
 	}
 
+	normalized.TaxTotal = totals.tax
+	normalized.RefundTotal = totals.input - totals.tax
 	normalized.Stats.Picked = len(normalized.Inputs)
 	if normalized.Stats.Candidates < normalized.Stats.Picked {
 		normalized.Stats.Candidates = normalized.Stats.Picked

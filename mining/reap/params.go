@@ -6,6 +6,7 @@ package reap
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/btcsuite/btcd/chaincfg"
 )
@@ -76,12 +77,35 @@ func DefaultREAPParamsForNet(net *chaincfg.Params, mode SortMode) REAPParams {
 	return p
 }
 
-func (p REAPParams) Validate() error {
+func (p REAPParams) validateSelectionLimits() error {
 	if p.MaxInputs <= 0 {
-		return fmt.Errorf("MaxInputs must be > 0")
+		return fmt.Errorf("invalid MaxInputs: %d", p.MaxInputs)
 	}
 	if p.DustMaxInputs < 0 {
-		return fmt.Errorf("DustMaxInputs must be >= 0")
+		return fmt.Errorf("invalid DustMaxInputs: %d", p.DustMaxInputs)
+	}
+	if p.MaxInputs > math.MaxInt-p.DustMaxInputs {
+		return fmt.Errorf("combined REAP input limit exceeds int range")
+	}
+	return nil
+}
+
+func (p REAPParams) validateRate() error {
+	if p.TaxDen <= 0 {
+		return fmt.Errorf("TaxDen must be > 0")
+	}
+	if p.TaxNum < 0 {
+		return fmt.Errorf("TaxNum must be >= 0")
+	}
+	if p.TaxNum > p.TaxDen {
+		return fmt.Errorf("negative refund amount: TaxNum exceeds TaxDen")
+	}
+	return nil
+}
+
+func (p REAPParams) Validate() error {
+	if err := p.validateSelectionLimits(); err != nil {
+		return err
 	}
 	if p.WeightBudget < 0 {
 		return fmt.Errorf("WeightBudget must be >= 0")
@@ -89,11 +113,8 @@ func (p REAPParams) Validate() error {
 	if p.ScanBatch <= 0 {
 		return fmt.Errorf("ScanBatch must be > 0")
 	}
-	if p.TaxDen <= 0 {
-		return fmt.Errorf("TaxDen must be > 0")
-	}
-	if p.TaxNum < 0 {
-		return fmt.Errorf("TaxNum must be >= 0")
+	if err := p.validateRate(); err != nil {
+		return err
 	}
 	if p.DustThresholdSat < 0 {
 		return fmt.Errorf("DustThresholdSat must be >= 0")
@@ -102,10 +123,10 @@ func (p REAPParams) Validate() error {
 }
 
 // PrefixCandidateLimit returns how many global-prefix candidates mining should
-// fetch before applying local tier and weight limits.
+// fetch before applying local tier and weight limits. Invalid limits yield zero.
 func (p REAPParams) PrefixCandidateLimit() int {
-	if p.DustMaxInputs <= 0 {
-		return p.MaxInputs
+	if p.validateSelectionLimits() != nil {
+		return 0
 	}
 	return p.MaxInputs + p.DustMaxInputs
 }

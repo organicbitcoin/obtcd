@@ -178,26 +178,7 @@ func TestExpiryRPCReadRecovery(t *testing.T) {
 			require.Equal(t, before, recovered)
 		})
 	}
-	for _, when := range []string{"before scan", "during scan"} {
-		t.Run(when, func(t *testing.T) {
-			done := make(chan struct{})
-			read := false
-			db.after = func() {
-				read = true
-				if when == "during scan" {
-					close(done)
-				}
-			}
-			t.Cleanup(func() { db.after = nil })
-			if when == "before scan" {
-				close(done)
-			}
-			result, err := handleListExpiring(s, &btcjson.ListExpiringCmd{}, done)
-			require.ErrorIs(t, err, ErrClientQuit)
-			require.Nil(t, result)
-			require.Equal(t, when == "during scan", read)
-		})
-	}
+
 }
 
 func TestExpiryRPCMaxTip(t *testing.T) {
@@ -223,10 +204,128 @@ func TestExpiryRPCMaxTip(t *testing.T) {
 		require.True(t, result.ActiveAtNextHeight)
 	})
 	t.Run("no representable next block", func(t *testing.T) {
-		res, err := reapPlanAtTip(s, &blockchain.BestState{Height: math.MaxInt32})
+		res, err := reapPlanAtTip(s, &blockchain.BestState{Height: math.MaxInt32}, nil)
 		require.Nil(t, res)
 		var rpcErr *btcjson.RPCError
 		require.ErrorAs(t, err, &rpcErr)
 		require.Equal(t, btcjson.ErrRPCInternal.Code, rpcErr.Code)
 	})
+}
+
+// Invalid range and size arguments must fail before opening a read
+// transaction. The first valid request must still be able to read.
+func TestExpiryRPCArgumentChecks(t *testing.T) {
+	s, db := newRescanViewRPC(t, 3)
+	for _, tc := range []struct {
+		name  string
+		start int32
+		size  int
+	}{
+		{"negative start", -1, 1},
+		{"smallest height", math.MinInt32, 1},
+		{"zero size", 0, 0},
+		{"negative size", 0, -1},
+		{"smallest size", 0, math.MinInt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db.after = func() { t.Fatal("read the index for invalid parameters") }
+			defer func() { db.after = nil }()
+			cmd := btcjson.NewListExpiringCmd(&tc.start, nil, &tc.size, nil)
+			result, err := handleListExpiring(s, cmd, nil)
+			var rpcErr *btcjson.RPCError
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
+			require.Nil(t, result)
+		})
+	}
+	res, err := handleListExpiring(s, &btcjson.ListExpiringCmd{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 3, res.(*btcjson.ListExpiringResult).TotalResults)
+}
+
+func TestExpiryRPCPreviewFinalRead(t *testing.T) {
+	s, db := newRescanViewRPC(t, 110)
+	preview := func() (interface{}, error) { return handleGetReapPlan(s, &btcjson.GetReapPlanCmd{}, nil) }
+	want, err := preview()
+	require.NoError(t, err)
+	gen := s.cfg.Generator
+	for _, tc := range []struct {
+		name   string
+		setup  func()
+		detail string
+	}{
+		{"no generator", func() { s.cfg.Generator = nil }, "requires a template generator"},
+		{"tip read failed", func() {
+			// The empty prefix was read successfully. Fail only the
+			// independent index tip check after the preview.
+			db.after = func() { db.fail = errors.New("final tip read failed") }
+		}, "failed to read expiry index tip: final tip read failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup()
+			result, err := preview()
+			s.cfg.Generator = gen
+			require.Nil(t, result)
+			var rpcErr *btcjson.RPCError
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, btcjson.ErrRPCInternal.Code, rpcErr.Code)
+			require.ErrorContains(t, err, tc.detail)
+			retry, err := preview()
+			require.NoError(t, err)
+			require.Equal(t, want, retry)
+		})
+	}
+}
+
+func TestExpiryRPCCancellation(t *testing.T) {
+	s, db := newRescanViewRPC(t, 110)
+	for _, tc := range []struct {
+		name    string
+		handler commandHandler
+		command interface{}
+		reads   int
+	}{
+		{"page", handleListExpiring, &btcjson.ListExpiringCmd{}, 1},
+		{"stats", handleGetExpiryIndexStats, &btcjson.GetExpiryIndexStatsCmd{}, 1},
+		{"commitment", handleGetExpiryCommitment, &btcjson.GetExpiryCommitmentCmd{}, 1},
+		{"preview", handleGetReapPlan, &btcjson.GetReapPlanCmd{}, 2},
+	} {
+		for _, shutdown := range []bool{false, true} {
+			source := "disconnect"
+			if shutdown {
+				source = "shutdown"
+			}
+			for stopAt := 0; stopAt <= tc.reads; stopAt++ {
+				t.Run(fmt.Sprintf("%s/%s/after=%d", tc.name, source, stopAt), func(t *testing.T) {
+					client := make(chan struct{})
+					s.quit = make(chan int)
+					defer func() { s.quit = nil; db.after = nil }()
+					stop := func() {
+						if shutdown {
+							close(s.quit)
+						} else {
+							close(client)
+						}
+					}
+					reads := 0
+					var after func()
+					after = func() {
+						reads++
+						if reads == stopAt {
+							stop()
+						}
+						db.after = after
+					}
+					db.after = after
+					if stopAt == 0 {
+						stop()
+					}
+					result, err := tc.handler(s, tc.command, client)
+					require.ErrorIs(t, err, ErrClientQuit)
+					require.Nil(t, result)
+					require.Equal(t, stopAt, reads, "unexpected read after cancellation")
+				})
+			}
+		}
+	}
 }
