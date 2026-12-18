@@ -202,25 +202,30 @@ type ConnManager struct {
 	quit           chan struct{}
 }
 
-// handleFailedConn handles a connection failed due to a disconnect or any
-// other failure. If permanent, it retries the connection after the configured
-// retry duration. Otherwise, if required, it makes a new connection request.
-// After maxFailedConnectionAttempts new connections will be retried after the
-// configured retry duration.
-func (cm *ConnManager) handleFailedConn(c *ConnReq, triggerReconnect bool) {
+// retryConn schedules another dial for the same registered request.
+func (cm *ConnManager) retryConn(c *ConnReq) {
 	if atomic.LoadInt32(&cm.stop) != 0 {
 		return
 	}
-	if c.Permanent || triggerReconnect {
-		c.retryCount++
-		d := time.Duration(c.retryCount) * cm.cfg.RetryDuration
-		if d > maxRetryDuration {
-			d = maxRetryDuration
-		}
-		log.Debugf("Retrying connection to %v in %v", c, d)
-		time.AfterFunc(d, func() {
-			cm.Connect(c)
-		})
+	c.retryCount++
+	d := time.Duration(c.retryCount) * cm.cfg.RetryDuration
+	if d > maxRetryDuration {
+		d = maxRetryDuration
+	}
+	log.Debugf("Retrying connection to %v in %v", c, d)
+	time.AfterFunc(d, func() {
+		cm.Connect(c)
+	})
+}
+
+// handleFailedConn retries permanent requests and replaces a failed
+// automatic connection with a new request, backing off on repeated failure.
+func (cm *ConnManager) handleFailedConn(c *ConnReq) {
+	if atomic.LoadInt32(&cm.stop) != 0 {
+		return
+	}
+	if c.Permanent {
+		cm.retryConn(c)
 	} else if cm.cfg.GetNewAddress != nil {
 		cm.failedAttempts++
 		if cm.failedAttempts >= maxFailedAttempts {
@@ -323,41 +328,29 @@ out:
 
 				if connReq.conn != nil {
 					connReq.conn.Close()
+					connReq.conn = nil
 				}
 
-				// All internal state has been cleaned up, if
-				// this connection is being removed, we will
-				// make no further attempts with this request.
-				//
-				// Update state before firing the disconnection
-				// callback so observers see a stable terminal
-				// state for non-retry removals.
-				if !msg.retry {
+				// Only a retry of the same request remains pending. A
+				// replacement gets its own ID, and an explicit reconnect
+				// is independent of the automatic outbound target.
+				retry := msg.retry && (connReq.Permanent || msg.triggerReconnect)
+				if retry {
+					connReq.updateState(ConnPending)
+					pending[msg.id] = connReq
+				} else {
 					connReq.updateState(ConnDisconnected)
 				}
 
 				if cm.cfg.OnDisconnection != nil {
 					go cm.cfg.OnDisconnection(connReq)
 				}
+				if retry {
+					cm.retryConn(connReq)
+				} else if msg.retry && cm.cfg.GetNewAddress != nil &&
+					uint32(len(conns)) < cm.cfg.TargetOutbound {
 
-				if !msg.retry {
-					continue
-				}
-
-				// Otherwise, we will attempt a reconnection if
-				// we do not have enough peers, or if this is a
-				// persistent peer. The connection request is
-				// re added to the pending map, so that
-				// subsequent processing of connections and
-				// failures do not ignore the request.
-				if uint32(len(conns)) < cm.cfg.TargetOutbound ||
-					connReq.Permanent {
-
-					connReq.updateState(ConnPending)
-					log.Debugf("Reconnecting to %v",
-						connReq)
-					pending[msg.id] = connReq
-					cm.handleFailedConn(connReq, msg.triggerReconnect)
+					go cm.NewConnReq()
 				}
 
 			case handleFailed:
@@ -372,7 +365,7 @@ out:
 				connReq.updateState(ConnFailing)
 				log.Debugf("Failed to connect to %v: %v",
 					connReq, msg.err)
-				cm.handleFailedConn(connReq, false)
+				cm.handleFailedConn(connReq)
 			}
 
 		case <-cm.quit:
@@ -485,7 +478,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 }
 
 // Disconnect disconnects the connection corresponding to the given connection
-// id. If permanent, the connection will be retried with an increasing backoff
+// id. Permanent connections are retried with an increasing backoff
 // duration. Functional options can be used to modify behavior, such as forcing
 // a reconnect attempt via WithTriggerReconnect.
 func (cm *ConnManager) Disconnect(id uint64, options ...ConnOption) {
