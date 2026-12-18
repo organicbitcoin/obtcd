@@ -160,6 +160,7 @@ type headerNode struct {
 // peerSyncState stores additional information that the SyncManager tracks
 // about a peer.
 type peerSyncState struct {
+	id              int32
 	requestQueue    []*wire.InvVect
 	requestedTxns   map[chainhash.Hash]struct{}
 	requestedBlocks map[chainhash.Hash]struct{}
@@ -195,15 +196,42 @@ func limitAdd[V any](m map[chainhash.Hash]V, hash chainhash.Hash,
 	return evicted, dropped
 }
 
-// requestOwners records which peer currently suppresses duplicate requests.
-// A previous peer can still have an outstanding response after a stall or
-// eviction. Its local entry lets us recognize that response when it arrives.
-type requestOwners map[chainhash.Hash]*peerSyncState
+// Keep one alternate announcement per pending request. Only the ID
+// is needed, so a disconnected alternate cannot keep peer state alive.
+type pendingRequest struct {
+	owner     *peerSyncState
+	alternate int32
+}
 
-func (o requestOwners) release(state *peerSyncState, hash chainhash.Hash) {
-	if o[hash] == state {
-		delete(o, hash)
+// A previous peer may still send a reply after a stall or eviction.
+// Its local entry remains valid until the response is accounted for.
+type requestOwners map[chainhash.Hash]pendingRequest
+
+func (o requestOwners) pending(state *peerSyncState, hash chainhash.Hash) bool {
+	req, ok := o[hash]
+	if ok && req.owner != state {
+		req.alternate = state.id
+		o[hash] = req
 	}
+	return ok
+}
+
+// release returns the alternate source only when releasing the owner.
+// A notfound from the alternate itself withdraws its earlier offer.
+func (o requestOwners) release(state *peerSyncState, hash chainhash.Hash) int32 {
+	req, ok := o[hash]
+	if !ok {
+		return 0
+	}
+	if req.owner == state {
+		delete(o, hash)
+		return req.alternate
+	}
+	if req.alternate == state.id {
+		req.alternate = 0
+		o[hash] = req
+	}
+	return 0
 }
 
 func (o requestOwners) add(state *peerSyncState, local map[chainhash.Hash]struct{},
@@ -214,7 +242,7 @@ func (o requestOwners) add(state *peerSyncState, local map[chainhash.Hash]struct
 	if evicted, ok := limitAdd(local, hash, struct{}{}, limit); ok {
 		o.release(state, evicted)
 	}
-	limitAdd(o, hash, state, limit)
+	limitAdd(o, hash, pendingRequest{owner: state}, limit)
 }
 
 // SyncManager is used to communicate block related messages with peers. The
@@ -455,7 +483,9 @@ func (sm *SyncManager) handleNewPeerMsg(peer *peerpkg.Peer) {
 		return
 	}
 	log.Infof("New valid peer %s (%s)", peer, peer.UserAgent())
-	sm.peerStates[peer] = newPeerSyncState()
+	state := newPeerSyncState()
+	state.id = peer.ID()
+	sm.peerStates[peer] = state
 	sm.startSync()
 }
 
@@ -488,10 +518,11 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
-	sm.clearRequestedState(state)
+	retries := sm.clearRequestedState(state)
 
 	disconnectSyncPeer := sm.shouldDCStalledSyncPeer()
 	sm.updateSyncPeer(disconnectSyncPeer)
+	sm.retryInventory(retries)
 }
 
 // shouldDCStalledSyncPeer determines whether or not we should disconnect a
@@ -533,24 +564,72 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	log.Infof("Lost peer %s", peer)
 
-	sm.clearRequestedState(state)
+	retries := sm.clearRequestedState(state)
 
 	if peer == sm.syncPeer.Load() {
 		// Update the sync peer. The server has already disconnected the
 		// peer before signaling to the sync manager.
 		sm.updateSyncPeer(false)
 	}
+	sm.retryInventory(retries)
 }
 
-// clearRequestedState makes this peer's requests eligible for retry.
+// Group retries by source so a disconnect or a batch of notfound
+// messages requires just one pass over the connected peers.
+type requestRetries map[int32][]wire.InvVect
+
+func (r requestRetries) add(id int32, kind wire.InvType, hash chainhash.Hash) {
+	if id != 0 {
+		r[id] = append(r[id], wire.InvVect{Type: kind, Hash: hash})
+	}
+}
+
+func (sm *SyncManager) retryInventory(retries requestRetries) {
+	if len(retries) == 0 || sm.phase != syncByInv {
+		return
+	}
+	active := sm.syncPeer.Load()
+	current := sm.current()
+	for peer, state := range sm.peerStates {
+		items := retries[state.id]
+		if len(items) == 0 || !peer.Connected() || (peer != active && !current) {
+			continue
+		}
+		// The chain or pool may have caught up since the announcement.
+		for i := range items {
+			iv := &items[i]
+			if iv.Type == wire.InvTypeTx {
+				if _, rejected := sm.rejectedTxns[iv.Hash]; rejected {
+					continue
+				}
+			}
+			if have, err := sm.haveInventory(iv); err == nil && !have {
+				state.requestQueue = append(state.requestQueue, iv)
+			}
+		}
+		// A departing peer can have both a full transaction window
+		// and a full block window.
+		for len(state.requestQueue) > 0 {
+			sm.sendInventoryRequests(peer, state)
+		}
+	}
+}
+
+// clearRequestedState releases ownership and returns any alternate
+// announcements. Retry after selecting the new source, since a peer
+// that used to be a backup may now be our only eligible sync peer.
 // Keep local entries to recognize replies that are already in flight.
-func (sm *SyncManager) clearRequestedState(state *peerSyncState) {
+func (sm *SyncManager) clearRequestedState(state *peerSyncState) requestRetries {
+	retries := make(requestRetries)
 	for txHash := range state.requestedTxns {
-		sm.requestedTxns.release(state, txHash)
+		id := sm.requestedTxns.release(state, txHash)
+		retries.add(id, wire.InvTypeTx, txHash)
 	}
 	for blockHash := range state.requestedBlocks {
-		sm.requestedBlocks.release(state, blockHash)
+		id := sm.requestedBlocks.release(state, blockHash)
+		retries.add(id, wire.InvTypeBlock, blockHash)
 	}
+	return retries
 }
 
 // updateSyncPeer choose a new sync peer to replace the current one. If
@@ -852,7 +931,7 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	// Header mode ignores inv messages, so resume ordinary requests
 	// from the actual chain tip when the next block is unavailable.
 	hash := first.Value.(*headerNode).hash
-	if first == sm.startHeader || sm.requestedBlocks[*hash] != nil {
+	if first == sm.startHeader || sm.requestedBlocks[*hash].owner != nil {
 		return
 	}
 	if have, err := sm.chain.HaveBlock(hash); err != nil || have {
@@ -891,7 +970,7 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 	for sm.startHeader != nil && len(gdmsg.InvList) < slots {
 		node := sm.startHeader.Value.(*headerNode)
 		sm.startHeader = sm.startHeader.Next()
-		if sm.requestedBlocks[*node.hash] == state {
+		if sm.requestedBlocks[*node.hash].owner == state {
 			continue
 		}
 		iv := wire.NewInvVect(kind, node.hash)
@@ -1034,22 +1113,26 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		return
 	}
 	missingBlock := false
+	retries := make(requestRetries)
 	for _, inv := range nfmsg.notFound.InvList {
 		switch inv.Type {
 		case wire.InvTypeWitnessBlock, wire.InvTypeBlock:
-			if sm.requestedBlocks[inv.Hash] == state {
+			if sm.requestedBlocks[inv.Hash].owner == state {
 				missingBlock = true
 			}
 			delete(state.requestedBlocks, inv.Hash)
-			sm.requestedBlocks.release(state, inv.Hash)
+			id := sm.requestedBlocks.release(state, inv.Hash)
+			retries.add(id, wire.InvTypeBlock, inv.Hash)
 		case wire.InvTypeWitnessTx, wire.InvTypeTx:
 			delete(state.requestedTxns, inv.Hash)
-			sm.requestedTxns.release(state, inv.Hash)
+			id := sm.requestedTxns.release(state, inv.Hash)
+			retries.add(id, wire.InvTypeTx, inv.Hash)
 		}
 	}
 	if missingBlock {
 		sm.advanceHeaderBlocks()
 	}
+	sm.retryInventory(retries)
 }
 
 // haveInventory returns whether or not the inventory represented by the passed
@@ -1246,8 +1329,12 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		}
 	}
 
-	// Request as much as possible at once.  Anything that won't fit into
-	// the request will be requested on the next inv message.
+	sm.sendInventoryRequests(peer, state)
+}
+
+// sendInventoryRequests sends at most one getdata message.
+func (sm *SyncManager) sendInventoryRequests(peer *peerpkg.Peer, state *peerSyncState) {
+	witness := peer.IsWitnessEnabled()
 	gdmsg := wire.NewMsgGetData()
 	for len(state.requestQueue) > 0 && len(gdmsg.InvList) < wire.MaxInvPerMsg {
 		iv := state.requestQueue[0]
@@ -1257,13 +1344,13 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		kind := iv.Type &^ wire.InvWitnessFlag
 		switch kind {
 		case wire.InvTypeBlock:
-			if _, exists := sm.requestedBlocks[iv.Hash]; exists {
+			if sm.requestedBlocks.pending(state, iv.Hash) {
 				continue
 			}
 			sm.requestedBlocks.add(state, state.requestedBlocks,
 				iv.Hash, maxRequestedBlocks)
 		case wire.InvTypeTx:
-			if _, exists := sm.requestedTxns[iv.Hash]; exists {
+			if sm.requestedTxns.pending(state, iv.Hash) {
 				continue
 			}
 			sm.requestedTxns.add(state, state.requestedTxns,

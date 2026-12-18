@@ -219,8 +219,8 @@ func TestHandleDonePeerMsgPromotesBackupPeerAndClearsRequestedState(t *testing.T
 
 	txHash := chainhash.Hash{0x01}
 	blockHash := chainhash.Hash{0x02}
-	sm.requestedTxns[txHash] = syncState
-	sm.requestedBlocks[blockHash] = syncState
+	sm.requestedTxns[txHash] = pendingRequest{owner: syncState}
+	sm.requestedBlocks[blockHash] = pendingRequest{owner: syncState}
 	syncState.requestedTxns[txHash] = struct{}{}
 	syncState.requestedBlocks[blockHash] = struct{}{}
 
@@ -253,8 +253,8 @@ func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
 
 	txHash := chainhash.Hash{0x03}
 	blockHash := chainhash.Hash{0x04}
-	sm.requestedTxns[txHash] = stalledState
-	sm.requestedBlocks[blockHash] = stalledState
+	sm.requestedTxns[txHash] = pendingRequest{owner: stalledState}
+	sm.requestedBlocks[blockHash] = pendingRequest{owner: stalledState}
 	stalledState.requestedTxns[txHash] = struct{}{}
 	stalledState.requestedBlocks[blockHash] = struct{}{}
 
