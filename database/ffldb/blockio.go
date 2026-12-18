@@ -324,7 +324,9 @@ func (s *blockStore) deleteFile(fileNum uint32) error {
 		err := fmt.Errorf("attempted to delete open file at %v", filePath)
 		return makeDbErr(database.ErrDriverSpecific, err.Error(), err)
 	}
-	if err := os.Remove(filePath); err != nil {
+	// A rollover can fail before creating its next file. Both rollback
+	// and a resumed prune have already reached their goal if it is absent.
+	if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
 		return makeDbErr(database.ErrDriverSpecific, err.Error(), err)
 	}
 
@@ -663,30 +665,10 @@ func (s *blockStore) syncBlocks() error {
 	return nil
 }
 
-// handleRollback rolls the block files on disk back to the provided file number
-// and offset.  This involves potentially deleting and truncating the files that
-// were partially written.
-//
-// There are effectively two scenarios to consider here:
-//  1. Transient write failures from which recovery is possible
-//  2. More permanent failures such as hard disk death and/or removal
-//
-// In either case, the write cursor will be repositioned to the old block file
-// offset regardless of any other errors that occur while attempting to undo
-// writes.
-//
-// For the first scenario, this will lead to any data which failed to be undone
-// being overwritten and thus behaves as desired as the system continues to run.
-//
-// For the second scenario, the metadata which stores the current write cursor
-// position within the block files will not have been updated yet and thus if
-// the system eventually recovers (perhaps the hard drive is reconnected), it
-// will also lead to any data which failed to be undone being overwritten and
-// thus behaves as desired.
-//
-// Therefore, any errors are simply logged at a warning level rather than being
-// returned since there is nothing more that could be done about it anyways.
-func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
+// handleRollback restores the logical write cursor even if an I/O failure
+// prevents physical cleanup. The caller must report any cleanup error and
+// reconciliation must not publish a partially recovered database.
+func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) error {
 	// Grab the write cursor mutex since it is modified throughout this
 	// function.
 	wc := s.writeCursor
@@ -698,7 +680,7 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
 	// Nothing to do if the rollback point is the same as the current write
 	// cursor.
 	if wc.curFileNum == oldBlockFileNum && wc.curOffset == oldBlockOffset {
-		return
+		return nil
 	}
 
 	// Regardless of any failures that happen below, reposition the write
@@ -716,48 +698,38 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
 	// also moving the write cursor file backwards accordingly.
 	if wc.curFileNum > oldBlockFileNum {
 		wc.curFile.Lock()
-		if wc.curFile.file != nil {
-			_ = wc.curFile.file.Close()
-			wc.curFile.file = nil
+		file := wc.curFile.file
+		wc.curFile.file = nil
+		if file != nil {
+			if err := file.Close(); err != nil {
+				wc.curFile.Unlock()
+				return fmt.Errorf("close block file %d: %w", wc.curFileNum, err)
+			}
 		}
 		wc.curFile.Unlock()
 	}
 	for ; wc.curFileNum > oldBlockFileNum; wc.curFileNum-- {
 		if err := s.deleteFileFunc(wc.curFileNum); err != nil {
-			log.Warnf("ROLLBACK: Failed to delete block file "+
-				"number %d: %v", wc.curFileNum, err)
-			return
+			return fmt.Errorf("delete block file %d: %w", wc.curFileNum, err)
 		}
 	}
 
-	// Open the file for the current write cursor if needed.
 	wc.curFile.Lock()
+	defer wc.curFile.Unlock()
 	if wc.curFile.file == nil {
-		obf, err := s.openWriteFileFunc(wc.curFileNum)
+		file, err := s.openWriteFileFunc(wc.curFileNum)
 		if err != nil {
-			wc.curFile.Unlock()
-			log.Warnf("ROLLBACK: %v", err)
-			return
+			return fmt.Errorf("open block file %d: %w", wc.curFileNum, err)
 		}
-		wc.curFile.file = obf
+		wc.curFile.file = file
 	}
-
-	// Truncate the to the provided rollback offset.
 	if err := wc.curFile.file.Truncate(int64(oldBlockOffset)); err != nil {
-		wc.curFile.Unlock()
-		log.Warnf("ROLLBACK: Failed to truncate file %d: %v",
-			wc.curFileNum, err)
-		return
+		return fmt.Errorf("truncate block file %d: %w", wc.curFileNum, err)
 	}
-
-	// Sync the file to disk.
-	err := wc.curFile.file.Sync()
-	wc.curFile.Unlock()
-	if err != nil {
-		log.Warnf("ROLLBACK: Failed to sync file %d: %v",
-			wc.curFileNum, err)
-		return
+	if err := wc.curFile.file.Sync(); err != nil {
+		return fmt.Errorf("sync block file %d: %w", wc.curFileNum, err)
 	}
+	return nil
 }
 
 // scanBlockFiles searches the database directory for all flat block files to

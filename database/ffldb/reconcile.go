@@ -31,6 +31,10 @@ func serializeWriteRow(curBlockFileNum, curFileOffset uint32) []byte {
 // deserializeWriteRow deserializes the write cursor location stored in the
 // metadata.  Returns ErrCorruption if the checksum of the entry doesn't match.
 func deserializeWriteRow(writeRow []byte) (uint32, uint32, error) {
+	if len(writeRow) != 12 {
+		str := fmt.Sprintf("invalid write cursor size %d, want 12", len(writeRow))
+		return 0, 0, makeDbErr(database.ErrCorruption, str, nil)
+	}
 	// Ensure the checksum matches.  The checksum is at the end.
 	gotChecksum := crc32.Checksum(writeRow[:8], castagnoli)
 	wantChecksumBytes := writeRow[8:12]
@@ -90,7 +94,24 @@ func reconcileDB(pdb *db, create bool) (database.DB, error) {
 		log.Debugf("Metadata claims file %d, offset %d. Block data is "+
 			"at file %d, offset %d", curFileNum, curOffset,
 			wc.curFileNum, wc.curOffset)
-		pdb.store.handleRollback(curFileNum, curOffset)
+		// If there are later files, check the entire suffix before
+		// deleting any of them. Truncate must never recreate a missing
+		// committed file or extend a short one with zero bytes. Earlier
+		// files may already have been pruned.
+		for n := curFileNum; n < wc.curFileNum; n++ {
+			size, err := blockFileSize(pdb.store.basePath, n)
+			if err != nil {
+				str := fmt.Sprintf("cannot verify block file %d before recovery", n)
+				return nil, makeDbErr(database.ErrCorruption, str, err)
+			}
+			if n == curFileNum && size < curOffset {
+				str := fmt.Sprintf("block file %d has %d bytes, need %d", n, size, curOffset)
+				return nil, makeDbErr(database.ErrCorruption, str, nil)
+			}
+		}
+		if err := pdb.store.handleRollback(curFileNum, curOffset); err != nil {
+			return nil, makeDbErr(database.ErrDriverSpecific, "recover block files", err)
+		}
 		log.Infof("Database sync complete")
 	}
 

@@ -190,6 +190,10 @@ func (e Error) Error() string {
 	return e.Description
 }
 
+// Unwrap exposes the underlying storage failure, including any errors
+// encountered while rolling back a failed write.
+func (e Error) Unwrap() error { return e.Err }
+
 // makeError creates an Error given a set of arguments.  The error code must
 // be one of the error codes provided by this package.
 func makeError(c ErrorCode, desc string, err error) Error {

@@ -7,6 +7,7 @@ package ffldb
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1648,11 +1649,14 @@ func (tx *transaction) writePendingAndCommit() error {
 	oldBlkOffset := wc.curOffset
 	wc.RUnlock()
 
-	// rollback is a closure that is used to rollback all writes to the
-	// block files.
-	rollback := func() {
-		// Rollback any modifications made to the block files if needed.
-		tx.db.store.handleRollback(oldBlkFileNum, oldBlkOffset)
+	// Preserve the original commit error if cleanup also fails.
+	rollback := func(cause error) error {
+		err := tx.db.store.handleRollback(oldBlkFileNum, oldBlkOffset)
+		if err != nil {
+			return makeDbErr(database.ErrDriverSpecific,
+				"block write and rollback failed", errors.Join(cause, err))
+		}
+		return cause
 	}
 
 	// Loop through all of the pending blocks to store and write them.
@@ -1660,8 +1664,7 @@ func (tx *transaction) writePendingAndCommit() error {
 		log.Tracef("Storing block %s", blockData.hash)
 		location, err := tx.db.store.writeBlock(blockData.bytes)
 		if err != nil {
-			rollback()
-			return err
+			return rollback(err)
 		}
 
 		// Add a record in the block index for the block.  The record
@@ -1671,23 +1674,20 @@ func (tx *transaction) writePendingAndCommit() error {
 		blockRow := serializeBlockLoc(location)
 		err = tx.blockIdxBucket.Put(blockData.hash[:], blockRow)
 		if err != nil {
-			rollback()
-			return err
+			return rollback(err)
 		}
 	}
 
 	// Update the metadata for the current write file and offset.
 	writeRow := serializeWriteRow(wc.curFileNum, wc.curOffset)
 	if err := tx.metaBucket.Put(writeLocKeyName, writeRow); err != nil {
-		rollback()
-		return convertErr("failed to store write cursor", err)
+		return rollback(convertErr("failed to store write cursor", err))
 	}
 
 	// Atomically update the database cache.  The cache automatically
 	// handles flushing to the underlying persistent storage database.
 	if err := tx.db.cache.commitTx(tx); err != nil {
-		rollback()
-		return err
+		return rollback(err)
 	}
 	if tx.pruneEnd != 0 {
 		tx.db.prune.schedule(tx.db.store, tx.pruneStart, tx.pruneEnd)
