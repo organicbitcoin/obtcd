@@ -69,14 +69,14 @@ var (
 					"5468652054696d65732030332f4a616e2f" +
 					"32303039204368616e63656c6c6f72206f" +
 					"6e206272696e6b206f66207365636f6e64" +
-					"206261696c6f757420666f72206261686b73"),
+					"206261696c6f757420666f722062616e6b73"),
 				Sequence: 0xffffffff,
 			}},
 			TxOut: []*wire.TxOut{{
-				Value: 0,
+				Value: 50 * 100000000,
 				PkScript: fromHex("4104678afdb0fe5548271967f1" +
 					"a67130b7105cd6a828e03909a67962e0ea1f" +
-					"61deb649f6bc3f4cef38c4f35504e51ec138" +
+					"61deb649f6bc3f4cef38" +
 					"c4f35504e51ec112de5c384df7ba0b8d578a" +
 					"4c702b6bf11d5fac"),
 			}},
@@ -99,7 +99,7 @@ var regressionNetParams = &chaincfg.Params{
 
 	// Chain parameters
 	GenesisBlock:             &regTestGenesisBlock,
-	GenesisHash:              newHashFromStr("5bec7567af40504e0994db3b573c186fffcc4edefe096ff2e58d00523bd7e8a6"),
+	GenesisHash:              newHashFromStr("0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"),
 	PowLimit:                 regressionPowLimit,
 	PowLimitBits:             0x207fffff,
 	CoinbaseMaturity:         100,
