@@ -4500,24 +4500,18 @@ func (s *rpcServer) Stop() error {
 		return nil
 	}
 	rpcsLog.Warnf("RPC server shutting down")
-	for _, listener := range s.cfg.Listeners {
-		err := listener.Close()
-		if err != nil {
-			rpcsLog.Errorf("Problem shutting down rpc: %v", err)
-			return err
-		}
-	}
+	err := closeListeners(s.cfg.Listeners)
 	s.ntfnMgr.Shutdown()
 	s.ntfnMgr.WaitForShutdown()
 	close(s.quit)
 	s.wg.Wait()
 	rpcsLog.Infof("RPC server shutdown complete")
-	return nil
+	return err
 }
 
 // RequestedProcessShutdown returns a channel that is sent to when an authorized
-// RPC client requests the process to shutdown.  If the request can not be read
-// immediately, it is dropped.
+// RPC client requests shutdown. One request is retained until the server
+// receives it. Further requests while one is pending are redundant.
 func (s *rpcServer) RequestedProcessShutdown() <-chan struct{} {
 	return s.requestProcessShutdown
 }
@@ -5222,7 +5216,7 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 		gbtValueState:          newGbtWorkState(config.TimeSource),
 		gbtTxnState:            newGbtWorkState(config.TimeSource),
 		helpCacher:             newHelpCacher(),
-		requestProcessShutdown: make(chan struct{}),
+		requestProcessShutdown: make(chan struct{}, 1),
 		quit:                   make(chan int),
 	}
 	if cfg.RPCUser != "" && cfg.RPCPass != "" {

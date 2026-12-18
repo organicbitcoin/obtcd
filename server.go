@@ -208,6 +208,7 @@ type server struct {
 	shutdownSched int32
 	startupTime   int64
 
+	lifecycleMu          sync.Mutex // Serializes Start and Stop.
 	chainParams          *chaincfg.Params
 	addrManager          *addrmgr.AddrManager
 	connManager          *connmgr.ConnManager
@@ -229,6 +230,7 @@ type server struct {
 	peerHeightsUpdate    chan updatePeerHeightsMsg
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
+	shutdownDone         chan struct{}
 	nat                  NAT
 	db                   database.DB
 	timeSource           blockchain.MedianTimeSource
@@ -2456,8 +2458,10 @@ out:
 
 // Start begins accepting connections from peers.
 func (s *server) Start() {
-	// Already started?
-	if atomic.AddInt32(&s.started, 1) != 1 {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	if atomic.LoadInt32(&s.shutdown) != 0 || !atomic.CompareAndSwapInt32(&s.started, 0, 1) {
 		return
 	}
 
@@ -2476,8 +2480,20 @@ func (s *server) Start() {
 		go s.upnpUpdateThread()
 	}
 
-	if !cfg.DisableRPC {
-		s.wg.Add(1)
+	if s.rpcServer != nil {
+		s.wg.Add(2)
+		go func() {
+			defer s.wg.Done()
+			select {
+			case <-s.quit:
+				return
+			case <-s.rpcServer.RequestedProcessShutdown():
+			}
+			select {
+			case <-s.quit:
+			case shutdownRequestChannel <- struct{}{}:
+			}
+		}()
 
 		// Start the rebroadcastHandler, which ensures user tx received by
 		// the RPC server are rebroadcast until being included in a block.
@@ -2496,38 +2512,48 @@ func (s *server) Start() {
 // Stop gracefully shuts down the server by stopping and disconnecting all
 // peers and the main listener.
 func (s *server) Stop() error {
-	// Make sure this only happens once.
-	if atomic.AddInt32(&s.shutdown, 1) != 1 {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	if !atomic.CompareAndSwapInt32(&s.shutdown, 0, 1) {
 		srvrLog.Infof("Server is already in the process of shutting down")
 		return nil
 	}
 
+	defer close(s.shutdownDone)
 	srvrLog.Warnf("Server shutting down")
 
 	// Stop the CPU miner if needed
 	s.cpuMiner.Stop()
 
-	// Shutdown the RPC server if it's not disabled.
-	if !cfg.DisableRPC {
-		s.rpcServer.Stop()
+	var stopErr error
+	if s.rpcServer != nil {
+		stopErr = s.rpcServer.Stop()
 	}
 
-	// Save fee estimator state in the database.
-	s.db.Update(func(tx database.Tx) error {
-		metadata := tx.Metadata()
-		metadata.Put(mempool.EstimateFeeDatabaseKey, s.feeEstimator.Save())
-
-		return nil
-	})
-
-	// Signal the remaining goroutines to quit.
 	close(s.quit)
-	return nil
+	if atomic.LoadInt32(&s.started) == 0 {
+		// No peer handler is running to release the bound listeners.
+		s.connManager.Stop()
+	}
+	// Wait for the sync manager to finish updating the estimator before
+	// taking the shutdown snapshot. Avoid holding a database transaction
+	// while serializing the estimator.
+	s.wg.Wait()
+	state := s.feeEstimator.Save()
+	err := s.db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Put(mempool.EstimateFeeDatabaseKey, state)
+	})
+	if err != nil {
+		stopErr = errors.Join(stopErr, fmt.Errorf("save fee estimator: %w", err))
+	}
+	return stopErr
 }
 
-// WaitForShutdown blocks until the main listener and peer handlers are stopped.
+// WaitForShutdown waits for the handlers and the final database update,
+// including when a scheduled shutdown is running in another goroutine.
 func (s *server) WaitForShutdown() {
-	s.wg.Wait()
+	<-s.shutdownDone
 }
 
 // ScheduleShutdown schedules a server shutdown after the specified duration.
@@ -2542,15 +2568,19 @@ func (s *server) ScheduleShutdown(duration time.Duration) {
 	go func() {
 		remaining := duration
 		tickDuration := dynamicTickDuration(remaining)
-		done := time.After(remaining)
+		done := time.NewTimer(remaining)
+		defer done.Stop()
 		ticker := time.NewTicker(tickDuration)
-	out:
+		defer ticker.Stop()
 		for {
 			select {
-			case <-done:
-				ticker.Stop()
-				s.Stop()
-				break out
+			case <-s.quit:
+				return
+			case <-done.C:
+				if err := s.Stop(); err != nil {
+					srvrLog.Errorf("Scheduled shutdown: %v", err)
+				}
+				return
 			case <-ticker.C:
 				remaining = remaining - tickDuration
 				if remaining < time.Second {
@@ -2561,8 +2591,7 @@ func (s *server) ScheduleShutdown(duration time.Duration) {
 				newDuration := dynamicTickDuration(remaining)
 				if tickDuration != newDuration {
 					tickDuration = newDuration
-					ticker.Stop()
-					ticker = time.NewTicker(tickDuration)
+					ticker.Reset(tickDuration)
 				}
 				srvrLog.Warnf("Server shutdown in %v", remaining)
 			}
@@ -2668,6 +2697,17 @@ out:
 	s.wg.Done()
 }
 
+// closeListeners attempts every close even when one listener fails.
+func closeListeners(listeners []net.Listener) error {
+	var result error
+	for _, l := range listeners {
+		if err := l.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			result = errors.Join(result, fmt.Errorf("close listener %v: %w", l.Addr(), err))
+		}
+	}
+	return result
+}
+
 // setupRPCListeners returns a slice of listeners that are configured for use
 // with the RPC server depending on the configuration settings for listen
 // addresses and TLS.
@@ -2722,7 +2762,7 @@ func setupRPCListeners() ([]net.Listener, error) {
 // connections from peers.
 func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	db database.DB, chainParams *chaincfg.Params,
-	interrupt <-chan struct{}) (*server, error) {
+	interrupt <-chan struct{}) (result *server, err error) {
 
 	services := defaultServices
 	if cfg.NoPeerBloomFilters {
@@ -2770,6 +2810,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		relayInv:             make(chan relayMsg, cfg.MaxPeers),
 		broadcast:            make(chan broadcastMsg, cfg.MaxPeers),
 		quit:                 make(chan struct{}),
+		shutdownDone:         make(chan struct{}),
 		modifyRebroadcastInv: make(chan interface{}),
 		peerHeightsUpdate:    make(chan updatePeerHeightsMsg),
 		nat:                  nat,
@@ -2782,6 +2823,24 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		agentBlacklist:       agentBlacklist,
 		agentWhitelist:       agentWhitelist,
 	}
+
+	// Until construction completes, a failed index, peer, or RPC setup
+	// must leave the addresses available for a retry. The connection
+	// manager owns the peer listeners once created.
+	var rpcListeners []net.Listener
+	defer func() {
+		if result != nil {
+			return
+		}
+		if s.connManager != nil {
+			s.connManager.Stop()
+		} else if closeErr := closeListeners(listeners); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+		if closeErr := closeListeners(rpcListeners); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 
 	// Create the transaction and address indexes if needed.
 	//
@@ -2853,7 +2912,6 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	if s.expiryIndex != nil {
 		reapPrefixSource = s.expiryIndex
 	}
-	var err error
 	s.chain, err = blockchain.New(&blockchain.Config{
 		DB:           s.db,
 		Interrupt:    interrupt,
@@ -2878,27 +2936,25 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		return nil, err
 	}
 
-	// Search for a FeeEstimator state in the database. If none can be found
-	// or if it cannot be loaded, create a new one.
-	db.Update(func(tx database.Tx) error {
-		metadata := tx.Metadata()
-		feeEstimationData := metadata.Get(mempool.EstimateFeeDatabaseKey)
-		if feeEstimationData != nil {
-			// delete it from the database so that we don't try to restore the
-			// same thing again somehow.
-			metadata.Delete(mempool.EstimateFeeDatabaseKey)
-
-			// If there is an error, log it and make a new fee estimator.
-			var err error
-			s.feeEstimator, err = mempool.RestoreFeeEstimator(feeEstimationData)
-
+	// Leave the saved estimate available for a retry until all remaining
+	// initialization steps have succeeded.
+	var haveEstimate bool
+	err = db.View(func(tx database.Tx) error {
+		data := tx.Metadata().Get(mempool.EstimateFeeDatabaseKey)
+		if data != nil {
+			haveEstimate = true
+			estimator, err := mempool.RestoreFeeEstimator(data)
 			if err != nil {
-				peerLog.Errorf("Failed to restore fee estimator %v", err)
+				peerLog.Errorf("Failed to restore fee estimator: %v", err)
+			} else {
+				s.feeEstimator = estimator
 			}
 		}
-
 		return nil
 	})
+	if err != nil {
+		return nil, fmt.Errorf("read fee estimator: %w", err)
+	}
 
 	// If no feeEstimator has been found, or if the one that has been found
 	// is behind somehow, create a new one and start over.
@@ -3068,7 +3124,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	if !cfg.DisableRPC {
 		// Setup listeners for the configured RPC listen addresses and
 		// TLS settings.
-		rpcListeners, err := setupRPCListeners()
+		rpcListeners, err = setupRPCListeners()
 		if err != nil {
 			return nil, err
 		}
@@ -3102,14 +3158,18 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		if err != nil {
 			return nil, err
 		}
-
-		// Signal process shutdown when the RPC server requests it.
-		go func() {
-			<-s.rpcServer.RequestedProcessShutdown()
-			shutdownRequestChannel <- struct{}{}
-		}()
 	}
 
+	// Consume a restored or discarded estimate only once. A crash after
+	// startup must not replay it against a different chain of equal height.
+	if haveEstimate {
+		err = db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Delete(mempool.EstimateFeeDatabaseKey)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("remove saved fee estimator: %w", err)
+		}
+	}
 	return &s, nil
 }
 
@@ -3139,7 +3199,7 @@ func initListeners(amgr *addrmgr.AddrManager, listenAddrs []string, services wir
 		if err != nil {
 			srvrLog.Errorf("Can not parse default port %s for active chain: %v",
 				activeNetParams.DefaultPort, err)
-			return nil, nil, err
+			return nil, nil, errors.Join(err, closeListeners(listeners))
 		}
 
 		for _, sip := range cfg.ExternalIPs {
