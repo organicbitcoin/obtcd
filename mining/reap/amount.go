@@ -44,3 +44,11 @@ func (a *amountTotals) add(value int64, p REAPParams) (int64, error) {
 	a.tax += tax
 	return refund, nil
 }
+
+// SplitAmount applies the same per-input rounding and dust rules as the
+// selector. Offline projections can use it without constructing a plan.
+func (p REAPParams) SplitAmount(value int64) (refund, tax int64, err error) {
+	var totals amountTotals
+	refund, err = totals.add(value, p)
+	return refund, totals.tax, err
+}

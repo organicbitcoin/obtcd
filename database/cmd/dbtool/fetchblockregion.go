@@ -5,8 +5,8 @@
 package main
 
 import (
-	"encoding/hex"
-	"errors"
+	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -14,77 +14,36 @@ import (
 	"github.com/btcsuite/btcd/database"
 )
 
-// blockRegionCmd defines the configuration options for the fetchblockregion
-// command.
-type blockRegionCmd struct{}
+type blockRegionCmd struct{ cfg *config }
 
-var (
-	// blockRegionCfg defines the configuration options for the command.
-	blockRegionCfg = blockRegionCmd{}
-)
-
-// Execute is the main entry point for the command.  It's invoked by the parser.
 func (cmd *blockRegionCmd) Execute(args []string) error {
-	// Setup the global config options and ensure they are valid.
-	if err := setupGlobalConfig(); err != nil {
-		return err
+	if len(args) != 3 {
+		return usageError("fetchblockregion requires " + cmd.Usage())
 	}
-
-	// Ensure expected arguments.
-	if len(args) < 1 {
-		return errors.New("required block hash parameter not specified")
-	}
-	if len(args) < 2 {
-		return errors.New("required start offset parameter not " +
-			"specified")
-	}
-	if len(args) < 3 {
-		return errors.New("required region length parameter not " +
-			"specified")
-	}
-
-	// Parse arguments.
-	blockHash, err := chainhash.NewHashFromStr(args[0])
+	hash, err := parseBlockHash(args[0])
 	if err != nil {
 		return err
 	}
-	startOffset, err := strconv.ParseUint(args[1], 10, 32)
+	offset, err := strconv.ParseUint(args[1], 10, 32)
 	if err != nil {
-		return err
+		return usageError("expected a uint32 start offset")
 	}
-	regionLen, err := strconv.ParseUint(args[2], 10, 32)
-	if err != nil {
-		return err
+	size, err := strconv.ParseUint(args[2], 10, 32)
+	if err != nil || size == 0 || offset+size > math.MaxUint32 {
+		return usageError("expected a positive length with an end offset in uint32 range")
 	}
-
-	// Load the block database.
-	db, err := loadBlockDB()
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	return db.View(func(tx database.Tx) error {
-		log.Infof("Fetching block region %s<%d:%d>", blockHash,
-			startOffset, startOffset+regionLen-1)
-		region := database.BlockRegion{
-			Hash:   blockHash,
-			Offset: uint32(startOffset),
-			Len:    uint32(regionLen),
-		}
-		startTime := time.Now()
-		regionBytes, err := tx.FetchBlockRegion(&region)
+	return cmd.cfg.view(func(tx database.Tx) error {
+		cmd.cfg.log.Infof("Fetching block region %s<%d:%d>", hash, offset, offset+size-1)
+		region := database.BlockRegion{Hash: hash, Offset: uint32(offset), Len: uint32(size)}
+		start := time.Now()
+		raw, err := tx.FetchBlockRegion(&region)
 		if err != nil {
 			return err
 		}
-		log.Infof("Loaded block region in %v", time.Since(startTime))
-		log.Infof("Double Hash: %s", chainhash.DoubleHashH(regionBytes))
-		log.Infof("Region Hex: %s", hex.EncodeToString(regionBytes))
-		return nil
+		cmd.cfg.log.Infof("Loaded block region in %v", time.Since(start))
+		_, err = fmt.Fprintf(cmd.cfg.out, "Double Hash: %s\nRegion Hex: %x\n", chainhash.DoubleHashH(raw), raw)
+		return err
 	})
 }
 
-// Usage overrides the usage display for the command.
-func (cmd *blockRegionCmd) Usage() string {
-	return "<block-hash> <start-offset> <length-of-region>"
-}
+func (*blockRegionCmd) Usage() string { return "<block-hash> <start-offset> <length-of-region>" }

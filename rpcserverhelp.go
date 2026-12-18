@@ -52,11 +52,11 @@ var helpDescsEnUS = map[string]string{
 		"The transaction inputs are not signed in the created transaction.\n" +
 		"The signrawtransaction RPC command provided by wallet must be used to sign the resulting transaction.",
 	"createrawtransaction-inputs":         "The inputs to the transaction",
-	"createrawtransaction-amounts":        "JSON object with the destination addresses as keys and amounts as values",
+	"createrawtransaction-amounts":        "Use legacy, SegWit v0 or Taproot addresses on the active network as keys. Values are positive BTC amounts with up to eight decimal places.",
 	"createrawtransaction-amounts--key":   "address",
 	"createrawtransaction-amounts--value": "n.nnn",
 	"createrawtransaction-amounts--desc":  "The destination address as the key and the amount in BTC as the value",
-	"createrawtransaction-locktime":       "Locktime value; a non-zero value will also locktime-activate the inputs",
+	"createrawtransaction-locktime":       "A non-zero locktime also enables locktime for each input.",
 	"createrawtransaction--result0":       "Hex-encoded bytes of the serialized transaction",
 
 	// ScriptSig help.
@@ -164,9 +164,9 @@ var helpDescsEnUS = map[string]string{
 	// GetBlockCmd help.
 	"getblock--synopsis":   "Returns information about a block given its hash.",
 	"getblock-hash":        "The hash of the block",
-	"getblock-verbosity":   "Specifies whether the block data should be returned as a hex-encoded string (0), as parsed data with a slice of TXIDs (1), or as parsed data with parsed transaction data (2) ",
+	"getblock-verbosity":   "Use 0 for serialized block hex, 1 for a block with transaction IDs (default), or 2 for a block with decoded transactions.",
 	"getblock--condition0": "verbosity=0",
-	"getblock--condition1": "verbosity=1",
+	"getblock--condition1": "verbosity=1 or verbosity=2",
 	"getblock--result0":    "Hex-encoded bytes of the serialized block",
 
 	// GetBlockChainInfoCmd help.
@@ -226,7 +226,7 @@ var helpDescsEnUS = map[string]string{
 	// SearchRawTransactionsResult help.
 	"searchrawtransactionsresult-hex":           "Hex-encoded transaction",
 	"searchrawtransactionsresult-txid":          "The hash of the transaction",
-	"searchrawtransactionsresult-hash":          "The wxtid of the transaction",
+	"searchrawtransactionsresult-hash":          "The wtxid of the transaction",
 	"searchrawtransactionsresult-version":       "The transaction version",
 	"searchrawtransactionsresult-locktime":      "The transaction lock time",
 	"searchrawtransactionsresult-vin":           "The transaction inputs as JSON objects",
@@ -422,10 +422,10 @@ var helpDescsEnUS = map[string]string{
 	"infowalletresult-errors":          "Any current errors",
 
 	// GetHeadersCmd help.
-	"getheaders--synopsis":     "Returns block headers starting with the first known block hash from the request",
-	"getheaders-blocklocators": "JSON array of hex-encoded hashes of blocks.  Headers are returned starting from the first known hash in this list",
-	"getheaders-hashstop":      "Block hash to stop including block headers for; if not found, all headers to the latest known block are returned.",
-	"getheaders--result0":      "Serialized block headers of all located blocks, limited to some arbitrary maximum number of hashes (currently 2000, which matches the wire protocol headers message, but this is not guaranteed)",
+	"getheaders--synopsis":     "Returns serialized block headers after the first locator on the active chain.",
+	"getheaders-blocklocators": "Ordered block hashes. If no locator is on the active chain, start after genesis. An empty array requests only the block named by hashstop.",
+	"getheaders-hashstop":      "Include this block when reached. With locators, an empty or unknown hash allows results up to the tip.",
+	"getheaders--result0":      "Hex-encoded block headers, limited to the headers message maximum (currently 2000).",
 
 	// GetInfoCmd help.
 	"getinfo--synopsis": "Returns a JSON object containing various state info.",
@@ -565,10 +565,10 @@ var helpDescsEnUS = map[string]string{
 	// SearchRawTransactionsCmd help.
 	"searchrawtransactions--synopsis": "Returns raw data for transactions involving the passed address.\n" +
 		"Returned transactions are pulled from both the database, and transactions currently in the mempool.\n" +
-		"Transactions pulled from the mempool will have the 'confirmations' field set to 0.\n" +
+		"Transactions in the mempool omit the confirmations and block fields.\n" +
 		"Usage of this RPC requires the optional --addrindex flag to be activated, otherwise all responses will simply return with an error stating the address index has not yet been built.\n" +
 		"Similarly, until the address index has caught up with the current best height, all requests will return an error response in order to avoid serving stale data.",
-	"searchrawtransactions-address":     "The Bitcoin address to search for",
+	"searchrawtransactions-address":     "The address to search for on the active network",
 	"searchrawtransactions-verbose":     "Specifies the transaction is returned as a JSON object instead of hex-encoded string",
 	"searchrawtransactions--condition0": "verbose=0",
 	"searchrawtransactions--condition1": "verbose=1",
@@ -576,7 +576,7 @@ var helpDescsEnUS = map[string]string{
 	"searchrawtransactions-count":       "The maximum number of transactions to return. Count and skip use 32-bit unsigned ranges.",
 	"searchrawtransactions-vinextra":    "Specify that extra data from previous output will be returned in vin",
 	"searchrawtransactions-reverse":     "Return newest first. Unconfirmed transactions use local admission order and come before blocks when reversed.",
-	"searchrawtransactions-filteraddrs": "Address list.  Only inputs or outputs with matching address will be returned",
+	"searchrawtransactions-filteraddrs": "In verbose mode, include only inputs and outputs matching these addresses on the active network.",
 	"searchrawtransactions--result0":    "Hex-encoded serialized transaction",
 
 	// SendRawTransactionCmd help.
@@ -613,7 +613,7 @@ var helpDescsEnUS = map[string]string{
 	"submitblock--result1":    "The reason the block was rejected",
 
 	// ValidateAddressResult help.
-	"validateaddresschainresult-isvalid":         "Whether or not the address is valid",
+	"validateaddresschainresult-isvalid":         "Whether the address is valid on the active network",
 	"validateaddresschainresult-address":         "The bitcoin address (only when isvalid is true)",
 	"validateaddresschainresult-isscript":        "If the key is a script",
 	"validateaddresschainresult-iswitness":       "If the address is a witness address",
@@ -663,11 +663,11 @@ var helpDescsEnUS = map[string]string{
 	// NotifyReceivedCmd help.
 	"notifyreceived--synopsis": "Send a recvtx notification when a transaction added to mempool or appears in a newly-attached block contains a txout pkScript sending to any of the passed addresses.\n" +
 		"Matching outpoints are automatically registered for redeemingtx notifications.",
-	"notifyreceived-addresses": "List of address to receive notifications about",
+	"notifyreceived-addresses": "Addresses on this network to watch for payments",
 
 	// StopNotifyReceivedCmd help.
 	"stopnotifyreceived--synopsis": "Cancel registered receive notifications for each passed address.",
-	"stopnotifyreceived-addresses": "List of address to cancel receive notifications for",
+	"stopnotifyreceived-addresses": "Addresses on this network for which to cancel receive notifications",
 
 	// OutPoint help.
 	"outpoint-hash":  "The hex-encoded bytes of the outpoint hash",
@@ -684,7 +684,7 @@ var helpDescsEnUS = map[string]string{
 	// LoadTxFilterCmd help.
 	"loadtxfilter--synopsis": "Load, add to, or reload a websocket client's transaction filter for mempool transactions, new blocks and rescanblocks.",
 	"loadtxfilter-reload":    "Load a new filter instead of adding data to an existing one",
-	"loadtxfilter-addresses": "Array of addresses to add to the transaction filter",
+	"loadtxfilter-addresses": "Addresses on this network to add to the filter. An invalid entry leaves the filter unchanged.",
 	"loadtxfilter-outpoints": "Array of outpoints to add to the transaction filter",
 
 	// ReconsiderBlockCmd help.
@@ -697,7 +697,7 @@ var helpDescsEnUS = map[string]string{
 		"Rescan results are sent as recvtx and redeemingtx notifications.\n" +
 		"This call returns once the rescan completes.",
 	"rescan-beginblock": "Hash of the first block to begin rescanning",
-	"rescan-addresses":  "List of addresses to include in the rescan",
+	"rescan-addresses":  "Addresses on this network to include in the rescan",
 	"rescan-outpoints":  "List of transaction outpoints to include in the rescan",
 	"rescan-endblock":   "Hash of the exclusive stop block, which must follow the begin block",
 
@@ -901,8 +901,9 @@ var rpcResultTypes = map[string][]interface{}{
 // the RPC server commands and caches the results for future calls.
 type helpCacher struct {
 	sync.Mutex
-	usage      string
-	methodHelp map[string]string
+	httpUsage      string
+	websocketUsage string
+	methodHelp     map[string]string
 }
 
 // rpcMethodHelp returns an RPC help string for the provided method.
@@ -933,16 +934,20 @@ func (c *helpCacher) rpcMethodHelp(method string) (string, error) {
 	return help, nil
 }
 
-// rpcUsage returns one-line usage for all support RPC commands.
+// rpcUsage returns one-line usage for every supported RPC command.
 //
 // This function is safe for concurrent access.
 func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	c.Lock()
 	defer c.Unlock()
 
-	// Return the cached usage if it is available.
-	if c.usage != "" {
-		return c.usage, nil
+	// A server shares this cache between HTTP and WebSocket requests.
+	cached := &c.httpUsage
+	if includeWebsockets {
+		cached = &c.websocketUsage
+	}
+	if *cached != "" {
+		return *cached, nil
 	}
 
 	// Generate a list of one-line usage for every command.
@@ -958,6 +963,10 @@ func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	// Include websockets commands if requested.
 	if includeWebsockets {
 		for k := range wsHandlers {
+			// A WebSocket handler may override an existing method (help).
+			if _, common := rpcHandlers[k]; common {
+				continue
+			}
 			usage, err := btcjson.MethodUsageText(k)
 			if err != nil {
 				return "", err
@@ -967,8 +976,8 @@ func (c *helpCacher) rpcUsage(includeWebsockets bool) (string, error) {
 	}
 
 	sort.Strings(usageTexts)
-	c.usage = strings.Join(usageTexts, "\n")
-	return c.usage, nil
+	*cached = strings.Join(usageTexts, "\n")
+	return *cached, nil
 }
 
 // newHelpCacher returns a new instance of a help cacher which provides help and

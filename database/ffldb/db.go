@@ -1236,16 +1236,14 @@ func (tx *transaction) HasBlocks(hashes []chainhash.Hash) ([]bool, error) {
 	return results, nil
 }
 
-// fetchBlockRow fetches the metadata stored in the block index for the provided
-// hash.  It will return ErrBlockNotFound if there is no entry.
-func (tx *transaction) fetchBlockRow(hash *chainhash.Hash) ([]byte, error) {
-	blockRow := tx.blockIdxBucket.Get(hash[:])
-	if blockRow == nil {
+// fetchBlockLocation loads the location prefix from the block index.
+func (tx *transaction) fetchBlockLocation(hash *chainhash.Hash) (blockLocation, error) {
+	row := tx.blockIdxBucket.Get(hash[:])
+	if row == nil {
 		str := fmt.Sprintf("block %s does not exist", hash)
-		return nil, makeDbErr(database.ErrBlockNotFound, str, nil)
+		return blockLocation{}, makeDbErr(database.ErrBlockNotFound, str, nil)
 	}
-
-	return blockRow, nil
+	return deserializeBlockLoc(row)
 }
 
 // FetchBlockHeader returns the raw serialized bytes for the block header
@@ -1328,11 +1326,10 @@ func (tx *transaction) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
 	}
 
 	// Lookup the location of the block in the files from the block index.
-	blockRow, err := tx.fetchBlockRow(hash)
+	location, err := tx.fetchBlockLocation(hash)
 	if err != nil {
 		return nil, err
 	}
-	location := deserializeBlockLoc(blockRow)
 
 	// Read the block from the appropriate location.  The function also
 	// performs a checksum over the data to detect data corruption.
@@ -1386,6 +1383,27 @@ func (tx *transaction) FetchBlocks(hashes []chainhash.Hash) ([][]byte, error) {
 	return blocks, nil
 }
 
+// checkBlockRegion accepts an empty range at the end of the payload.
+// Check the offset first so that neither addition nor subtraction wraps.
+func checkBlockRegion(region *database.BlockRegion, payloadLen uint32) error {
+	if region.Offset > payloadLen || region.Len > payloadLen-region.Offset {
+		str := fmt.Sprintf("block %s region offset %d, length %d "+
+			"exceeds block length of %d", region.Hash, region.Offset, region.Len, payloadLen)
+		return makeDbErr(database.ErrBlockRegionInvalid, str, nil)
+	}
+	return nil
+}
+
+// fetchRegionLocation validates the range against serialized block bytes.
+// The network, length and checksum are only part of the on-disk record.
+func (tx *transaction) fetchRegionLocation(region *database.BlockRegion) (blockLocation, error) {
+	loc, err := tx.fetchBlockLocation(region.Hash)
+	if err != nil {
+		return blockLocation{}, err
+	}
+	return loc, checkBlockRegion(region, loc.blockLen-blockRecordOverhead)
+}
+
 // fetchPendingRegion attempts to fetch the provided region from any block which
 // are pending to be written on commit.  It will return nil for the byte slice
 // when the region references a block which is not pending.  When the region
@@ -1400,16 +1418,11 @@ func (tx *transaction) fetchPendingRegion(region *database.BlockRegion) ([]byte,
 
 	// Ensure the region is within the bounds of the block.
 	blockBytes := tx.pendingBlockData[idx].bytes
-	blockLen := uint32(len(blockBytes))
-	endOffset := region.Offset + region.Len
-	if endOffset < region.Offset || endOffset > blockLen {
-		str := fmt.Sprintf("block %s region offset %d, length %d "+
-			"exceeds block length of %d", region.Hash,
-			region.Offset, region.Len, blockLen)
-		return nil, makeDbErr(database.ErrBlockRegionInvalid, str, nil)
+	if err := checkBlockRegion(region, uint32(len(blockBytes))); err != nil {
+		return nil, err
 	}
 
-	// Return the bytes from the pending block.
+	endOffset := region.Offset + region.Len
 	return blockBytes[region.Offset:endOffset:endOffset], nil
 }
 
@@ -1459,20 +1472,9 @@ func (tx *transaction) FetchBlockRegion(region *database.BlockRegion) ([]byte, e
 	}
 
 	// Lookup the location of the block in the files from the block index.
-	blockRow, err := tx.fetchBlockRow(region.Hash)
+	location, err := tx.fetchRegionLocation(region)
 	if err != nil {
 		return nil, err
-	}
-	location := deserializeBlockLoc(blockRow)
-
-	// Ensure the region is within the bounds of the block.
-	endOffset := region.Offset + region.Len
-	if endOffset < region.Offset || endOffset > location.blockLen {
-		str := fmt.Sprintf("block %s region offset %d, length %d "+
-			"exceeds block length of %d", region.Hash,
-			region.Offset, region.Len, location.blockLen)
-		return nil, makeDbErr(database.ErrBlockRegionInvalid, str, nil)
-
 	}
 
 	// Read the region from the appropriate disk block file.
@@ -1557,19 +1559,9 @@ func (tx *transaction) FetchBlockRegions(regions []database.BlockRegion) ([][]by
 
 		// Lookup the location of the block in the files from the block
 		// index.
-		blockRow, err := tx.fetchBlockRow(region.Hash)
+		location, err := tx.fetchRegionLocation(region)
 		if err != nil {
 			return nil, err
-		}
-		location := deserializeBlockLoc(blockRow)
-
-		// Ensure the region is within the bounds of the block.
-		endOffset := region.Offset + region.Len
-		if endOffset < region.Offset || endOffset > location.blockLen {
-			str := fmt.Sprintf("block %s region offset %d, length "+
-				"%d exceeds block length of %d", region.Hash,
-				region.Offset, region.Len, location.blockLen)
-			return nil, makeDbErr(database.ErrBlockRegionInvalid, str, nil)
 		}
 
 		fetchList = append(fetchList, bulkFetchData{&location, i})
@@ -1766,7 +1758,13 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 	var deletedBlockHashes []chainhash.Hash
 	cursor := tx.blockIdxBucket.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
-		loc := deserializeBlockLoc(cursor.Value())
+		if len(cursor.Key()) != chainhash.HashSize {
+			return nil, makeDbErr(database.ErrCorruption, "invalid block hash length in block index", nil)
+		}
+		loc, err := deserializeBlockLoc(cursor.Value())
+		if err != nil {
+			return nil, err
+		}
 
 		if loc.blockFileNum >= start && loc.blockFileNum < end {
 			deletedBlockHashes = append(deletedBlockHashes, *(*chainhash.Hash)(cursor.Key()))
