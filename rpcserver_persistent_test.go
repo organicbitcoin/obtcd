@@ -126,3 +126,31 @@ func TestOfflinePersistentTargets(t *testing.T) {
 		})
 	}
 }
+
+// Outbound ports must be usable by the remote peer. Reject invalid
+// targets before a persistent request can enter the retry loop.
+func TestOutboundTargetPorts(t *testing.T) {
+	for _, tc := range []struct {
+		port  string
+		valid bool
+	}{
+		{"0", false}, {"1", true}, {"65535", true}, {"65536", false},
+		{"-1", false}, {"+1", false}, {"", false}, {"abc", false},
+	} {
+		t.Run("port-"+tc.port, func(t *testing.T) {
+			s := offlineTargetRPC(t)
+			for _, host := range []string{"127.0.0.1", "::1", "node.invalid"} {
+				addr := net.JoinHostPort(host, tc.port)
+				_, err := handleAddNode(s, &btcjson.AddNodeCmd{Addr: addr, SubCmd: "add"}, nil)
+				if tc.valid {
+					require.NoError(t, err)
+					require.NoError(t, s.cfg.ConnMgr.RemoveByAddr(addr))
+				} else {
+					require.Error(t, err)
+					require.Equal(t, btcjson.ErrRPCInvalidParameter, err.(*btcjson.RPCError).Code)
+				}
+				require.Empty(t, s.cfg.ConnMgr.PersistentPeers())
+			}
+		})
+	}
+}

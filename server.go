@@ -3334,16 +3334,18 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 		return nil, err
 	}
 
-	port, err := strconv.Atoi(strPort)
-	if err != nil {
-		return nil, err
+	// A remote endpoint needs a nonzero TCP port. Reject unusable
+	// targets before resolving the name or registering a retry.
+	port, err := strconv.ParseUint(strPort, 10, 16)
+	if err != nil || port == 0 {
+		return nil, fmt.Errorf("invalid outbound port %q", strPort)
 	}
 
 	// Skip if host is already an IP address.
 	if ip := net.ParseIP(host); ip != nil {
 		return &net.TCPAddr{
 			IP:   ip,
-			Port: port,
+			Port: int(port),
 		}, nil
 	}
 
@@ -3368,7 +3370,7 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 
 	return &net.TCPAddr{
 		IP:   ips[0],
-		Port: port,
+		Port: int(port),
 	}, nil
 }
 
