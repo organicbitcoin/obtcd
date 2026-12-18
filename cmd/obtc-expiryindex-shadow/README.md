@@ -41,3 +41,10 @@ The `--dbnet` flag selects the source database network. The shadow builder
 uses the OBTC mainnet candidate expiry parameters for its calculations. No
 daemon is started. Compare the reported tip, indexed count, distinct expiry
 keys, storage size and query latency against the expected snapshot.
+
+The report is written in an existing directory outside both databases.
+`index_db_bytes` measures the shadow directory after the final database
+flush and close. Both query samples set `has_more` when the requested
+limit omits at least one result. The timed REAP prefix lookup includes
+one extra candidate when available. The reported count and rate use only
+the requested prefix. Set `--progress-every=0` to silence progress lines.

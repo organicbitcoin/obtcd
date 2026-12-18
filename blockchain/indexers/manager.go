@@ -19,6 +19,24 @@ var (
 	indexTipsBucketName = []byte("idxtips")
 )
 
+// IndexState describes which optional history indexes have on-disk buckets.
+// It does not imply that an index has caught up with the current tip.
+type IndexState struct {
+	TxIndex   bool
+	AddrIndex bool
+	CfIndex   bool
+}
+
+// InitializedIndexes reports index presence within the caller's transaction.
+func InitializedIndexes(tx database.Tx) IndexState {
+	meta := tx.Metadata()
+	return IndexState{
+		TxIndex:   meta.Bucket(txIndexKey) != nil,
+		AddrIndex: meta.Bucket(addrIndexKey) != nil,
+		CfIndex:   meta.Bucket(cfIndexParentBucketKey) != nil,
+	}
+}
+
 // -----------------------------------------------------------------------------
 // The index manager tracks the current tip of each index by using a parent
 // bucket that contains an entry for index.

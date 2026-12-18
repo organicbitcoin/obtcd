@@ -92,3 +92,42 @@ func TestMissingOptionalIndexBuckets(t *testing.T) {
 		})
 	}
 }
+
+func TestInitializedIndexes(t *testing.T) {
+	p := &chaincfg.ObtcRegTestParams
+	db := createIndexersTestDB(t, p)
+	check := func(want IndexState) {
+		t.Helper()
+		var got IndexState
+		err := db.View(func(tx database.Tx) error {
+			got = InitializedIndexes(tx)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, want.TxIndex, TxIndexInitialized(db))
+		require.Equal(t, want.AddrIndex, AddrIndexInitialized(db))
+		require.Equal(t, want.CfIndex, CfIndexInitialized(db))
+	}
+	check(IndexState{})
+	tx, err := db.Begin(true)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, NewTxIndex(db).Create(tx))
+	require.Equal(t, IndexState{TxIndex: true}, InitializedIndexes(tx))
+	require.NoError(t, NewAddrIndex(db, p).Create(tx))
+	require.Equal(t, IndexState{TxIndex: true, AddrIndex: true}, InitializedIndexes(tx))
+	require.NoError(t, NewCfIndex(db, p).Create(tx))
+	all := IndexState{TxIndex: true, AddrIndex: true, CfIndex: true}
+	require.Equal(t, all, InitializedIndexes(tx))
+	require.NoError(t, tx.Commit())
+	check(all)
+
+	tx, err = db.Begin(true)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, tx.Metadata().DeleteBucket(cfIndexParentBucketKey))
+	require.Equal(t, IndexState{TxIndex: true, AddrIndex: true}, InitializedIndexes(tx))
+	require.NoError(t, tx.Rollback())
+	check(all)
+}

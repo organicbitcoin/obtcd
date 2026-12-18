@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -99,7 +100,7 @@ func minUint32(a, b uint32) uint32 {
 //
 // See loadConfig for details on the configuration load process.
 type config struct {
-	AddCheckpoints       []string      `long:"addcheckpoint" description:"Add a custom checkpoint.  Format: '<height>:<hash>'"`
+	AddCheckpoints       []string      `long:"addcheckpoint" description:"Add a custom checkpoint in '<height>:<hash>' format with a positive height"`
 	AddPeers             []string      `short:"a" long:"addpeer" description:"Add a peer to connect with at startup"`
 	AddrIndex            bool          `long:"addrindex" description:"Maintain a full address-based transaction index which makes the searchrawtransactions RPC available"`
 	ExpiryIndex          bool          `long:"expiryindex" description:"Enable ExpiryIndex scan/RPC features on OBTC networks. Expiry commitment consensus state is maintained regardless."`
@@ -271,18 +272,16 @@ func parseAndSetDebugLevels(debugLevel string) error {
 		return nil
 	}
 
-	// Split the specified string into subsystem/level pairs while detecting
-	// issues and update the log levels accordingly.
+	// Validate the full list before applying any changes. As with the
+	// single-level form, a parse failure must leave the levels intact.
+	levels := make(map[string]string)
 	for _, logLevelPair := range strings.Split(debugLevel, ",") {
-		if !strings.Contains(logLevelPair, "=") {
+		subsysID, logLevel, ok := strings.Cut(logLevelPair, "=")
+		if !ok {
 			str := "The specified debug level contains an invalid " +
 				"subsystem/level pair [%v]"
 			return fmt.Errorf(str, logLevelPair)
 		}
-
-		// Extract the specified subsystem and log level.
-		fields := strings.Split(logLevelPair, "=")
-		subsysID, logLevel := fields[0], fields[1]
 
 		// Validate subsystem.
 		if _, exists := subsystemLoggers[subsysID]; !exists {
@@ -297,7 +296,10 @@ func parseAndSetDebugLevels(debugLevel string) error {
 			return fmt.Errorf(str, logLevel)
 		}
 
-		setLogLevel(subsysID, logLevel)
+		levels[subsysID] = logLevel
+	}
+	for subsystem, level := range levels {
+		setLogLevel(subsystem, level)
 	}
 
 	return nil
@@ -327,6 +329,15 @@ func removeDuplicateAddresses(addrs []string) []string {
 func normalizeAddress(addr, defaultPort string) string {
 	_, _, err := net.SplitHostPort(addr)
 	if err != nil {
+		// JoinHostPort adds its own brackets for IPv6 literals. Accept
+		// a bracketed address without an explicit port, including zones.
+		if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+			host := addr[1 : len(addr)-1]
+			ip, _, _ := strings.Cut(host, "%")
+			if strings.Contains(ip, ":") && net.ParseIP(ip) != nil {
+				addr = host
+			}
+		}
 		return net.JoinHostPort(addr, defaultPort)
 	}
 	return addr
@@ -335,11 +346,12 @@ func normalizeAddress(addr, defaultPort string) string {
 // normalizeAddresses returns a new slice with all the passed peer addresses
 // normalized with the given default port, and all duplicates removed.
 func normalizeAddresses(addrs []string, defaultPort string) []string {
+	normalized := make([]string, len(addrs))
 	for i, addr := range addrs {
-		addrs[i] = normalizeAddress(addr, defaultPort)
+		normalized[i] = normalizeAddress(addr, defaultPort)
 	}
 
-	return removeDuplicateAddresses(addrs)
+	return removeDuplicateAddresses(normalized)
 }
 
 // newCheckpointFromStr parses checkpoints in the '<height>:<hash>' format.
@@ -352,9 +364,8 @@ func newCheckpointFromStr(checkpoint string) (chaincfg.Checkpoint, error) {
 	}
 
 	height, err := strconv.ParseInt(parts[0], 10, 32)
-	if err != nil {
-		return chaincfg.Checkpoint{}, fmt.Errorf("unable to parse "+
-			"checkpoint %q due to malformed height", checkpoint)
+	if err != nil || height <= 0 {
+		return chaincfg.Checkpoint{}, fmt.Errorf("checkpoint %q requires a positive int32 height", checkpoint)
 	}
 
 	if len(parts[1]) == 0 {
@@ -398,6 +409,36 @@ func fileExists(name string) bool {
 		}
 	}
 	return true
+}
+
+// validateResourceLimits checks derived values in the units used by the
+// server. Zero retains its existing meaning for each setting.
+func (cfg *config) validateResourceLimits() error {
+	// Peer counts are reported as int32. The sync manager also uses a
+	// channel sized to three times the peer count.
+	maxPeers := min(math.MaxInt32, math.MaxInt/3)
+	switch {
+	case cfg.MaxPeers < 0 || cfg.MaxPeers > maxPeers:
+		return fmt.Errorf("maxpeers must be between 0 and %d", maxPeers)
+	case cfg.RPCMaxClients < 0:
+		return errors.New("rpcmaxclients must be non-negative")
+	case cfg.RPCMaxWebsockets < 0:
+		return errors.New("rpcmaxwebsockets must be non-negative")
+	case cfg.RPCMaxConcurrentReqs < 0:
+		return errors.New("rpcmaxconcurrentreqs must be non-negative")
+	case cfg.FreeTxRelayLimit < 0 || math.IsNaN(cfg.FreeTxRelayLimit) ||
+		math.IsInf(cfg.FreeTxRelayLimit*10*1000, 0):
+		return errors.New("limitfreerelay must specify a finite non-negative byte limit")
+	case cfg.MinRelayTxFee < 0 || math.IsNaN(cfg.MinRelayTxFee) ||
+		cfg.MinRelayTxFee*btcutil.SatoshiPerBitcoin >= 1<<63:
+		return errors.New("minrelaytxfee must fit in a non-negative satoshi amount")
+	case cfg.Prune > math.MaxUint64>>20:
+		return errors.New("prune overflows the byte limit")
+	// The UTXO cache sizes its initial map using a native int.
+	case cfg.UtxoCacheMaxSizeMiB > math.MaxInt>>20:
+		return errors.New("utxocachemaxsize overflows the native byte count")
+	}
+	return nil
 }
 
 // newConfigParser returns a new command line flags parser.
@@ -466,7 +507,7 @@ func loadConfig() (*config, []string, error) {
 	_, err := preParser.Parse()
 	if err != nil {
 		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stdout, err)
 			return nil, nil, err
 		}
 	}
@@ -697,7 +738,10 @@ func loadConfig() (*config, []string, error) {
 
 	// Initialize log rotation.  After log rotation has been initialized, the
 	// logger variables may be used.
-	initLogRotator(filepath.Join(cfg.LogDir, defaultLogFilename))
+	if err := initLogRotator(filepath.Join(cfg.LogDir, defaultLogFilename)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
+	}
 
 	// Parse, validate, and set debug log level(s).
 	if err := parseAndSetDebugLevels(cfg.DebugLevel); err != nil {
@@ -843,10 +887,8 @@ func loadConfig() (*config, []string, error) {
 		}
 	}
 
-	if cfg.RPCMaxConcurrentReqs < 0 {
-		str := "%s: The rpcmaxconcurrentreqs option may " +
-			"not be less than 0 -- parsed [%d]"
-		err := fmt.Errorf(str, funcName, cfg.RPCMaxConcurrentReqs)
+	if err := cfg.validateResourceLimits(); err != nil {
+		err := fmt.Errorf("%s: %w", funcName, err)
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprintln(os.Stderr, usageMessage)
 		return nil, nil, err
@@ -898,11 +940,6 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Limit the block priority and minimum block sizes to max block size.
-	cfg.BlockPrioritySize = minUint32(cfg.BlockPrioritySize, cfg.BlockMaxSize)
-	cfg.BlockMinSize = minUint32(cfg.BlockMinSize, cfg.BlockMaxSize)
-	cfg.BlockMinWeight = minUint32(cfg.BlockMinWeight, cfg.BlockMaxWeight)
-
 	switch {
 	// If the max block size isn't set, but the max weight is, then we'll
 	// set the limit for the max block size to a safe limit so weight takes
@@ -919,6 +956,11 @@ func loadConfig() (*config, []string, error) {
 
 		cfg.BlockMaxWeight = cfg.BlockMaxSize * blockchain.WitnessScaleFactor
 	}
+
+	// Apply minimum and priority limits only after resolving both maxima.
+	cfg.BlockPrioritySize = minUint32(cfg.BlockPrioritySize, cfg.BlockMaxSize)
+	cfg.BlockMinSize = minUint32(cfg.BlockMinSize, cfg.BlockMaxSize)
+	cfg.BlockMinWeight = minUint32(cfg.BlockMinWeight, cfg.BlockMaxWeight)
 
 	// Look for illegal characters in the user agent comments.
 	for _, uaComment := range cfg.UserAgentComments {

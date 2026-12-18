@@ -5,108 +5,79 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btclog"
 	flags "github.com/jessevdk/go-flags"
 )
 
-const (
-	// blockDbNamePrefix is the prefix for the btcd block database.
-	blockDbNamePrefix = "blocks"
-)
+type usageError string
 
-var (
-	log             btclog.Logger
-	shutdownChannel = make(chan error)
-)
+func (e usageError) Error() string { return string(e) }
 
-// loadBlockDB opens the block database and returns a handle to it.
-func loadBlockDB() (database.DB, error) {
-	// The database name is based on the database type.
-	dbName := blockDbNamePrefix + "_" + cfg.DbType
-	dbPath := filepath.Join(cfg.DataDir, dbName)
-
-	log.Infof("Loading block database from '%s'", dbPath)
-	db, err := database.Open(cfg.DbType, dbPath, activeNetParams.Net)
-	if err != nil {
-		// Return the error if it's not because the database doesn't
-		// exist.
-		if dbErr, ok := err.(database.Error); !ok || dbErr.ErrorCode !=
-			database.ErrDbDoesNotExist {
-
-			return nil, err
-		}
-
-		// Create the db if it does not exist.
-		err = os.MkdirAll(cfg.DataDir, 0700)
-		if err != nil {
-			return nil, err
-		}
-		db, err = database.Create(cfg.DbType, dbPath, activeNetParams.Net)
-		if err != nil {
-			return nil, err
-		}
+// run keeps option defaults and output local to one invocation. Help is
+// successful, invalid usage returns 2, and operational failures return 1.
+func run(name string, args []string, out, errOut io.Writer) int {
+	backend := btclog.NewBackend(out)
+	cfg := &config{
+		DataDir: filepath.Join(btcutil.AppDataDir("btcd", false), "data"),
+		DbType:  "ffldb",
+		log:     backend.Logger("MAIN"),
+		out:     out,
 	}
-
-	log.Info("Block database loaded")
-	return db, nil
-}
-
-// realMain is the real main function for the utility.  It is necessary to work
-// around the fact that deferred functions do not run when os.Exit() is called.
-func realMain() error {
-	// Setup logging.
-	backendLogger := btclog.NewBackend(os.Stdout)
-	defer os.Stdout.Sync()
-	log = backendLogger.Logger("MAIN")
-	dbLog := backendLogger.Logger("BCDB")
+	dbLog := backend.Logger("BCDB")
 	dbLog.SetLevel(btclog.LevelDebug)
 	database.UseLogger(dbLog)
-
-	// Setup the parser options and commands.
-	appName := filepath.Base(os.Args[0])
-	appName = strings.TrimSuffix(appName, filepath.Ext(appName))
-	parserFlags := flags.Options(flags.HelpFlag | flags.PassDoubleDash)
-	parser := flags.NewNamedParser(appName, parserFlags)
-	parser.AddGroup("Global Options", "", cfg)
-	parser.AddCommand("insecureimport",
-		"Insecurely import bulk block data from bootstrap.dat",
-		"Insecurely import bulk block data from bootstrap.dat.  "+
-			"WARNING: This is NOT secure because it does NOT "+
-			"verify chain rules.  It is only provided for testing "+
-			"purposes.", &importCfg)
-	parser.AddCommand("loadheaders",
-		"Time how long to load headers for all blocks in the database",
-		"", &headersCfg)
-	parser.AddCommand("fetchblock",
-		"Fetch the specific block hash from the database", "",
-		&fetchBlockCfg)
-	parser.AddCommand("fetchblockregion",
-		"Fetch the specified block region from the database", "",
-		&blockRegionCfg)
-
-	// Parse command line and invoke the Execute function for the specified
-	// command.
-	if _, err := parser.Parse(); err != nil {
-		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			parser.WriteHelp(os.Stderr)
-		} else {
-			log.Error(err)
-		}
-
-		return err
+	parser := flags.NewNamedParser(name, flags.HelpFlag|flags.PassDoubleDash)
+	if _, err := parser.AddGroup("Global Options", "", cfg); err != nil {
+		fmt.Fprintln(errOut, err)
+		return 1
 	}
-
-	return nil
+	for _, command := range []struct {
+		name, summary, description string
+		options                    any
+	}{
+		{"insecureimport", "Import raw blocks for testing only",
+			"WARNING: This test tool does not verify chain rules or build a usable node chain state. Use a disposable database.",
+			&importCmd{cfg: cfg, InFile: "bootstrap.dat", Progress: 10}},
+		{"loadheaders", "Time loading and checking all block headers", "", &headersCmd{cfg: cfg}},
+		{"fetchblock", "Fetch a block by hash", "", &fetchBlockCmd{cfg: cfg}},
+		{"fetchblockregion", "Fetch a region of a block", "", &blockRegionCmd{cfg: cfg}},
+	} {
+		if _, err := parser.AddCommand(command.name, command.summary, command.description, command.options); err != nil {
+			fmt.Fprintln(errOut, err)
+			return 1
+		}
+	}
+	_, err := parser.ParseArgs(args)
+	if err == nil {
+		return 0
+	}
+	var parseErr *flags.Error
+	var usage usageError
+	if errors.As(err, &parseErr) {
+		if parseErr.Type == flags.ErrHelp {
+			parser.WriteHelp(out)
+			return 0
+		}
+		fmt.Fprintln(errOut, err)
+		return 2
+	}
+	fmt.Fprintln(errOut, err)
+	if errors.As(err, &usage) {
+		return 2
+	}
+	return 1
 }
 
 func main() {
-	// Work around defer not working after os.Exit()
-	if err := realMain(); err != nil {
-		os.Exit(1)
-	}
+	name := filepath.Base(os.Args[0])
+	os.Exit(run(strings.TrimSuffix(name, filepath.Ext(name)), os.Args[1:], os.Stdout, os.Stderr))
 }

@@ -1620,7 +1620,7 @@ func (b *BlockChain) HeightRange(startHeight, endHeight int32) ([]chainhash.Hash
 	}
 
 	// Limit the ending height to the latest height of the chain.
-	if endHeight > latestHeight+1 {
+	if endHeight > latestHeight {
 		endHeight = latestHeight + 1
 	}
 
@@ -1658,11 +1658,14 @@ func (b *BlockChain) HeightToHashRange(startHeight int32,
 			startHeight, endHeight)
 	}
 
-	resultsLength := int(endHeight - startHeight + 1)
-	if resultsLength > maxResults {
+	// The inclusive count can be one larger than the largest height.
+	// Check the limit before narrowing it to a native slice length.
+	count := int64(endHeight) - int64(startHeight) + 1
+	if count > int64(maxResults) {
 		return nil, fmt.Errorf("number of results (%d) would exceed max (%d)",
-			resultsLength, maxResults)
+			count, maxResults)
 	}
+	resultsLength := int(count)
 
 	// Walk backwards from endHeight to startHeight, collecting block hashes.
 	node := endNode
@@ -1676,10 +1679,15 @@ func (b *BlockChain) HeightToHashRange(startHeight int32,
 
 // IntervalBlockHashes returns hashes for all blocks that are ancestors of
 // endHash where the block height is a positive multiple of interval.
+// The interval must be positive.
 //
 // This function is safe for concurrent access.
 func (b *BlockChain) IntervalBlockHashes(endHash *chainhash.Hash, interval int,
 ) ([]chainhash.Hash, error) {
+
+	if interval <= 0 {
+		return nil, fmt.Errorf("block interval must be positive, got %d", interval)
+	}
 
 	endNode := b.index.LookupNode(endHash)
 	if endNode == nil {
@@ -1697,7 +1705,7 @@ func (b *BlockChain) IntervalBlockHashes(endHash *chainhash.Hash, interval int,
 	defer b.bestChain.mtx.Unlock()
 
 	blockNode := endNode
-	for index := int(endHeight) / interval; index > 0; index-- {
+	for index := resultsLength; index > 0; index-- {
 		// Use the bestChain chainView for faster lookups once lookup intersects
 		// the best chain.
 		blockHeight := int32(index * interval)
@@ -1730,6 +1738,10 @@ func (b *BlockChain) IntervalBlockHashes(endHash *chainhash.Hash, interval int,
 //
 // This function MUST be called with the chain state lock held (for reads).
 func (b *BlockChain) locateInventory(locator BlockLocator, hashStop *chainhash.Hash, maxEntries uint32) (*blockNode, uint32) {
+	if maxEntries == 0 {
+		return nil, 0
+	}
+
 	// There are no block locators so a specific block is being requested
 	// as identified by the stop hash.
 	stopNode := b.index.LookupNode(hashStop)
@@ -1803,7 +1815,7 @@ func (b *BlockChain) locateBlocks(locator BlockLocator, hashStop *chainhash.Hash
 
 // LocateBlocks returns the hashes of the blocks after the first known block in
 // the locator until the provided stop hash is reached, or up to the provided
-// max number of block hashes.
+// max number of block hashes. A zero limit always returns no hashes.
 //
 // In addition, there are two special cases:
 //

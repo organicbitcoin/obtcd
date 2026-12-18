@@ -38,8 +38,9 @@ func (f *fakeRPCCaller) Call(ctx context.Context, method string, params []interf
 }
 
 func TestStatusCollectorSnapshot(t *testing.T) {
+	hash := strings.Repeat("a", 64)
 	tips := []*btcjson.GetChainTipsResult{
-		{Height: 120, Hash: "active-hash", Status: "active"},
+		{Height: 120, Hash: hash, Status: "active"},
 		{Height: 119, Hash: "fork-hash", Status: "valid-fork"},
 	}
 	fake := &fakeRPCCaller{
@@ -48,14 +49,14 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 				Chain:                "obtctestnet",
 				Blocks:               120,
 				Headers:              123,
-				BestBlockHash:        "best",
+				BestBlockHash:        hash,
 				Difficulty:           1.5,
 				MedianTime:           1000,
 				InitialBlockDownload: false,
 				VerificationProgress: 0.99,
 			},
 			"getblockheader": btcjson.GetBlockHeaderVerboseResult{
-				Hash: "best",
+				Hash: hash, Height: 120,
 				Time: 2000,
 			},
 			"getpeerinfo": []btcjson.GetPeerInfoResult{
@@ -78,7 +79,7 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 				Enabled:            true,
 				Root:               "root",
 				TipHeight:          120,
-				TipHash:            "tip",
+				TipHash:            hash,
 				EnableAtHeight:     100,
 				Active:             true,
 				ActiveAtNextHeight: true,
@@ -127,12 +128,14 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 }
 
 func TestStatusCollectorOptionalWarnings(t *testing.T) {
+	hash := strings.Repeat("a", 64)
 	fake := &fakeRPCCaller{
 		results: map[string]interface{}{
-			"getblockchaininfo": btcjson.GetBlockChainInfoResult{Chain: "obtcmainnet", Blocks: 1, Headers: 1},
+			"getblockchaininfo": btcjson.GetBlockChainInfoResult{Chain: "obtcmainnet", Blocks: 1, Headers: 1, BestBlockHash: hash},
+			"getblockheader":    btcjson.GetBlockHeaderVerboseResult{Hash: hash, Height: 1, Time: 2000},
 			"getpeerinfo":       []btcjson.GetPeerInfoResult{},
 			"getmempoolinfo":    btcjson.GetMempoolInfoResult{},
-			"getchaintips":      []*btcjson.GetChainTipsResult{{Height: 1, Hash: "h", Status: "active"}},
+			"getchaintips":      []*btcjson.GetChainTipsResult{{Height: 1, Hash: hash, Status: "active"}},
 		},
 		errs: map[string]error{
 			"getexpiryindexstats": errors.New("disabled"),
@@ -155,12 +158,13 @@ func TestStatusCollectorOptionalWarnings(t *testing.T) {
 }
 
 func TestStatusServerHandlers(t *testing.T) {
+	hash := strings.Repeat("a", 64)
 	fake := &fakeRPCCaller{
 		results: map[string]interface{}{
-			"getblockchaininfo":   btcjson.GetBlockChainInfoResult{Chain: "obtcmainnet", Blocks: 1, Headers: 1, BestBlockHash: "best"},
+			"getblockchaininfo":   btcjson.GetBlockChainInfoResult{Chain: "obtcmainnet", Blocks: 1, Headers: 1, BestBlockHash: hash},
 			"getpeerinfo":         []btcjson.GetPeerInfoResult{},
 			"getmempoolinfo":      btcjson.GetMempoolInfoResult{},
-			"getchaintips":        []*btcjson.GetChainTipsResult{{Height: 1, Hash: "best", Status: "active"}},
+			"getchaintips":        []*btcjson.GetChainTipsResult{{Height: 1, Hash: hash, Status: "active"}},
 			"getexpiryindexstats": btcjson.ExpiryIndexStatsResult{Disabled: true},
 			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{Enabled: false},
 			"getreapplan":         btcjson.GetReapPlanResult{Enabled: false},

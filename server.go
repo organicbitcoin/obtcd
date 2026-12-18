@@ -208,6 +208,7 @@ type server struct {
 	shutdownSched int32
 	startupTime   int64
 
+	lifecycleMu          sync.Mutex // Serializes Start and Stop.
 	chainParams          *chaincfg.Params
 	addrManager          *addrmgr.AddrManager
 	connManager          *connmgr.ConnManager
@@ -229,10 +230,16 @@ type server struct {
 	peerHeightsUpdate    chan updatePeerHeightsMsg
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
+	shutdownDone         chan struct{}
 	nat                  NAT
 	db                   database.DB
 	timeSource           blockchain.MedianTimeSource
 	services             wire.ServiceFlag
+
+	// Persistent targets outlive their current socket. They are registered
+	// during construction or by the peer handler, which is the only
+	// goroutine accessing this map once the server starts.
+	persistentRequests map[*connmgr.ConnReq]string
 
 	// The following fields are used for optional indexes.  They will be nil
 	// if the associated index is not enabled.  These fields are set during
@@ -544,10 +551,21 @@ func (sp *serverPeer) OnVerAck(_ *peer.Peer, _ *wire.MsgVerAck) {
 	sp.server.AddPeer(sp)
 }
 
+// matchesTxFilters applies the peer's fee threshold before a bloom
+// match can update the filter. Announced and requested transaction
+// inventories use the same criteria. Explicit getdata requests do not.
+func (sp *serverPeer) matchesTxFilters(desc *mempool.TxDesc) bool {
+	minimum := atomic.LoadInt64(&sp.feeFilter)
+	if minimum > 0 && desc.FeePerKB < minimum {
+		return false
+	}
+	return !sp.filter.IsLoaded() || sp.filter.MatchTxAndUpdate(desc.Tx)
+}
+
 // OnMemPool is invoked when a peer receives a mempool bitcoin message.
 // It creates and sends an inventory message with the contents of the memory
-// pool up to the maximum inventory allowed per message.  When the peer has a
-// bloom filter loaded, the contents are filtered accordingly.
+// pool up to the maximum allowed per message,
+// subject to the peer's fee and bloom filters.
 func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
 	// Only allow mempool requests if the server has bloom filtering
 	// enabled.
@@ -576,15 +594,13 @@ func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
 	invMsg := wire.NewMsgInvSizeHint(uint(len(txDescs)))
 
 	for _, txDesc := range txDescs {
-		// Either add all transactions when there is no bloom filter,
-		// or only the transactions that match the filter when there is
-		// one.
-		if !sp.filter.IsLoaded() || sp.filter.MatchTxAndUpdate(txDesc.Tx) {
-			iv := wire.NewInvVect(wire.InvTypeTx, txDesc.Tx.Hash())
-			invMsg.AddInvVect(iv)
-			if len(invMsg.InvList)+1 > wire.MaxInvPerMsg {
-				break
-			}
+		if !sp.matchesTxFilters(txDesc) {
+			continue
+		}
+		iv := wire.NewInvVect(wire.InvTypeTx, txDesc.Tx.Hash())
+		invMsg.AddInvVect(iv)
+		if len(invMsg.InvList) == wire.MaxInvPerMsg {
+			break
 		}
 	}
 
@@ -661,7 +677,7 @@ func (sp *serverPeer) OnInv(_ *peer.Peer, msg *wire.MsgInv) {
 
 	newInv := wire.NewMsgInvSizeHint(uint(len(msg.InvList)))
 	for _, invVect := range msg.InvList {
-		if invVect.Type == wire.InvTypeTx {
+		if invVect.Type&^wire.InvWitnessFlag == wire.InvTypeTx {
 			peerLog.Tracef("Ignoring tx %v in inv from %v -- "+
 				"blocksonly enabled", invVect.Hash, sp)
 			if sp.ProtocolVersion() >= wire.BIP0037Version {
@@ -832,40 +848,25 @@ func (s *server) pushInventory(sp *serverPeer, iv *wire.InvVect,
 // OnGetBlocks is invoked when a peer receives a getblocks bitcoin
 // message.
 func (sp *serverPeer) OnGetBlocks(_ *peer.Peer, msg *wire.MsgGetBlocks) {
-	// Find the most recent known block in the best chain based on the block
-	// locator and fetch all of the block hashes after it until either
-	// wire.MaxBlocksPerMsg have been fetched or the provided stop hash is
-	// encountered.
-	//
-	// Use the block after the genesis block if no other blocks in the
-	// provided locator are known.  This does mean the client will start
-	// over with the genesis block if unknown block locators are provided.
-	//
-	// This mirrors the behavior in the reference implementation.
-	chain := sp.server.chain
-	hashList := chain.LocateBlocks(msg.BlockLocatorHashes, &msg.HashStop,
-		wire.MaxBlocksPerMsg)
-
-	// Generate inventory message.
-	invMsg := wire.NewMsgInv()
-	for i := range hashList {
-		iv := wire.NewInvVect(wire.InvTypeBlock, &hashList[i])
-		invMsg.AddInvVect(iv)
+	// Each locator replaces the previous continuation, even if the
+	// new request finds no blocks. Look ahead by one to distinguish an
+	// exact stop or tip from a response that needs a follow-up request.
+	sp.continueHash = nil
+	hashes := sp.server.chain.LocateBlocks(msg.BlockLocatorHashes, &msg.HashStop,
+		wire.MaxBlocksPerMsg+1)
+	if len(hashes) == 0 {
+		return
 	}
-
-	// Send the inventory message if there is anything to send.
-	if len(invMsg.InvList) > 0 {
-		invListLen := len(invMsg.InvList)
-		if invListLen == wire.MaxBlocksPerMsg {
-			// Intentionally use a copy of the final hash so there
-			// is not a reference into the inventory slice which
-			// would prevent the entire slice from being eligible
-			// for GC as soon as it's sent.
-			continueHash := invMsg.InvList[invListLen-1].Hash
-			sp.continueHash = &continueHash
-		}
-		sp.QueueMessage(invMsg, nil)
+	if len(hashes) > wire.MaxBlocksPerMsg {
+		hashes = hashes[:wire.MaxBlocksPerMsg]
+		last := hashes[len(hashes)-1]
+		sp.continueHash = &last
 	}
+	inv := wire.NewMsgInvSizeHint(uint(len(hashes)))
+	for i := range hashes {
+		inv.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &hashes[i]))
+	}
+	sp.QueueMessage(inv, nil)
 }
 
 // OnGetHeaders is invoked when a peer receives a getheaders bitcoin
@@ -897,328 +898,180 @@ func (sp *serverPeer) OnGetHeaders(_ *peer.Peer, msg *wire.MsgGetHeaders) {
 	sp.QueueMessage(&wire.MsgHeaders{Headers: blockHeaders}, nil)
 }
 
-// OnGetCFilters is invoked when a peer receives a getcfilters bitcoin message.
+// The compact filter index follows the active chain only. A node may
+// serve blocks without maintaining this optional index.
+func (s *server) canServeFilters(filterType wire.FilterType, stop *chainhash.Hash) bool {
+	return s.cfIndex != nil && filterType == wire.GCSFilterRegular &&
+		s.syncManager.IsCurrent() && s.chain.MainChainHasBlock(stop)
+}
+
+func filterBlockHashes(hashes []chainhash.Hash) []*chainhash.Hash {
+	ptrs := make([]*chainhash.Hash, len(hashes))
+	for i := range hashes {
+		ptrs[i] = &hashes[i]
+	}
+	return ptrs
+}
+
+// OnGetCFilters serves a complete range of committed filters.
 func (sp *serverPeer) OnGetCFilters(_ *peer.Peer, msg *wire.MsgGetCFilters) {
-	// Ignore getcfilters requests if not in sync.
-	if !sp.server.syncManager.IsCurrent() {
+	s := sp.server
+	if !s.canServeFilters(msg.FilterType, &msg.StopHash) {
 		return
 	}
-
-	// We'll also ensure that the remote party is requesting a set of
-	// filters that we actually currently maintain.
-	switch msg.FilterType {
-	case wire.GCSFilterRegular:
-		break
-
-	default:
-		peerLog.Debug("Filter request for unknown filter: %v",
-			msg.FilterType)
-		return
-	}
-
-	hashes, err := sp.server.chain.HeightToHashRange(
-		int32(msg.StartHeight), &msg.StopHash, wire.MaxGetCFiltersReqRange,
-	)
+	hashes, err := s.chain.HeightToHashRange(int32(msg.StartHeight), &msg.StopHash, wire.MaxGetCFiltersReqRange)
 	if err != nil {
 		peerLog.Debugf("Invalid getcfilters request: %v", err)
 		return
 	}
-
-	// Create []*chainhash.Hash from []chainhash.Hash to pass to
-	// FiltersByBlockHashes.
-	hashPtrs := make([]*chainhash.Hash, len(hashes))
-	for i := range hashes {
-		hashPtrs[i] = &hashes[i]
-	}
-
-	filters, err := sp.server.cfIndex.FiltersByBlockHashes(
-		hashPtrs, msg.FilterType,
-	)
+	filters, err := s.cfIndex.FiltersByBlockHashes(filterBlockHashes(hashes), msg.FilterType)
 	if err != nil {
 		peerLog.Errorf("Error retrieving cfilters: %v", err)
 		return
 	}
-
-	for i, filterBytes := range filters {
-		if len(filterBytes) == 0 {
-			peerLog.Warnf("Could not obtain cfilter for %v",
-				hashes[i])
+	// A missing entry must not leave the peer with only a prefix.
+	for i, data := range filters {
+		if len(data) == 0 || len(data) > wire.MaxCFilterDataSize {
+			peerLog.Warnf("Invalid or missing cfilter for %v", hashes[i])
 			return
 		}
-
-		filterMsg := wire.NewMsgCFilter(
-			msg.FilterType, &hashes[i], filterBytes,
-		)
-		sp.QueueMessage(filterMsg, nil)
+	}
+	if !s.chain.MainChainHasBlock(&msg.StopHash) {
+		return
+	}
+	for i, data := range filters {
+		sp.QueueMessage(wire.NewMsgCFilter(msg.FilterType, &hashes[i], data), nil)
 	}
 }
 
-// OnGetCFHeaders is invoked when a peer receives a getcfheader bitcoin message.
+// OnGetCFHeaders serves the filter hashes and preceding filter header.
 func (sp *serverPeer) OnGetCFHeaders(_ *peer.Peer, msg *wire.MsgGetCFHeaders) {
-	// Ignore getcfilterheader requests if not in sync.
-	if !sp.server.syncManager.IsCurrent() {
+	s := sp.server
+	if msg.StartHeight > math.MaxInt32 || !s.canServeFilters(msg.FilterType, &msg.StopHash) {
 		return
 	}
-
-	// We'll also ensure that the remote party is requesting a set of
-	// headers for filters that we actually currently maintain.
-	switch msg.FilterType {
-	case wire.GCSFilterRegular:
-		break
-
-	default:
-		peerLog.Debug("Filter request for unknown headers for "+
-			"filter: %v", msg.FilterType)
-		return
+	start := int32(msg.StartHeight)
+	limit := wire.MaxCFHeadersPerMsg
+	if start > 0 {
+		// Include the predecessor in the same ancestry lookup.
+		start--
+		limit++
 	}
-
-	startHeight := int32(msg.StartHeight)
-	maxResults := wire.MaxCFHeadersPerMsg
-
-	// If StartHeight is positive, fetch the predecessor block hash so we
-	// can populate the PrevFilterHeader field.
-	if msg.StartHeight > 0 {
-		startHeight--
-		maxResults++
-	}
-
-	// Fetch the hashes from the block index.
-	hashList, err := sp.server.chain.HeightToHashRange(
-		startHeight, &msg.StopHash, maxResults,
-	)
+	hashes, err := s.chain.HeightToHashRange(start, &msg.StopHash, limit)
 	if err != nil {
 		peerLog.Debugf("Invalid getcfheaders request: %v", err)
-	}
-
-	// This is possible if StartHeight is one greater that the height of
-	// StopHash, and we pull a valid range of hashes including the previous
-	// filter header.
-	if len(hashList) == 0 || (msg.StartHeight > 0 && len(hashList) == 1) {
-		peerLog.Debug("No results for getcfheaders request")
 		return
 	}
-
-	// Create []*chainhash.Hash from []chainhash.Hash to pass to
-	// FilterHeadersByBlockHashes.
-	hashPtrs := make([]*chainhash.Hash, len(hashList))
-	for i := range hashList {
-		hashPtrs[i] = &hashList[i]
-	}
-
-	// Fetch the raw filter hash bytes from the database for all blocks.
-	filterHashes, err := sp.server.cfIndex.FilterHashesByBlockHashes(
-		hashPtrs, msg.FilterType,
-	)
-	if err != nil {
-		peerLog.Errorf("Error retrieving cfilter hashes: %v", err)
-		return
-	}
-
-	// Generate cfheaders message and send it.
-	headersMsg := wire.NewMsgCFHeaders()
-
-	// Populate the PrevFilterHeader field.
+	reply := wire.NewMsgCFHeaders()
+	reply.FilterType = msg.FilterType
+	reply.StopHash = msg.StopHash
 	if msg.StartHeight > 0 {
-		prevBlockHash := &hashList[0]
-
-		// Fetch the raw committed filter header bytes from the
-		// database.
-		headerBytes, err := sp.server.cfIndex.FilterHeaderByBlockHash(
-			prevBlockHash, msg.FilterType)
+		if len(hashes) < 2 {
+			return
+		}
+		raw, err := s.cfIndex.FilterHeaderByBlockHash(&hashes[0], msg.FilterType)
 		if err != nil {
 			peerLog.Errorf("Error retrieving CF header: %v", err)
 			return
 		}
-		if len(headerBytes) == 0 {
-			peerLog.Warnf("Could not obtain CF header for %v", prevBlockHash)
+		if err := reply.PrevFilterHeader.SetBytes(raw); err != nil {
+			peerLog.Warnf("Invalid or missing CF header for %v", hashes[0])
 			return
 		}
-
-		// Deserialize the hash into PrevFilterHeader.
-		err = headersMsg.PrevFilterHeader.SetBytes(headerBytes)
-		if err != nil {
-			peerLog.Warnf("Committed filter header deserialize "+
-				"failed: %v", err)
-			return
-		}
-
-		hashList = hashList[1:]
-		filterHashes = filterHashes[1:]
+		hashes = hashes[1:]
 	}
-
-	// Populate HeaderHashes.
-	for i, hashBytes := range filterHashes {
-		if len(hashBytes) == 0 {
-			peerLog.Warnf("Could not obtain CF hash for %v", hashList[i])
-			return
-		}
-
-		// Deserialize the hash.
-		filterHash, err := chainhash.NewHash(hashBytes)
-		if err != nil {
-			peerLog.Warnf("Committed filter hash deserialize "+
-				"failed: %v", err)
-			return
-		}
-
-		headersMsg.AddCFHash(filterHash)
+	raw, err := s.cfIndex.FilterHashesByBlockHashes(filterBlockHashes(hashes), msg.FilterType)
+	if err != nil {
+		peerLog.Errorf("Error retrieving cfilter hashes: %v", err)
+		return
 	}
-
-	headersMsg.FilterType = msg.FilterType
-	headersMsg.StopHash = msg.StopHash
-
-	sp.QueueMessage(headersMsg, nil)
+	for i, data := range raw {
+		hash, err := chainhash.NewHash(data)
+		if err != nil {
+			peerLog.Warnf("Invalid or missing CF hash for %v", hashes[i])
+			return
+		}
+		if err := reply.AddCFHash(hash); err != nil {
+			peerLog.Warnf("Unable to append CF hash: %v", err)
+			return
+		}
+	}
+	if s.chain.MainChainHasBlock(&msg.StopHash) {
+		sp.QueueMessage(reply, nil)
+	}
 }
 
-// OnGetCFCheckpt is invoked when a peer receives a getcfcheckpt bitcoin message.
-func (sp *serverPeer) OnGetCFCheckpt(_ *peer.Peer, msg *wire.MsgGetCFCheckpt) {
-	// Ignore getcfcheckpt requests if not in sync.
-	if !sp.server.syncManager.IsCurrent() {
-		return
+// filterCheckpoints returns an immutable snapshot. Message serialization
+// can continue after QueueMessage returns, so a later extension or reorg
+// must never modify any previously published backing array.
+func (s *server) filterCheckpoints(kind wire.FilterType, hashes []chainhash.Hash) ([]cfHeaderKV, error) {
+	s.cfCheckptCachesMtx.RLock()
+	cached := s.cfCheckptCaches[kind]
+	s.cfCheckptCachesMtx.RUnlock()
+
+	// Matching block hashes imply identical ancestry through that point.
+	common := min(len(cached), len(hashes))
+	for common > 0 && cached[common-1].blockHash != hashes[common-1] {
+		common--
+	}
+	if common == len(hashes) {
+		return cached[:common], nil
 	}
 
-	// We'll also ensure that the remote party is requesting a set of
-	// checkpoints for filters that we actually currently maintain.
-	switch msg.FilterType {
-	case wire.GCSFilterRegular:
-		break
-
-	default:
-		peerLog.Debug("Filter request for unknown checkpoints for "+
-			"filter: %v", msg.FilterType)
-		return
-	}
-
-	// Now that we know the client is fetching a filter that we know of,
-	// we'll fetch the block hashes et each check point interval so we can
-	// compare against our cache, and create new check points if necessary.
-	blockHashes, err := sp.server.chain.IntervalBlockHashes(
-		&msg.StopHash, wire.CFCheckptInterval,
-	)
+	missing := filterBlockHashes(hashes[common:])
+	headers, err := s.cfIndex.FilterHeadersByBlockHashes(missing, kind)
 	if err != nil {
-		peerLog.Debugf("Invalid getcfilters request: %v", err)
+		return nil, err
+	}
+	entries := make([]cfHeaderKV, len(hashes))
+	copy(entries, cached[:common])
+	for i, raw := range headers {
+		entry := &entries[common+i]
+		entry.blockHash = *missing[i]
+		if err := entry.filterHeader.SetBytes(raw); err != nil {
+			return nil, fmt.Errorf("invalid or missing CF header for %v: %w", entry.blockHash, err)
+		}
+	}
+
+	// A concurrent request might already have cached a longer prefix
+	// of this same branch. Retain it when the two snapshots agree.
+	last := len(entries) - 1
+	s.cfCheckptCachesMtx.Lock()
+	current := s.cfCheckptCaches[kind]
+	if len(current) <= len(entries) || current[last].blockHash != entries[last].blockHash {
+		s.cfCheckptCaches[kind] = entries
+	}
+	s.cfCheckptCachesMtx.Unlock()
+	return entries, nil
+}
+
+// OnGetCFCheckpt serves filter headers at each checkpoint interval.
+func (sp *serverPeer) OnGetCFCheckpt(_ *peer.Peer, msg *wire.MsgGetCFCheckpt) {
+	s := sp.server
+	if !s.canServeFilters(msg.FilterType, &msg.StopHash) {
 		return
 	}
-
-	checkptMsg := wire.NewMsgCFCheckpt(
-		msg.FilterType, &msg.StopHash, len(blockHashes),
-	)
-
-	// Fetch the current existing cache so we can decide if we need to
-	// extend it or if its adequate as is.
-	sp.server.cfCheckptCachesMtx.RLock()
-	checkptCache := sp.server.cfCheckptCaches[msg.FilterType]
-
-	// If the set of block hashes is beyond the current size of the cache,
-	// then we'll expand the size of the cache and also retain the write
-	// lock.
-	var updateCache bool
-	if len(blockHashes) > len(checkptCache) {
-		// Now that we know we'll need to modify the size of the cache,
-		// we'll release the read lock and grab the write lock to
-		// possibly expand the cache size.
-		sp.server.cfCheckptCachesMtx.RUnlock()
-
-		sp.server.cfCheckptCachesMtx.Lock()
-		defer sp.server.cfCheckptCachesMtx.Unlock()
-
-		// Now that we have the write lock, we'll check again as it's
-		// possible that the cache has already been expanded.
-		checkptCache = sp.server.cfCheckptCaches[msg.FilterType]
-
-		// If we still need to expand the cache, then We'll mark that
-		// we need to update the cache for below and also expand the
-		// size of the cache in place.
-		if len(blockHashes) > len(checkptCache) {
-			updateCache = true
-
-			additionalLength := len(blockHashes) - len(checkptCache)
-			newEntries := make([]cfHeaderKV, additionalLength)
-
-			peerLog.Infof("Growing size of checkpoint cache from %v to %v "+
-				"block hashes", len(checkptCache), len(blockHashes))
-
-			checkptCache = append(
-				sp.server.cfCheckptCaches[msg.FilterType],
-				newEntries...,
-			)
-		}
-	} else {
-		// Otherwise, we'll hold onto the read lock for the remainder
-		// of this method.
-		defer sp.server.cfCheckptCachesMtx.RUnlock()
-
-		peerLog.Tracef("Serving stale cache of size %v",
-			len(checkptCache))
+	hashes, err := s.chain.IntervalBlockHashes(&msg.StopHash, wire.CFCheckptInterval)
+	if err != nil {
+		peerLog.Debugf("Invalid getcfcheckpt request: %v", err)
+		return
 	}
-
-	// Now that we know the cache is of an appropriate size, we'll iterate
-	// backwards until the find the block hash. We do this as it's possible
-	// a re-org has occurred so items in the db are now in the main china
-	// while the cache has been partially invalidated.
-	var forkIdx int
-	for forkIdx = len(blockHashes); forkIdx > 0; forkIdx-- {
-		if checkptCache[forkIdx-1].blockHash == blockHashes[forkIdx-1] {
-			break
-		}
-	}
-
-	// Now that we know the how much of the cache is relevant for this
-	// query, we'll populate our check point message with the cache as is.
-	// Shortly below, we'll populate the new elements of the cache.
-	for i := 0; i < forkIdx; i++ {
-		checkptMsg.AddCFHeader(&checkptCache[i].filterHeader)
-	}
-
-	// We'll now collect the set of hashes that are beyond our cache so we
-	// can look up the filter headers to populate the final cache.
-	blockHashPtrs := make([]*chainhash.Hash, 0, len(blockHashes)-forkIdx)
-	for i := forkIdx; i < len(blockHashes); i++ {
-		blockHashPtrs = append(blockHashPtrs, &blockHashes[i])
-	}
-	filterHeaders, err := sp.server.cfIndex.FilterHeadersByBlockHashes(
-		blockHashPtrs, msg.FilterType,
-	)
+	entries, err := s.filterCheckpoints(msg.FilterType, hashes)
 	if err != nil {
 		peerLog.Errorf("Error retrieving cfilter headers: %v", err)
 		return
 	}
-
-	// Now that we have the full set of filter headers, we'll add them to
-	// the checkpoint message, and also update our cache in line.
-	for i, filterHeaderBytes := range filterHeaders {
-		if len(filterHeaderBytes) == 0 {
-			peerLog.Warnf("Could not obtain CF header for %v",
-				blockHashPtrs[i])
+	if !s.chain.MainChainHasBlock(&msg.StopHash) {
+		return
+	}
+	reply := wire.NewMsgCFCheckpt(msg.FilterType, &msg.StopHash, len(entries))
+	for i := range entries {
+		if err := reply.AddCFHeader(&entries[i].filterHeader); err != nil {
+			peerLog.Warnf("Unable to append CF checkpoint: %v", err)
 			return
 		}
-
-		filterHeader, err := chainhash.NewHash(filterHeaderBytes)
-		if err != nil {
-			peerLog.Warnf("Committed filter header deserialize "+
-				"failed: %v", err)
-			return
-		}
-
-		checkptMsg.AddCFHeader(filterHeader)
-
-		// If the new main chain is longer than what's in the cache,
-		// then we'll override it beyond the fork point.
-		if updateCache {
-			checkptCache[forkIdx+i] = cfHeaderKV{
-				blockHash:    blockHashes[forkIdx+i],
-				filterHeader: *filterHeader,
-			}
-		}
 	}
-
-	// Finally, we'll update the cache if we need to, and send the final
-	// message back to the requesting peer.
-	if updateCache {
-		sp.server.cfCheckptCaches[msg.FilterType] = checkptCache
-	}
-
-	sp.QueueMessage(checkptMsg, nil)
+	sp.QueueMessage(reply, nil)
 }
 
 // enforceNodeBloomFlag disconnects the peer if the server is not configured to
@@ -1543,7 +1396,10 @@ func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data interface{}) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}
+	select {
+	case s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}:
+	case <-s.quit:
+	}
 }
 
 // RemoveRebroadcastInventory removes 'iv' from the list of items to be
@@ -1554,7 +1410,10 @@ func (s *server) RemoveRebroadcastInventory(iv *wire.InvVect) {
 		return
 	}
 
-	s.modifyRebroadcastInv <- broadcastInventoryDel(iv)
+	select {
+	case s.modifyRebroadcastInv <- broadcastInventoryDel(iv):
+	case <-s.quit:
+	}
 }
 
 // relayTransactions generates and relays inventory vectors for all of the
@@ -1759,6 +1618,15 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		return false
 	}
 
+	// A handshake may finish after an operator removed and even
+	// re-added the same address. Only the current request may join.
+	if sp.persistent {
+		if _, ok := s.persistentRequests[sp.connReq]; !ok {
+			sp.Disconnect()
+			return false
+		}
+	}
+
 	// Disconnect peers with unwanted user agents.
 	if sp.HasUndesiredUserAgent(s.agentBlacklist, s.agentWhitelist) {
 		sp.Disconnect()
@@ -1877,7 +1745,11 @@ func (s *server) handleDonePeerMsg(state *peerState, sp *serverPeer) {
 	if !sp.Inbound() {
 		switch {
 		case sp.persistent:
-			s.connManager.Disconnect(sp.connReq.ID())
+			// Explicit removal has already retired the request. Only
+			// an ordinary loss should schedule a reconnect.
+			if _, ok := s.persistentRequests[sp.connReq]; ok {
+				s.connManager.Disconnect(sp.connReq.ID())
+			}
 
 		// If this isn't a persistent peer, but we failed a v2
 		// handshake, then we'll disconnect, but trigger a reconnect so
@@ -1960,19 +1832,8 @@ func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 				return
 			}
 
-			// Don't relay the transaction if the transaction fee-per-kb
-			// is less than the peer's feefilter.
-			feeFilter := atomic.LoadInt64(&sp.feeFilter)
-			if feeFilter > 0 && txD.FeePerKB < feeFilter {
+			if !sp.matchesTxFilters(txD) {
 				return
-			}
-
-			// Don't relay the transaction if there is a bloom
-			// filter loaded and the transaction doesn't match it.
-			if sp.filter.IsLoaded() {
-				if !sp.filter.MatchTxAndUpdate(txD.Tx) {
-					return
-				}
 			}
 		}
 
@@ -2014,8 +1875,16 @@ type getOutboundGroup struct {
 	reply chan int
 }
 
+// persistentPeerInfo is a snapshot of a configured outbound target,
+// including targets waiting for their first dial or a retry.
+type persistentPeerInfo struct {
+	address   string
+	resolved  string
+	connected bool
+}
+
 type getAddedNodesMsg struct {
-	reply chan []*serverPeer
+	reply chan []persistentPeerInfo
 }
 
 type disconnectNodeMsg struct {
@@ -2025,13 +1894,49 @@ type disconnectNodeMsg struct {
 
 type connectNodeMsg struct {
 	addr      string
+	dst       net.Addr
 	permanent bool
 	reply     chan error
 }
 
 type removeNodeMsg struct {
-	cmp   func(*serverPeer) bool
+	id    int32
+	addr  string
 	reply chan error
+}
+
+func (s *server) persistentRequest(addr string) *connmgr.ConnReq {
+	for req, name := range s.persistentRequests {
+		if addr == name || addr == req.Addr.String() {
+			return req
+		}
+	}
+	return nil
+}
+
+// connectOutbound records the original target before starting the dial.
+// RPCs can list or remove it immediately, including by its configured name.
+func (s *server) connectOutbound(addr string, dst net.Addr, permanent bool) {
+	req := &connmgr.ConnReq{Addr: dst, Permanent: permanent}
+	if permanent {
+		if s.persistentRequests == nil {
+			s.persistentRequests = make(map[*connmgr.ConnReq]string)
+		}
+		s.persistentRequests[req] = addr
+	}
+	go s.connManager.Connect(req)
+}
+
+// submitPeerQuery hands a query to the peer handler or stops waiting when
+// the server exits. The channel is unbuffered and only the active handler
+// receives from it, so a successful send always has exactly one reply.
+func (s *server) submitPeerQuery(msg interface{}) error {
+	select {
+	case s.query <- msg:
+		return nil
+	case <-s.quit:
+		return errors.New("peer handler is shutting down")
+	}
 }
 
 // handleQuery is the central handler for all queries and commands from other
@@ -2064,41 +1969,37 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			msg.reply <- errors.New("max peers reached")
 			return
 		}
-		for _, peer := range state.persistentPeers {
-			if peer.Addr() == msg.addr {
-				if msg.permanent {
-					msg.reply <- errors.New("peer already connected")
-				} else {
-					msg.reply <- errors.New("peer exists as a permanent peer")
-				}
-				return
+		if s.persistentRequest(msg.addr) != nil || s.persistentRequest(msg.dst.String()) != nil {
+			if msg.permanent {
+				msg.reply <- errors.New("peer already added")
+			} else {
+				msg.reply <- errors.New("peer exists as a permanent peer")
 			}
-		}
-
-		netAddr, err := addrStringToNetAddr(msg.addr)
-		if err != nil {
-			msg.reply <- err
 			return
 		}
-
-		// TODO: if too many, nuke a non-perm peer.
-		go s.connManager.Connect(&connmgr.ConnReq{
-			Addr:      netAddr,
-			Permanent: msg.permanent,
-		})
+		s.connectOutbound(msg.addr, msg.dst, msg.permanent)
 		msg.reply <- nil
+
 	case removeNodeMsg:
-		found := disconnectPeer(state.persistentPeers, msg.cmp, func(sp *serverPeer) {
-			// Keep group counts ok since we remove from
-			// the list now.
+		var req *connmgr.ConnReq
+		if msg.addr != "" {
+			req = s.persistentRequest(msg.addr)
+		} else if sp := state.persistentPeers[msg.id]; sp != nil {
+			req = sp.connReq
+		}
+		if req == nil {
+			msg.reply <- errors.New("peer not found")
+			return
+		}
+		delete(s.persistentRequests, req)
+		s.connManager.RemoveRequest(req)
+		disconnectPeer(state.persistentPeers, func(sp *serverPeer) bool {
+			return sp.connReq == req
+		}, func(sp *serverPeer) {
 			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
 		})
+		msg.reply <- nil
 
-		if found {
-			msg.reply <- nil
-		} else {
-			msg.reply <- errors.New("peer not found")
-		}
 	case getOutboundGroup:
 		count, ok := state.outboundGroups[msg.key]
 		if ok {
@@ -2108,12 +2009,19 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 		}
 	// Request a list of the persistent (added) peers.
 	case getAddedNodesMsg:
-		// Respond with a slice of the relevant peers.
-		peers := make([]*serverPeer, 0, len(state.persistentPeers))
+		online := make(map[*connmgr.ConnReq]bool, len(state.persistentPeers))
 		for _, sp := range state.persistentPeers {
-			peers = append(peers, sp)
+			online[sp.connReq] = sp.Connected()
 		}
-		msg.reply <- peers
+		targets := make([]persistentPeerInfo, 0, len(s.persistentRequests))
+		for req, addr := range s.persistentRequests {
+			targets = append(targets, persistentPeerInfo{
+				address: addr, resolved: req.Addr.String(), connected: online[req],
+			})
+		}
+		sort.Slice(targets, func(i, j int) bool { return targets[i].address < targets[j].address })
+		msg.reply <- targets
+
 	case disconnectNodeMsg:
 		// Check inbound peers. We pass a nil callback since we don't
 		// require any additional actions on disconnect for inbound peers.
@@ -2284,7 +2192,10 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 	}
 
 	// This is sent to a buffered channel, so it may not execute immediately.
-	s.donePeers <- sp
+	select {
+	case s.donePeers <- sp:
+	case <-s.quit:
+	}
 
 	// Only tell sync manager we are gone if we ever told it we existed.
 	if sp.VerAckReceived() {
@@ -2335,7 +2246,8 @@ func (s *server) peerHandler() {
 				s.addrManager.AddAddresses(addrs, addrs[0])
 			})
 	}
-	go s.connManager.Start()
+	// Register the handlers before shutdown can wait for them.
+	s.connManager.Start()
 
 out:
 	for {
@@ -2379,20 +2291,17 @@ out:
 	}
 
 	s.connManager.Stop()
+	s.connManager.Wait()
 	s.syncManager.Stop()
 	s.addrManager.Stop()
 
-	// Drain channels before exiting so nothing is left waiting around
-	// to send.
+	// Handshakes that completed before the shutdown signal may still
+	// own a socket in the queue, outside the active peer maps.
 cleanup:
 	for {
 		select {
-		case <-s.newPeers:
-		case <-s.donePeers:
-		case <-s.peerHeightsUpdate:
-		case <-s.relayInv:
-		case <-s.broadcast:
-		case <-s.query:
+		case p := <-s.newPeers:
+			p.Disconnect()
 		default:
 			break cleanup
 		}
@@ -2403,18 +2312,35 @@ cleanup:
 
 // AddPeer adds a new peer that has already been connected to the server.
 func (s *server) AddPeer(sp *serverPeer) {
-	s.newPeers <- sp
+	if sp == nil {
+		return
+	}
+	select {
+	case s.newPeers <- sp:
+		// A buffered send can still succeed after the final drain.
+		if atomic.LoadInt32(&s.shutdown) == 0 {
+			return
+		}
+	case <-s.quit:
+	}
+	sp.Disconnect()
 }
 
 // BanPeer bans a peer that has already been connected to the server by ip.
 func (s *server) BanPeer(sp *serverPeer) {
-	s.banPeers <- sp
+	select {
+	case s.banPeers <- sp:
+	case <-s.quit:
+	}
 }
 
 // RelayInventory relays the passed inventory vector to all connected peers
 // that are not already known to have it.
 func (s *server) RelayInventory(invVect *wire.InvVect, data interface{}) {
-	s.relayInv <- relayMsg{invVect: invVect, data: data}
+	select {
+	case s.relayInv <- relayMsg{invVect: invVect, data: data}:
+	case <-s.quit:
+	}
 }
 
 // BroadcastMessage sends msg to all peers currently connected to the server
@@ -2423,14 +2349,19 @@ func (s *server) BroadcastMessage(msg wire.Message, exclPeers ...*serverPeer) {
 	// XXX: Need to determine if this is an alert that has already been
 	// broadcast and refrain from broadcasting again.
 	bmsg := broadcastMsg{message: msg, excludePeers: exclPeers}
-	s.broadcast <- bmsg
+	select {
+	case s.broadcast <- bmsg:
+	case <-s.quit:
+	}
 }
 
 // ConnectedCount returns the number of currently connected peers.
 func (s *server) ConnectedCount() int32 {
 	replyChan := make(chan int32)
 
-	s.query <- getConnCountMsg{reply: replyChan}
+	if err := s.submitPeerQuery(getConnCountMsg{reply: replyChan}); err != nil {
+		return 0
+	}
 
 	return <-replyChan
 }
@@ -2439,7 +2370,9 @@ func (s *server) ConnectedCount() int32 {
 // outbound group key.
 func (s *server) OutboundGroupCount(key string) int {
 	replyChan := make(chan int)
-	s.query <- getOutboundGroup{key: key, reply: replyChan}
+	if err := s.submitPeerQuery(getOutboundGroup{key: key, reply: replyChan}); err != nil {
+		return 0
+	}
 	return <-replyChan
 }
 
@@ -2467,10 +2400,13 @@ func (s *server) NetTotals() (uint64, uint64) {
 // updates allow us to dynamically refresh peer heights, ensuring sync peer
 // selection has access to the latest block heights for each peer.
 func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight int32, updateSource *peer.Peer) {
-	s.peerHeightsUpdate <- updatePeerHeightsMsg{
+	select {
+	case s.peerHeightsUpdate <- updatePeerHeightsMsg{
 		newHash:    latestBlkHash,
 		newHeight:  latestHeight,
 		originPeer: updateSource,
+	}:
+	case <-s.quit:
 	}
 }
 
@@ -2517,23 +2453,15 @@ out:
 
 	timer.Stop()
 
-	// Drain channels before exiting so nothing is left waiting around
-	// to send.
-cleanup:
-	for {
-		select {
-		case <-s.modifyRebroadcastInv:
-		default:
-			break cleanup
-		}
-	}
 	s.wg.Done()
 }
 
 // Start begins accepting connections from peers.
 func (s *server) Start() {
-	// Already started?
-	if atomic.AddInt32(&s.started, 1) != 1 {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	if atomic.LoadInt32(&s.shutdown) != 0 || !atomic.CompareAndSwapInt32(&s.started, 0, 1) {
 		return
 	}
 
@@ -2552,8 +2480,20 @@ func (s *server) Start() {
 		go s.upnpUpdateThread()
 	}
 
-	if !cfg.DisableRPC {
-		s.wg.Add(1)
+	if s.rpcServer != nil {
+		s.wg.Add(2)
+		go func() {
+			defer s.wg.Done()
+			select {
+			case <-s.quit:
+				return
+			case <-s.rpcServer.RequestedProcessShutdown():
+			}
+			select {
+			case <-s.quit:
+			case shutdownRequestChannel <- struct{}{}:
+			}
+		}()
 
 		// Start the rebroadcastHandler, which ensures user tx received by
 		// the RPC server are rebroadcast until being included in a block.
@@ -2572,38 +2512,48 @@ func (s *server) Start() {
 // Stop gracefully shuts down the server by stopping and disconnecting all
 // peers and the main listener.
 func (s *server) Stop() error {
-	// Make sure this only happens once.
-	if atomic.AddInt32(&s.shutdown, 1) != 1 {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+
+	if !atomic.CompareAndSwapInt32(&s.shutdown, 0, 1) {
 		srvrLog.Infof("Server is already in the process of shutting down")
 		return nil
 	}
 
+	defer close(s.shutdownDone)
 	srvrLog.Warnf("Server shutting down")
 
 	// Stop the CPU miner if needed
 	s.cpuMiner.Stop()
 
-	// Shutdown the RPC server if it's not disabled.
-	if !cfg.DisableRPC {
-		s.rpcServer.Stop()
+	var stopErr error
+	if s.rpcServer != nil {
+		stopErr = s.rpcServer.Stop()
 	}
 
-	// Save fee estimator state in the database.
-	s.db.Update(func(tx database.Tx) error {
-		metadata := tx.Metadata()
-		metadata.Put(mempool.EstimateFeeDatabaseKey, s.feeEstimator.Save())
-
-		return nil
-	})
-
-	// Signal the remaining goroutines to quit.
 	close(s.quit)
-	return nil
+	if atomic.LoadInt32(&s.started) == 0 {
+		// No peer handler is running to release the bound listeners.
+		s.connManager.Stop()
+	}
+	// Wait for the sync manager to finish updating the estimator before
+	// taking the shutdown snapshot. Avoid holding a database transaction
+	// while serializing the estimator.
+	s.wg.Wait()
+	state := s.feeEstimator.Save()
+	err := s.db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Put(mempool.EstimateFeeDatabaseKey, state)
+	})
+	if err != nil {
+		stopErr = errors.Join(stopErr, fmt.Errorf("save fee estimator: %w", err))
+	}
+	return stopErr
 }
 
-// WaitForShutdown blocks until the main listener and peer handlers are stopped.
+// WaitForShutdown waits for the handlers and the final database update,
+// including when a scheduled shutdown is running in another goroutine.
 func (s *server) WaitForShutdown() {
-	s.wg.Wait()
+	<-s.shutdownDone
 }
 
 // ScheduleShutdown schedules a server shutdown after the specified duration.
@@ -2618,15 +2568,19 @@ func (s *server) ScheduleShutdown(duration time.Duration) {
 	go func() {
 		remaining := duration
 		tickDuration := dynamicTickDuration(remaining)
-		done := time.After(remaining)
+		done := time.NewTimer(remaining)
+		defer done.Stop()
 		ticker := time.NewTicker(tickDuration)
-	out:
+		defer ticker.Stop()
 		for {
 			select {
-			case <-done:
-				ticker.Stop()
-				s.Stop()
-				break out
+			case <-s.quit:
+				return
+			case <-done.C:
+				if err := s.Stop(); err != nil {
+					srvrLog.Errorf("Scheduled shutdown: %v", err)
+				}
+				return
 			case <-ticker.C:
 				remaining = remaining - tickDuration
 				if remaining < time.Second {
@@ -2637,8 +2591,7 @@ func (s *server) ScheduleShutdown(duration time.Duration) {
 				newDuration := dynamicTickDuration(remaining)
 				if tickDuration != newDuration {
 					tickDuration = newDuration
-					ticker.Stop()
-					ticker = time.NewTicker(tickDuration)
+					ticker.Reset(tickDuration)
 				}
 				srvrLog.Warnf("Server shutdown in %v", remaining)
 			}
@@ -2744,6 +2697,17 @@ out:
 	s.wg.Done()
 }
 
+// closeListeners attempts every close even when one listener fails.
+func closeListeners(listeners []net.Listener) error {
+	var result error
+	for _, l := range listeners {
+		if err := l.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			result = errors.Join(result, fmt.Errorf("close listener %v: %w", l.Addr(), err))
+		}
+	}
+	return result
+}
+
 // setupRPCListeners returns a slice of listeners that are configured for use
 // with the RPC server depending on the configuration settings for listen
 // addresses and TLS.
@@ -2798,7 +2762,7 @@ func setupRPCListeners() ([]net.Listener, error) {
 // connections from peers.
 func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	db database.DB, chainParams *chaincfg.Params,
-	interrupt <-chan struct{}) (*server, error) {
+	interrupt <-chan struct{}) (result *server, err error) {
 
 	services := defaultServices
 	if cfg.NoPeerBloomFilters {
@@ -2846,6 +2810,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		relayInv:             make(chan relayMsg, cfg.MaxPeers),
 		broadcast:            make(chan broadcastMsg, cfg.MaxPeers),
 		quit:                 make(chan struct{}),
+		shutdownDone:         make(chan struct{}),
 		modifyRebroadcastInv: make(chan interface{}),
 		peerHeightsUpdate:    make(chan updatePeerHeightsMsg),
 		nat:                  nat,
@@ -2858,6 +2823,24 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		agentBlacklist:       agentBlacklist,
 		agentWhitelist:       agentWhitelist,
 	}
+
+	// Until construction completes, a failed index, peer, or RPC setup
+	// must leave the addresses available for a retry. The connection
+	// manager owns the peer listeners once created.
+	var rpcListeners []net.Listener
+	defer func() {
+		if result != nil {
+			return
+		}
+		if s.connManager != nil {
+			s.connManager.Stop()
+		} else if closeErr := closeListeners(listeners); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+		if closeErr := closeListeners(rpcListeners); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
 
 	// Create the transaction and address indexes if needed.
 	//
@@ -2929,7 +2912,6 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	if s.expiryIndex != nil {
 		reapPrefixSource = s.expiryIndex
 	}
-	var err error
 	s.chain, err = blockchain.New(&blockchain.Config{
 		DB:           s.db,
 		Interrupt:    interrupt,
@@ -2954,27 +2936,25 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		return nil, err
 	}
 
-	// Search for a FeeEstimator state in the database. If none can be found
-	// or if it cannot be loaded, create a new one.
-	db.Update(func(tx database.Tx) error {
-		metadata := tx.Metadata()
-		feeEstimationData := metadata.Get(mempool.EstimateFeeDatabaseKey)
-		if feeEstimationData != nil {
-			// delete it from the database so that we don't try to restore the
-			// same thing again somehow.
-			metadata.Delete(mempool.EstimateFeeDatabaseKey)
-
-			// If there is an error, log it and make a new fee estimator.
-			var err error
-			s.feeEstimator, err = mempool.RestoreFeeEstimator(feeEstimationData)
-
+	// Leave the saved estimate available for a retry until all remaining
+	// initialization steps have succeeded.
+	var haveEstimate bool
+	err = db.View(func(tx database.Tx) error {
+		data := tx.Metadata().Get(mempool.EstimateFeeDatabaseKey)
+		if data != nil {
+			haveEstimate = true
+			estimator, err := mempool.RestoreFeeEstimator(data)
 			if err != nil {
-				peerLog.Errorf("Failed to restore fee estimator %v", err)
+				peerLog.Errorf("Failed to restore fee estimator: %v", err)
+			} else {
+				s.feeEstimator = estimator
 			}
 		}
-
 		return nil
 	})
+	if err != nil {
+		return nil, fmt.Errorf("read fee estimator: %w", err)
+	}
 
 	// If no feeEstimator has been found, or if the one that has been found
 	// is behind somehow, create a new one and start over.
@@ -3136,16 +3116,15 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 			return nil, err
 		}
 
-		go s.connManager.Connect(&connmgr.ConnReq{
-			Addr:      netAddr,
-			Permanent: true,
-		})
+		if s.persistentRequest(netAddr.String()) == nil {
+			s.connectOutbound(addr, netAddr, true)
+		}
 	}
 
 	if !cfg.DisableRPC {
 		// Setup listeners for the configured RPC listen addresses and
 		// TLS settings.
-		rpcListeners, err := setupRPCListeners()
+		rpcListeners, err = setupRPCListeners()
 		if err != nil {
 			return nil, err
 		}
@@ -3179,14 +3158,18 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		if err != nil {
 			return nil, err
 		}
-
-		// Signal process shutdown when the RPC server requests it.
-		go func() {
-			<-s.rpcServer.RequestedProcessShutdown()
-			shutdownRequestChannel <- struct{}{}
-		}()
 	}
 
+	// Consume a restored or discarded estimate only once. A crash after
+	// startup must not replay it against a different chain of equal height.
+	if haveEstimate {
+		err = db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Delete(mempool.EstimateFeeDatabaseKey)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("remove saved fee estimator: %w", err)
+		}
+	}
 	return &s, nil
 }
 
@@ -3216,7 +3199,7 @@ func initListeners(amgr *addrmgr.AddrManager, listenAddrs []string, services wir
 		if err != nil {
 			srvrLog.Errorf("Can not parse default port %s for active chain: %v",
 				activeNetParams.DefaultPort, err)
-			return nil, nil, err
+			return nil, nil, errors.Join(err, closeListeners(listeners))
 		}
 
 		for _, sip := range cfg.ExternalIPs {
@@ -3278,16 +3261,18 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 		return nil, err
 	}
 
-	port, err := strconv.Atoi(strPort)
-	if err != nil {
-		return nil, err
+	// A remote endpoint needs a nonzero TCP port. Reject unusable
+	// targets before resolving the name or registering a retry.
+	port, err := strconv.ParseUint(strPort, 10, 16)
+	if err != nil || port == 0 {
+		return nil, fmt.Errorf("invalid outbound port %q", strPort)
 	}
 
 	// Skip if host is already an IP address.
 	if ip := net.ParseIP(host); ip != nil {
 		return &net.TCPAddr{
 			IP:   ip,
-			Port: port,
+			Port: int(port),
 		}, nil
 	}
 
@@ -3312,7 +3297,7 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 
 	return &net.TCPAddr{
 		IP:   ips[0],
-		Port: port,
+		Port: int(port),
 	}, nil
 }
 

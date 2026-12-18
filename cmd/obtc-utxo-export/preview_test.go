@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/cmd/internal/reapscan"
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -41,7 +42,8 @@ func TestJSONLGzipRoundTripAndStableHash(t *testing.T) {
 		t.Fatal("expected content and file hashes")
 	}
 
-	got, err := loadUTXORows(path)
+	var got []utxoRow
+	_, err = reapscan.Read(path, func(row utxoRow) error { got = append(got, row); return nil })
 	if err != nil {
 		t.Fatalf("load rows: %v", err)
 	}
@@ -164,11 +166,11 @@ func TestRowFromDirectUTXOSkipsImmatureCoinbase(t *testing.T) {
 }
 
 func TestResolveDirectEndHeightRejectsInvertedRange(t *testing.T) {
-	_, err := resolveDirectEndHeight(&config{
+	_, err := (&config{
 		StartHeight:  200,
 		EndHeight:    199,
 		EndHeightSet: true,
-	}, 100, 144)
+	}).scanEnd(100, 144)
 	if err == nil {
 		t.Fatal("expected inverted range error")
 	}
@@ -192,7 +194,11 @@ func TestSelectPreviewInputsAppliesDustTaxAndCaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	detail, picked := selectPreviewInputs(10, candidates, p)
+	detail, err := selectPreviewInputs(10, candidates, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	picked := len(detail.SelectedInputs)
 	if picked != 2 || detail.SelectedInputCount != 2 {
 		t.Fatalf("picked got %d detail=%d", picked, detail.SelectedInputCount)
 	}
@@ -211,7 +217,7 @@ func TestBuildPreviewSortsAndCarriesBacklog(t *testing.T) {
 		{TxID: "00", Vout: 0, AmountSat: 100, ExpiryHeight: 10, SnapshotHeight: 7, SnapshotHash: "abc"},
 	}
 	var details []reapPreviewDetail
-	summary, err := buildPreview(rows, "obtcmainnet", &chaincfg.ObtcMainNetParams, 7, "abc", func(d reapPreviewDetail) error {
+	summary, err := buildPreview(rows, "obtcmainnet", &chaincfg.ObtcMainNetParams, 7, "abc", 0, func(d reapPreviewDetail) error {
 		details = append(details, d)
 		return nil
 	})
@@ -256,7 +262,7 @@ func TestAggregatePreviewMatchesInMemoryPreview(t *testing.T) {
 	}
 
 	var details []reapPreviewDetail
-	inMemory, err := buildPreview(rows, "obtcmainnet", &chaincfg.ObtcMainNetParams, 7, "abc", func(d reapPreviewDetail) error {
+	inMemory, err := buildPreview(rows, "obtcmainnet", &chaincfg.ObtcMainNetParams, 7, "abc", 0, func(d reapPreviewDetail) error {
 		details = append(details, d)
 		return nil
 	})
@@ -264,13 +270,13 @@ func TestAggregatePreviewMatchesInMemoryPreview(t *testing.T) {
 		t.Fatalf("build in-memory preview: %v", err)
 	}
 
-	blocksPath := filepath.Join(dir, "blocks.jsonl.gz")
-	summaryPath := filepath.Join(dir, "summary.json")
-	aggregate, err := writeAggregatePreviewFiles(input, "obtcmainnet", &chaincfg.ObtcMainNetParams, 7, "abc",
-		blocksPath, summaryPath, aggregatePreviewOptions{WorkDir: dir, ShardSpan: 1})
-	if err != nil {
+	cfg := offlineConfig(t, input, "--aggregate-preview", "--preview-shard-span=1")
+	if err := run(cfg); err != nil {
 		t.Fatalf("write aggregate preview: %v", err)
 	}
+	_, summaryPath := aggregatePreviewPaths(dir, 7, "abc")
+	var aggregate reapAggregateSummary
+	readReport(t, summaryPath, &aggregate)
 	if aggregate.UTXORowCount != int64(len(rows)) {
 		t.Fatalf("row count got %d", aggregate.UTXORowCount)
 	}
@@ -308,13 +314,13 @@ func TestAggregatePreviewHonorsReapStartHeight(t *testing.T) {
 		t.Fatalf("close input: %v", err)
 	}
 
-	blocksPath := filepath.Join(dir, "blocks.jsonl.gz")
-	summaryPath := filepath.Join(dir, "summary.json")
-	summary, err := writeAggregatePreviewFiles(input, "obtcmainnet", &chaincfg.ObtcMainNetParams, 7, "abc",
-		blocksPath, summaryPath, aggregatePreviewOptions{WorkDir: dir, ShardSpan: 1, ReapStartHeight: 20})
-	if err != nil {
+	cfg := offlineConfig(t, input, "--aggregate-preview", "--preview-shard-span=1", "--reap-start-height=20")
+	if err := run(cfg); err != nil {
 		t.Fatalf("write aggregate preview: %v", err)
 	}
+	blocksPath, summaryPath := aggregatePreviewPaths(dir, 7, "abc")
+	var summary reapAggregateSummary
+	readReport(t, summaryPath, &summary)
 	if summary.FirstReapHeight != 20 || summary.ReapStartHeight != 20 {
 		t.Fatalf("expected first/start height 20, got first=%d start=%d",
 			summary.FirstReapHeight, summary.ReapStartHeight)
@@ -370,7 +376,7 @@ func TestCanonicalPreviewOrderVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got []reapPreviewInput
-	summary, err := buildPreview(v.Rows, "obtcmainnet", &chaincfg.ObtcMainNetParams, 8, "", func(detail reapPreviewDetail) error {
+	summary, err := buildPreview(v.Rows, "obtcmainnet", &chaincfg.ObtcMainNetParams, 8, "", 0, func(detail reapPreviewDetail) error {
 		got = append(got, detail.SelectedInputs...)
 		return nil
 	})
@@ -390,7 +396,7 @@ func TestCanonicalPreviewOrderVector(t *testing.T) {
 
 func TestPreviewRejectsInvalidTxID(t *testing.T) {
 	for _, txid := range []string{"", "invalid-hex"} {
-		_, err := buildPreview([]utxoRow{{TxID: txid}}, "obtcmainnet", nil, 0, "", func(reapPreviewDetail) error {
+		_, err := buildPreview([]utxoRow{{TxID: txid}}, "obtcmainnet", nil, 0, "", 0, func(reapPreviewDetail) error {
 			t.Fatal("emitted invalid row")
 			return nil
 		})
