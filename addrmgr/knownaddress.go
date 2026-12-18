@@ -49,6 +49,9 @@ func (ka *KnownAddress) Services() wire.ServiceFlag {
 // The unexported methods, chance and isBad, are used from within AddrManager
 // where KnownAddress field access is synchronized via it's own Mutex.
 
+// addressChanceScale is the number of possible initial selection draws.
+const addressChanceScale = 1 << 30
+
 // chance returns the selection probability for a known address.  The priority
 // depends upon how recently the address has been seen, how recently it was last
 // attempted and how often attempts to connect to it have failed.
@@ -67,9 +70,15 @@ func (ka *KnownAddress) chance() float64 {
 		c *= 0.01
 	}
 
-	// Failed attempts deprioritise.
+	// Keep at least one initial draw eligible. Further reductions
+	// cannot change that draw, and the number of attempts on disk can
+	// be much larger than the number of representable probabilities.
+	const minimum = 1.0 / addressChanceScale
 	for i := ka.attempts; i > 0; i-- {
 		c /= 1.5
+		if c <= minimum {
+			return minimum
+		}
 	}
 
 	return c

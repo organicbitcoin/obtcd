@@ -105,7 +105,7 @@ func lookupFunc(host string) ([]net.IP, error) {
 }
 
 func TestStartStop(t *testing.T) {
-	n := addrmgr.New("teststartstop", lookupFunc)
+	n := addrmgr.New(t.TempDir(), lookupFunc)
 	n.Start()
 	err := n.Stop()
 	if err != nil {

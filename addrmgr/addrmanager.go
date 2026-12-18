@@ -10,17 +10,15 @@ import (
 	crand "crypto/rand" // for seeding
 	"encoding/base32"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -31,6 +29,8 @@ import (
 // peers on the bitcoin network.
 type AddrManager struct {
 	mtx            sync.RWMutex
+	fileMu         sync.Mutex // serializes loads and saves, protects loadErr
+	loadErr        error
 	peersFile      string
 	lookupFunc     func(string) ([]net.IP, error)
 	rand           *rand.Rand
@@ -38,8 +38,10 @@ type AddrManager struct {
 	addrIndex      map[string]*KnownAddress // address key to ka for all addrs.
 	addrNew        [newBucketCount]map[string]*KnownAddress
 	addrTried      [triedBucketCount]*list.List
-	started        int32
-	shutdown       int32
+	lifecycleMu    sync.Mutex
+	started        bool
+	shutdown       bool
+	stopErr        error // written by the handler before wg.Done
 	wg             sync.WaitGroup
 	quit           chan struct{}
 	nTried         int
@@ -47,26 +49,6 @@ type AddrManager struct {
 	lamtx          sync.Mutex
 	localAddresses map[string]*localAddress
 	version        int
-}
-
-type serializedKnownAddress struct {
-	Addr        string
-	Src         string
-	Attempts    int
-	TimeStamp   int64
-	LastAttempt int64
-	LastSuccess int64
-	Services    wire.ServiceFlag
-	SrcServices wire.ServiceFlag
-	// no refcount or tried, that is available from context.
-}
-
-type serializedAddrManager struct {
-	Version      int
-	Key          [32]byte
-	Addresses    []*serializedKnownAddress
-	NewBuckets   [newBucketCount][]string // string is NetAddressKey
-	TriedBuckets [triedBucketCount][]string
 }
 
 type localAddress struct {
@@ -179,12 +161,13 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 		// messages the netaddresses in addrmanager are *immutable*,
 		// if we need to change them then we replace the pointer with a
 		// new copy so that we don't have to copy every na for getaddr.
-		if netAddr.Timestamp.After(ka.na.Timestamp) ||
-			(ka.na.Services&netAddr.Services) !=
-				netAddr.Services {
+		newer := netAddr.Timestamp.After(ka.na.Timestamp)
+		if newer || ka.na.Services&netAddr.Services != netAddr.Services {
 
 			naCopy := *ka.na
-			naCopy.Timestamp = netAddr.Timestamp
+			if newer {
+				naCopy.Timestamp = netAddr.Timestamp
+			}
 			naCopy.AddService(netAddr.Services)
 			ka.mtx.Lock()
 			ka.na = &naCopy
@@ -212,7 +195,8 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 		// updated elsewhere in the addrmanager code and would otherwise
 		// change the actual netaddress on the peer.
 		netAddrCopy := *netAddr
-		ka = &KnownAddress{na: &netAddrCopy, srcAddr: srcAddr}
+		srcAddrCopy := *srcAddr
+		ka = &KnownAddress{na: &netAddrCopy, srcAddr: &srcAddrCopy}
 		a.addrIndex[addr] = ka
 		a.nNew++
 		// XXX time penalty?
@@ -226,7 +210,7 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 	}
 
 	// Enforce max addresses.
-	if len(a.addrNew[bucket]) > newBucketSize {
+	if len(a.addrNew[bucket]) >= newBucketSize {
 		log.Tracef("new bucket is full, expiring old")
 		a.expireNew(bucket)
 	}
@@ -248,10 +232,12 @@ func (a *AddrManager) expireNew(bucket int) {
 	// those away, but we keep track of oldest in the initial traversal and
 	// use that information instead.
 	var oldest *KnownAddress
+	removed := false
 	for k, v := range a.addrNew[bucket] {
 		if v.isBad() {
 			log.Tracef("expiring bad address %v", k)
 			delete(a.addrNew[bucket], k)
+			removed = true
 			v.refs--
 			if v.refs == 0 {
 				a.nNew--
@@ -266,7 +252,7 @@ func (a *AddrManager) expireNew(bucket int) {
 		}
 	}
 
-	if oldest != nil {
+	if !removed && oldest != nil {
 		key := NetAddressKey(oldest.na)
 		log.Tracef("expiring oldest address %v", key)
 
@@ -341,211 +327,26 @@ func (a *AddrManager) getTriedBucket(netAddr *wire.NetAddressV2) int {
 // addressHandler is the main handler for the address manager.  It must be run
 // as a goroutine.
 func (a *AddrManager) addressHandler() {
+	defer a.wg.Done()
 	dumpAddressTicker := time.NewTicker(dumpAddressInterval)
 	defer dumpAddressTicker.Stop()
 out:
 	for {
 		select {
 		case <-dumpAddressTicker.C:
-			a.savePeers()
+			if err := a.savePeers(); err != nil {
+				log.Errorf("Failed to save %s: %v", a.peersFile, err)
+			}
 
 		case <-a.quit:
 			break out
 		}
 	}
-	a.savePeers()
-	a.wg.Done()
+	a.stopErr = a.savePeers()
+	if a.stopErr != nil {
+		log.Errorf("Failed to save %s: %v", a.peersFile, a.stopErr)
+	}
 	log.Trace("Address handler done")
-}
-
-// savePeers saves all the known addresses to a file so they can be read back
-// in at next run.
-func (a *AddrManager) savePeers() {
-	a.mtx.Lock()
-	defer a.mtx.Unlock()
-
-	// First we make a serialisable datastructure so we can encode it to
-	// json.
-	sam := new(serializedAddrManager)
-	sam.Version = a.version
-	copy(sam.Key[:], a.key[:])
-
-	sam.Addresses = make([]*serializedKnownAddress, len(a.addrIndex))
-	i := 0
-	for k, v := range a.addrIndex {
-		ska := new(serializedKnownAddress)
-		ska.Addr = k
-		ska.TimeStamp = v.na.Timestamp.Unix()
-		ska.Src = NetAddressKey(v.srcAddr)
-		ska.Attempts = v.attempts
-		ska.LastAttempt = v.lastattempt.Unix()
-		ska.LastSuccess = v.lastsuccess.Unix()
-		if a.version > 1 {
-			ska.Services = v.na.Services
-			ska.SrcServices = v.srcAddr.Services
-		}
-		// Tried and refs are implicit in the rest of the structure
-		// and will be worked out from context on unserialisation.
-		sam.Addresses[i] = ska
-		i++
-	}
-	for i := range a.addrNew {
-		sam.NewBuckets[i] = make([]string, len(a.addrNew[i]))
-		j := 0
-		for k := range a.addrNew[i] {
-			sam.NewBuckets[i][j] = k
-			j++
-		}
-	}
-	for i := range a.addrTried {
-		sam.TriedBuckets[i] = make([]string, a.addrTried[i].Len())
-		j := 0
-		for e := a.addrTried[i].Front(); e != nil; e = e.Next() {
-			ka := e.Value.(*KnownAddress)
-			sam.TriedBuckets[i][j] = NetAddressKey(ka.na)
-			j++
-		}
-	}
-
-	w, err := os.Create(a.peersFile)
-	if err != nil {
-		log.Errorf("Error opening file %s: %v", a.peersFile, err)
-		return
-	}
-	enc := json.NewEncoder(w)
-	defer w.Close()
-	if err := enc.Encode(&sam); err != nil {
-		log.Errorf("Failed to encode file %s: %v", a.peersFile, err)
-		return
-	}
-}
-
-// loadPeers loads the known address from the saved file.  If empty, missing, or
-// malformed file, just don't load anything and start fresh
-func (a *AddrManager) loadPeers() {
-	a.mtx.Lock()
-	defer a.mtx.Unlock()
-
-	err := a.deserializePeers(a.peersFile)
-	if err != nil {
-		log.Errorf("Failed to parse file %s: %v", a.peersFile, err)
-		// if it is invalid we nuke the old one unconditionally.
-		err = os.Remove(a.peersFile)
-		if err != nil {
-			log.Warnf("Failed to remove corrupt peers file %s: %v",
-				a.peersFile, err)
-		}
-		a.reset()
-		return
-	}
-	log.Infof("Loaded %d addresses from file '%s'", a.numAddresses(), a.peersFile)
-}
-
-func (a *AddrManager) deserializePeers(filePath string) error {
-
-	_, err := os.Stat(filePath)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	r, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("%s error opening file: %v", filePath, err)
-	}
-	defer r.Close()
-
-	var sam serializedAddrManager
-	dec := json.NewDecoder(r)
-	err = dec.Decode(&sam)
-	if err != nil {
-		return fmt.Errorf("error reading %s: %v", filePath, err)
-	}
-
-	// Since decoding JSON is backwards compatible (i.e., only decodes
-	// fields it understands), we'll only return an error upon seeing a
-	// version past our latest supported version.
-	if sam.Version > serialisationVersion {
-		return fmt.Errorf("unknown version %v in serialized "+
-			"addrmanager", sam.Version)
-	}
-
-	copy(a.key[:], sam.Key[:])
-
-	for _, v := range sam.Addresses {
-		ka := new(KnownAddress)
-
-		// The first version of the serialized address manager was not
-		// aware of the service bits associated with this address, so
-		// we'll assign a default of SFNodeNetwork to it.
-		if sam.Version == 1 {
-			v.Services = wire.SFNodeNetwork
-		}
-		ka.na, err = a.DeserializeNetAddress(v.Addr, v.Services)
-		if err != nil {
-			return fmt.Errorf("failed to deserialize netaddress "+
-				"%s: %v", v.Addr, err)
-		}
-
-		// The first version of the serialized address manager was not
-		// aware of the service bits associated with the source address,
-		// so we'll assign a default of SFNodeNetwork to it.
-		if sam.Version == 1 {
-			v.SrcServices = wire.SFNodeNetwork
-		}
-		ka.srcAddr, err = a.DeserializeNetAddress(v.Src, v.SrcServices)
-		if err != nil {
-			return fmt.Errorf("failed to deserialize netaddress "+
-				"%s: %v", v.Src, err)
-		}
-
-		ka.attempts = v.Attempts
-		ka.lastattempt = time.Unix(v.LastAttempt, 0)
-		ka.lastsuccess = time.Unix(v.LastSuccess, 0)
-		a.addrIndex[NetAddressKey(ka.na)] = ka
-	}
-
-	for i := range sam.NewBuckets {
-		for _, val := range sam.NewBuckets[i] {
-			ka, ok := a.addrIndex[val]
-			if !ok {
-				return fmt.Errorf("newbucket contains %s but "+
-					"none in address list", val)
-			}
-
-			if ka.refs == 0 {
-				a.nNew++
-			}
-			ka.refs++
-			a.addrNew[i][val] = ka
-		}
-	}
-	for i := range sam.TriedBuckets {
-		for _, val := range sam.TriedBuckets[i] {
-			ka, ok := a.addrIndex[val]
-			if !ok {
-				return fmt.Errorf("Newbucket contains %s but "+
-					"none in address list", val)
-			}
-
-			ka.tried = true
-			a.nTried++
-			a.addrTried[i].PushBack(ka)
-		}
-	}
-
-	// Sanity checking.
-	for k, v := range a.addrIndex {
-		if v.refs == 0 && !v.tried {
-			return fmt.Errorf("address %s after serialisation "+
-				"with no references", k)
-		}
-
-		if v.refs > 0 && v.tried {
-			return fmt.Errorf("address %s after serialisation "+
-				"which is both new and tried!", k)
-		}
-	}
-
-	return nil
 }
 
 // DeserializeNetAddress converts a given address string to a *wire.NetAddress.
@@ -567,33 +368,39 @@ func (a *AddrManager) DeserializeNetAddress(addr string,
 // Start begins the core address handler which manages a pool of known
 // addresses, timeouts, and interval based writes.
 func (a *AddrManager) Start() {
-	// Already started?
-	if atomic.AddInt32(&a.started, 1) != 1 {
+	// Serialize the initial load and wg.Add with shutdown.
+	a.lifecycleMu.Lock()
+	defer a.lifecycleMu.Unlock()
+	if a.started || a.shutdown {
 		return
 	}
+	a.started = true
 
 	log.Trace("Starting address manager")
 
 	// Load peers we already know about from file.
-	a.loadPeers()
+	if err := a.loadPeers(); err != nil {
+		log.Errorf("Failed to load %s, continuing in memory: %v", a.peersFile, err)
+	}
 
 	// Start the address ticker to save addresses periodically.
 	a.wg.Add(1)
 	go a.addressHandler()
 }
 
-// Stop gracefully shuts down the address manager by stopping the main handler.
+// Stop gracefully shuts down the address manager. All callers wait for
+// the final save and receive its result. Start after Stop has no effect.
 func (a *AddrManager) Stop() error {
-	if atomic.AddInt32(&a.shutdown, 1) != 1 {
-		log.Warnf("Address manager is already in the process of " +
-			"shutting down")
-		return nil
+	a.lifecycleMu.Lock()
+	if !a.shutdown {
+		a.shutdown = true
+		log.Infof("Address manager shutting down")
+		close(a.quit)
 	}
+	a.lifecycleMu.Unlock()
 
-	log.Infof("Address manager shutting down")
-	close(a.quit)
 	a.wg.Wait()
-	return nil
+	return a.stopErr
 }
 
 // AddAddresses adds new addresses to the address manager.  It enforces a max
@@ -631,7 +438,7 @@ func (a *AddrManager) AddAddressByIP(addrIP string) error {
 	if ip == nil {
 		return fmt.Errorf("invalid ip address %s", addr)
 	}
-	port, err := strconv.ParseUint(portStr, 10, 0)
+	port, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil {
 		return fmt.Errorf("invalid port %s: %v", portStr, err)
 	}
@@ -703,14 +510,10 @@ func (a *AddrManager) getAddresses() []*wire.NetAddressV2 {
 	return addrs
 }
 
-// reset resets the address manager by reinitialising the random source
-// and allocating fresh empty bucket storage.
-func (a *AddrManager) reset() {
-
+// initBuckets allocates the address index and its empty bucket tables.
+func (a *AddrManager) initBuckets() {
 	a.addrIndex = make(map[string]*KnownAddress)
-
-	// fill key with bytes from a good random source.
-	io.ReadFull(crand.Reader, a.key[:])
+	a.nNew, a.nTried = 0, 0
 	for i := range a.addrNew {
 		a.addrNew[i] = make(map[string]*KnownAddress)
 	}
@@ -719,64 +522,55 @@ func (a *AddrManager) reset() {
 	}
 }
 
-// HostToNetAddress returns a netaddress given a host address.  If the address
-// is a Tor .onion address this will be taken care of.  Else if the host is
-// not an IP address it will be resolved (via Tor if required).
+// HostToNetAddress returns the address for a literal host or the first
+// usable IP supplied by the configured resolver. Onion names are handled
+// locally, including when the suffix is upper case.
 func (a *AddrManager) HostToNetAddress(host string, port uint16,
 	services wire.ServiceFlag) (*wire.NetAddressV2, error) {
 
-	var (
-		na *wire.NetAddressV2
-		ip net.IP
-	)
-
-	// Tor v2 address is 16 char base32 + ".onion"
-	if len(host) == wire.TorV2EncodedSize && host[wire.TorV2EncodedSize-6:] == ".onion" {
-		// go base32 encoding uses capitals (as does the rfc
-		// but Tor and bitcoind tend to user lowercase, so we switch
-		// case here.
-		data, err := base32.StdEncoding.DecodeString(
-			strings.ToUpper(host[:wire.TorV2EncodedSize-6]))
-		if err != nil {
-			return nil, err
-		}
-
-		na = wire.NetAddressV2FromBytes(
-			time.Now(), services, data, port,
-		)
-	} else if len(host) == wire.TorV3EncodedSize && host[wire.TorV3EncodedSize-6:] == ".onion" {
-		// Tor v3 addresses are 56 base32 characters with the 6 byte
-		// onion suffix.
-		data, err := base32.StdEncoding.DecodeString(
-			strings.ToUpper(host[:wire.TorV3EncodedSize-6]),
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// The first 32 bytes is the ed25519 public key and is enough
-		// to reconstruct the .onion address.
-		na = wire.NetAddressV2FromBytes(
-			time.Now(), services, data[:wire.TorV3Size], port,
-		)
-	} else if ip = net.ParseIP(host); ip == nil {
-		ips, err := a.lookupFunc(host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("no addresses found for %s", host)
-		}
-		ip = ips[0]
-
-		na = wire.NetAddressV2FromBytes(time.Now(), services, ip, port)
-	} else {
-		// This is an non-nil IP address that was parsed in the else if
-		// above.
-		na = wire.NetAddressV2FromBytes(time.Now(), services, ip, port)
+	if ip := net.ParseIP(host); ip != nil {
+		return wire.NetAddressV2FromBytes(time.Now(), services, ip, port), nil
 	}
 
-	return na, nil
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	if label, ok := strings.CutSuffix(name, ".onion"); ok {
+		if len(name) != wire.TorV2EncodedSize && len(name) != wire.TorV3EncodedSize {
+			return nil, fmt.Errorf("invalid onion address length")
+		}
+		enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+		data, err := enc.DecodeString(strings.ToUpper(label))
+		if err != nil {
+			return nil, err
+		}
+
+		// For v3 only the public key goes on the wire. Reconstruct the
+		// full name to verify the checksum and version before using it.
+		if len(name) == wire.TorV3EncodedSize {
+			if len(data) != wire.TorV3Size+3 {
+				return nil, fmt.Errorf("invalid v3 onion address length")
+			}
+			data = data[:wire.TorV3Size]
+		}
+		na := wire.NetAddressV2FromBytes(time.Now(), services, data, port)
+		if na.Addr == nil || na.Addr.String() != name {
+			return nil, fmt.Errorf("invalid onion address")
+		}
+		return na, nil
+	}
+
+	if host == "" || a.lookupFunc == nil {
+		return nil, fmt.Errorf("cannot resolve host %q", host)
+	}
+	ips, err := a.lookupFunc(host)
+	if err != nil {
+		return nil, err
+	}
+	for _, ip := range ips {
+		if ip.To16() != nil {
+			return wire.NetAddressV2FromBytes(time.Now(), services, ip, port), nil
+		}
+	}
+	return nil, fmt.Errorf("no addresses found for %s", host)
 }
 
 // NetAddressKey returns a string key in the form of ip:port for IPv4 addresses
@@ -803,7 +597,6 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 	// Use a 50% chance for choosing between tried and new table entries.
 	if a.nTried > 0 && (a.nNew == 0 || a.rand.Intn(2) == 0) {
 		// Tried entry.
-		large := 1 << 30
 		factor := 1.0
 		for {
 			// pick a random bucket.
@@ -819,8 +612,8 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 				e = e.Next()
 			}
 			ka := e.Value.(*KnownAddress)
-			randval := a.rand.Intn(large)
-			if float64(randval) < (factor * ka.chance() * float64(large)) {
+			randval := a.rand.Intn(addressChanceScale)
+			if float64(randval) < (factor * ka.chance() * addressChanceScale) {
 				log.Tracef("Selected %v from tried bucket",
 					NetAddressKey(ka.na))
 				return ka
@@ -830,7 +623,6 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 	} else {
 		// new node.
 		// XXX use a closure/function to avoid repeating this.
-		large := 1 << 30
 		factor := 1.0
 		for {
 			// Pick a random bucket.
@@ -844,11 +636,12 @@ func (a *AddrManager) GetAddress() *KnownAddress {
 			for _, value := range a.addrNew[bucket] {
 				if nth == 0 {
 					ka = value
+					break
 				}
 				nth--
 			}
-			randval := a.rand.Intn(large)
-			if float64(randval) < (factor * ka.chance() * float64(large)) {
+			randval := a.rand.Intn(addressChanceScale)
+			if float64(randval) < (factor * ka.chance() * addressChanceScale) {
 				log.Tracef("Selected %v from new bucket",
 					NetAddressKey(ka.na))
 				return ka
@@ -877,7 +670,9 @@ func (a *AddrManager) Attempt(addr *wire.NetAddressV2) {
 	// set last tried time to now
 	now := time.Now()
 	ka.mtx.Lock()
-	ka.attempts++
+	if ka.attempts < math.MaxInt {
+		ka.attempts++
+	}
 	ka.lastattempt = now
 	ka.mtx.Unlock()
 }
@@ -1034,11 +829,13 @@ func (a *AddrManager) AddLocalAddress(na *wire.NetAddressV2, priority AddressPri
 	key := NetAddressKey(na)
 	la, ok := a.localAddresses[key]
 	if !ok || la.score < priority {
+		naCopy := *na
 		if ok {
+			la.na = &naCopy
 			la.score = priority + 1
 		} else {
 			a.localAddresses[key] = &localAddress{
-				na:    na,
+				na:    &naCopy,
 				score: priority,
 			}
 		}
@@ -1166,6 +963,9 @@ func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.N
 	var bestAddress *wire.NetAddressV2
 	for _, la := range a.localAddresses {
 		reach := getReachabilityFrom(la.na, remoteAddr)
+		if reach == 0 {
+			continue
+		}
 		if reach > bestreach ||
 			(reach == bestreach && la.score > bestscore) {
 			bestreach = reach
@@ -1199,7 +999,8 @@ func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.N
 		)
 	}
 
-	return bestAddress
+	result := *bestAddress
+	return &result
 }
 
 // New returns a new bitcoin address manager.
@@ -1213,6 +1014,7 @@ func New(dataDir string, lookupFunc func(string) ([]net.IP, error)) *AddrManager
 		localAddresses: make(map[string]*localAddress),
 		version:        serialisationVersion,
 	}
-	am.reset()
+	io.ReadFull(crand.Reader, am.key[:])
+	am.initBuckets()
 	return &am
 }
