@@ -6,9 +6,9 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
-	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -28,14 +28,8 @@ type importResults struct {
 // blockImporter houses information about an ongoing import from a block data
 // file to the block database.
 type blockImporter struct {
-	db                database.DB
 	chain             *blockchain.BlockChain
-	r                 io.ReadSeeker
-	processQueue      chan []byte
-	doneChan          chan bool
-	errChan           chan error
-	quit              chan struct{}
-	wg                sync.WaitGroup
+	r                 io.Reader
 	blocksProcessed   int64
 	blocksImported    int64
 	receivedLogBlocks int64
@@ -153,38 +147,35 @@ func (bi *blockImporter) processBlock(serializedBlock []byte) (bool, error) {
 	return true, nil
 }
 
-// readHandler is the main handler for reading blocks from the import file.
-// This allows block processing to take place in parallel with block reads.
-// It must be run as a goroutine.
-func (bi *blockImporter) readHandler() {
-out:
+// Keep read failures in the same queue as the records they follow. This
+// lets the processor commit a complete prefix and report its first error.
+type importRecord struct {
+	data []byte
+	err  error
+}
+
+func (bi *blockImporter) readHandler(queue chan<- importRecord, quit <-chan struct{}) {
+	defer close(queue)
 	for {
-		// Read the next block from the file and if anything goes wrong
-		// notify the status handler with the error and bail.
-		serializedBlock, err := bi.readBlock()
-		if err != nil {
-			bi.errChan <- fmt.Errorf("Error reading from input "+
-				"file: %v", err.Error())
-			break out
-		}
-
-		// A nil block with no error means we're done.
-		if serializedBlock == nil {
-			break out
-		}
-
-		// Send the block or quit if we've been signalled to exit by
-		// the status handler due to an error elsewhere.
 		select {
-		case bi.processQueue <- serializedBlock:
-		case <-bi.quit:
-			break out
+		case <-quit:
+			return
+		default:
+		}
+
+		data, err := bi.readBlock()
+		if data == nil && err == nil {
+			return
+		}
+		select {
+		case queue <- importRecord{data: data, err: err}:
+		case <-quit:
+			return
+		}
+		if err != nil {
+			return
 		}
 	}
-
-	// Close the processing channel to signal no more blocks are coming.
-	close(bi.processQueue)
-	bi.wg.Done()
 }
 
 // logProgress logs block progress as an information message.  In order to
@@ -224,102 +215,61 @@ func (bi *blockImporter) logProgress() {
 	bi.lastLogTime = now
 }
 
-// processHandler is the main handler for processing blocks.  This allows block
-// processing to take place in parallel with block reads from the import file.
-// It must be run as a goroutine.
-func (bi *blockImporter) processHandler() {
-out:
-	for {
-		select {
-		case serializedBlock, ok := <-bi.processQueue:
-			// We're done when the channel is closed.
-			if !ok {
-				break out
-			}
-
-			bi.blocksProcessed++
-			bi.lastHeight++
-			imported, err := bi.processBlock(serializedBlock)
-			if err != nil {
-				bi.errChan <- err
-				break out
-			}
-
-			if imported {
-				bi.blocksImported++
-			}
-
-			bi.logProgress()
-
-		case <-bi.quit:
-			break out
+// processRecords owns the progress counters. Stop and join the reader before
+// returning so the caller can close the input immediately after completion.
+func (bi *blockImporter) processRecords() error {
+	queue := make(chan importRecord, 2)
+	quit := make(chan struct{})
+	go bi.readHandler(queue, quit)
+	defer func() {
+		close(quit)
+		for range queue {
 		}
+	}()
+
+	for record := range queue {
+		if record.err != nil {
+			return fmt.Errorf("error reading from input file: %w", record.err)
+		}
+		bi.blocksProcessed++
+		imported, err := bi.processBlock(record.data)
+		if err != nil {
+			return err
+		}
+		if imported {
+			bi.blocksImported++
+		}
+		bi.lastHeight = int64(bi.chain.BestSnapshot().Height)
+		bi.logProgress()
 	}
-	bi.wg.Done()
+	return nil
 }
 
-// statusHandler waits for updates from the import operation and notifies
-// the passed doneChan with the results of the import.  It also causes all
-// goroutines to exit if an error is reported from any of them.
-func (bi *blockImporter) statusHandler(resultsChan chan *importResults) {
-	select {
-	// An error from either of the goroutines means we're done so signal
-	// caller with the error and signal all goroutines to quit.
-	case err := <-bi.errChan:
-		resultsChan <- &importResults{
+// Import reads and processes blocks in parallel. It publishes one result
+// after the final flush, including when a later record could not be imported.
+func (bi *blockImporter) Import() <-chan *importResults {
+	results := make(chan *importResults, 1)
+	go func() {
+		defer close(results)
+		err := bi.processRecords()
+		log.Info("Flushing blockchain caches to disk...")
+		if flushErr := bi.chain.FlushUtxoCache(blockchain.FlushRequired); flushErr != nil {
+			err = errors.Join(err, fmt.Errorf("flushing blockchain state: %w", flushErr))
+		} else {
+			log.Info("Done flushing blockchain caches to disk")
+		}
+		results <- &importResults{
 			blocksProcessed: bi.blocksProcessed,
 			blocksImported:  bi.blocksImported,
 			err:             err,
 		}
-		close(bi.quit)
-
-	// The import finished normally.
-	case <-bi.doneChan:
-		resultsChan <- &importResults{
-			blocksProcessed: bi.blocksProcessed,
-			blocksImported:  bi.blocksImported,
-			err:             nil,
-		}
-	}
-}
-
-// Import is the core function which handles importing the blocks from the file
-// associated with the block importer to the database.  It returns a channel
-// on which the results will be returned when the operation has completed.
-func (bi *blockImporter) Import() chan *importResults {
-	// Start up the read and process handling goroutines.  This setup allows
-	// blocks to be read from disk in parallel while being processed.
-	bi.wg.Add(2)
-	go bi.readHandler()
-	go bi.processHandler()
-
-	// Wait for the import to finish in a separate goroutine and signal
-	// the status handler when done.
-	go func() {
-		bi.wg.Wait()
-
-		// Flush the changes made to the blockchain.
-		log.Info("Flushing blockchain caches to the disk...")
-		if err := bi.chain.FlushUtxoCache(blockchain.FlushRequired); err != nil {
-			log.Errorf("Error while flushing the blockchain state: %v", err)
-			bi.errChan <- err
-			return
-		}
-		log.Info("Done flushing blockchain caches to disk")
-
-		bi.doneChan <- true
 	}()
-
-	// Start the status handler and return the result channel that it will
-	// send the results on when the import is done.
-	resultChan := make(chan *importResults)
-	go bi.statusHandler(resultChan)
-	return resultChan
+	return results
 }
 
-// newBlockImporter returns a new importer for the provided file reader seeker
+// newBlockImporter returns a new importer for the provided reader
 // and database.
-func newBlockImporter(db database.DB, r io.ReadSeeker) (*blockImporter, error) {
+func newBlockImporter(db database.DB, r io.Reader) (*blockImporter, error) {
 	// Create the transaction and address indexes if needed.
 	//
 	// CAUTION: the txindex needs to be first in the indexes array because
@@ -362,13 +312,9 @@ func newBlockImporter(db database.DB, r io.ReadSeeker) (*blockImporter, error) {
 	}
 
 	return &blockImporter{
-		db:           db,
-		r:            r,
-		processQueue: make(chan []byte, 2),
-		doneChan:     make(chan bool),
-		errChan:      make(chan error),
-		quit:         make(chan struct{}),
-		chain:        chain,
-		lastLogTime:  time.Now(),
+		r:           r,
+		chain:       chain,
+		lastHeight:  int64(chain.BestSnapshot().Height),
+		lastLogTime: time.Now(),
 	}, nil
 }
