@@ -150,10 +150,16 @@ type headerNode struct {
 // peerSyncState stores additional information that the SyncManager tracks
 // about a peer.
 type peerSyncState struct {
-	syncCandidate   bool
 	requestQueue    []*wire.InvVect
 	requestedTxns   map[chainhash.Hash]struct{}
 	requestedBlocks map[chainhash.Hash]struct{}
+}
+
+func newPeerSyncState() *peerSyncState {
+	return &peerSyncState{
+		requestedTxns:   make(map[chainhash.Hash]struct{}),
+		requestedBlocks: make(map[chainhash.Hash]struct{}),
+	}
 }
 
 // limitAdd inserts a value into a bounded map and reports any eviction.
@@ -287,8 +293,8 @@ func (sm *SyncManager) findNextHeaderCheckpoint(height int32) *chaincfg.Checkpoi
 
 // startSync will choose the best peer among the available candidate peers to
 // download/sync the blockchain from.  When syncing is already running, it
-// simply returns.  It also examines the candidates for any which are no longer
-// candidates and removes them as needed.
+// simply returns. Peer heights and limited service ranges may have changed
+// since the last selection.
 func (sm *SyncManager) startSync() {
 	// Return now if we're already syncing.
 	if sm.syncPeer.Load() != nil {
@@ -306,13 +312,9 @@ func (sm *SyncManager) startSync() {
 
 	best := sm.chain.BestSnapshot()
 	var higherPeers, equalPeers []*peerpkg.Peer
-	for peer, state := range sm.peerStates {
+	for peer := range sm.peerStates {
 		if !peer.Connected() {
 			log.Debugf("peer %v is disconnected, skipping", peer)
-			continue
-		}
-
-		if !state.syncCandidate {
 			continue
 		}
 
@@ -321,22 +323,14 @@ func (sm *SyncManager) startSync() {
 			continue
 		}
 
-		// Remove sync candidate peers that are no longer candidates due
-		// to passing their latest known block.  NOTE: The < is
-		// intentional as opposed to <=.  While technically the peer
-		// doesn't have a later block when it's equal, it will likely
-		// have one soon so it is a reasonable choice.  It also allows
-		// the case where both are at 0 such as during regression test.
-		if peer.LastBlock() < best.Height {
-			state.syncCandidate = false
+		// A peer can catch up or move outside its advertised service
+		// range while another peer is syncing. Compare a single height
+		// snapshot with our current tip, including equal-height backups.
+		gap := int64(peer.LastBlock()) - int64(best.Height)
+		if gap < 0 || !sm.canServeSyncRange(peer, gap) {
 			continue
 		}
-
-		// If the peer is at the same height as us, we'll add it a set
-		// of backup peers in case we do not find one with a higher
-		// height. If we are synced up with all of our peers, all of
-		// them will be in this set.
-		if peer.LastBlock() == best.Height {
+		if gap == 0 {
 			equalPeers = append(equalPeers, peer)
 			continue
 		}
@@ -418,9 +412,9 @@ func (sm *SyncManager) startSync() {
 	}
 }
 
-// isSyncCandidate returns whether or not the peer is a candidate to consider
-// syncing from.
-func (sm *SyncManager) isSyncCandidate(peer *peerpkg.Peer) bool {
+// canServeSyncRange checks whether a peer offers the blocks between
+// the local tip (exclusive) and its advertised height (inclusive).
+func (sm *SyncManager) canServeSyncRange(peer *peerpkg.Peer, blocksNeeded int64) bool {
 	// Typically a peer is not a candidate for sync if it's not a full node,
 	// however regression test is special in that the regression tool is
 	// not a full node and still needs to be considered a sync candidate.
@@ -440,54 +434,10 @@ func (sm *SyncManager) isSyncCandidate(peer *peerpkg.Peer) bool {
 		return true
 	}
 
-	// If the segwit soft-fork package has activated, then the peer must
-	// also be upgraded.
-	segwitActive, err := sm.chain.IsDeploymentActive(
-		chaincfg.DeploymentSegwit,
-	)
-	if err != nil {
-		log.Errorf("Unable to query for segwit soft-fork state: %v",
-			err)
-	}
-
-	if segwitActive && !peer.IsWitnessEnabled() {
-		return false
-	}
-
-	var (
-		nodeServices = peer.Services()
-		fullNode     = nodeServices.HasFlag(wire.SFNodeNetwork)
-		prunedNode   = nodeServices.HasFlag(wire.SFNodeNetworkLimited)
-	)
-
-	switch {
-	case fullNode:
-		// Node is a sync candidate if it has all the blocks.
-
-	case prunedNode:
-		// Even if the peer is pruned, if they have the node network
-		// limited flag, they are able to serve 2 days worth of blocks
-		// from the current tip. Therefore, check if our chaintip is
-		// within that range.
-		bestHeight := sm.chain.BestSnapshot().Height
-		peerLastBlock := peer.LastBlock()
-
-		// bestHeight+1 as we need the peer to serve us the next block,
-		// not the one we already have.
-		if bestHeight+1 <=
-			peerLastBlock-wire.NodeNetworkLimitedBlockThreshold {
-
-			return false
-		}
-
-	default:
-		// If the peer isn't an archival node, and it's not signaling
-		// NODE_NETWORK_LIMITED, we can't sync off of this node.
-		return false
-	}
-
-	// Candidate if all checks passed.
-	return true
+	services := peer.Services()
+	return services.HasFlag(wire.SFNodeNetwork) ||
+		(services.HasFlag(wire.SFNodeNetworkLimited) &&
+			blocksNeeded <= wire.NodeNetworkLimitedBlockThreshold)
 }
 
 // handleNewPeerMsg deals with new peers that have signalled they may
@@ -499,20 +449,12 @@ func (sm *SyncManager) handleNewPeerMsg(peer *peerpkg.Peer) {
 		return
 	}
 
+	if _, exists := sm.peerStates[peer]; exists {
+		return
+	}
 	log.Infof("New valid peer %s (%s)", peer, peer.UserAgent())
-
-	// Initialize the peer state.
-	isSyncCandidate := sm.isSyncCandidate(peer)
-	sm.peerStates[peer] = &peerSyncState{
-		syncCandidate:   isSyncCandidate,
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
-	}
-
-	// Start syncing by choosing the best candidate if needed.
-	if isSyncCandidate && sm.syncPeer.Load() == nil {
-		sm.startSync()
-	}
+	sm.peerStates[peer] = newPeerSyncState()
+	sm.startSync()
 }
 
 // handleStallSample will switch to a new sync peer if the current one has
@@ -524,9 +466,12 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
-	// If we don't have an active sync peer, exit early.
+	// A connected peer can become usable without a new connection.
 	syncPeer := sm.syncPeer.Load()
 	if syncPeer == nil {
+		if len(sm.peerStates) > 0 && !sm.chain.IsCurrent() {
+			sm.startSync()
+		}
 		return
 	}
 

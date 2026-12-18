@@ -61,14 +61,6 @@ func newTestSyncManager(t *testing.T, params *chaincfg.Params) *SyncManager {
 	}
 }
 
-func newCandidatePeerState() *peerSyncState {
-	return &peerSyncState{
-		syncCandidate:   true,
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
-	}
-}
-
 func newPeerConfig(params *chaincfg.Params, services wire.ServiceFlag,
 	lastBlock int32) *peerpkg.Config {
 
@@ -199,8 +191,8 @@ func TestStartSyncSkipsDisconnectedCandidates(t *testing.T) {
 		return !disconnectedPeer.Connected()
 	}, time.Second, 10*time.Millisecond)
 
-	sm.peerStates[fallbackPeer] = newCandidatePeerState()
-	sm.peerStates[disconnectedPeer] = newCandidatePeerState()
+	sm.peerStates[fallbackPeer] = newPeerSyncState()
+	sm.peerStates[disconnectedPeer] = newPeerSyncState()
 
 	sm.startSync()
 
@@ -218,8 +210,8 @@ func TestHandleDonePeerMsgPromotesBackupPeerAndClearsRequestedState(t *testing.T
 		t, params, 8, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:18558",
 	)
 
-	backupState := newCandidatePeerState()
-	syncState := newCandidatePeerState()
+	backupState := newPeerSyncState()
+	syncState := newPeerSyncState()
 	sm.peerStates[backupPeer] = backupState
 	sm.peerStates[syncPeer] = syncState
 	sm.syncPeer.Store(syncPeer)
@@ -251,8 +243,8 @@ func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
 		t, params, 5, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:18560",
 	)
 
-	backupState := newCandidatePeerState()
-	stalledState := newCandidatePeerState()
+	backupState := newPeerSyncState()
+	stalledState := newPeerSyncState()
 	sm.peerStates[backupPeer] = backupState
 	sm.peerStates[stalledPeer] = stalledState
 	sm.syncPeer.Store(stalledPeer)
@@ -287,8 +279,8 @@ func TestHandleInvMsgIgnoresNonSyncPeerWhileCatchingUp(t *testing.T) {
 	)
 
 	sm.syncPeer.Store(syncPeer)
-	sm.peerStates[syncPeer] = newCandidatePeerState()
-	otherState := newCandidatePeerState()
+	sm.peerStates[syncPeer] = newPeerSyncState()
+	otherState := newPeerSyncState()
 	sm.peerStates[otherPeer] = otherState
 
 	msg := wire.NewMsgInv()
@@ -311,7 +303,7 @@ func TestHandleBlockMsgDisconnectsPeerForUnrequestedBlock(t *testing.T) {
 	blockPeer, _ := createConnectedSyncPeer(
 		t, params, 2, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:18563",
 	)
-	sm.peerStates[blockPeer] = newCandidatePeerState()
+	sm.peerStates[blockPeer] = newPeerSyncState()
 
 	msgBlock := wire.NewMsgBlock(&wire.BlockHeader{
 		Version:    1,

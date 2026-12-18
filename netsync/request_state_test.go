@@ -151,7 +151,7 @@ func TestSyncSelectionPreservesOtherRequests(t *testing.T) {
 }
 
 func TestBoundedRequestOwnership(t *testing.T) {
-	first, second := newCandidatePeerState(), newCandidatePeerState()
+	first, second := newPeerSyncState(), newPeerSyncState()
 	owners := make(requestOwners)
 	a, b, c := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}
 
@@ -161,7 +161,7 @@ func TestBoundedRequestOwnership(t *testing.T) {
 
 	t.Run("refresh full set", func(t *testing.T) {
 		set := make(requestOwners)
-		state := newCandidatePeerState()
+		state := newPeerSyncState()
 		for _, h := range []chainhash.Hash{a, b, a, b} {
 			set.add(state, state.requestedBlocks, h, 2)
 		}
