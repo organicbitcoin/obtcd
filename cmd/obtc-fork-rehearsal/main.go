@@ -5,10 +5,10 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/cmd/internal/rehearsal"
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
@@ -122,29 +123,27 @@ func (n *rehearsalNode) RelativeAncestorCtx(distance int32) blockchain.HeaderCtx
 }
 
 func main() {
-	cfg, err := parseConfig(os.Args[1:])
+	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func command(args []string, stdout, stderr io.Writer) int {
+	cfg, err := parseConfig(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "configuration error: %v\n", err)
+		return 2
 	}
 	res, err := run(cfg)
+	if err == nil {
+		err = rehearsal.Publish(cfg.OutPath, res, stdout)
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "obtc-fork-rehearsal: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "obtc-fork-rehearsal: %v\n", err)
+		return 1
 	}
-	body, err := json.MarshalIndent(res, "", "  ")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "marshal result: %v\n", err)
-		os.Exit(1)
-	}
-	body = append(body, '\n')
-	if cfg.OutPath != "" {
-		if err := os.WriteFile(filepath.Clean(cfg.OutPath), body, 0600); err != nil {
-			fmt.Fprintf(os.Stderr, "write result: %v\n", err)
-			os.Exit(1)
-		}
-	}
-	fmt.Print(string(body))
+	return 0
 }
 
 func parseConfig(args []string) (*config, error) {
@@ -187,7 +186,10 @@ func parseConfig(args []string) (*config, error) {
 }
 
 func run(cfg *config) (*result, error) {
-	dbNet, err := resolveDBNet(cfg.DBNet)
+	if err := rehearsal.ValidateStorage(cfg.DBPath, "", cfg.OutPath); err != nil {
+		return nil, err
+	}
+	dbNet, err := rehearsal.DBNet(cfg.DBNet)
 	if err != nil {
 		return nil, err
 	}
@@ -304,21 +306,4 @@ func rehearsalParams(network string, forkHeight int32) (*chaincfg.Params, error)
 	params.ForkDAABootstrapHalfLife = time.Hour
 	params.ForkDAANormalHalfLife = 48 * time.Hour
 	return &params, nil
-}
-
-func resolveDBNet(network string) (wire.BitcoinNet, error) {
-	switch strings.ToLower(strings.TrimSpace(network)) {
-	case "mainnet", "main":
-		return wire.MainNet, nil
-	case "testnet3", "testnet":
-		return wire.TestNet3, nil
-	case "testnet4":
-		return wire.TestNet4, nil
-	case "regtest", "regression":
-		return wire.TestNet, nil
-	case "simnet":
-		return wire.SimNet, nil
-	default:
-		return 0, fmt.Errorf("unsupported --dbnet %q", network)
-	}
 }

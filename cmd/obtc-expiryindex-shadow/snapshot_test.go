@@ -4,12 +4,14 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/cmd/internal/rehearsal"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -146,7 +148,7 @@ func TestShadowRebuildKeepsFiles(t *testing.T) {
 	// A report replaces the directory entry, leaving any hard link
 	// to an unrelated file intact.
 	if err := os.Link(keep, cfg.OutPath); err == nil {
-		require.NoError(t, writeReport(cfg.OutPath, []byte("{}\n")))
+		require.NoError(t, rehearsal.Publish(cfg.OutPath, struct{}{}, io.Discard))
 		data, err = os.ReadFile(keep)
 		require.NoError(t, err)
 		require.Equal(t, "untouched", string(data))

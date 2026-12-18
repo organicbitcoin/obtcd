@@ -4,6 +4,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -102,4 +104,34 @@ func TestShadowQueryLimits(t *testing.T) {
 		require.Zero(t, q.Results)
 		require.False(t, q.HasMore)
 	}
+}
+
+func TestShadowCommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	require.Zero(t, command([]string{"--help"}, &stdout, &stderr))
+	require.Equal(t, 2, command(nil, &stdout, &stderr))
+	require.Contains(t, stderr.String(), "configuration error")
+	cfg := shadowFixture(t, nil)
+	reportPath := filepath.Join(filepath.Dir(cfg.IndexDBPath), "report.json")
+	args := []string{"--dbnet=regtest", "--source-dbpath=" + cfg.SourceDBPath, "--index-dbpath=" + cfg.IndexDBPath,
+		"--fork-height=0", "--fork-hash=" + cfg.ForkHash, "--out=" + reportPath}
+	stderr.Reset()
+	require.Equal(t, 0, command(args, &stdout, &stderr), stderr.String())
+	data, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	require.Equal(t, data, stdout.Bytes())
+	var r result
+	require.NoError(t, json.Unmarshal(data, &r))
+	require.Equal(t, cfg.ForkHash, r.ForkHash)
+	require.Positive(t, r.IndexDBBytes)
+	stdout.Reset()
+	stderr.Reset()
+	require.Equal(t, 1, command(args, &stdout, &stderr))
+	require.Empty(t, stdout.String())
+	require.Contains(t, stderr.String(), "--reset-index")
+	current, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	require.Equal(t, data, current)
+	require.Equal(t, 0, command(append(args, "--reset-index"), &stdout, &stderr))
+	require.True(t, json.Valid(stdout.Bytes()))
 }
