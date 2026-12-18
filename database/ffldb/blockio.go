@@ -408,6 +408,9 @@ func (s *blockStore) writeData(data []byte, fieldName string) error {
 	wc := s.writeCursor
 	n, err := wc.curFile.file.WriteAt(data, int64(wc.curOffset))
 	wc.curOffset += uint32(n)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
 			log.Errorf("%v. Cannot save any more blocks "+
@@ -453,6 +456,13 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	wc := s.writeCursor
 	finalOffset := wc.curOffset + fullLen
 	if finalOffset < wc.curOffset || finalOffset > s.maxBlockFileSize {
+		// The next number must fit both the serialized cursor and the
+		// native file scan. Never wrap around to file zero.
+		if wc.curFileNum >= min(math.MaxUint32, math.MaxInt) {
+			return blockLocation{}, makeDbErr(database.ErrDriverSpecific,
+				"block file number exhausted", nil)
+		}
+
 		// This is done under the write cursor lock since the curFileNum
 		// field is accessed elsewhere by readers.
 		//
@@ -470,8 +480,14 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 				wc.Unlock()
 				return blockLocation{}, makeDbErr(database.ErrDriverSpecific, "failed to sync completed block file", err)
 			}
-			_ = wc.curFile.file.Close()
+			err := wc.curFile.file.Close()
 			wc.curFile.file = nil
+			if err != nil {
+				wc.curFile.Unlock()
+				wc.Unlock()
+				return blockLocation{}, makeDbErr(database.ErrDriverSpecific,
+					"failed to close completed block file", err)
+			}
 		}
 		wc.curFile.Unlock()
 

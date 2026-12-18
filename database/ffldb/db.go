@@ -2048,20 +2048,36 @@ func (db *db) Close() error {
 	// good way for the caller to recover from a failure here anyways.
 	closeErr := db.cache.Close()
 
-	// Close any open flat files that house the blocks.
+	// Attempt every close even after a flush or handle failure.
+	closeFile := func(n uint32, file filer) {
+		if err := file.Close(); err != nil {
+			desc := fmt.Sprintf("close block file %d", n)
+			closeErr = combineCloseErrors(closeErr, makeDbErr(database.ErrDriverSpecific, desc, err))
+		}
+	}
 	wc := db.store.writeCursor
 	if wc.curFile.file != nil {
-		_ = wc.curFile.file.Close()
+		closeFile(wc.curFileNum, wc.curFile.file)
 		wc.curFile.file = nil
 	}
-	for _, blockFile := range db.store.openBlockFiles {
-		_ = blockFile.file.Close()
+	for n, blockFile := range db.store.openBlockFiles {
+		closeFile(n, blockFile.file)
 	}
 	db.store.openBlockFiles = nil
 	db.store.openBlocksLRU.Init()
 	db.store.fileNumToLRUElem = nil
 
 	return closeErr
+}
+
+// combineCloseErrors retains the original database error for one failure
+// and keeps all causes available to errors.Is for multiple failures.
+func combineCloseErrors(first, next error) error {
+	if first == nil {
+		return next
+	}
+	return makeDbErr(database.ErrDriverSpecific, "multiple database close failures",
+		errors.Join(first, next))
 }
 
 // fileExists reports whether the named file or directory exists.
