@@ -27,6 +27,7 @@ import (
 	"github.com/btcsuite/btcd/limits"
 	"github.com/btcsuite/btcd/ossec"
 	"github.com/btcsuite/btcd/wire"
+	flags "github.com/jessevdk/go-flags"
 )
 
 const (
@@ -50,18 +51,30 @@ var winServiceMain func() (bool, error)
 // notified with the server once it is setup so it can gracefully stop it when
 // requested from the service control manager.
 func btcdMain(serverChan chan<- *server) (result error) {
-	// Load configuration and parse command line.  This function also
-	// initializes logging and configures it accordingly.
-	tcfg, _, err := loadConfig()
+	// Some checks run after log initialization. Close the log on those
+	// failures too, even when loadConfig does not return a configuration.
+	defer func() {
+		if logRotator != nil {
+			if err := logRotator.Close(); err != nil {
+				fmt.Fprintln(os.Stderr, "Closing log file:", err)
+				result = errors.Join(result, fmt.Errorf("close log file: %w", err))
+			}
+		}
+	}()
+	tcfg, args, err := loadConfig()
 	if err != nil {
+		var parseErr *flags.Error
+		if errors.As(err, &parseErr) && parseErr.Type == flags.ErrHelp {
+			return nil
+		}
+		return err
+	}
+	if len(args) != 0 {
+		err := errors.New("obtcd does not accept positional arguments")
+		fmt.Fprintln(os.Stderr, err)
 		return err
 	}
 	cfg = tcfg
-	defer func() {
-		if logRotator != nil {
-			logRotator.Close()
-		}
-	}()
 
 	// Get a channel that will be closed when a shutdown signal has been
 	// triggered either from an OS signal such as SIGINT (Ctrl+C) or from
