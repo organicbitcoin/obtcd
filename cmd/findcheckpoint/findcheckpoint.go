@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	flags "github.com/jessevdk/go-flags"
 )
 
 const blockDbNamePrefix = "blocks"
@@ -21,12 +23,20 @@ var (
 	cfg *config
 )
 
+// progressOutput keeps stdout usable as Go source in --gooutput mode.
+func progressOutput() *os.File {
+	if cfg.UseGoOutput {
+		return os.Stderr
+	}
+	return os.Stdout
+}
+
 // loadBlockDB opens the block database and returns a handle to it.
 func loadBlockDB() (database.DB, error) {
 	// The database name is based on the database type.
 	dbName := blockDbNamePrefix + "_" + cfg.DbType
 	dbPath := filepath.Join(cfg.DataDir, dbName)
-	fmt.Printf("Loading block database from '%s'\n", dbPath)
+	fmt.Fprintf(progressOutput(), "Loading block database from '%s'\n", dbPath)
 	db, err := database.Open(cfg.DbType, dbPath, activeNetParams.Net)
 	if err != nil {
 		return nil, err
@@ -68,13 +78,13 @@ func findCandidates(chain *blockchain.BlockChain, latestHash *chainhash.Hash) ([
 	}
 
 	progressInterval := (newest-first+1)/100 + 1
-	fmt.Print("Searching for candidates")
-	defer fmt.Println()
+	fmt.Fprint(progressOutput(), "Searching for candidates")
+	defer fmt.Fprintln(progressOutput())
 
 	candidates := make([]*chaincfg.Checkpoint, 0, cfg.NumCandidates)
 	for height := newest; height >= first && len(candidates) < cfg.NumCandidates; height-- {
 		if (newest-height)%progressInterval == 0 {
-			fmt.Print(".")
+			fmt.Fprint(progressOutput(), ".")
 		}
 		block, err := chain.BlockByHeight(height)
 		if err != nil {
@@ -91,39 +101,38 @@ func findCandidates(chain *blockchain.BlockChain, latestHash *chainhash.Hash) ([
 	return candidates, nil
 }
 
-// showCandidate display a checkpoint candidate using and output format
-// determined by the configuration parameters.  The Go syntax output
-// uses the format the btcchain code expects for checkpoints added to the list.
-func showCandidate(candidateNum int, checkpoint *chaincfg.Checkpoint) {
+// showCandidate prints a numbered candidate or a chaincfg.Checkpoints entry.
+func showCandidate(candidateNum int, checkpoint *chaincfg.Checkpoint) error {
 	if cfg.UseGoOutput {
-		fmt.Printf("Candidate %d -- {%d, newShaHashFromStr(\"%v\")},\n",
-			candidateNum, checkpoint.Height, checkpoint.Hash)
-		return
+		_, err := fmt.Printf("{%d, newHashFromStr(\"%v\")},\n",
+			checkpoint.Height, checkpoint.Hash)
+		return err
 	}
-
-	fmt.Printf("Candidate %d -- Height: %d, Hash: %v\n", candidateNum,
+	_, err := fmt.Printf("Candidate %d -- Height: %d, Hash: %v\n", candidateNum,
 		checkpoint.Height, checkpoint.Hash)
-
+	return err
 }
 
-func main() {
-	// Load configuration and parse command line.
+// realMain closes the database before main sets the exit status.
+func realMain() (err error) {
 	tcfg, _, err := loadConfig()
 	if err != nil {
-		return
+		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
+			return nil
+		}
+		return err
 	}
 	cfg = tcfg
-
-	// Load the block database.
 	db, err := loadBlockDB()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "failed to load database:", err)
-		return
+		return fmt.Errorf("failed to load database: %w", err)
 	}
-	defer db.Close()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to close database: %w", closeErr))
+		}
+	}()
 
-	// Setup chain.  Ignore notifications since they aren't needed for this
-	// util.
 	chain, err := blockchain.New(&blockchain.Config{
 		DB:          db,
 		ChainParams: activeNetParams,
@@ -131,30 +140,30 @@ func main() {
 		TimeSource:  blockchain.NewMedianTime(),
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to initialize chain: %v\n", err)
-		return
+		return fmt.Errorf("failed to initialize chain: %w", err)
 	}
 
-	// Get the latest block hash and height from the database and report
-	// status.
 	best := chain.BestSnapshot()
-	fmt.Printf("Block database loaded with block height %d\n", best.Height)
-
-	// Find checkpoint candidates.
+	fmt.Fprintf(progressOutput(), "Block database loaded with block height %d\n", best.Height)
 	candidates, err := findCandidates(chain, &best.Hash)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Unable to identify candidates:", err)
-		return
+		return fmt.Errorf("unable to identify candidates: %w", err)
 	}
-
-	// No candidates.
 	if len(candidates) == 0 {
-		fmt.Println("No candidates found.")
-		return
+		fmt.Fprintln(progressOutput(), "No candidates found.")
+		return nil
 	}
-
-	// Show the candidates.
 	for i, checkpoint := range candidates {
-		showCandidate(i+1, checkpoint)
+		if err := showCandidate(i+1, checkpoint); err != nil {
+			return fmt.Errorf("failed to print candidate: %w", err)
+		}
+	}
+	return nil
+}
+
+func main() {
+	if err := realMain(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
