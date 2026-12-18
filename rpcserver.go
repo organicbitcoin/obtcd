@@ -589,14 +589,23 @@ func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 	// Add all transaction outputs to the transaction after performing
 	// some validity checks.
 	params := s.cfg.ChainParams
+	var total btcutil.Amount
 	for encodedAddr, amount := range c.Amounts {
-		// Ensure amount is in the valid range for monetary amounts.
-		if amount <= 0 || amount*btcutil.SatoshiPerBitcoin > btcutil.MaxSatoshi {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCType,
-				Message: "Invalid amount",
-			}
+		// Check the conversion in both directions. Multiplying a valid
+		// eight-decimal amount by 1e8 can introduce a rounding error.
+		if amount <= 0 || amount > btcutil.MaxSatoshi/btcutil.SatoshiPerBitcoin {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCType, "Invalid amount")
 		}
+		satoshi, err := btcutil.NewAmount(amount)
+		if err != nil || satoshi <= 0 || satoshi.ToBTC() != amount {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCType,
+				"Amount must represent a whole number of satoshis")
+		}
+		if satoshi > btcutil.MaxSatoshi-total {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCType,
+				"Total output amount out of range")
+		}
+		total += satoshi
 
 		// Decode the provided address.
 		addr, err := btcutil.DecodeAddress(encodedAddr, params)
@@ -611,8 +620,9 @@ func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 		// the network encoded with the address matches the network the
 		// server is currently on.
 		switch addr.(type) {
-		case *btcutil.AddressPubKeyHash:
-		case *btcutil.AddressScriptHash:
+		case *btcutil.AddressPubKeyHash, *btcutil.AddressScriptHash,
+			*btcutil.AddressWitnessPubKeyHash, *btcutil.AddressWitnessScriptHash,
+			*btcutil.AddressTaproot:
 		default:
 			return nil, &btcjson.RPCError{
 				Code:    btcjson.ErrRPCInvalidAddressOrKey,
@@ -631,13 +641,6 @@ func handleCreateRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 		pkScript, err := txscript.PayToAddrScript(addr)
 		if err != nil {
 			context := "Failed to generate pay-to-address script"
-			return nil, internalRPCError(err.Error(), context)
-		}
-
-		// Convert the amount to satoshi.
-		satoshi, err := btcutil.NewAmount(amount)
-		if err != nil {
-			context := "Failed to convert amount"
 			return nil, internalRPCError(err.Error(), context)
 		}
 
