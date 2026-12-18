@@ -78,9 +78,17 @@ var _ rpcserverConnManager = &rpcConnManager{}
 // This function is safe for concurrent access and is part of the
 // rpcserverConnManager interface implementation.
 func (cm *rpcConnManager) Connect(addr string, permanent bool) error {
+	// Resolve outside the peer handler. A slow lookup must not delay
+	// other peer operations. The handler checks duplicates and capacity
+	// against the current state when the result is ready.
+	dst, err := addrStringToNetAddr(addr)
+	if err != nil {
+		return err
+	}
 	replyChan := make(chan error)
 	cm.server.query <- connectNodeMsg{
 		addr:      addr,
+		dst:       dst,
 		permanent: permanent,
 		reply:     replyChan,
 	}

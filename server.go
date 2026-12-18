@@ -2051,6 +2051,7 @@ type disconnectNodeMsg struct {
 
 type connectNodeMsg struct {
 	addr      string
+	dst       net.Addr
 	permanent bool
 	reply     chan error
 }
@@ -2113,12 +2114,7 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			msg.reply <- errors.New("max peers reached")
 			return
 		}
-		netAddr, err := addrStringToNetAddr(msg.addr)
-		if err != nil {
-			msg.reply <- err
-			return
-		}
-		if s.persistentRequest(msg.addr) != nil || s.persistentRequest(netAddr.String()) != nil {
+		if s.persistentRequest(msg.addr) != nil || s.persistentRequest(msg.dst.String()) != nil {
 			if msg.permanent {
 				msg.reply <- errors.New("peer already added")
 			} else {
@@ -2126,7 +2122,7 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			}
 			return
 		}
-		s.connectOutbound(msg.addr, netAddr, msg.permanent)
+		s.connectOutbound(msg.addr, msg.dst, msg.permanent)
 		msg.reply <- nil
 
 	case removeNodeMsg:
