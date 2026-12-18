@@ -532,6 +532,18 @@ func loadConfig() (*config, []string, error) {
 		os.Exit(0)
 	}
 
+	// Preserve a legacy default configuration before creating a fresh
+	// file at the new location. Explicit paths select a separate node.
+	if err == nil && preCfg.ConfigFile == defaultConfigFile &&
+		preCfg.DataDir == defaultDataDir && !preCfg.RegressionTest &&
+		!preCfg.SimNet && !preCfg.SigNet {
+		if err := upgradeDataPaths(); err != nil {
+			err = fmt.Errorf("migrate legacy node home: %w", err)
+			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
+		}
+	}
+
 	// Load additional config from file.
 	var configFileError error
 	parser := newConfigParser(&cfg, &serviceOpts, flags.Default)
