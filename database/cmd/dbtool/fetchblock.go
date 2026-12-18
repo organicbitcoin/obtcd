@@ -5,58 +5,42 @@
 package main
 
 import (
-	"encoding/hex"
-	"errors"
+	"fmt"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 )
 
-// fetchBlockCmd defines the configuration options for the fetchblock command.
-type fetchBlockCmd struct{}
+type fetchBlockCmd struct{ cfg *config }
 
-var (
-	// fetchBlockCfg defines the configuration options for the command.
-	fetchBlockCfg = fetchBlockCmd{}
-)
+func parseBlockHash(text string) (*chainhash.Hash, error) {
+	h, err := chainhash.NewHashFromStr(text)
+	if err != nil || text == "" {
+		return nil, usageError("expected a non-empty hexadecimal block hash of at most 64 digits")
+	}
+	return h, nil
+}
 
-// Execute is the main entry point for the command.  It's invoked by the parser.
 func (cmd *fetchBlockCmd) Execute(args []string) error {
-	// Setup the global config options and ensure they are valid.
-	if err := setupGlobalConfig(); err != nil {
-		return err
+	if len(args) != 1 {
+		return usageError("fetchblock requires " + cmd.Usage())
 	}
-
-	if len(args) < 1 {
-		return errors.New("required block hash parameter not specified")
-	}
-	blockHash, err := chainhash.NewHashFromStr(args[0])
+	hash, err := parseBlockHash(args[0])
 	if err != nil {
 		return err
 	}
-
-	// Load the block database.
-	db, err := loadBlockDB()
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	return db.View(func(tx database.Tx) error {
-		log.Infof("Fetching block %s", blockHash)
-		startTime := time.Now()
-		blockBytes, err := tx.FetchBlock(blockHash)
+	return cmd.cfg.view(func(tx database.Tx) error {
+		cmd.cfg.log.Infof("Fetching block %s", hash)
+		start := time.Now()
+		raw, err := tx.FetchBlock(hash)
 		if err != nil {
 			return err
 		}
-		log.Infof("Loaded block in %v", time.Since(startTime))
-		log.Infof("Block Hex: %s", hex.EncodeToString(blockBytes))
-		return nil
+		cmd.cfg.log.Infof("Loaded block in %v", time.Since(start))
+		_, err = fmt.Fprintf(cmd.cfg.out, "Block Hex: %x\n", raw)
+		return err
 	})
 }
 
-// Usage overrides the usage display for the command.
-func (cmd *fetchBlockCmd) Usage() string {
-	return "<block-hash>"
-}
+func (*fetchBlockCmd) Usage() string { return "<block-hash>" }

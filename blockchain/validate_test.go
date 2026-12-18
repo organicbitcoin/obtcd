@@ -148,24 +148,32 @@ func TestCheckConnectBlockTemplate(t *testing.T) {
 	}
 }
 
-// TestCheckBlockSanity tests the CheckBlockSanity function to ensure it works
-// as expected.
+// TestCheckBlockSanity checks second precision without changing the
+// historical block shared with the chain and merkle tests.
 func TestCheckBlockSanity(t *testing.T) {
 	powLimit := chaincfg.MainNetParams.PowLimit
-	block := btcutil.NewBlock(&Block100000)
 	timeSource := NewMedianTime()
-	err := CheckBlockSanity(block, powLimit, timeSource)
-	if err != nil {
-		t.Errorf("CheckBlockSanity: %v", err)
+	checkOriginal := func(t *testing.T) {
+		t.Helper()
+		block := btcutil.NewBlock(&Block100000)
+		if err := CheckBlockSanity(block, powLimit, timeSource); err != nil {
+			t.Fatalf("shared block failed sanity check: %v", err)
+		}
 	}
+	checkOriginal(t)
 
-	// Ensure a block that has a timestamp with a precision higher than one
-	// second fails.
-	timestamp := block.MsgBlock().Header.Timestamp
-	block.MsgBlock().Header.Timestamp = timestamp.Add(time.Nanosecond)
-	err = CheckBlockSanity(block, powLimit, timeSource)
-	if err == nil {
-		t.Errorf("CheckBlockSanity: error is nil when it shouldn't be")
+	for _, offset := range []time.Duration{time.Nanosecond, time.Second - time.Nanosecond} {
+		t.Run(offset.String(), func(t *testing.T) {
+			// Only the header changes. Copy it before wrapping the
+			// block so each case also has a fresh hash cache.
+			msg := Block100000
+			msg.Header.Timestamp = msg.Header.Timestamp.Add(offset)
+			err := CheckBlockSanity(btcutil.NewBlock(&msg), powLimit, timeSource)
+			if rule, ok := err.(RuleError); !ok || rule.ErrorCode != ErrInvalidTime {
+				t.Fatalf("expected ErrInvalidTime, got %v", err)
+			}
+			checkOriginal(t)
+		})
 	}
 }
 

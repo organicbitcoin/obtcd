@@ -20,7 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func createNetsyncTestChain(t *testing.T, params *chaincfg.Params) *blockchain.BlockChain {
+func createNetsyncTestChain(t *testing.T, params *chaincfg.Params,
+	checkpoints ...chaincfg.Checkpoint) *blockchain.BlockChain {
+
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "ffldb")
@@ -33,6 +35,7 @@ func createNetsyncTestChain(t *testing.T, params *chaincfg.Params) *blockchain.B
 
 	chain, err := blockchain.New(&blockchain.Config{
 		DB:               db,
+		Checkpoints:      checkpoints,
 		UtxoCacheMaxSize: 1 << 20,
 		ChainParams:      params,
 		TimeSource:       blockchain.NewMedianTime(),
@@ -47,25 +50,15 @@ func createNetsyncTestChain(t *testing.T, params *chaincfg.Params) *blockchain.B
 func newTestSyncManager(t *testing.T, params *chaincfg.Params) *SyncManager {
 	t.Helper()
 
-	DisableLog()
-
 	return &SyncManager{
 		chain:           createNetsyncTestChain(t, params),
 		chainParams:     params,
 		rejectedTxns:    make(map[chainhash.Hash]struct{}),
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
+		requestedTxns:   make(requestOwners),
+		requestedBlocks: make(requestOwners),
 		peerStates:      make(map[*peerpkg.Peer]*peerSyncState),
 		progressLogger:  newBlockProgressLogger("Processed", log),
 		headerList:      list.New(),
-	}
-}
-
-func newCandidatePeerState() *peerSyncState {
-	return &peerSyncState{
-		syncCandidate:   true,
-		requestedTxns:   make(map[chainhash.Hash]struct{}),
-		requestedBlocks: make(map[chainhash.Hash]struct{}),
 	}
 }
 
@@ -92,8 +85,18 @@ func createConnectedSyncPeer(t *testing.T, params *chaincfg.Params,
 
 	t.Helper()
 
+	return createSyncPeerWithListeners(t, params, remoteHeight, remoteServices,
+		addr, peerpkg.MessageListeners{})
+}
+
+func createSyncPeerWithListeners(t *testing.T, params *chaincfg.Params,
+	remoteHeight int32, remoteServices wire.ServiceFlag, addr string,
+	listeners peerpkg.MessageListeners) (*peerpkg.Peer, *peerpkg.Peer) {
+
+	t.Helper()
 	localCfg := newPeerConfig(params, wire.SFNodeNetwork|wire.SFNodeWitness, 0)
 	remoteCfg := newPeerConfig(params, remoteServices, remoteHeight)
+	remoteCfg.Listeners = listeners
 
 	inbound := peerpkg.NewInboundPeer(remoteCfg)
 	outbound, err := peerpkg.NewOutboundPeer(localCfg, addr)
@@ -189,8 +192,8 @@ func TestStartSyncSkipsDisconnectedCandidates(t *testing.T) {
 		return !disconnectedPeer.Connected()
 	}, time.Second, 10*time.Millisecond)
 
-	sm.peerStates[fallbackPeer] = newCandidatePeerState()
-	sm.peerStates[disconnectedPeer] = newCandidatePeerState()
+	sm.peerStates[fallbackPeer] = newPeerSyncState()
+	sm.peerStates[disconnectedPeer] = newPeerSyncState()
 
 	sm.startSync()
 
@@ -208,16 +211,16 @@ func TestHandleDonePeerMsgPromotesBackupPeerAndClearsRequestedState(t *testing.T
 		t, params, 8, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:18558",
 	)
 
-	backupState := newCandidatePeerState()
-	syncState := newCandidatePeerState()
+	backupState := newPeerSyncState()
+	syncState := newPeerSyncState()
 	sm.peerStates[backupPeer] = backupState
 	sm.peerStates[syncPeer] = syncState
 	sm.syncPeer.Store(syncPeer)
 
 	txHash := chainhash.Hash{0x01}
 	blockHash := chainhash.Hash{0x02}
-	sm.requestedTxns[txHash] = struct{}{}
-	sm.requestedBlocks[blockHash] = struct{}{}
+	sm.requestedTxns[txHash] = pendingRequest{owner: syncState}
+	sm.requestedBlocks[blockHash] = pendingRequest{owner: syncState}
 	syncState.requestedTxns[txHash] = struct{}{}
 	syncState.requestedBlocks[blockHash] = struct{}{}
 
@@ -241,8 +244,8 @@ func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
 		t, params, 5, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:18560",
 	)
 
-	backupState := newCandidatePeerState()
-	stalledState := newCandidatePeerState()
+	backupState := newPeerSyncState()
+	stalledState := newPeerSyncState()
 	sm.peerStates[backupPeer] = backupState
 	sm.peerStates[stalledPeer] = stalledState
 	sm.syncPeer.Store(stalledPeer)
@@ -250,8 +253,8 @@ func TestHandleStallSampleSkipsDisconnectedSyncPeerAndFailsOver(t *testing.T) {
 
 	txHash := chainhash.Hash{0x03}
 	blockHash := chainhash.Hash{0x04}
-	sm.requestedTxns[txHash] = struct{}{}
-	sm.requestedBlocks[blockHash] = struct{}{}
+	sm.requestedTxns[txHash] = pendingRequest{owner: stalledState}
+	sm.requestedBlocks[blockHash] = pendingRequest{owner: stalledState}
 	stalledState.requestedTxns[txHash] = struct{}{}
 	stalledState.requestedBlocks[blockHash] = struct{}{}
 
@@ -277,8 +280,8 @@ func TestHandleInvMsgIgnoresNonSyncPeerWhileCatchingUp(t *testing.T) {
 	)
 
 	sm.syncPeer.Store(syncPeer)
-	sm.peerStates[syncPeer] = newCandidatePeerState()
-	otherState := newCandidatePeerState()
+	sm.peerStates[syncPeer] = newPeerSyncState()
+	otherState := newPeerSyncState()
 	sm.peerStates[otherPeer] = otherState
 
 	msg := wire.NewMsgInv()
@@ -301,7 +304,7 @@ func TestHandleBlockMsgDisconnectsPeerForUnrequestedBlock(t *testing.T) {
 	blockPeer, _ := createConnectedSyncPeer(
 		t, params, 2, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:18563",
 	)
-	sm.peerStates[blockPeer] = newCandidatePeerState()
+	sm.peerStates[blockPeer] = newPeerSyncState()
 
 	msgBlock := wire.NewMsgBlock(&wire.BlockHeader{
 		Version:    1,
