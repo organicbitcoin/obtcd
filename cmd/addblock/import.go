@@ -14,12 +14,9 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/indexers"
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 )
-
-var zeroHash = chainhash.Hash{}
 
 // importResults houses the stats and result as an import operation.
 type importResults struct {
@@ -70,7 +67,13 @@ func (bi *blockImporter) readBlock() ([]byte, error) {
 	// Read the block length and ensure it is sane.
 	var blockLen uint32
 	if err := binary.Read(bi.r, binary.LittleEndian, &blockLen); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
+	}
+	if blockLen == 0 {
+		return nil, fmt.Errorf("empty block payload")
 	}
 	if blockLen > wire.MaxBlockPayload {
 		return nil, fmt.Errorf("block payload of %d bytes is larger "+
@@ -80,6 +83,9 @@ func (bi *blockImporter) readBlock() ([]byte, error) {
 
 	serializedBlock := make([]byte, blockLen)
 	if _, err := io.ReadFull(bi.r, serializedBlock); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
 
@@ -99,7 +105,14 @@ func (bi *blockImporter) processBlock(serializedBlock []byte) (bool, error) {
 		return false, err
 	}
 
-	// update progress statistics
+	// A frame must contain exactly one serialized block. Check before
+	// skipping known hashes so a partial trailing record is never lost.
+	if size := block.MsgBlock().SerializeSize(); size != len(serializedBlock) {
+		return false, fmt.Errorf("block size %d does not match record length %d",
+			size, len(serializedBlock))
+	}
+
+	// Update progress statistics.
 	bi.lastBlockTime = block.MsgBlock().Header.Timestamp
 	bi.receivedLogTx += int64(len(block.MsgBlock().Transactions))
 
@@ -113,29 +126,23 @@ func (bi *blockImporter) processBlock(serializedBlock []byte) (bool, error) {
 		return false, nil
 	}
 
-	// Don't bother trying to process orphans.
-	prevHash := &block.MsgBlock().Header.PrevBlock
-	if !prevHash.IsEqual(&zeroHash) {
-		exists, err := bi.chain.HaveBlock(prevHash)
-		if err != nil {
-			return false, err
-		}
-		if !exists {
-			return false, fmt.Errorf("import file contains block "+
-				"%v which does not link to the available "+
-				"block chain", prevHash)
-		}
+	// Bootstrap records are ordered. Reject a gap or side branch before
+	// ProcessBlock can retain the record as an orphan or side-chain block.
+	parent := block.MsgBlock().Header.PrevBlock
+	best := bi.chain.BestSnapshot()
+	if parent != best.Hash {
+		return false, fmt.Errorf("block %v has parent %v, expected current tip %v",
+			blockHash, parent, best.Hash)
 	}
 
-	// Ensure the blocks follows all of the chain rules and match up to the
-	// known checkpoints.
-	isMainChain, isOrphan, err := bi.chain.ProcessBlock(block,
-		blockchain.BFFastAdd)
+	// Unlike headers-first sync, the file has no prevalidated header
+	// chain. Use normal block processing with the network checkpoints.
+	isMainChain, isOrphan, err := bi.chain.ProcessBlock(block, blockchain.BFNone)
 	if err != nil {
 		return false, err
 	}
 	if !isMainChain {
-		return false, fmt.Errorf("import file contains an block that "+
+		return false, fmt.Errorf("import file contains a block that "+
 			"does not extend the main chain: %v", blockHash)
 	}
 	if isOrphan {
@@ -346,6 +353,7 @@ func newBlockImporter(db database.DB, r io.ReadSeeker) (*blockImporter, error) {
 	chain, err := blockchain.New(&blockchain.Config{
 		DB:           db,
 		ChainParams:  activeNetParams,
+		Checkpoints:  activeNetParams.Checkpoints,
 		TimeSource:   blockchain.NewMedianTime(),
 		IndexManager: indexManager,
 	})
