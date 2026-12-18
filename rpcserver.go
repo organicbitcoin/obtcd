@@ -473,21 +473,13 @@ func handleNode(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (inter
 		}
 
 	case "remove":
-		// If we have a valid uint disconnect by node id. Otherwise,
-		// attempt to disconnect by address, returning an error if a
-		// valid IP address is not supplied.
+		// Accept the same host and optional port as node connect.
+		// Match the configured name without a new DNS lookup.
 		if nodeID, errN = strconv.ParseUint(c.Target, 10, 32); errN == nil {
 			err = s.cfg.ConnMgr.RemoveByID(int32(nodeID))
 		} else {
-			if _, _, errP := net.SplitHostPort(c.Target); errP == nil || net.ParseIP(c.Target) != nil {
-				addr = normalizeAddress(c.Target, params.DefaultPort)
-				err = s.cfg.ConnMgr.RemoveByAddr(addr)
-			} else {
-				return nil, &btcjson.RPCError{
-					Code:    btcjson.ErrRPCInvalidParameter,
-					Message: "invalid address or node ID",
-				}
-			}
+			addr = normalizeAddress(c.Target, params.DefaultPort)
+			err = s.cfg.ConnMgr.RemoveByAddr(addr)
 		}
 		if err != nil && peerExists(s.cfg.ConnMgr, addr, int32(nodeID)) {
 			return nil, &btcjson.RPCError{
@@ -1037,17 +1029,19 @@ func handleGetAddedNodeInfo(s *rpcServer, cmd interface{}, closeChan <-chan stru
 			ipList = make([]string, 1)
 			ipList[0] = host
 		default:
-			// Do a DNS lookup for the address.  If the lookup fails, just
-			// use the host.
 			ips, err := btcdLookup(host)
-			if err != nil {
-				ipList = make([]string, 1)
-				ipList[0] = host
-				break
+			if err == nil {
+				for _, ip := range ips {
+					ipList = append(ipList, ip.String())
+				}
 			}
-			ipList = make([]string, 0, len(ips))
-			for _, ip := range ips {
-				ipList = append(ipList, ip.String())
+			// A fresh DNS answer can omit the address still in use.
+			// Report that connection even if the lookup failed.
+			if peer.connected && connectedHost != "" && !slices.Contains(ipList, connectedHost) {
+				ipList = append(ipList, connectedHost)
+			}
+			if len(ipList) == 0 {
+				ipList = []string{host}
 			}
 		}
 

@@ -154,3 +154,82 @@ func TestOutboundTargetPorts(t *testing.T) {
 		})
 	}
 }
+
+// The result must describe the actual socket even if a fresh lookup
+// returns a different set of addresses.
+type targetSnapshot struct {
+	rpcserverConnManager
+	target persistentPeerInfo
+}
+
+func (m targetSnapshot) PersistentPeers() []persistentPeerInfo {
+	return []persistentPeerInfo{m.target}
+}
+
+func TestAddedNodeResolutionChanges(t *testing.T) {
+	const (
+		name    = "node.invalid"
+		current = "127.0.0.1"
+		other   = "127.0.0.2"
+	)
+	active := btcjson.GetAddedNodeInfoResultAddr{Address: current, Connected: "outbound"}
+	inactive := btcjson.GetAddedNodeInfoResultAddr{Address: other, Connected: "false"}
+	for _, tt := range []struct {
+		name            string
+		answers         []string
+		offline, failed bool
+		want            []btcjson.GetAddedNodeInfoResultAddr
+	}{
+		{"unchanged", []string{current}, false, false, []btcjson.GetAddedNodeInfoResultAddr{active}},
+		{"rotated", []string{other}, false, false, []btcjson.GetAddedNodeInfoResultAddr{inactive, active}},
+		{"multiple", []string{other, current}, false, false, []btcjson.GetAddedNodeInfoResultAddr{inactive, active}},
+		{"empty", nil, false, false, []btcjson.GetAddedNodeInfoResultAddr{active}},
+		{"unavailable", nil, false, true, []btcjson.GetAddedNodeInfoResultAddr{active}},
+		{"offline", []string{other}, true, false, []btcjson.GetAddedNodeInfoResultAddr{inactive}},
+		{"offline-unavailable", nil, true, true, []btcjson.GetAddedNodeInfoResultAddr{{Address: name, Connected: "false"}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			saved := cfg
+			t.Cleanup(func() { cfg = saved })
+			cfg = &config{lookup: func(host string) ([]net.IP, error) {
+				require.Equal(t, name, host)
+				if tt.failed {
+					return nil, errors.New("offline resolver")
+				}
+				var ips []net.IP
+				for _, addr := range tt.answers {
+					ips = append(ips, net.ParseIP(addr))
+				}
+				return ips, nil
+			}}
+			target := persistentPeerInfo{address: name + ":18602", resolved: current + ":18602", connected: !tt.offline}
+			s := &rpcServer{cfg: rpcserverConfig{ConnMgr: targetSnapshot{target: target}}}
+			result, err := handleGetAddedNodeInfo(s, &btcjson.GetAddedNodeInfoCmd{DNS: true}, nil)
+			require.NoError(t, err)
+			list := result.([]*btcjson.GetAddedNodeInfoResult)
+			require.Len(t, list, 1)
+			require.Equal(t, target.address, list[0].AddedNode)
+			require.Equal(t, !tt.offline, *list[0].Connected)
+			require.Equal(t, tt.want, *list[0].Addresses)
+		})
+	}
+}
+
+// A permanent target added by name without a port must be removable
+// using the same node RPC argument, even after DNS stops answering.
+func TestNodeRemoveByName(t *testing.T) {
+	for _, addr := range []string{"node.invalid", "node.invalid:18602", "127.0.0.1", "::1"} {
+		t.Run(addr, func(t *testing.T) {
+			s := offlineTargetRPC(t)
+			perm := "perm"
+			_, err := handleNode(s, &btcjson.NodeCmd{SubCmd: "connect", Target: addr, ConnectSubCmd: &perm}, nil)
+			require.NoError(t, err)
+			cfg.lookup = func(string) ([]net.IP, error) { return nil, errors.New("name no longer resolves") }
+			_, err = handleNode(s, &btcjson.NodeCmd{SubCmd: "remove", Target: addr}, nil)
+			require.NoError(t, err)
+			require.Empty(t, s.cfg.ConnMgr.PersistentPeers())
+			_, err = handleNode(s, &btcjson.NodeCmd{SubCmd: "remove", Target: addr}, nil)
+			require.Error(t, err)
+		})
+	}
+}
