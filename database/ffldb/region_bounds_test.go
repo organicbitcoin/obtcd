@@ -1,0 +1,206 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package ffldb
+
+import (
+	"encoding/binary"
+	"fmt"
+	"hash/crc32"
+	"math"
+	"path/filepath"
+	"testing"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+func requireRegionError(t *testing.T, err error, want database.ErrorCode) {
+	t.Helper()
+	var dbErr database.Error
+	require.ErrorAs(t, err, &dbErr)
+	require.Equal(t, want, dbErr.ErrorCode)
+}
+
+// A region is relative to the serialized message. Its boundaries must be
+// identical while the block is pending, after commit and after reopen.
+func TestBlockRegionBoundaries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ffldb")
+	params := &chaincfg.RegressionNetParams
+	db, err := database.Create("ffldb", path, params.Net)
+	require.NoError(t, err)
+	defer func() {
+		if db != nil {
+			require.NoError(t, db.Close())
+		}
+	}()
+	first := btcutil.NewBlock(params.GenesisBlock)
+	raw, err := first.Bytes()
+	require.NoError(t, err)
+	length := uint32(len(raw))
+	next := *params.GenesisBlock
+	next.Header.PrevBlock = *first.Hash()
+	next.Header.Nonce++
+	second := btcutil.NewBlock(&next)
+	other, err := second.Bytes()
+	require.NoError(t, err)
+	check := func(t *testing.T, tx database.Tx) {
+		t.Helper()
+		header := database.BlockRegion{Hash: first.Hash(), Len: wire.MaxBlockHeaderPayload}
+		tail := database.BlockRegion{Hash: second.Hash(), Offset: length - 1, Len: 1}
+		for _, tc := range []struct {
+			name         string
+			offset, size uint32
+			valid        bool
+		}{
+			{"empty start", 0, 0, true},
+			{"whole", 0, length, true},
+			{"last byte", length - 1, 1, true},
+			{"empty end", length, 0, true},
+			{"one too many", 0, length + 1, false},
+			{"cross end", length - 1, 2, false},
+			{"first past end", length, 1, false},
+			{"empty past end", length + 1, 0, false},
+			{"wrap", math.MaxUint32, 2, false},
+			{"wrap length", 1, math.MaxUint32, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := database.BlockRegion{Hash: first.Hash(), Offset: tc.offset, Len: tc.size}
+				got, err := tx.FetchBlockRegion(&r)
+				many, batchErr := tx.FetchBlockRegions([]database.BlockRegion{tail, r, header, r})
+				if !tc.valid {
+					requireRegionError(t, err, database.ErrBlockRegionInvalid)
+					require.Nil(t, got)
+					requireRegionError(t, batchErr, database.ErrBlockRegionInvalid)
+					require.Nil(t, many)
+					return
+				}
+				require.NoError(t, err)
+				require.NoError(t, batchErr)
+				want := raw[tc.offset : tc.offset+tc.size]
+				require.Equal(t, want, got)
+				require.Equal(t, [][]byte{other[length-1:], want, raw[:header.Len], want}, many)
+			})
+		}
+		for extra := uint32(1); extra <= 12; extra++ {
+			t.Run(fmt.Sprintf("second end plus %d", extra), func(t *testing.T) {
+				past := database.BlockRegion{Hash: second.Hash(), Offset: length, Len: extra}
+				_, err := tx.FetchBlockRegion(&past)
+				requireRegionError(t, err, database.ErrBlockRegionInvalid)
+				_, err = tx.FetchBlockRegions([]database.BlockRegion{header, past})
+				requireRegionError(t, err, database.ErrBlockRegionInvalid)
+			})
+		}
+		headers, err := tx.FetchBlockHeaders([]chainhash.Hash{*second.Hash(), *first.Hash()})
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{other[:header.Len], raw[:header.Len]}, headers)
+		_, err = tx.FetchBlockRegion(&database.BlockRegion{Hash: &chainhash.Hash{}, Len: 1})
+		requireRegionError(t, err, database.ErrBlockNotFound)
+	}
+	t.Run("both pending", func(t *testing.T) {
+		tx, err := db.Begin(true)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tx.Rollback()) }()
+		require.NoError(t, tx.StoreBlock(first))
+		require.NoError(t, tx.StoreBlock(second))
+		check(t, tx)
+	})
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.StoreBlock(first)
+	}))
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		if err := tx.StoreBlock(second); err != nil {
+			return err
+		}
+		t.Run("disk and pending", func(t *testing.T) { check(t, tx) })
+		return nil
+	}))
+	for _, state := range []string{"disk", "reopen"} {
+		if state == "reopen" {
+			require.NoError(t, db.Close())
+			db, err = database.Open("ffldb", path, params.Net)
+			require.NoError(t, err)
+		}
+		require.NoError(t, db.View(func(tx database.Tx) error {
+			t.Run(state, func(t *testing.T) { check(t, tx) })
+			return nil
+		}))
+	}
+}
+
+func TestBlockLocationConsistency(t *testing.T) {
+	// Older index rows can include additional bytes after the location.
+	last := blockLocation{blockFileNum: 12, fileOffset: maxBlockFileSize - 512, blockLen: 512}
+	row := append(serializeBlockLoc(last), make([]byte, wire.MaxBlockHeaderPayload)...)
+	got, err := deserializeBlockLoc(row)
+	require.NoError(t, err)
+	require.Equal(t, last, got)
+	f := newPruneRecoveryFixture(t)
+	h := f.blocks[0].Hash()
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{"short index", row[:blockLocSize-1]},
+		{"missing framing", serializeBlockLoc(blockLocation{blockLen: blockRecordOverhead - 1})},
+		{"invalid length", serializeBlockLoc(blockLocation{blockLen: maxBlockFileSize + 1})},
+		{"invalid offset", serializeBlockLoc(blockLocation{fileOffset: math.MaxUint32, blockLen: 512})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := f.db.Begin(true)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			require.NoError(t, tx.Metadata().Bucket(blockIdxBucketName).Put(h[:], tc.value))
+			_, err = tx.FetchBlock(h)
+			requireRegionError(t, err, database.ErrCorruption)
+			_, err = tx.FetchBlockHeader(h)
+			requireRegionError(t, err, database.ErrCorruption)
+			_, err = tx.FetchBlockHeaders([]chainhash.Hash{*h})
+			requireRegionError(t, err, database.ErrCorruption)
+			_, err = tx.PruneBlocks(recoveryFileSize)
+			requireRegionError(t, err, database.ErrCorruption)
+		})
+	}
+	t.Run("short hash", func(t *testing.T) {
+		err := f.db.Update(func(tx database.Tx) error {
+			if err := tx.Metadata().Bucket(blockIdxBucketName).Put([]byte{1}, row); err != nil {
+				return err
+			}
+			_, err := tx.PruneBlocks(recoveryFileSize)
+			return err
+		})
+		requireRegionError(t, err, database.ErrCorruption)
+	})
+	f.checkFiles(t, 0)
+	f.reopen(t)
+	f.checkCurrent(t, false)
+}
+
+func TestBlockRecordLength(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	store, err := newBlockStore(t.TempDir(), params.Net)
+	require.NoError(t, err)
+	file := &mockFile{maxSize: -1}
+	store.writeCursor.curFile.file = file
+	raw, err := btcutil.NewBlock(params.GenesisBlock).Bytes()
+	require.NoError(t, err)
+	loc, err := store.writeBlock(raw)
+	require.NoError(t, err)
+	require.Equal(t, uint32(len(raw)+12), loc.blockLen)
+	got, err := store.readBlock(params.GenesisHash, loc)
+	require.NoError(t, err)
+	require.Equal(t, raw, got)
+	require.Equal(t, len(got), cap(got))
+	// Use a checksummed fixture with a different stored length. The
+	// index and the length prefix must describe the same payload.
+	byteOrder.PutUint32(file.data[4:8], uint32(len(raw)-1))
+	end := len(file.data) - 4
+	binary.BigEndian.PutUint32(file.data[end:], crc32.Checksum(file.data[:end], castagnoli))
+	got, err = store.readBlock(params.GenesisHash, loc)
+	requireRegionError(t, err, database.ErrCorruption)
+	require.Nil(t, got)
+}
