@@ -14,9 +14,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -766,40 +766,58 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) {
 // also stored in the metadata.  Thus, it is used to detect unexpected shutdowns
 // in the middle of writes so the block files can be reconciled.
 func scanBlockFiles(dbPath string) (int, int, uint32, error) {
-	firstFile, lastFile, lastFileLen, err := int(-1), int(-1), uint32(0), error(nil)
-
-	files, err := filepath.Glob(filepath.Join(dbPath, "*"+blockFileExtension))
+	// The path is literal, even if it contains pattern characters. File
+	// numbers can exceed the minimum nine-digit padding, so compare them
+	// numerically. A pruned store need not start at file zero.
+	entries, err := os.ReadDir(dbPath)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	sort.Strings(files)
-
-	// Return early if there's no block files.
-	if len(files) == 0 {
-		return firstFile, lastFile, lastFileLen, nil
+	first, last := -1, -1
+	for _, entry := range entries {
+		name := entry.Name()
+		stem, ok := strings.CutSuffix(name, blockFileExtension)
+		if !ok {
+			continue
+		}
+		number, err := strconv.ParseUint(stem, 10, 32)
+		if err != nil || number > math.MaxInt || fmt.Sprintf(blockFilenameTemplate, number) != name {
+			return 0, 0, 0, fmt.Errorf("invalid block file name %q", name)
+		}
+		if entry.IsDir() {
+			return 0, 0, 0, fmt.Errorf("block file %q is a directory", name)
+		}
+		n := int(number)
+		if first < 0 || n < first {
+			first = n
+		}
+		if n > last {
+			last = n
+		}
+	}
+	if last < 0 {
+		return -1, -1, 0, nil
 	}
 
-	// Grab the first and last file's number.
-	firstFile, err = strconv.Atoi(strings.TrimSuffix(filepath.Base(files[0]), blockFileExtension))
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("scanBlockFiles error: %v", err)
-	}
-	lastFile, err = strconv.Atoi(strings.TrimSuffix(filepath.Base(files[len(files)-1]), blockFileExtension))
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("scanBlockFiles error: %v", err)
-	}
-
-	// Get the last file's length.
-	filePath := blockFilePath(dbPath, uint32(lastFile))
-	st, err := os.Stat(filePath)
+	size, err := blockFileSize(dbPath, uint32(last))
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	lastFileLen = uint32(st.Size())
+	log.Tracef("Scan found latest block file #%d with length %d", last, size)
+	return first, last, size, nil
+}
 
-	log.Tracef("Scan found latest block file #%d with length %d", lastFile, lastFileLen)
-
-	return firstFile, lastFile, lastFileLen, err
+// blockFileSize checks that an on-disk length fits the write cursor.
+func blockFileSize(dbPath string, fileNum uint32) (uint32, error) {
+	path := blockFilePath(dbPath, fileNum)
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 0 || info.Size() > math.MaxUint32 {
+		return 0, fmt.Errorf("invalid block file %q with size %d", path, info.Size())
+	}
+	return uint32(info.Size()), nil
 }
 
 // newBlockStore returns a new block store with the current block file number

@@ -2106,31 +2106,49 @@ func initDB(ldb *leveldb.DB) error {
 // openDB opens the database at the provided path.  database.ErrDbDoesNotExist
 // is returned if the database doesn't exist and the create flag is not set.
 func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, error) {
-	// Error if the database doesn't exist and the create flag is not set.
 	metadataDbPath := filepath.Join(dbPath, metadataDbName)
 	dbExists := fileExists(metadataDbPath)
-	if !create && !dbExists {
-		str := fmt.Sprintf("database %q does not exist", metadataDbPath)
-		return nil, makeDbErr(database.ErrDbDoesNotExist, str, nil)
-	}
-
-	// Ensure the full path to the database exists.
-	if !dbExists {
-		// The error can be ignored here since the call to
-		// leveldb.OpenFile will fail if the directory couldn't be
-		// created.
-		_ = os.MkdirAll(dbPath, 0700)
+	if !dbExists || create {
+		// Never initialize a zero cursor over existing block files.
+		// Reconciliation would otherwise treat them as an uncommitted
+		// tail and truncate them on the first open.
+		if fileExists(dbPath) {
+			first, _, _, err := scanBlockFiles(dbPath)
+			if err != nil {
+				return nil, convertErr("scan block files: "+err.Error(), err)
+			}
+			if first >= 0 {
+				if dbExists {
+					return nil, makeDbErr(database.ErrDbExists, "block database already exists", nil)
+				}
+				return nil, makeDbErr(database.ErrCorruption, "block files exist without metadata", nil)
+			}
+		}
+		if !create {
+			str := fmt.Sprintf("database %q does not exist", metadataDbPath)
+			return nil, makeDbErr(database.ErrDbDoesNotExist, str, nil)
+		}
+		if err := os.MkdirAll(dbPath, 0700); err != nil {
+			return nil, convertErr("create database directory: "+err.Error(), err)
+		}
 	}
 
 	// Open the metadata database (will create it if needed).
 	opts := opt.Options{
-		ErrorIfExist: create,
-		Strict:       opt.DefaultStrict,
-		Compression:  opt.NoCompression,
-		Filter:       filter.NewBloomFilter(10),
+		ErrorIfExist:   create,
+		ErrorIfMissing: !create,
+		Strict:         opt.DefaultStrict,
+		Compression:    opt.NoCompression,
+		Filter:         filter.NewBloomFilter(10),
 	}
 	ldb, err := leveldb.OpenFile(metadataDbPath, &opts)
 	if err != nil {
+		if create && os.IsExist(err) {
+			return nil, makeDbErr(database.ErrDbExists, "block database already exists", err)
+		}
+		if !create && os.IsNotExist(err) {
+			return nil, makeDbErr(database.ErrCorruption, "incomplete block database metadata", err)
+		}
 		return nil, convertErr(err.Error(), err)
 	}
 
@@ -2141,6 +2159,7 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 	// write caching.
 	store, err := newBlockStore(dbPath, network)
 	if err != nil {
+		_ = ldb.Close()
 		return nil, convertErr(err.Error(), err)
 	}
 	cache := newDbCache(ldb, store, defaultCacheSize, defaultFlushSecs)
@@ -2148,5 +2167,12 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 
 	// Perform any reconciliation needed between the block and metadata as
 	// well as database initialization, if needed.
-	return reconcileDB(pdb, create)
+	opened, err := reconcileDB(pdb, create)
+	if err != nil {
+		// Release the metadata lock and any recovery file opened before
+		// the failure, so an operator can repair and reopen in process.
+		_ = pdb.Close()
+		return nil, err
+	}
+	return opened, nil
 }
