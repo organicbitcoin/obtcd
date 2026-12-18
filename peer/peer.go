@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -470,13 +471,10 @@ type Peer struct {
 
 	wireEncoding wire.MessageEncoding
 
-	knownInventory     lru.Cache
-	prevGetBlocksMtx   sync.Mutex
-	prevGetBlocksBegin *chainhash.Hash
-	prevGetBlocksStop  *chainhash.Hash
-	prevGetHdrsMtx     sync.Mutex
-	prevGetHdrsBegin   *chainhash.Hash
-	prevGetHdrsStop    *chainhash.Hash
+	knownInventory lru.Cache
+	locatorMu      sync.Mutex
+	prevGetBlocks  locatorRequest
+	prevGetHdrs    locatorRequest
 
 	// These fields keep track of statistics for the peer and are protected
 	// by the statsMtx mutex.
@@ -920,93 +918,74 @@ func (p *Peer) PushAddrV2Msg(addrs []*wire.NetAddressV2) (
 	return m.AddrList, nil
 }
 
-// PushGetBlocksMsg sends a getblocks message for the provided block locator
-// and stop hash.  It will ignore back-to-back duplicate requests.
-//
-// This function is safe for concurrent access.
-func (p *Peer) PushGetBlocksMsg(locator blockchain.BlockLocator, stopHash *chainhash.Hash) error {
-	// Extract the begin hash from the block locator, if one was specified,
-	// to use for filtering duplicate getblocks requests.
-	var beginHash *chainhash.Hash
-	if len(locator) > 0 {
-		beginHash = locator[0]
-	}
+// locatorRequest records the last validated request of one kind.
+// The message and the history share a snapshot of the caller's hashes.
+type locatorRequest struct {
+	hashes []chainhash.Hash
+	stop   chainhash.Hash
+}
 
-	// Filter duplicate getblocks requests.
-	p.prevGetBlocksMtx.Lock()
-	isDuplicate := p.prevGetBlocksStop != nil && p.prevGetBlocksBegin != nil &&
-		beginHash != nil && stopHash.IsEqual(p.prevGetBlocksStop) &&
-		beginHash.IsEqual(p.prevGetBlocksBegin)
-	p.prevGetBlocksMtx.Unlock()
+type locatorMessage interface {
+	wire.Message
+	AddBlockLocatorHash(*chainhash.Hash) error
+}
 
-	if isDuplicate {
-		log.Tracef("Filtering duplicate [getblocks] with begin "+
-			"hash %v, stop hash %v", beginHash, stopHash)
-		return nil
-	}
+// pushLocatorRequest checks the wire limits before recording a request.
+// Empty locators are direct lookups and can be repeated.
+func (p *Peer) pushLocatorRequest(prev *locatorRequest, msg locatorMessage,
+	locator blockchain.BlockLocator, stop chainhash.Hash) error {
 
-	// Construct the getblocks request and queue it to be sent.
-	msg := wire.NewMsgGetBlocks(stopHash)
+	// One extra entry lets the wire message report its normal limit
+	// error without allocating for an arbitrarily large locator.
+	size := min(len(locator), wire.MaxBlockLocatorsPerMsg+1)
+	hashes := make([]chainhash.Hash, 0, size)
 	for _, hash := range locator {
-		err := msg.AddBlockLocatorHash(hash)
-		if err != nil {
+		if hash == nil {
+			return errors.New("missing block locator hash")
+		}
+		hashes = append(hashes, *hash)
+		if err := msg.AddBlockLocatorHash(&hashes[len(hashes)-1]); err != nil {
 			return err
 		}
 	}
-	p.QueueMessage(msg, nil)
 
-	// Update the previous getblocks request information for filtering
-	// duplicates.
-	p.prevGetBlocksMtx.Lock()
-	p.prevGetBlocksBegin = beginHash
-	p.prevGetBlocksStop = stopHash
-	p.prevGetBlocksMtx.Unlock()
+	// Check and reserve the request together. Never hold the history
+	// lock while waiting for space in the send queue.
+	p.locatorMu.Lock()
+	duplicate := len(hashes) > 0 && prev.stop == stop && slices.Equal(prev.hashes, hashes)
+	if !duplicate {
+		*prev = locatorRequest{hashes: hashes, stop: stop}
+	}
+	p.locatorMu.Unlock()
+	if !duplicate {
+		p.QueueMessage(msg, nil)
+	}
 	return nil
 }
 
-// PushGetHeadersMsg sends a getblocks message for the provided block locator
-// and stop hash.  It will ignore back-to-back duplicate requests.
+// PushGetBlocksMsg sends a getblocks message for the provided block locator
+// and stop hash. It ignores consecutive identical nonempty requests.
+//
+// This function is safe for concurrent access.
+func (p *Peer) PushGetBlocksMsg(locator blockchain.BlockLocator, stopHash *chainhash.Hash) error {
+	if stopHash == nil {
+		return errors.New("missing getblocks stop hash")
+	}
+	msg := wire.NewMsgGetBlocks(stopHash)
+	return p.pushLocatorRequest(&p.prevGetBlocks, msg, locator, msg.HashStop)
+}
+
+// PushGetHeadersMsg sends a getheaders message for the provided block locator
+// and stop hash. It ignores consecutive identical nonempty requests.
 //
 // This function is safe for concurrent access.
 func (p *Peer) PushGetHeadersMsg(locator blockchain.BlockLocator, stopHash *chainhash.Hash) error {
-	// Extract the begin hash from the block locator, if one was specified,
-	// to use for filtering duplicate getheaders requests.
-	var beginHash *chainhash.Hash
-	if len(locator) > 0 {
-		beginHash = locator[0]
+	if stopHash == nil {
+		return errors.New("missing getheaders stop hash")
 	}
-
-	// Filter duplicate getheaders requests.
-	p.prevGetHdrsMtx.Lock()
-	isDuplicate := p.prevGetHdrsStop != nil && p.prevGetHdrsBegin != nil &&
-		beginHash != nil && stopHash.IsEqual(p.prevGetHdrsStop) &&
-		beginHash.IsEqual(p.prevGetHdrsBegin)
-	p.prevGetHdrsMtx.Unlock()
-
-	if isDuplicate {
-		log.Tracef("Filtering duplicate [getheaders] with begin hash %v",
-			beginHash)
-		return nil
-	}
-
-	// Construct the getheaders request and queue it to be sent.
 	msg := wire.NewMsgGetHeaders()
 	msg.HashStop = *stopHash
-	for _, hash := range locator {
-		err := msg.AddBlockLocatorHash(hash)
-		if err != nil {
-			return err
-		}
-	}
-	p.QueueMessage(msg, nil)
-
-	// Update the previous getheaders request information for filtering
-	// duplicates.
-	p.prevGetHdrsMtx.Lock()
-	p.prevGetHdrsBegin = beginHash
-	p.prevGetHdrsStop = stopHash
-	p.prevGetHdrsMtx.Unlock()
-	return nil
+	return p.pushLocatorRequest(&p.prevGetHdrs, msg, locator, msg.HashStop)
 }
 
 // PushRejectMsg sends a reject message for the provided command, reject code,
