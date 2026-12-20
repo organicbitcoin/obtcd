@@ -175,8 +175,13 @@ type Client struct {
 	sendPostChan    chan *jsonRequest
 	connEstablished chan struct{}
 	disconnect      chan struct{}
-	shutdown        chan struct{}
-	wg              sync.WaitGroup
+	ctx             context.Context
+	cancel          context.CancelFunc
+
+	// postMu serializes enqueueing with closure of sendPostChan. Shutdown
+	// cancels ctx first so a sender blocked on a full queue can exit.
+	postMu sync.Mutex
+	wg     sync.WaitGroup
 }
 
 // NextID returns the next id to be used when sending a JSON-RPC message.  This
@@ -208,7 +213,7 @@ func (c *Client) addRequest(jReq *jsonRequest) error {
 	// already (responding to each outstanding request with
 	// ErrClientShutdown).
 	select {
-	case <-c.shutdown:
+	case <-c.ctx.Done():
 		return ErrClientShutdown
 	default:
 	}
@@ -450,7 +455,7 @@ func (c *Client) handleMessage(msg []byte) {
 func (c *Client) shouldLogReadError(err error) bool {
 	// No logging when the connection is being forcibly disconnected.
 	select {
-	case <-c.shutdown:
+	case <-c.ctx.Done():
 		return false
 	default:
 	}
@@ -475,7 +480,7 @@ out:
 		// closed.  Use a non-blocking select here so we fall through
 		// otherwise.
 		select {
-		case <-c.shutdown:
+		case <-c.ctx.Done():
 			break out
 		default:
 		}
@@ -695,14 +700,14 @@ out:
 			// On disconnect, fallthrough to reestablish the
 			// connection.
 
-		case <-c.shutdown:
+		case <-c.ctx.Done():
 			break out
 		}
 
 	reconnect:
 		for {
 			select {
-			case <-c.shutdown:
+			case <-c.ctx.Done():
 				break out
 			default:
 			}
@@ -763,33 +768,21 @@ out:
 	log.Tracef("RPC client reconnect handler done for %s", c.config.Host)
 }
 
-// handleSendPostMessage handles performing the passed HTTP request, reading the
-// result, unmarshalling it, and delivering the unmarshalled result to the
-// provided response channel.
-func (c *Client) handleSendPostMessage(jReq *jsonRequest) {
-	var (
-		lastErr      error
-		backoff      time.Duration
-		httpResponse *http.Response
-	)
-
+// sendPost sends one HTTP request, retrying transport failures until the
+// client shuts down or the retry limit is reached.
+func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 	httpURL, err := c.config.httpURL()
 	if err != nil {
-		jReq.responseChan <- &Response{
-			err: fmt.Errorf("failed to parse address %v", err),
-		}
-		return
+		return nil, fmt.Errorf("failed to parse address %w", err)
 	}
 
-	tries := 10
+	const tries = 10
+	var httpResponse *http.Response
 	for i := 0; i < tries; i++ {
-		var httpReq *http.Request
-
-		bodyReader := bytes.NewReader(jReq.marshalledJSON)
-		httpReq, err = http.NewRequest("POST", httpURL, bodyReader)
+		body := bytes.NewReader(jReq.marshalledJSON)
+		httpReq, err := http.NewRequestWithContext(c.ctx, "POST", httpURL, body)
 		if err != nil {
-			jReq.responseChan <- &Response{result: nil, err: err}
-			return
+			return nil, err
 		}
 		httpReq.Close = true
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -797,151 +790,81 @@ func (c *Client) handleSendPostMessage(jReq *jsonRequest) {
 			httpReq.Header.Set(key, value)
 		}
 
-		// Configure basic access authorization.
 		user, pass, err := c.config.getAuth()
 		if err != nil {
-			jReq.responseChan <- &Response{result: nil, err: err}
-			return
+			return nil, err
 		}
 		httpReq.SetBasicAuth(user, pass)
 
 		httpResponse, err = c.httpClient.Do(httpReq)
-
-		// Quit the retry loop on success or if we can't retry anymore.
-		if err == nil || i == tries-1 {
+		if err == nil {
 			break
 		}
-
-		// Save the last error for the case where we backoff further,
-		// retry and get an invalid response but no error. If this
-		// happens the saved last error will be used to enrich the error
-		// message that we pass back to the caller.
-		lastErr = err
-
-		// Backoff sleep otherwise.
-		backoff = requestRetryInterval * time.Duration(i+1)
-		if backoff > time.Minute {
-			backoff = time.Minute
+		if i == tries-1 {
+			return nil, err
 		}
-		log.Debugf("Failed command [%s] with id %d attempt %d."+
-			" Retrying in %v... \n", jReq.method, jReq.id,
-			i, backoff)
 
+		backoff := requestRetryInterval * time.Duration(i+1)
+		log.Debugf("Failed command [%s] with id %d attempt %d. "+
+			"Retrying in %v...", jReq.method, jReq.id, i+1, backoff)
 		select {
 		case <-time.After(backoff):
-
-		case <-c.shutdown:
-			return
+		case <-c.ctx.Done():
+			return nil, ErrClientShutdown
 		}
 	}
-	if err != nil {
-		jReq.responseChan <- &Response{err: err}
-		return
-	}
 
-	// We still want to return an error if for any reason the response
-	// remains empty.
-	if httpResponse == nil {
-		jReq.responseChan <- &Response{
-			err: fmt.Errorf("invalid http POST response (nil), "+
-				"method: %s, id: %d, last error=%v",
-				jReq.method, jReq.id, lastErr),
-		}
-		return
-	}
-
-	// Read the raw bytes and close the response.
+	defer httpResponse.Body.Close()
 	respBytes, err := io.ReadAll(httpResponse.Body)
-	httpResponse.Body.Close()
 	if err != nil {
-		err = fmt.Errorf("error reading json reply: %v", err)
-		jReq.responseChan <- &Response{err: err}
-		return
+		return nil, fmt.Errorf("error reading json reply: %w", err)
 	}
 
-	// Try to unmarshal the response as a regular JSON-RPC response.
 	var resp rawResponse
-	var batchResponse json.RawMessage
 	if c.batch {
-		err = json.Unmarshal(respBytes, &batchResponse)
-	} else {
-		err = json.Unmarshal(respBytes, &resp)
+		if json.Valid(respBytes) {
+			return respBytes, nil
+		}
+	} else if err := json.Unmarshal(respBytes, &resp); err == nil {
+		return resp.result()
 	}
-	if err != nil {
-		// When the response itself isn't a valid JSON-RPC response
-		// return an error which includes the HTTP status code and raw
-		// response bytes.
-		err = fmt.Errorf("status code: %d, response: %q",
-			httpResponse.StatusCode, string(respBytes))
-		jReq.responseChan <- &Response{err: err}
-		return
-	}
-	var res []byte
-	if c.batch {
-		// errors must be dealt with downstream since a whole request cannot
-		// "error out" other than through the status code error handled above
-		res, err = batchResponse, nil
-	} else {
-		res, err = resp.result()
-	}
-	jReq.responseChan <- &Response{result: res, err: err}
+	return nil, fmt.Errorf("status code: %d, response: %q",
+		httpResponse.StatusCode, string(respBytes))
 }
 
-// sendPostHandler handles all outgoing messages when the client is running
-// in HTTP POST mode.  It uses a buffered channel to serialize output messages
-// while allowing the sender to continue running asynchronously.  It must be run
-// as a goroutine.
+// sendPostHandler owns every request accepted by the queue. Closing the
+// queue lets it finish pending futures without starting any more HTTP calls.
 func (c *Client) sendPostHandler() {
-out:
-	for {
-		// Send any messages ready for send until the shutdown channel
-		// is closed.
-		select {
-		case jReq := <-c.sendPostChan:
-			c.handleSendPostMessage(jReq)
-
-		case <-c.shutdown:
-			break out
+	defer c.wg.Done()
+	for req := range c.sendPostChan {
+		if c.ctx.Err() != nil {
+			req.responseChan <- &Response{err: ErrClientShutdown}
+			continue
 		}
-	}
-
-	// Drain any wait channels before exiting so nothing is left waiting
-	// around to send.
-cleanup:
-	for {
-		select {
-		case jReq := <-c.sendPostChan:
-			jReq.responseChan <- &Response{
-				result: nil,
-				err:    ErrClientShutdown,
-			}
-
-		default:
-			break cleanup
+		result, err := c.sendPost(req)
+		if err != nil && c.ctx.Err() != nil {
+			err = ErrClientShutdown
 		}
+		req.responseChan <- &Response{result: result, err: err}
 	}
-	c.wg.Done()
 	log.Tracef("RPC client send handler done for %s", c.config.Host)
 }
 
-// sendPostRequest sends the passed HTTP request to the RPC server using the
-// HTTP client associated with the client.  It is backed by a buffered channel,
-// so it will not block until the send channel is full.
+// sendPostRequest either transfers ownership to the handler or completes
+// the request itself if shutdown prevents it from being queued.
 func (c *Client) sendPostRequest(jReq *jsonRequest) {
-	// Don't send the message if shutting down.
-	select {
-	case <-c.shutdown:
-		jReq.responseChan <- &Response{result: nil, err: ErrClientShutdown}
-	default:
-	}
+	c.postMu.Lock()
+	defer c.postMu.Unlock()
 
-	select {
-	case c.sendPostChan <- jReq:
-		log.Tracef("Sent command [%s] with id %d", jReq.method, jReq.id)
-
-	case <-c.shutdown:
-		return
+	if c.ctx.Err() == nil {
+		select {
+		case c.sendPostChan <- jReq:
+			log.Tracef("Sent command [%s] with id %d", jReq.method, jReq.id)
+			return
+		case <-c.ctx.Done():
+		}
 	}
+	jReq.responseChan <- &Response{err: ErrClientShutdown}
 }
 
 // newFutureError returns a new future result channel that already has the
@@ -1095,21 +1018,21 @@ func (c *Client) doDisconnect() bool {
 	return true
 }
 
-// doShutdown closes the shutdown channel and logs the shutdown unless shutdown
-// is already in progress.  It will return false if the shutdown is not needed.
-//
-// This function is safe for concurrent access.
+// doShutdown cancels outstanding I/O once. The caller must hold requestLock.
 func (c *Client) doShutdown() bool {
 	// Ignore the shutdown request if the client is already in the process
 	// of shutting down or already shutdown.
-	select {
-	case <-c.shutdown:
+	if c.ctx.Err() != nil {
 		return false
-	default:
 	}
 
 	log.Tracef("Shutting down RPC client %s", c.config.Host)
-	close(c.shutdown)
+	c.cancel()
+	if c.config.HTTPPostMode {
+		c.postMu.Lock()
+		close(c.sendPostChan)
+		c.postMu.Unlock()
+	}
 	return true
 }
 
@@ -1356,11 +1279,10 @@ func newHTTPClient(config *ConnConfig) (*http.Client, error) {
 		Transport: &http.Transport{
 			Proxy:           proxyFunc,
 			TLSClientConfig: tlsConfig,
-			DialContext: func(_ context.Context, _,
-				_ string) (net.Conn, error) {
-
-				return net.Dial(
-					parsedDialAddr.Network(),
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(
+					ctx, parsedDialAddr.Network(),
 					parsedDialAddr.String(),
 				)
 			},
@@ -1517,7 +1439,6 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		sendPostChan:    make(chan *jsonRequest, sendPostBufferSize),
 		connEstablished: connEstablished,
 		disconnect:      make(chan struct{}),
-		shutdown:        make(chan struct{}),
 	}
 
 	// Default network is mainnet, no parameters are necessary but if mainnet
@@ -1540,6 +1461,8 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	default:
 		return nil, fmt.Errorf("rpcclient.New: Unknown chain %s", config.Params)
 	}
+
+	client.ctx, client.cancel = context.WithCancel(context.Background())
 
 	if start {
 		log.Infof("Established connection to RPC server %s",
@@ -1568,8 +1491,7 @@ func NewBatch(config *ConnConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client.batch = true //copy the client with changed batch setting
-	client.start()
+	client.batch = true
 	return client, nil
 }
 
