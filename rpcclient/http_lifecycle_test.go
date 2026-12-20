@@ -28,8 +28,11 @@ func newPostClient(t *testing.T, batch bool, transport roundTripFunc) *Client {
 	t.Helper()
 
 	cfg := &ConnConfig{
-		HTTPPostMode: true, DisableTLS: true, Host: "127.0.0.1:8332",
-		User: "test", Pass: "test",
+		HTTPPostMode: true,
+		DisableTLS:   true,
+		Host:         "127.0.0.1:8332",
+		User:         "test",
+		Pass:         "test",
 	}
 	var client *Client
 	var err error
@@ -152,6 +155,10 @@ func TestPostRetryAndReplies(t *testing.T) {
 			return postResponse(`{"result":42,"id":1}`), nil
 		case 3:
 			return postResponse(`{"error":{"code":-1,"message":"not ready"},"id":2}`), nil
+		case 4:
+			return postResponse(`{"result":null,"id":3}`), nil
+		case 5:
+			return postResponse(`{"id":4}`), nil
 		default:
 			resp := postResponse("service unavailable")
 			resp.StatusCode = http.StatusServiceUnavailable
@@ -166,7 +173,12 @@ func TestPostRetryAndReplies(t *testing.T) {
 	var rpcErr *btcjson.RPCError
 	require.ErrorAs(t, err, &rpcErr)
 	require.Equal(t, "not ready", rpcErr.Message)
+	result, err := client.RawRequest("getblockcount", nil)
+	require.NoError(t, err)
+	require.Equal(t, "null", string(result))
+	_, err = client.RawRequest("getblockcount", nil)
+	require.Error(t, err)
 	_, err = client.GetBlockCount()
 	require.ErrorContains(t, err, "status code: 503")
-	require.Equal(t, 4, calls)
+	require.Equal(t, 6, calls)
 }

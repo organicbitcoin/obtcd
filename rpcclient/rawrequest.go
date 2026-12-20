@@ -44,7 +44,7 @@ func (c *Client) RawRequestAsync(method string, params []json.RawMessage) Future
 	// than custom commands.
 	id := c.NextID()
 	rawRequest := &btcjson.Request{
-		Jsonrpc: btcjson.RpcVersion1,
+		Jsonrpc: rpcVersion(c.batch),
 		ID:      id,
 		Method:  method,
 		Params:  params,
@@ -63,7 +63,7 @@ func (c *Client) RawRequestAsync(method string, params []json.RawMessage) Future
 		marshalledJSON: marshalledJSON,
 		responseChan:   responseChan,
 	}
-	c.sendRequest(jReq)
+	c.sendRequest(jReq, c.batch)
 
 	return responseChan
 }
