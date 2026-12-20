@@ -196,9 +196,13 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	nodeNum := numTestInstances
 	numTestInstances++
 
-	if handlers == nil {
-		handlers = &rpcclient.NotificationHandlers{}
+	// A caller may use the same handlers for several nodes. Attach the
+	// wallet only to this harness's copy of the callback table.
+	var callbacks rpcclient.NotificationHandlers
+	if handlers != nil {
+		callbacks = *handlers
 	}
+	handlers = &callbacks
 
 	// If a handler for the OnFilteredBlock{Connected,Disconnected} callback
 	// callback has already been set, then create a wrapper callback which
@@ -318,6 +322,7 @@ func (h *Harness) tearDown() error {
 		h.BatchClient.WaitForShutdown()
 	}
 
+	h.wallet.Stop()
 	if err := h.node.shutdown(); err != nil {
 		return err
 	}
