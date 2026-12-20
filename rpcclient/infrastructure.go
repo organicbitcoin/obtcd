@@ -206,7 +206,11 @@ func (c *Client) addRequest(req *jsonRequest) (*wsConnection, error) {
 	}
 
 	c.requestMap[req.id] = c.requestList.PushBack(req)
-	if c.ws != nil && (c.ws.ready || req.restore) {
+	if c.ws != nil && c.ws.replayTail != nil {
+		c.ws.replayTail = append(c.ws.replayTail, req)
+		return nil, nil
+	}
+	if c.ws != nil && (c.ws.restored || req.restore) {
 		return c.ws, nil
 	}
 	return nil, nil

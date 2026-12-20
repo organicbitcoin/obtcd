@@ -18,7 +18,11 @@ type wsConnection struct {
 	out        chan []byte
 	done       chan struct{}
 	readerDone chan struct{}
-	ready      bool // protected by Client.requestLock
+	// Protected by Client.requestLock. During registration new commands
+	// stay on the client's request list. During replay they also join the
+	// tail for this socket, until the writer has caught up.
+	restored   bool
+	replayTail []*jsonRequest
 }
 
 func (ws *wsConnection) send(req *jsonRequest) bool {
@@ -66,7 +70,7 @@ func (c *Client) startSocket(conn *websocket.Conn, initial bool) *wsConnection {
 	ws := &wsConnection{
 		conn: conn, out: make(chan []byte, sendBufferSize),
 		done: make(chan struct{}), readerDone: make(chan struct{}),
-		ready: initial,
+		restored: initial,
 	}
 	c.ws = ws
 	c.connectedOnce = true
@@ -120,7 +124,7 @@ func (c *Client) disconnectLocked(ws *wsConnection) {
 		req := e.Value.(*jsonRequest)
 		// An in-progress rescan cannot be resumed. Interrupted internal
 		// registrations are rebuilt by the next connection.
-		if c.config.DisableAutoReconnect || req.restore || (ws.ready && req.method == "rescan") {
+		if c.config.DisableAutoReconnect || req.restore || (ws.restored && req.method == "rescan") {
 			delete(c.requestMap, req.id)
 			c.requestList.Remove(e)
 			req.responseChan <- &Response{err: ErrClientDisconnect}
@@ -210,8 +214,9 @@ func (c *Client) wsReconnectHandler(ws *wsConnection) {
 }
 
 func (c *Client) resendRequests(ws *wsConnection) {
-	// Switch from queuing to direct sends atomically with the snapshot.
-	// Requests added during registration are included exactly once.
+	// Include requests added during registration exactly once. Keep a
+	// single sender until the backlog is queued, even if the socket writer
+	// fills up. Never hold requestLock across a blocking send.
 	c.requestLock.Lock()
 	if ws != c.ws {
 		c.requestLock.Unlock()
@@ -221,14 +226,24 @@ func (c *Client) resendRequests(ws *wsConnection) {
 	for e := c.requestList.Front(); e != nil; e = e.Next() {
 		pending = append(pending, e.Value.(*jsonRequest))
 	}
-	ws.ready = true
-	c.requestLock.Unlock()
-
-	for _, req := range pending {
-		if !ws.send(req) {
+	ws.restored = true
+	for len(pending) > 0 {
+		ws.replayTail = []*jsonRequest{}
+		c.requestLock.Unlock()
+		for _, req := range pending {
+			if !ws.send(req) {
+				return
+			}
+		}
+		c.requestLock.Lock()
+		if ws != c.ws {
+			c.requestLock.Unlock()
 			return
 		}
+		pending = ws.replayTail
 	}
+	ws.replayTail = nil
+	c.requestLock.Unlock()
 	c.notifyConnected(ws)
 }
 

@@ -391,6 +391,53 @@ func TestReconnectShutdownDuringBackoff(t *testing.T) {
 	require.ErrorIs(t, awaitRPC(t, pending).err, ErrClientShutdown)
 }
 
+func TestReconnectDuringReplay(t *testing.T) {
+	// An unbuffered writer holds replay between commands. This models a
+	// full socket queue without relying on the kernel's TCP buffer size.
+	c, err := New(&ConnConfig{DisableConnectOnNew: true}, nil)
+	require.NoError(t, err)
+	ws := &wsConnection{out: make(chan []byte), done: make(chan struct{})}
+	c.ws, c.connectedOnce = ws, true
+	defer func() {
+		close(ws.done)
+		c.requestLock.Lock()
+		c.ws = nil
+		c.requestLock.Unlock()
+		c.Shutdown()
+		c.WaitForShutdown()
+	}()
+	first := c.RawRequestAsync("first", nil)
+	second := c.RawRequestAsync("second", nil)
+	third := c.RawRequestAsync("third", nil)
+	replayed := make(chan struct{})
+	go func() {
+		c.resendRequests(ws)
+		close(replayed)
+	}()
+	read := func(want string) {
+		t.Helper()
+		var request btcjson.Request
+		require.NoError(t, json.Unmarshal(awaitRPC(t, ws.out), &request))
+		require.Equal(t, want, request.Method)
+	}
+	read("first")
+	// The outstanding replay already includes the second and third
+	// commands. A new request must queue behind them without competing
+	// with the replay sender for the next available write.
+	rec, err := c.newRequest(btcjson.NewGetBlockCountCmd(), false)
+	require.NoError(t, err)
+	direct, err := c.addRequest(rec)
+	require.NoError(t, err)
+	require.Nil(t, direct, "a late request could overtake the replay")
+	read("second")
+	read("third")
+	read("getblockcount")
+	awaitRPC(t, replayed)
+	for _, pending := range []chan *Response{first, second, third, rec.responseChan} {
+		require.Empty(t, pending)
+	}
+}
+
 func TestReconnectBurst(t *testing.T) {
 	client, accept := wsClient(t, true, &NotificationHandlers{})
 	peer := accept()
