@@ -1,0 +1,103 @@
+# Copyright (c) 2026 The OBTC developers
+# Use of this source code is governed by an ISC
+# license that can be found in the LICENSE file.
+
+"""Check the Go module entry points without building or editing a checkout."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ModuleCommands(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="module checks ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.log = self.root / "calls"
+        if (ROOT / ".git").exists():
+            tracked = subprocess.check_output(
+                ["git", "ls-files", "-z", "--", "go.mod", "*/go.mod"], cwd=ROOT, text=True
+            )
+            manifests = [Path(p) for p in tracked.split("\0") if p]
+        else:
+            manifests = [p.relative_to(ROOT) for p in ROOT.rglob("go.mod")]
+        self.modules = {
+            str(p.parent) for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
+        }
+        for path in self.modules:
+            (self.root / path).mkdir(parents=True, exist_ok=True)
+            (self.root / path / "go.mod").touch()
+        shutil.copy(ROOT / "Makefile", self.root)
+        for script in ("tidy_modules.sh", "for_each_go_module.sh"):
+            shutil.copy(ROOT / "scripts" / script, self.root / "scripts")
+        go = self.root / "go"
+        go.write_text("""#!/bin/bash
+if [[ $1 == env ]]; then exit 0; fi
+echo "$PWD" >> "$TEST_LOG"
+if [[ $PWD == "$FAIL_AT" ]]; then exit 23; fi
+if [[ " $* " == *" -coverprofile=coverage.txt "* ]]; then
+    echo 'github.com/btcsuite/btcd/btcec/v2/example.go:1.1,2.1 1 1' > coverage.txt
+fi
+""", encoding="utf-8")
+        go.chmod(0o700)
+
+    def invoke(self, command, fail=""):
+        self.log.write_text("", encoding="utf-8")
+        env = dict(
+            os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+            TEST_LOG=str(self.log), FAIL_AT=fail,
+        )
+        result = subprocess.run(
+            command, cwd=self.root, env=env, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=15,
+        )
+        visits = [str(Path(p).relative_to(self.root)) for p in self.log.read_text().splitlines()]
+        return result, visits
+
+    def test_exactly_once(self):
+        for command in (["make", "unit"], ["make", "unit-cover"], ["make", "unit-race"],
+                        ["make", "tidy-module"], ["bash", "scripts/tidy_modules.sh"]):
+            with self.subTest(command=command):
+                result, visits = self.invoke(command)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertCountEqual(visits, self.modules)
+
+    def test_first_failure(self):
+        for command in (["make", "unit-race"], ["bash", "scripts/tidy_modules.sh"]):
+            with self.subTest(command=command):
+                result, visits = self.invoke(command, str(self.root / "btcutil/psbt"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(visits[-1], "btcutil/psbt")
+
+    def test_coverage_paths_and_cleanup(self):
+        result, _ = self.invoke(["make", "unit-cover"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for module in self.modules:
+            profile = (self.root / module / "coverage.txt").read_text()
+            self.assertEqual("/btcec/v2/" in profile, module != "btcec")
+            self.assertIn("/btcec/", profile)
+        result, _ = self.invoke(["make", "clean"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(any(self.root.rglob("coverage.txt*")))
+
+    def test_missing_manifest(self):
+        (self.root / "scripts/validation/go.mod").unlink()
+        result, visits = self.invoke(["make", "unit"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("scripts/validation", visits)
+
+    def test_missing_command(self):
+        result, visits = self.invoke(["bash", "scripts/for_each_go_module.sh"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(visits)
+
+
+if __name__ == "__main__":
+    unittest.main()

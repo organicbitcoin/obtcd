@@ -21,7 +21,9 @@ GOINSTALL := go install -v
 DEV_TAGS := rpctest
 GOTEST_DEV = go test -v -tags=$(DEV_TAGS)
 GOTEST := go test -v
-COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=$(PKG)/...
+EACH_MODULE := bash scripts/for_each_go_module.sh
+# Include the current module as validation-tools has a separate import path.
+COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=$(PKG)/...,./...
 
 # Linting uses a lot of memory, so keep it under control by limiting the number
 # of workers if requested.
@@ -92,6 +94,10 @@ release-install:
 #? check: Run `make unit`
 check: unit
 
+#? check-go-modules: Verify that all Go modules are tested and tidied
+check-go-modules:
+	python3 scripts/go_modules_test.py
+
 #? check-doc-links: Check handbook links and section anchors without network access
 check-doc-links:
 	python3 scripts/check_doc_links.py
@@ -109,29 +115,22 @@ check-obtc-parameters-tests:
 #? unit: Run unit tests
 unit:
 	@$(call print, "Running unit tests.")
-	$(GOTEST_DEV) ./... -test.timeout=20m
-	cd btcec && $(GOTEST_DEV) ./... -test.timeout=20m
-	cd btcutil && $(GOTEST_DEV) ./... -test.timeout=20m
-	cd btcutil/psbt && $(GOTEST_DEV) ./... -test.timeout=20m
+	$(EACH_MODULE) $(GOTEST_DEV) ./... -test.timeout=20m
 
 #? unit-cover: Run unit coverage tests
 unit-cover:
 	@$(call print, "Running unit coverage tests.")
-	$(GOTEST) $(COVER_FLAGS) ./...
+	$(EACH_MODULE) $(GOTEST) $(COVER_FLAGS) ./...
 
 	# We need to remove the /v2 pathing from the module to have it work
 	# nicely with the CI tool we use to render live code coverage.
-	cd btcec && $(GOTEST) $(COVER_FLAGS) ./... && sed -i.bak 's/v2\///g' coverage.txt
-	cd btcutil && $(GOTEST) $(COVER_FLAGS) ./...
-	cd btcutil/psbt && $(GOTEST) $(COVER_FLAGS) ./...
+	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/profile.tmp
+	mv btcec/profile.tmp btcec/coverage.txt
 
 #? unit-race: Run unit race tests
 unit-race:
 	@$(call print, "Running unit race tests.")
-	env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -test.timeout=20m ./...
-	cd btcec && env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -test.timeout=20m ./...
-	cd btcutil && env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -test.timeout=20m ./...
-	cd btcutil/psbt && env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -test.timeout=20m ./...
+	$(EACH_MODULE) env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -test.timeout=20m ./...
 
 # =========
 # UTILITIES
@@ -152,7 +151,7 @@ lint: $(LINT_BIN)
 #? clean: Clean source
 clean:
 	@$(call print, "Cleaning source.$(NC)")
-	rm -f coverage.txt btcec/coverage.txt btcutil/coverage.txt btcutil/psbt/coverage.txt
+	$(EACH_MODULE) rm -f coverage.txt
 
 #? tidy-module: Run 'go mod tidy' for all modules
 tidy-module:
@@ -163,6 +162,7 @@ tidy-module:
 	default \
 	build \
 	check \
+	check-go-modules \
 	check-doc-links \
 	check-obtc-parameters \
 	check-obtc-parameters-tests \
