@@ -119,9 +119,15 @@ type config struct {
 	Wallet         bool   `long:"wallet" description:"Connect to wallet"`
 }
 
-// normalizeAddress returns addr with the passed default port appended if
-// there is not already a port specified.
+// splitRPCEndpoint leaves the optional request path and its escaping intact.
+func splitRPCEndpoint(endpoint string) (string, string) {
+	authority, _, _ := strings.Cut(endpoint, "/")
+	return authority, endpoint[len(authority):]
+}
+
+// normalizeAddress supplies the default port before an optional RPC path.
 func normalizeAddress(addr string, chain *chaincfg.Params, useWallet bool) (string, error) {
+	addr, path := splitRPCEndpoint(addr)
 	host, port, err := net.SplitHostPort(addr)
 	if strings.ContainsAny(addr, "[]") {
 		if err != nil {
@@ -206,9 +212,9 @@ func normalizeAddress(addr string, chain *chaincfg.Params, useWallet bool) (stri
 			}
 		}
 
-		return net.JoinHostPort(addr, defaultPort), nil
+		return net.JoinHostPort(addr, defaultPort) + path, nil
 	}
-	return addr, nil
+	return addr + path, nil
 }
 
 // cleanAndExpandPath expands environment variables and leading ~ in the

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/go-socks/socks"
@@ -71,9 +70,9 @@ func (cfg *config) rpcURL() string {
 	}
 	// Serialize the authority separately so the IPv6 zone separator is
 	// escaped without changing an explicit RPC path.
-	host, _, _ := strings.Cut(cfg.RPCServer, "/")
+	host, path := splitRPCEndpoint(cfg.RPCServer)
 	endpoint := url.URL{Scheme: scheme, Host: host}
-	return endpoint.String() + cfg.RPCServer[len(host):]
+	return endpoint.String() + path
 }
 
 // sendPostRequest sends the marshalled JSON-RPC command using HTTP-POST mode
