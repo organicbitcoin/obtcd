@@ -1,4 +1,5 @@
 // Copyright 2013-2022 The btcsuite developers
+// Copyright (c) 2026 The OBTC developers
 
 package musig2
 
@@ -136,6 +137,9 @@ func testMultiPartySign(t *testing.T, taprootTweak []byte,
 	// Next, in the pre-signing phase, we'll send all the nonces to each
 	// signer.
 	var wg sync.WaitGroup
+	// Each worker owns one slot. Only the test goroutine may call Fatalf,
+	// and it must wait for all workers before advancing to the next phase.
+	workerErrs := make([]error, len(signers))
 	for i, signCtx := range signers {
 		signCtx := signCtx
 
@@ -151,17 +155,24 @@ func testMultiPartySign(t *testing.T, taprootTweak []byte,
 				nonce := otherCtx.PublicNonce()
 				haveAll, err := signer.RegisterPubNonce(nonce)
 				if err != nil {
-					t.Fatalf("unable to add public nonce")
+					workerErrs[idx] = fmt.Errorf("register public nonce from %d: %w", j, err)
+					return
 				}
 
 				if j == len(signers)-1 && !haveAll {
-					t.Fatalf("all public nonces should have been detected")
+					workerErrs[idx] = errors.New("expected all public nonces")
+					return
 				}
 			}
 		}(i, signCtx)
 	}
 
 	wg.Wait()
+	for i, err := range workerErrs {
+		if err != nil {
+			t.Fatalf("signer %d: %v", i, err)
+		}
+	}
 
 	msg := sha256.Sum256([]byte("let's get taprooty"))
 
