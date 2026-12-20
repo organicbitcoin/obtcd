@@ -5,13 +5,17 @@
 package rpcclient
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/stretchr/testify/require"
 )
 
@@ -159,6 +163,83 @@ func TestBatchShutdown(t *testing.T) {
 		_, err := future.Receive()
 		require.ErrorIs(t, err, ErrClientShutdown)
 	}
+}
+
+func TestBatchLegacyGetBlock(t *testing.T) {
+	genesis := chaincfg.SimNetParams.GenesisBlock
+	hash := genesis.BlockHash()
+	var raw bytes.Buffer
+	require.NoError(t, genesis.Serialize(&raw))
+	legacy := make(chan string, 4)
+	client := newPostClient(t, true, func(req *http.Request) (*http.Response, error) {
+		data, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		if data[0] == '[' {
+			var batch []btcjson.Request
+			if err := json.Unmarshal(data, &batch); err != nil {
+				return nil, err
+			}
+			if len(batch) == 1 && batch[0].Method == "getblockcount" {
+				return postResponse(fmt.Sprintf(`[{"id":%v,"result":42}]`, batch[0].ID)), nil
+			}
+			return postResponse(`[
+				{"id":1,"error":{"code":-32602,"message":"legacy"}},
+				{"id":2,"error":{"code":-32602,"message":"legacy"}},
+				{"id":3,"error":{"code":-32602,"message":"legacy"}},
+				{"id":4,"error":{"code":-5,"message":"unknown block"}}
+			]`), nil
+		}
+		var retry btcjson.Request
+		if err := json.Unmarshal(data, &retry); err != nil {
+			return nil, err
+		}
+		if retry.Method != "getblock" || retry.Jsonrpc != btcjson.RpcVersion1 {
+			t.Errorf("unexpected fallback request %s", data)
+		}
+		params, err := json.Marshal(retry.Params)
+		legacy <- string(params)
+		if len(retry.Params) == 3 && string(retry.Params[1]) == "false" {
+			return postResponse(fmt.Sprintf(`{"id":%v,"result":%q}`, retry.ID,
+				hex.EncodeToString(raw.Bytes()))), err
+		}
+		return postResponse(fmt.Sprintf(`{"id":%v,"result":{"hash":%q}}`,
+			retry.ID, hash.String())), err
+	})
+	block := client.GetBlockAsync(&hash)
+	verbose := client.GetBlockVerboseAsync(&hash)
+	detail := client.GetBlockVerboseTxAsync(&hash)
+	unknown := client.GetBlockAsync(nil)
+	require.NoError(t, client.Send())
+	next := client.GetBlockCountAsync()
+
+	done := make(chan error, 1)
+	go func() {
+		b, err := block.Receive()
+		if err == nil && b.BlockHash() != hash {
+			err = errors.New("wrong raw block")
+		}
+		done <- err
+	}()
+	require.NoError(t, awaitRPC(t, done))
+	v, err := verbose.Receive()
+	require.NoError(t, err)
+	require.Equal(t, hash.String(), v.Hash)
+	d, err := detail.Receive()
+	require.NoError(t, err)
+	require.Equal(t, hash.String(), d.Hash)
+	_, err = unknown.Receive()
+	require.ErrorContains(t, err, "unknown block")
+	for _, flags := range []string{"false,false", "true,false", "true,true"} {
+		require.JSONEq(t, fmt.Sprintf(`[%q,%s]`, hash.String(), flags), awaitRPC(t, legacy))
+	}
+	require.Empty(t, legacy)
+	require.Empty(t, next)
+	require.NoError(t, client.Send())
+	height, err := next.Receive()
+	require.NoError(t, err)
+	require.EqualValues(t, 42, height)
 }
 
 func TestBatchVersionProbe(t *testing.T) {
