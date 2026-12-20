@@ -350,14 +350,21 @@ func (m *memWallet) UnwindBlock(height int32, header *wire.BlockHeader) {
 // internal utxo state.
 func (m *memWallet) unwindBlock(update *chainUpdate) {
 	undo := m.reorgJournal[update.blockHeight]
+	// Only the current tip can be undone. Ignore duplicate disconnects
+	// and notifications for blocks outside the wallet's journal.
+	if undo == nil || update.blockHeight != m.currentHeight {
+		return
+	}
 
+	// Restore spent outputs first. A parent output spent by a child in
+	// this same block appears in both sets and must end up absent.
+	maps.Copy(m.utxos, undo.utxosDestroyed)
 	for _, utxo := range undo.utxosCreated {
 		delete(m.utxos, utxo)
 	}
 
-	maps.Copy(m.utxos, undo.utxosDestroyed)
-
 	delete(m.reorgJournal, update.blockHeight)
+	m.currentHeight--
 }
 
 // newAddress returns a new address from the wallet's hd key chain.  It also
