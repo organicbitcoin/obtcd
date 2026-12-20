@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -121,7 +122,23 @@ type config struct {
 // normalizeAddress returns addr with the passed default port appended if
 // there is not already a port specified.
 func normalizeAddress(addr string, chain *chaincfg.Params, useWallet bool) (string, error) {
-	_, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
+	if strings.ContainsAny(addr, "[]") {
+		if err != nil {
+			if !strings.HasPrefix(addr, "[") || !strings.HasSuffix(addr, "]") {
+				return "", err
+			}
+			// JoinHostPort adds the brackets when it supplies the port.
+			host = addr[1 : len(addr)-1]
+			addr = host
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr != nil || !ip.Is6() {
+			return "", fmt.Errorf("invalid bracketed IPv6 address")
+		}
+	}
+	if err == nil && port == "" {
+		return "", fmt.Errorf("empty RPC server port")
+	}
 	if err != nil {
 		var defaultPort string
 		switch chain {
@@ -220,7 +237,7 @@ func cleanAndExpandPath(path string) string {
 // The above results in functioning properly without any config settings
 // while still allowing the user to override settings with config files and
 // command line options.  Command line options always take precedence.
-func loadConfig() (*config, []string, error) {
+func loadConfig(args []string) (*config, []string, error) {
 	// Default config.
 	cfg := config{
 		ConfigFile: defaultConfigFile,
@@ -234,7 +251,7 @@ func loadConfig() (*config, []string, error) {
 	// they will be caught by the final parse below.
 	preCfg := cfg
 	preParser := flags.NewParser(&preCfg, flags.HelpFlag)
-	_, err := preParser.Parse()
+	_, err := preParser.ParseArgs(args)
 	if err != nil {
 		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
 			fmt.Fprintln(os.Stderr, err)
@@ -291,7 +308,7 @@ func loadConfig() (*config, []string, error) {
 	}
 
 	// Parse command line options again to ensure they take precedence.
-	remainingArgs, err := parser.Parse()
+	remainingArgs, err := parser.ParseArgs(args)
 	if err != nil {
 		if e, ok := err.(*flags.Error); !ok || e.Type != flags.ErrHelp {
 			fmt.Fprintln(os.Stderr, usageMessage)

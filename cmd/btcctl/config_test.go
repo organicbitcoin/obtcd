@@ -5,9 +5,12 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNormalizeAddressOBTCDefaultPorts(t *testing.T) {
@@ -81,6 +84,69 @@ func TestNormalizeAddressOBTCDefaultPorts(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("normalizeAddress() = %q, want %q", got, tc.want)
 			}
+		})
+	}
+}
+
+func TestRPCServerEndpoints(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"localhost", "localhost:29528"},
+		{"host:12345", "host:12345"},
+		{"::1", "[::1]:29528"},
+		{"[::1]", "[::1]:29528"},
+		{"[::1]:12345", "[::1]:12345"},
+		{"[fe80::1%en0]", "[fe80::1%en0]:29528"},
+		{"host:", ""},
+		{"[::1]:", ""},
+		{"[invalid]", ""},
+		{"[::1", ""},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := normalizeAddress(tc.input, &chaincfg.ObtcRegTestParams, false)
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestNetworkConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "btcctl.conf")
+	t.Setenv("BTCCTL_TEST_DIR", dir)
+	require.NoError(t, os.WriteFile(path, []byte("rpcserver=localhost\nrpccert=$BTCCTL_TEST_DIR/ca.cert\n"), 0600))
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{"main", nil, "localhost:8334"},
+		{"test3", []string{"--testnet"}, "localhost:18334"},
+		{"test4", []string{"--testnet4"}, "localhost:48334"},
+		{"simulation", []string{"--simnet"}, "localhost:18556"},
+		{"regression", []string{"--regtest"}, "localhost:18334"},
+		{"signet", []string{"--signet"}, "localhost:38334"},
+		{"obtc main", []string{"--obtcmainnet"}, "localhost:9528"},
+		{"rehearsal", []string{"--obtcmainnet72h"}, "localhost:39528"},
+		{"obtc test wallet", []string{"--obtctestnet", "--wallet"}, "localhost:19554"},
+		{"override", []string{"--obtcregtest", "--rpcserver=[::1]"}, "[::1]:29528"},
+		{"conflicting networks", []string{"--obtcregtest", "--testnet"}, ""},
+		{"unavailable wallet", []string{"--regtest", "--wallet"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := append([]string{"--configfile=" + path}, tc.flags...)
+			cfg, args, err := loadConfig(append(flags, "getblockhash", "1"))
+			if tc.want == "" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"getblockhash", "1"}, args)
+			require.Equal(t, tc.want, cfg.RPCServer)
+			require.Equal(t, filepath.Join(dir, "ca.cert"), cfg.RPCCert)
 		})
 	}
 }
