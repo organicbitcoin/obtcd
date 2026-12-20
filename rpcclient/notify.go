@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -37,23 +38,20 @@ type notificationState struct {
 	notifyNewTxVerbose bool
 	notifyReceived     map[string]struct{}
 	notifySpent        map[btcjson.OutPoint]struct{}
+
+	// A non-nil map distinguishes a deliberately empty filter from a
+	// connection on which no filter has ever been loaded.
+	filterAddresses map[string]struct{}
+	filterOutPoints map[btcjson.OutPoint]struct{}
 }
 
 // Copy returns a deep copy of the receiver.
 func (s *notificationState) Copy() *notificationState {
-	var stateCopy notificationState
-	stateCopy.notifyBlocks = s.notifyBlocks
-	stateCopy.notifyNewTx = s.notifyNewTx
-	stateCopy.notifyNewTxVerbose = s.notifyNewTxVerbose
-	stateCopy.notifyReceived = make(map[string]struct{})
-	for addr := range s.notifyReceived {
-		stateCopy.notifyReceived[addr] = struct{}{}
-	}
-	stateCopy.notifySpent = make(map[btcjson.OutPoint]struct{})
-	for op := range s.notifySpent {
-		stateCopy.notifySpent[op] = struct{}{}
-	}
-
+	stateCopy := *s
+	stateCopy.notifyReceived = maps.Clone(s.notifyReceived)
+	stateCopy.notifySpent = maps.Clone(s.notifySpent)
+	stateCopy.filterAddresses = maps.Clone(s.filterAddresses)
+	stateCopy.filterOutPoints = maps.Clone(s.filterOutPoints)
 	return &stateCopy
 }
 
