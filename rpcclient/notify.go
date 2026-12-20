@@ -78,7 +78,9 @@ func newNilFutureResult() chan *Response {
 // NotificationHandlers defines callback function pointers to invoke with
 // notifications.  Since all of the functions are nil by default, all
 // notifications are effectively ignored until their handlers are set to a
-// concrete callback.
+// concrete callback. Known notifications with null in a required
+// parameter are ignored. Transaction block details and the list of
+// matches in a filtered block may be null.
 //
 // NOTE: Unless otherwise documented, these handlers must NOT directly call any
 // blocking calls on the client instance since the input reader goroutine blocks
@@ -193,6 +195,8 @@ type NotificationHandlers struct {
 	OnAccountBalance func(account string, balance btcutil.Amount, confirmed bool)
 
 	// OnWalletLockState is invoked when a wallet is locked or unlocked.
+	// Both the single-boolean and legacy account-prefixed forms are
+	// accepted.
 	//
 	// This will only be available when client is connected to a wallet
 	// server such as btcwallet.
@@ -264,7 +268,7 @@ func (c *Client) handleNotification(ntfn *rawNotification) {
 
 		blockHash, blockHeight, blockTime, err := parseChainNtfnParams(ntfn.Params)
 		if err != nil {
-			log.Warnf("Received invalid block connected "+
+			log.Warnf("Received invalid block disconnected "+
 				"notification: %v", err)
 			return
 		}
@@ -349,7 +353,7 @@ func (c *Client) handleNotification(ntfn *rawNotification) {
 			return
 		}
 
-		hash, height, blkTime, err := parseRescanProgressParams(ntfn.Params)
+		hash, height, blkTime, err := parseChainNtfnParams(ntfn.Params)
 		if err != nil {
 			log.Warnf("Received invalid rescanfinished "+
 				"notification: %v", err)
@@ -366,7 +370,7 @@ func (c *Client) handleNotification(ntfn *rawNotification) {
 			return
 		}
 
-		hash, height, blkTime, err := parseRescanProgressParams(ntfn.Params)
+		hash, height, blkTime, err := parseChainNtfnParams(ntfn.Params)
 		if err != nil {
 			log.Warnf("Received invalid rescanprogress "+
 				"notification: %v", err)
@@ -417,7 +421,7 @@ func (c *Client) handleNotification(ntfn *rawNotification) {
 			return
 		}
 
-		connected, err := parseBtcdConnectedNtfnParams(ntfn.Params)
+		connected, err := parseBoolNtfnParams(ntfn.Params)
 		if err != nil {
 			log.Warnf("Received invalid btcd connected "+
 				"notification: %v", err)
@@ -451,9 +455,7 @@ func (c *Client) handleNotification(ntfn *rawNotification) {
 			return
 		}
 
-		// The account name is not notified, so the return value is
-		// discarded.
-		_, locked, err := parseWalletLockStateNtfnParams(ntfn.Params)
+		locked, err := parseWalletLockStateNtfnParams(ntfn.Params)
 		if err != nil {
 			log.Warnf("Received invalid wallet lock state "+
 				"notification: %v", err)
@@ -483,8 +485,17 @@ func (e wrongNumParams) Error() string {
 	return fmt.Sprintf("wrong number of parameters (%d)", e)
 }
 
-// parseChainNtfnParams parses out the block hash and height from the parameters
-// of blockconnected and blockdisconnected notifications.
+// unmarshalRequiredParam rejects null before json.Unmarshal can silently
+// leave a required height, balance or lock state at its zero value.
+func unmarshalRequiredParam(param json.RawMessage, dst any) error {
+	if bytes.Equal(bytes.TrimSpace(param), []byte("null")) {
+		return errors.New("required notification parameter is null")
+	}
+	return json.Unmarshal(param, dst)
+}
+
+// parseChainNtfnParams decodes the hash, height and timestamp shared by
+// blockconnected, blockdisconnected, rescanprogress and rescanfinished.
 func parseChainNtfnParams(params []json.RawMessage) (*chainhash.Hash,
 	int32, time.Time, error) {
 
@@ -494,21 +505,21 @@ func parseChainNtfnParams(params []json.RawMessage) (*chainhash.Hash,
 
 	// Unmarshal first parameter as a string.
 	var blockHashStr string
-	err := json.Unmarshal(params[0], &blockHashStr)
+	err := unmarshalRequiredParam(params[0], &blockHashStr)
 	if err != nil {
 		return nil, 0, time.Time{}, err
 	}
 
 	// Unmarshal second parameter as an integer.
 	var blockHeight int32
-	err = json.Unmarshal(params[1], &blockHeight)
+	err = unmarshalRequiredParam(params[1], &blockHeight)
 	if err != nil {
 		return nil, 0, time.Time{}, err
 	}
 
 	// Unmarshal third parameter as unix time.
 	var blockTimeUnix int64
-	err = json.Unmarshal(params[2], &blockTimeUnix)
+	err = unmarshalRequiredParam(params[2], &blockTimeUnix)
 	if err != nil {
 		return nil, 0, time.Time{}, err
 	}
@@ -539,7 +550,7 @@ func parseFilteredBlockConnectedParams(params []json.RawMessage) (int32,
 
 	// Unmarshal first parameter as an integer.
 	var blockHeight int32
-	err := json.Unmarshal(params[0], &blockHeight)
+	err := unmarshalRequiredParam(params[0], &blockHeight)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -594,7 +605,7 @@ func parseFilteredBlockDisconnectedParams(params []json.RawMessage) (int32,
 
 	// Unmarshal first parameter as an integer.
 	var blockHeight int32
-	err := json.Unmarshal(params[0], &blockHeight)
+	err := unmarshalRequiredParam(params[0], &blockHeight)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -617,7 +628,7 @@ func parseFilteredBlockDisconnectedParams(params []json.RawMessage) (int32,
 
 func parseHexParam(param json.RawMessage) ([]byte, error) {
 	var s string
-	err := json.Unmarshal(param, &s)
+	err := unmarshalRequiredParam(param, &s)
 	if err != nil {
 		return nil, err
 	}
@@ -646,7 +657,7 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 
 	// Unmarshal first parameter as a string.
 	var txHex string
-	err := json.Unmarshal(params[0], &txHex)
+	err := unmarshalRequiredParam(params[0], &txHex)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -678,43 +689,6 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 	return btcutil.NewTx(&msgTx), block, nil
 }
 
-// parseRescanProgressParams parses out the height of the last rescanned block
-// from the parameters of rescanfinished and rescanprogress notifications.
-func parseRescanProgressParams(params []json.RawMessage) (*chainhash.Hash, int32, time.Time, error) {
-	if len(params) != 3 {
-		return nil, 0, time.Time{}, wrongNumParams(len(params))
-	}
-
-	// Unmarshal first parameter as an string.
-	var hashStr string
-	err := json.Unmarshal(params[0], &hashStr)
-	if err != nil {
-		return nil, 0, time.Time{}, err
-	}
-
-	// Unmarshal second parameter as an integer.
-	var height int32
-	err = json.Unmarshal(params[1], &height)
-	if err != nil {
-		return nil, 0, time.Time{}, err
-	}
-
-	// Unmarshal third parameter as an integer.
-	var blkTime int64
-	err = json.Unmarshal(params[2], &blkTime)
-	if err != nil {
-		return nil, 0, time.Time{}, err
-	}
-
-	// Decode string encoding of block hash.
-	hash, err := chainhash.NewHashFromStr(hashStr)
-	if err != nil {
-		return nil, 0, time.Time{}, err
-	}
-
-	return hash, height, time.Unix(blkTime, 0), nil
-}
-
 // parseTxAcceptedNtfnParams parses out the transaction hash and total amount
 // from the parameters of a txaccepted notification.
 func parseTxAcceptedNtfnParams(params []json.RawMessage) (*chainhash.Hash,
@@ -726,14 +700,14 @@ func parseTxAcceptedNtfnParams(params []json.RawMessage) (*chainhash.Hash,
 
 	// Unmarshal first parameter as a string.
 	var txHashStr string
-	err := json.Unmarshal(params[0], &txHashStr)
+	err := unmarshalRequiredParam(params[0], &txHashStr)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	// Unmarshal second parameter as a floating point number.
 	var famt float64
-	err = json.Unmarshal(params[1], &famt)
+	err = unmarshalRequiredParam(params[1], &famt)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -764,7 +738,7 @@ func parseTxAcceptedVerboseNtfnParams(params []json.RawMessage) (*btcjson.TxRawR
 
 	// Unmarshal first parameter as a raw transaction result object.
 	var rawTx btcjson.TxRawResult
-	err := json.Unmarshal(params[0], &rawTx)
+	err := unmarshalRequiredParam(params[0], &rawTx)
 	if err != nil {
 		return nil, err
 	}
@@ -775,21 +749,15 @@ func parseTxAcceptedVerboseNtfnParams(params []json.RawMessage) (*btcjson.TxRawR
 	return &rawTx, nil
 }
 
-// parseBtcdConnectedNtfnParams parses out the connection status of btcd
-// and btcwallet from the parameters of a btcdconnected notification.
-func parseBtcdConnectedNtfnParams(params []json.RawMessage) (bool, error) {
+// parseBoolNtfnParams decodes a single connection or wallet state.
+func parseBoolNtfnParams(params []json.RawMessage) (bool, error) {
 	if len(params) != 1 {
 		return false, wrongNumParams(len(params))
 	}
 
-	// Unmarshal first parameter as a boolean.
-	var connected bool
-	err := json.Unmarshal(params[0], &connected)
-	if err != nil {
-		return false, err
-	}
-
-	return connected, nil
+	var state bool
+	err := unmarshalRequiredParam(params[0], &state)
+	return state, err
 }
 
 // parseAccountBalanceNtfnParams parses out the account name, total balance,
@@ -803,20 +771,20 @@ func parseAccountBalanceNtfnParams(params []json.RawMessage) (account string,
 	}
 
 	// Unmarshal first parameter as a string.
-	err = json.Unmarshal(params[0], &account)
+	err = unmarshalRequiredParam(params[0], &account)
 	if err != nil {
 		return "", 0, false, err
 	}
 
 	// Unmarshal second parameter as a floating point number.
 	var fbal float64
-	err = json.Unmarshal(params[1], &fbal)
+	err = unmarshalRequiredParam(params[1], &fbal)
 	if err != nil {
 		return "", 0, false, err
 	}
 
 	// Unmarshal third parameter as a boolean.
-	err = json.Unmarshal(params[2], &confirmed)
+	err = unmarshalRequiredParam(params[2], &confirmed)
 	if err != nil {
 		return "", 0, false, err
 	}
@@ -830,28 +798,18 @@ func parseAccountBalanceNtfnParams(params []json.RawMessage) (account string,
 	return account, bal, confirmed, nil
 }
 
-// parseWalletLockStateNtfnParams parses out the account name and locked
-// state of an account from the parameters of a walletlockstate notification.
-func parseWalletLockStateNtfnParams(params []json.RawMessage) (account string,
-	locked bool, err error) {
-
-	if len(params) != 2 {
-		return "", false, wrongNumParams(len(params))
+// parseWalletLockStateNtfnParams accepts the registered btcjson form
+// [locked] and the legacy form [account, locked].
+func parseWalletLockStateNtfnParams(params []json.RawMessage) (bool, error) {
+	if len(params) == 2 {
+		var account string
+		if err := unmarshalRequiredParam(params[0], &account); err != nil {
+			return false, err
+		}
+		params = params[1:]
 	}
 
-	// Unmarshal first parameter as a string.
-	err = json.Unmarshal(params[0], &account)
-	if err != nil {
-		return "", false, err
-	}
-
-	// Unmarshal second parameter as a boolean.
-	err = json.Unmarshal(params[1], &locked)
-	if err != nil {
-		return "", false, err
-	}
-
-	return account, locked, nil
+	return parseBoolNtfnParams(params)
 }
 
 // FutureNotifyBlocksResult is a future promise to deliver the result of a
