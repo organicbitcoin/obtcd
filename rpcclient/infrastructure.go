@@ -512,14 +512,29 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		return nil, fmt.Errorf("error reading json reply: %w", err)
 	}
 
-	var resp rawResponse
+	var resp struct {
+		ID *uint64 `json:"id"`
+		rawResponse
+	}
 	if jReq.isBatch {
 		if json.Valid(respBytes) {
 			return respBytes, nil
 		}
-	} else if err := json.Unmarshal(respBytes, &resp); err == nil &&
-		(resp.Result != nil || resp.Error != nil) {
-		return resp.result()
+	} else if err := json.Unmarshal(respBytes, &resp); err == nil {
+		if resp.ID != nil && *resp.ID != jReq.id {
+			return nil, fmt.Errorf("unexpected RPC response id %d, want %d", *resp.ID, jReq.id)
+		}
+		// Some servers report a parse error without an ID or use HTTP
+		// 500 for an RPC error. Preserve the structured error in both cases.
+		if resp.Error != nil {
+			return nil, resp.Error
+		}
+		if resp.Result != nil && httpResponse.StatusCode >= 200 && httpResponse.StatusCode < 300 {
+			if resp.ID == nil {
+				return nil, errors.New("missing RPC response id")
+			}
+			return resp.Result, nil
+		}
 	}
 	return nil, fmt.Errorf("status code: %d, response: %q",
 		httpResponse.StatusCode, string(respBytes))

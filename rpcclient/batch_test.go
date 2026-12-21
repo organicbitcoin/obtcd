@@ -259,7 +259,7 @@ func TestBatchVersionProbe(t *testing.T) {
 		case "getinfo":
 			return postResponse(`{"error":{"code":-32601,"message":"method not found"}}`), nil
 		case "getnetworkinfo":
-			return postResponse(`{"result":{"subversion":"/Satoshi:25.0.0/"}}`), nil
+			return postResponse(fmt.Sprintf(`{"id":%v,"result":{"subversion":"/Satoshi:25.0.0/"}}`, probe.ID)), nil
 		default:
 			return nil, errors.New("unexpected probe")
 		}
