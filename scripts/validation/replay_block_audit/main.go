@@ -819,6 +819,39 @@ func (cp *auditCheckpoint) validateSummary() error {
 	return nil
 }
 
+func (cp *auditCheckpoint) validateSamples() error {
+	s := &cp.Report.Summary
+	var consensus, audit int64
+	var previous int32
+	for i, issue := range cp.Report.FirstIssues {
+		if issue.Height < previous || issue.Height > cp.CompletedHeight || issue.Kind == "" ||
+			(issue.Height == cp.CompletedHeight && issue.BlockHash != cp.PrevHash) {
+			return fmt.Errorf("inconsistent checkpoint issue %d", i)
+		}
+		if _, err := parseFullHash(issue.BlockHash); err != nil {
+			return fmt.Errorf("checkpoint issue %d block: %w", i, err)
+		}
+		if issue.TxID != "" {
+			if _, err := parseFullHash(issue.TxID); err != nil {
+				return fmt.Errorf("checkpoint issue %d transaction: %w", i, err)
+			}
+		}
+		switch issue.Category {
+		case "consensus":
+			consensus++
+		case "audit":
+			audit++
+		default:
+			return fmt.Errorf("unknown checkpoint issue category %q", issue.Category)
+		}
+		previous = issue.Height
+	}
+	if consensus > s.ConsensusIssueCount || audit > s.AuditIssueCount {
+		return errors.New("checkpoint samples exceed reported issue categories")
+	}
+	return nil
+}
+
 func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replayAuditor, int32, error) {
 	path := filepath.Clean(cfg.CheckpointFile)
 	payload, err := os.ReadFile(path)
@@ -846,6 +879,10 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 	if err := cp.validateSummary(); err != nil {
 		return nil, -1, err
 	}
+	if err := cp.validateSamples(); err != nil {
+		return nil, -1, err
+	}
+	cp.Report.FirstIssues = cp.Report.FirstIssues[:min(len(cp.Report.FirstIssues), cfg.MaxIssues)]
 	accumulatorBytes, err := hex.DecodeString(cp.Accumulator)
 	if err != nil {
 		return nil, -1, fmt.Errorf("decode checkpoint accumulator: %w", err)
@@ -1286,7 +1323,10 @@ func (a *replayAuditor) addIssue(category string, height int32, blockHash, txid,
 	default:
 		a.report.Summary.AuditIssueCount++
 	}
-	if len(a.report.FirstIssues) < a.cfg.MaxIssues {
+	// A prior run may have retained fewer examples. Raising the cap
+	// cannot recover that gap, so never present later issues as the first.
+	n := len(a.report.FirstIssues)
+	if n < a.cfg.MaxIssues && int64(n) == a.report.Summary.IssueCount-1 {
 		a.report.FirstIssues = append(a.report.FirstIssues, auditIssue{
 			Category:  category,
 			Height:    height,
