@@ -925,17 +925,7 @@ type FutureCreateWalletResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // result of creating a new wallet.
 func (r FutureCreateWalletResult) Receive() (*btcjson.CreateWalletResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	var createWalletResult btcjson.CreateWalletResult
-	err = json.Unmarshal(res, &createWalletResult)
-	if err != nil {
-		return nil, err
-	}
-	return &createWalletResult, nil
+	return receiveJSON[*btcjson.CreateWalletResult](r, "name")
 }
 
 // CreateWalletOpt defines a functional-option to be used with CreateWallet
@@ -984,6 +974,9 @@ func (c *Client) CreateWalletAsync(name string, opts ...CreateWalletOpt) FutureC
 
 	// Apply each specified option to mutate the default command.
 	for _, opt := range opts {
+		if opt == nil {
+			return newFutureError(fmt.Errorf("%w: nil wallet option", ErrInvalidParam))
+		}
 		opt(cmd)
 	}
 
@@ -2538,17 +2531,7 @@ type FutureGetWalletInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of wallet state info.
 func (r FutureGetWalletInfoResult) Receive() (*btcjson.GetWalletInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	var getWalletInfoResult btcjson.GetWalletInfoResult
-	err = json.Unmarshal(res, &getWalletInfoResult)
-	if err != nil {
-		return nil, err
-	}
-	return &getWalletInfoResult, nil
+	return receiveJSON[*btcjson.GetWalletInfoResult](r, "walletversion")
 }
 
 // GetWalletInfoAsync returns an instance of a type that can be used to get the result
@@ -2597,21 +2580,14 @@ type FutureDumpWalletResult chan *Response
 
 // Receive waits for the Response promised by the future
 func (r FutureDumpWalletResult) Receive() (*btcjson.DumpWalletResult, error) {
-	bytes, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	var res btcjson.DumpWalletResult
-	err = json.Unmarshal(bytes, &res)
-	return &res, err
+	return receiveJSON[*btcjson.DumpWalletResult](r, "filename")
 }
 
 // DumpWalletAsync returns an instance of a type that can be used to get the result
 // of the RPC at some future time by invoking the Receive function on the
 // returned instance.
 //
-// See DumpWalletAsync for the blocking version and more details.
+// See DumpWallet for the blocking version and more details.
 func (c *Client) DumpWalletAsync(destination string) FutureDumpWalletResult {
 	return c.SendCmd(btcjson.NewDumpWalletCmd(destination))
 }
@@ -2677,13 +2653,7 @@ type FutureLoadWalletResult chan *Response
 
 // Receive waits for the Response promised by the future
 func (r FutureLoadWalletResult) Receive() (*btcjson.LoadWalletResult, error) {
-	bytes, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-	var result btcjson.LoadWalletResult
-	err = json.Unmarshal(bytes, &result)
-	return &result, err
+	return receiveJSON[*btcjson.LoadWalletResult](r, "name")
 }
 
 // LoadWalletAsync returns an instance of a type that can be used to get the result
