@@ -347,11 +347,15 @@ func resolveTipHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 	if cfg.Offline {
 		return indexOfflineCache(cfg, net)
 	}
-	tipHeight, err := getBlockCountWithRetry(client, cfg)
+	tipHeight, err := retryRPC(cfg, "getblockcount", func() (int32, error) {
+		return validationrpc.Height(client)
+	})
 	if err != nil {
 		return 0, fmt.Errorf("get block count: %w", err)
 	}
-	name, err := validationrpc.Chain(client)
+	name, err := retryRPC(cfg, "getblockchaininfo", func() (string, error) {
+		return validationrpc.Chain(client)
+	})
 	if err != nil {
 		return 0, err
 	}
@@ -376,7 +380,9 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 		}
 	}
 
-	block, err := getBlockWithRetry(client, cfg, blockHash)
+	block, err := retryRPC(cfg, fmt.Sprintf("getblock hash=%s", blockHash), func() (*wire.MsgBlock, error) {
+		return client.GetBlock(blockHash)
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("get block %s: %w", blockHash, err)
 	}
@@ -391,58 +397,27 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 	return block, blockHash, nil
 }
 
-func getBlockCountWithRetry(client *rpcclient.Client, cfg *config) (int32, error) {
-	var lastErr error
-	for attempt := 0; attempt <= cfg.RPCRetries; attempt++ {
-		count, err := validationrpc.Height(client)
-		if err == nil {
-			return count, nil
-		}
-		lastErr = err
-		sleepBeforeRPCRetry(cfg, "getblockcount", attempt, err)
-	}
-	return 0, lastErr
-}
-
 func getBlockHashWithRetry(client *rpcclient.Client, cfg *config, height int32) (*chainhash.Hash, error) {
-	var lastErr error
-	for attempt := 0; attempt <= cfg.RPCRetries; attempt++ {
-		hash, err := client.GetBlockHash(int64(height))
-		if err == nil {
-			return hash, nil
-		}
-		lastErr = err
-		sleepBeforeRPCRetry(cfg, fmt.Sprintf("getblockhash height=%d", height), attempt, err)
-	}
-	return nil, lastErr
+	return retryRPC(cfg, fmt.Sprintf("getblockhash height=%d", height), func() (*chainhash.Hash, error) {
+		return client.GetBlockHash(int64(height))
+	})
 }
 
-func getBlockWithRetry(client *rpcclient.Client, cfg *config, hash *chainhash.Hash) (*wire.MsgBlock, error) {
-	var lastErr error
-	for attempt := 0; attempt <= cfg.RPCRetries; attempt++ {
-		block, err := client.GetBlock(hash)
-		if err == nil {
-			return block, nil
+// RPCRetries is the number of additional reads. Don't wait after the last
+// failure, or repeat earlier successful calls when just one read fails.
+func retryRPC[T any](cfg *config, operation string, read func() (T, error)) (T, error) {
+	for attempt := 0; ; attempt++ {
+		result, err := read()
+		if err == nil || attempt >= cfg.RPCRetries {
+			return result, err
 		}
-		lastErr = err
-		sleepBeforeRPCRetry(cfg, fmt.Sprintf("getblock hash=%s", hash), attempt, err)
+		delay := time.Duration(min(attempt+1, 5)) * time.Second
+		if cfg.Verbose {
+			fmt.Fprintf(cfg.logOutput, "[audit] rpc retry operation=%q attempt=%d/%d delay=%s err=%v\n",
+				operation, attempt+2, cfg.RPCRetries+1, delay, err)
+		}
+		time.Sleep(delay)
 	}
-	return nil, lastErr
-}
-
-func sleepBeforeRPCRetry(cfg *config, operation string, attempt int, err error) {
-	if attempt >= cfg.RPCRetries {
-		return
-	}
-	delay := time.Duration(attempt+1) * time.Second
-	if delay > 5*time.Second {
-		delay = 5 * time.Second
-	}
-	if cfg.Verbose {
-		fmt.Fprintf(cfg.logOutput, "[audit] rpc retry operation=%q attempt=%d/%d delay=%s err=%v\n",
-			operation, attempt+2, cfg.RPCRetries+1, delay, err)
-	}
-	time.Sleep(delay)
 }
 
 func cacheNetworkDir(cfg *config, net *chaincfg.Params) string {
