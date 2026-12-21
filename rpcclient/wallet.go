@@ -2224,17 +2224,25 @@ type FutureImportMultiResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of importing multiple addresses/scripts.
 func (r FutureImportMultiResult) Receive() (btcjson.ImportMultiResults, error) {
-	res, err := ReceiveFuture(r)
+	type entry struct {
+		Success  *bool             `json:"success"`
+		Error    *btcjson.RPCError `json:"error"`
+		Warnings *[]string         `json:"warnings"`
+	}
+	rows, err := receiveJSON[[]entry](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var importMultiResults btcjson.ImportMultiResults
-	err = json.Unmarshal(res, &importMultiResults)
-	if err != nil {
-		return nil, err
+	results := make(btcjson.ImportMultiResults, len(rows))
+	for i, row := range rows {
+		if row.Success == nil {
+			return nil, fmt.Errorf("missing import status for request %d", i)
+		}
+		results[i].Success = *row.Success
+		results[i].Error = row.Error
+		results[i].Warnings = row.Warnings
 	}
-	return importMultiResults, nil
+	return results, nil
 }
 
 // ImportMultiAsync returns an instance of a type that can be used to get the result
