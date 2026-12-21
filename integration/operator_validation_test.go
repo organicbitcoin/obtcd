@@ -145,3 +145,66 @@ func TestReplayAuditCLI(t *testing.T) {
 	require.Equal(t, 4, parsed.Summary.Blocks)
 	require.Equal(t, 3, parsed.Summary.Reap)
 }
+
+// Invoke the public wrappers from a directory outside the checkout.
+// The build directory, TLS certificate and JSON paths all contain spaces.
+func TestOperatorWrappers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Bash wrappers use POSIX paths")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("Bash is unavailable")
+	}
+	h, _ := validationNode(t)
+	conn := h.RPCConfig()
+	dir := filepath.Join(t.TempDir(), "caller dir")
+	temp := filepath.Join(dir, "temp builds")
+	require.NoError(t, os.MkdirAll(temp, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "rpc cert.pem"), conn.Certificates, 0600))
+
+	run := func(script string, args ...string) []byte {
+		t.Helper()
+		path := filepath.Join(repoRootFromIntegration(t), "scripts", "validation", script)
+		cmd := exec.Command(bash, append([]string{path}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Environ(), "TMPDIR="+temp)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		files, err := os.ReadDir(temp)
+		require.NoError(t, err)
+		require.Empty(t, files)
+		return out
+	}
+	run("quick_validate.sh", "obtcregtest", "--rpchost="+conn.Host,
+		"--rpcuser="+conn.User, "--rpcpass="+conn.Pass, "--rpccert", "rpc cert.pem",
+		"--start=145", "--end=288", "--max=3", "-o", "check results.json")
+	data, err := os.ReadFile(filepath.Join(dir, "check results.json"))
+	require.NoError(t, err)
+	var check struct {
+		Summary struct {
+			Passed int `json:"passed"`
+			Failed int `json:"failed"`
+		} `json:"validation_summary"`
+	}
+	require.NoError(t, json.Unmarshal(data, &check))
+	require.Equal(t, 6, check.Summary.Passed)
+	require.Zero(t, check.Summary.Failed)
+
+	online := run("devnet_replay_audit.sh", "-rpchost="+conn.Host,
+		"-rpcuser="+conn.User, "-rpcpass="+conn.Pass, "-rpccert=rpc cert.pem",
+		"-json", "-block-cache-dir=cache files", "-output=replay report.json", "-end=1")
+	saved, err := os.ReadFile(filepath.Join(dir, "replay report.json"))
+	require.NoError(t, err)
+	require.JSONEq(t, string(saved), string(online))
+	offline := run("devnet_replay_audit.sh", "-offline", "-block-cache-dir=cache files", "-json")
+	var result struct {
+		Summary struct {
+			Blocks int `json:"audited_blocks"`
+			Issues int `json:"issue_count"`
+		} `json:"summary"`
+	}
+	require.NoError(t, json.Unmarshal(offline, &result))
+	require.Equal(t, 2, result.Summary.Blocks)
+	require.Zero(t, result.Summary.Issues)
+}
