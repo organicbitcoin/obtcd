@@ -27,6 +27,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/scripts/validationfile"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -274,7 +275,39 @@ func parseFlags(args []string, usage io.Writer) (*config, error) {
 	if cfg.RPCHost == "" {
 		cfg.RPCHost = "127.0.0.1:" + port
 	}
+	if err := validatePaths(cfg); err != nil {
+		return nil, fmt.Errorf("validation paths: %w", err)
+	}
 	return cfg, nil
+}
+
+func validatePaths(cfg *config) error {
+	if err := validationfile.CheckDistinct(cfg.RPCCert, cfg.OutputFile, cfg.CheckpointFile, cfg.BlockCacheDir); err != nil {
+		return err
+	}
+	if cfg.BlockCacheDir == "" {
+		return nil
+	}
+	dir, err := validationfile.Resolve(cacheNetworkDir(cfg, cfg.Network))
+	if err != nil {
+		return err
+	}
+	// A checkpoint beside the per-network cache directory is supported.
+	// Within it, .block names belong to the cache, even on first fetch.
+	for _, path := range []string{cfg.OutputFile, cfg.CheckpointFile} {
+		if path == "" {
+			continue
+		}
+		resolved, err := validationfile.Resolve(path)
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(dir, resolved) ||
+			(strings.EqualFold(dir, filepath.Dir(resolved)) && strings.EqualFold(filepath.Ext(resolved), ".block")) {
+			return fmt.Errorf("%q conflicts with the block cache", path)
+		}
+	}
+	return nil
 }
 
 // Resolve the chain and the matching RPC port together. An alias must
