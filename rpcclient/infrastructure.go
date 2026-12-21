@@ -136,6 +136,7 @@ type Client struct {
 	// httpClient is the underlying HTTP client to use when running in HTTP
 	// POST mode.
 	httpClient *http.Client
+	postURL    string
 
 	// The version cache belongs to one connection. Only version probes
 	// acquire backendVersionMu, never the reconnect handler.
@@ -464,16 +465,11 @@ func (c *Client) shouldLogReadError(err error) bool {
 // sendPost sends one HTTP request, retrying transport failures until the
 // client shuts down or the retry limit is reached.
 func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
-	httpURL, err := c.config.httpURL()
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse address %w", err)
-	}
-
 	const tries = 10
 	var httpResponse *http.Response
 	for i := 0; i < tries; i++ {
 		body := bytes.NewReader(jReq.marshalledJSON)
-		httpReq, err := http.NewRequestWithContext(c.ctx, "POST", httpURL, body)
+		httpReq, err := http.NewRequestWithContext(c.ctx, "POST", c.postURL, body)
 		if err != nil {
 			return nil, err
 		}
@@ -896,52 +892,71 @@ func newHTTPClient(config *ConnConfig) (*http.Client, error) {
 		}
 	}
 
-	parsedDialAddr, err := ParseAddressString(config.Host)
-	if err != nil {
-		return nil, err
+	transport := &http.Transport{Proxy: proxyFunc, TLSClientConfig: tlsConfig}
+	// TCP requests must use the destination selected by net/http. Resolving
+	// the host here would pin the first address, lose default ports and
+	// ignore the transport's choice of a proxy or alternate address.
+	if config.unixSocket() {
+		addr, err := ParseAddressString(config.Host)
+		if err != nil {
+			return nil, err
+		}
+		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, addr.Network(), addr.String())
+		}
 	}
-	client := http.Client{
-		Transport: &http.Transport{
-			Proxy:           proxyFunc,
-			TLSClientConfig: tlsConfig,
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var dialer net.Dialer
-				return dialer.DialContext(
-					ctx, parsedDialAddr.Network(),
-					parsedDialAddr.String(),
-				)
-			},
-		},
-		Timeout: defaultHTTPTimeout,
-	}
-
-	return &client, nil
+	return &http.Client{Transport: transport, Timeout: defaultHTTPTimeout}, nil
 }
 
-// httpURL returns the URL to use for HTTP POST requests.
+func (config *ConnConfig) unixSocket() bool {
+	return strings.HasPrefix(config.Host, "unix://") || strings.HasPrefix(config.Host, "unixpacket://")
+}
+
+// httpURL builds a POST target without resolving DNS. Keep escaped wallet
+// paths intact and support the same numeric port shortcut as ParseAddressString.
 func (config *ConnConfig) httpURL() (string, error) {
-	protocol := "http"
-	if !config.DisableTLS {
-		protocol = "https"
+	scheme := "https://"
+	if config.DisableTLS {
+		scheme = "http://"
 	}
-
-	parsedAddr, err := ParseAddressString(config.Host)
-	if err != nil {
-		return "", fmt.Errorf("error parsing host '%v': %v",
-			config.Host, err)
+	if config.unixSocket() {
+		_, path, _ := strings.Cut(config.Host, "://")
+		if path == "" {
+			return "", errors.New("empty RPC socket path")
+		}
+		return scheme + "unix", nil
 	}
-
-	var httpURL string
-	switch parsedAddr.Network() {
-	case "unix", "unixpacket":
-		// Using a placeholder URL because a non-empty URL is required.
-		// The Unix domain socket is specified in the DialContext.
-		httpURL = protocol + "://unix"
+	if strings.Contains(config.Host, "://") {
+		return "", errors.New("unsupported protocol in RPC address")
+	}
+	host, rest := config.Host, ""
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host, rest = host[:i], host[i:]
+	}
+	switch {
+	case net.ParseIP(host) != nil && strings.Contains(host, ":"):
+		host = "[" + host + "]"
+	case strings.HasPrefix(host, ":"):
+		host = "localhost" + host
 	default:
-		httpURL = protocol + "://" + config.Host
+		if _, err := strconv.Atoi(host); err == nil {
+			host = net.JoinHostPort("localhost", host)
+		}
 	}
-
-	return httpURL, nil
+	endpoint, err := url.Parse(scheme + host + rest)
+	if err != nil {
+		return "", err
+	}
+	if endpoint.Hostname() == "" || endpoint.User != nil {
+		return "", errors.New("invalid RPC host")
+	}
+	if port := endpoint.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return "", fmt.Errorf("invalid RPC port: %w", err)
+		}
+	}
+	return endpoint.String(), nil
 }
 
 // dial opens a websocket connection using the passed connection configuration
@@ -1090,11 +1105,16 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	// when running in HTTP POST mode.
 	var wsConn *websocket.Conn
 	var httpClient *http.Client
+	var postURL string
 	var start bool
 	if config.HTTPPostMode {
 		ntfnHandlers = nil
 		start = true
 
+		postURL, err = config.httpURL()
+		if err != nil {
+			return nil, fmt.Errorf("invalid RPC endpoint: %w", err)
+		}
 		httpClient, err = newHTTPClient(config)
 		if err != nil {
 			return nil, err
@@ -1112,6 +1132,7 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	client := &Client{
 		config:      config,
 		httpClient:  httpClient,
+		postURL:     postURL,
 		requestMap:  make(map[uint64]*list.Element),
 		requestList: list.New(),
 		batch:       false,
