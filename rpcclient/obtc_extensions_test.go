@@ -1,0 +1,87 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package rpcclient
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/btcsuite/btcd/btcjson"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExpiryRPCRequests(t *testing.T) {
+	id := strings.Repeat("10", 32)
+	cursor := id + ":4294967295"
+	start, end, maxItems := int32(12), int32(144), 20
+	minAmount := int64(9007199254740993)
+	page := btcjson.ListExpiringResult{
+		ExpiringUTXOs: []btcjson.ExpiringUTXOResult{{
+			TxID: id, Vout: math.MaxUint32, ExpiryHeight: 44, CreateHeight: 1,
+			BlocksToExpiry: -2, AmountSat: 1,
+		}},
+		StartHeight: start, EndHeight: end, TotalResults: 1,
+	}
+	empty := btcjson.ListExpiringResult{StartHeight: start, EndHeight: end, ExpiringUTXOs: []btcjson.ExpiringUTXOResult{}, NextHeight: &start, NextOutpoint: &cursor}
+	stats := btcjson.ExpiryIndexStatsResult{Disabled: true}
+	plan := btcjson.GetReapPlanResult{Height: 145, Enabled: true, Active: true, Picked: 1, TaxTotal: 1,
+		RefundTotal: 2, EstWeight: 500, MarkerHash: id}
+	commitment := btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: id, Root: id,
+		EnableAtHeight: 145, ActiveAtNextHeight: true}
+	client := scriptedRPC(t,
+		rpcStep{"listexpiring", "[]", replyJSON(t, page)},
+		rpcStep{"listexpiring", `[null,null,null,null,9007199254740993]`, replyJSON(t, empty)},
+		rpcStep{"listexpiring", fmt.Sprintf(`[12,144,20,%q]`, cursor), replyJSON(t, page)},
+		rpcStep{"getexpiryindexstats", "[]", replyJSON(t, stats)},
+		rpcStep{"getreapplan", "[]", replyJSON(t, plan)},
+		rpcStep{"getexpirycommitment", "[]", replyJSON(t, commitment)},
+	)
+	got, err := client.ListExpiring(nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, &page, got)
+	got, err = client.ListExpiring(nil, nil, nil, nil, &minAmount)
+	require.NoError(t, err)
+	require.Equal(t, &empty, got)
+	got, err = client.ListExpiring(&start, &end, &maxItems, &cursor)
+	require.NoError(t, err)
+	require.Equal(t, &page, got)
+	index, err := client.GetExpiryIndexStats()
+	require.NoError(t, err)
+	require.Equal(t, &stats, index)
+	next, err := client.GetReapPlan()
+	require.NoError(t, err)
+	require.Equal(t, &plan, next)
+	tip, err := client.GetExpiryCommitment()
+	require.NoError(t, err)
+	require.Equal(t, &commitment, tip)
+}
+
+func TestExpiryIndexStatsReplies(t *testing.T) {
+	for _, tip := range []int32{-1, 0, math.MaxInt32} {
+		want := btcjson.ExpiryIndexStatsResult{TipHeight: tip}
+		got, err := FutureGetExpiryIndexStatsResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
+	for _, data := range []string{"null", "{}", `{"disabled":false,"tip_height":null,"total_utxos":1,"total_expiry_keys":1}`,
+		`{"tip_height":0,"total_utxos":0,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":2,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":2,"total_utxos":1}`,
+		`{"disabled":false,"tip_height":-2,"total_utxos":0,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":0,"total_utxos":-1,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":0,"total_utxos":0,"total_expiry_keys":-1}`,
+		`{"disabled":false,"tip_height":"unknown","total_utxos":0,"total_expiry_keys":0}`,
+	} {
+		got, err := FutureGetExpiryIndexStatsResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+	offline := btcjson.NewRPCError(-1, "offline")
+	got, err := FutureGetExpiryIndexStatsResult(NewFutureError(offline)).Receive()
+	require.ErrorIs(t, err, offline)
+	require.Nil(t, got)
+}

@@ -6,6 +6,7 @@ package rpcclient
 
 import (
 	"encoding/json"
+	"errors"
 
 	"github.com/btcsuite/btcd/btcjson"
 )
@@ -56,16 +57,16 @@ type FutureGetExpiryIndexStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns the expiry
 // index statistics.
 func (r FutureGetExpiryIndexStatsResult) Receive() (*btcjson.ExpiryIndexStatsResult, error) {
-	res, err := ReceiveFuture(r)
+	stats, err := receiveJSON[*btcjson.ExpiryIndexStatsResult](r,
+		"disabled", "tip_height", "total_utxos", "total_expiry_keys")
 	if err != nil {
 		return nil, err
 	}
-
-	var result btcjson.ExpiryIndexStatsResult
-	if err := json.Unmarshal(res, &result); err != nil {
-		return nil, err
+	// An initialized but empty index may report a tip height of -1.
+	if stats.TipHeight < -1 || stats.TotalUTXOs < 0 || stats.TotalExpiryKeys < 0 {
+		return nil, errors.New("invalid expiry index height or counters")
 	}
-	return &result, nil
+	return stats, nil
 }
 
 // GetExpiryIndexStatsAsync returns an instance of a type that can be used to
