@@ -517,17 +517,31 @@ func readCachedBlockAtHeight(cfg *config, net *chaincfg.Params, height int32) (*
 }
 
 func readCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *chainhash.Hash) (*wire.MsgBlock, error) {
-	return readBlockFile(cachedBlockPath(cfg, net, height, hash))
-}
-
-func readBlockFile(path string) (*wire.MsgBlock, error) {
-	payload, err := os.ReadFile(filepath.Clean(path))
+	path := cachedBlockPath(cfg, net, height, hash)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
+	if !info.Mode().IsRegular() || info.Size() > wire.MaxBlockPayload {
+		return nil, fmt.Errorf("invalid cache entry %q at height %d", path, height)
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(payload)) != info.Size() {
+		return nil, fmt.Errorf("cached block %d changed during read", height)
+	}
+	reader := bytes.NewReader(payload)
 	var block wire.MsgBlock
-	if err := block.Deserialize(bytes.NewReader(payload)); err != nil {
+	if err := block.Deserialize(reader); err != nil {
 		return nil, fmt.Errorf("deserialize cached block %s: %w", path, err)
+	}
+	if reader.Len() != 0 {
+		return nil, fmt.Errorf("cached block %d has %d trailing bytes", height, reader.Len())
+	}
+	if got := block.BlockHash(); got != *hash {
+		return nil, fmt.Errorf("cached block %d has hash %s, expected %s", height, got, hash)
 	}
 	return &block, nil
 }
