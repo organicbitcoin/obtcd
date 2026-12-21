@@ -29,19 +29,14 @@ type FutureGetTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns detailed
 // information about a wallet transaction.
 func (r FutureGetTransactionResult) Receive() (*btcjson.GetTransactionResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.GetTransactionResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a gettransaction result object
-	var getTx btcjson.GetTransactionResult
-	err = json.Unmarshal(res, &getTx)
-	if err != nil {
+	if _, err := decodeChainHash(result.TxID); err != nil {
 		return nil, err
 	}
-
-	return &getTx, nil
+	return result, nil
 }
 
 // GetTransactionAsync returns an instance of a type that can be used to get the
@@ -50,12 +45,10 @@ func (r FutureGetTransactionResult) Receive() (*btcjson.GetTransactionResult, er
 //
 // See GetTransaction for the blocking version and more details.
 func (c *Client) GetTransactionAsync(txHash *chainhash.Hash) FutureGetTransactionResult {
-	hash := ""
-	if txHash != nil {
-		hash = txHash.String()
+	if txHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing transaction hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetTransactionCmd(hash, nil)
+	cmd := btcjson.NewGetTransactionCmd(txHash.String(), nil)
 	return c.SendCmd(cmd)
 }
 
@@ -72,12 +65,10 @@ func (c *Client) GetTransaction(txHash *chainhash.Hash) (*btcjson.GetTransaction
 //
 // See GetTransactionWatchOnly for the blocking version and more details.
 func (c *Client) GetTransactionWatchOnlyAsync(txHash *chainhash.Hash, watchOnly bool) FutureGetTransactionResult {
-	hash := ""
-	if txHash != nil {
-		hash = txHash.String()
+	if txHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing transaction hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetTransactionCmd(hash, &watchOnly)
+	cmd := btcjson.NewGetTransactionCmd(txHash.String(), &watchOnly)
 	return c.SendCmd(cmd)
 }
 
@@ -88,6 +79,22 @@ func (c *Client) GetTransactionWatchOnly(txHash *chainhash.Hash, watchOnly bool)
 	return c.GetTransactionWatchOnlyAsync(txHash, watchOnly).Receive()
 }
 
+func validateWalletHistory(rows []btcjson.ListTransactionsResult) error {
+	if rows == nil {
+		return fmt.Errorf("missing wallet transactions")
+	}
+	for i := range rows {
+		// Old account transfers have no on-chain transaction.
+		if rows[i].Category == "move" && rows[i].TxID == "" {
+			continue
+		}
+		if _, err := decodeChainHash(rows[i].TxID); err != nil {
+			return fmt.Errorf("wallet transaction %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // FutureListTransactionsResult is a future promise to deliver the result of a
 // ListTransactionsAsync, ListTransactionsCountAsync, or
 // ListTransactionsCountFromAsync RPC invocation (or an applicable error).
@@ -96,19 +103,14 @@ type FutureListTransactionsResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // the most recent transactions.
 func (r FutureListTransactionsResult) Receive() ([]btcjson.ListTransactionsResult, error) {
-	res, err := ReceiveFuture(r)
+	rows, err := receiveJSON[[]btcjson.ListTransactionsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as an array of listtransaction result objects.
-	var transactions []btcjson.ListTransactionsResult
-	err = json.Unmarshal(res, &transactions)
-	if err != nil {
+	if err := validateWalletHistory(rows); err != nil {
 		return nil, err
 	}
-
-	return transactions, nil
+	return rows, nil
 }
 
 // ListTransactionsAsync returns an instance of a type that can be used to get
@@ -293,19 +295,17 @@ type FutureListSinceBlockResult chan *Response
 // transactions added in blocks since the specified block hash, or all
 // transactions if it is nil.
 func (r FutureListSinceBlockResult) Receive() (*btcjson.ListSinceBlockResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.ListSinceBlockResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a listsinceblock result object.
-	var listResult btcjson.ListSinceBlockResult
-	err = json.Unmarshal(res, &listResult)
-	if err != nil {
+	if _, err := decodeChainHash(result.LastBlock); err != nil {
+		return nil, fmt.Errorf("last block: %w", err)
+	}
+	if err := validateWalletHistory(result.Transactions); err != nil {
 		return nil, err
 	}
-
-	return &listResult, nil
+	return result, nil
 }
 
 // ListSinceBlockAsync returns an instance of a type that can be used to get
