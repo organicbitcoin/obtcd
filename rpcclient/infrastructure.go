@@ -690,8 +690,11 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		marshalledJSON: marshalledJSON,
 		responseChan:   make(chan *Response, 1),
 	}
-	if header, ok := cmd.(*btcjson.GetBlockHeaderCmd); ok {
-		req.requestedHash = header.Hash
+	switch query := cmd.(type) {
+	case *btcjson.GetBlockHeaderCmd:
+		req.requestedHash = query.Hash
+	case *btcjson.GetRawTransactionCmd:
+		req.requestedHash = query.Txid
 	}
 	return req, nil
 }

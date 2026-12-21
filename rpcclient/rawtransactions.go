@@ -111,13 +111,43 @@ func receiveTxBytes(future chan *Response) ([]byte, error) {
 	return hex.DecodeString(encoded)
 }
 
-func receiveTxDetails(future chan *Response) (*btcjson.TxRawResult, error) {
-	result, err := receiveJSON[*btcjson.TxRawResult](future)
+func decodeRequestedTx(encoded, requested string) (*wire.MsgTx, error) {
+	data, err := hex.DecodeString(encoded)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := decodeChainHash(result.Txid); err != nil {
+	tx, err := rpcwire.DecodeTx(data)
+	if err != nil {
+		return nil, err
+	}
+	if requested != "" && tx.TxHash().String() != requested {
+		return nil, fmt.Errorf("getrawtransaction returned a different transaction than %s", requested)
+	}
+	return tx, nil
+}
+
+func receiveTxDetails(future chan *Response) (*btcjson.TxRawResult, error) {
+	reply, err := receiveResponse(future)
+	if err != nil {
+		return nil, err
+	}
+	result, err := decodeJSON[*btcjson.TxRawResult](reply.result)
+	if err != nil {
+		return nil, err
+	}
+	id, err := decodeChainHash(result.Txid)
+	if err != nil {
 		return nil, fmt.Errorf("invalid transaction identifier: %w", err)
+	}
+	if reply.requestedHash != "" {
+		if id.String() != reply.requestedHash {
+			return nil, fmt.Errorf("getrawtransaction returned a different transaction than %s", reply.requestedHash)
+		}
+		if result.Hex != "" {
+			if _, err := decodeRequestedTx(result.Hex, reply.requestedHash); err != nil {
+				return nil, fmt.Errorf("getrawtransaction hex: %w", err)
+			}
+		}
 	}
 	return result, nil
 }
@@ -129,11 +159,15 @@ type FutureGetRawTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns a
 // transaction given its hash.
 func (r FutureGetRawTransactionResult) Receive() (*btcutil.Tx, error) {
-	data, err := receiveTxBytes(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := rpcwire.DecodeTx(data)
+	encoded, err := decodeJSON[string](reply.result)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := decodeRequestedTx(encoded, reply.requestedHash)
 	if err != nil {
 		return nil, err
 	}

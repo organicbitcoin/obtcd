@@ -91,3 +91,60 @@ func TestWebsocketHeaderIdentity(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, bad)
 }
+
+func TestTransactionRequestIdentity(t *testing.T) {
+	tx := rpcTransaction(true)
+	id := tx.TxHash()
+	other := tx.Copy()
+	other.TxOut[0].Value++
+	wrong := other.TxHash()
+	raw := encodeTxHex(t, tx)
+	params := fmt.Sprintf(`[%q,1]`, id.String())
+	good := fmt.Sprintf(`{"txid":%q,"hex":%q}`, id.String(), raw)
+	c := scriptedRPC(t,
+		rpcStep{"getrawtransaction", fmt.Sprintf(`[%q,0]`, wrong.String()), replyJSON(t, raw)},
+		rpcStep{"getrawtransaction", params, fmt.Sprintf(`{"txid":%q}`, wrong.String())},
+		rpcStep{"getrawtransaction", params, fmt.Sprintf(`{"txid":%q,"hex":%q}`, id.String(), encodeTxHex(t, other))},
+		rpcStep{"getrawtransaction", params, fmt.Sprintf(`{"txid":%q,"hex":"ff"}`, id.String())},
+		rpcStep{"getrawtransaction", params, good},
+		rpcStep{"getrawtransaction", fmt.Sprintf(`[%q,0]`, id.String()), replyJSON(t, raw)},
+	)
+	bad, err := c.GetRawTransaction(&wrong)
+	require.Error(t, err)
+	require.Nil(t, bad)
+	for range 3 {
+		detail, err := c.GetRawTransactionVerbose(&id)
+		require.Error(t, err)
+		require.Nil(t, detail)
+	}
+	requested := id
+	detail := c.GetRawTransactionVerboseAsync(&requested)
+	result := c.GetRawTransactionAsync(&requested)
+	requested = wrong
+	info, err := detail.Receive()
+	require.NoError(t, err)
+	require.Equal(t, id.String(), info.Txid)
+	got, err := result.Receive()
+	require.NoError(t, err)
+	require.Equal(t, &id, got.Hash())
+}
+
+func TestBatchTransactionIdentity(t *testing.T) {
+	tx := rpcTransaction(false)
+	id := tx.TxHash()
+	raw := encodeTxHex(t, tx)
+	other := chainhash.Hash{8}
+	c := newPostClient(t, true, func(*http.Request) (*http.Response, error) {
+		return postResponse(fmt.Sprintf(`[{"id":2,"result":{"txid":%q}},{"id":1,"result":%q}]`,
+			id.String(), raw)), nil
+	})
+	first := c.GetRawTransactionAsync(&id)
+	second := c.GetRawTransactionVerboseAsync(&other)
+	require.NoError(t, c.Send())
+	good, err := first.Receive()
+	require.NoError(t, err)
+	require.Equal(t, &id, good.Hash())
+	bad, err := second.Receive()
+	require.Error(t, err)
+	require.Nil(t, bad)
+}
