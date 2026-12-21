@@ -13,7 +13,9 @@ import (
 )
 
 type persistedState struct {
-	NextIndex uint32 `json:"next_index"`
+	NextIndex     uint32 `json:"next_index"`
+	Network       string `json:"network,omitempty"`
+	MiningAddress string `json:"mining_address,omitempty"`
 }
 
 // Resolve a final symlink before replacing the file. A dangling link
@@ -58,6 +60,7 @@ func readState(path string) (persistedState, error) {
 		return persistedState{}, fmt.Errorf("read state file: %w", err)
 	}
 	var saved struct {
+		persistedState
 		NextIndex *uint32 `json:"next_index"`
 	}
 	if err := json.Unmarshal(data, &saved); err != nil {
@@ -67,13 +70,18 @@ func readState(path string) (persistedState, error) {
 		return persistedState{}, errors.New("missing next_index in state file")
 	}
 	// Legacy zero means fresh state. Index zero is the mining address.
-	return persistedState{NextIndex: max(*saved.NextIndex, 1)}, nil
+	saved.persistedState.NextIndex = max(*saved.NextIndex, 1)
+	return saved.persistedState, nil
 }
 
 // Publish a fully written file in a single rename. Existing readers see
 // either their old snapshot or the new one, never truncated JSON.
 func (km *keyManager) save(path string) error {
 	path, err := resolveStateFile(path)
+	if err != nil {
+		return err
+	}
+	miner, err := km.miningAddress()
 	if err != nil {
 		return err
 	}
@@ -88,7 +96,9 @@ func (km *keyManager) save(path string) error {
 	defer os.Remove(f.Name())
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
-	err = enc.Encode(persistedState{NextIndex: km.nextIndex})
+	err = enc.Encode(persistedState{
+		NextIndex: km.nextIndex, Network: km.net.Name, MiningAddress: miner.EncodeAddress(),
+	})
 	if err == nil {
 		err = f.Sync()
 	}

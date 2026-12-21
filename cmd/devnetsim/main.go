@@ -139,6 +139,7 @@ func newSimulator(cfg cliConfig) (*simulator, error) {
 
 	connCfg := &rpcclient.ConnConfig{
 		Host:         cfg.rpcServer,
+		Params:       net.Name,
 		User:         cfg.rpcUser,
 		Pass:         cfg.rpcPass,
 		DisableTLS:   true,
@@ -160,6 +161,7 @@ func newSimulator(cfg cliConfig) (*simulator, error) {
 	if cfg.mirrorRPCServer != "" {
 		mirrorCfg := &rpcclient.ConnConfig{
 			Host:         cfg.mirrorRPCServer,
+			Params:       net.Name,
 			User:         cfg.mirrorRPCUser,
 			Pass:         cfg.mirrorRPCPass,
 			DisableTLS:   true,

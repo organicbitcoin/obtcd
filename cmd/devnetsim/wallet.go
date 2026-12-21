@@ -136,6 +136,21 @@ func openKeyManager(statePath string, net *chaincfg.Params, seedTag string) (*ke
 		scripts:   make(map[string]uint32),
 	}
 
+	// Legacy files only carry the cursor. New files record the public
+	// mining address so that a different deterministic wallet cannot
+	// accidentally claim the same history.
+	if state.Network != "" && state.Network != net.Name {
+		return nil, fmt.Errorf("state file network %q differs from %q", state.Network, net.Name)
+	}
+	if state.MiningAddress != "" {
+		miner, err := km.miningAddress()
+		if err != nil {
+			return nil, err
+		}
+		if miner.EncodeAddress() != state.MiningAddress {
+			return nil, fmt.Errorf("state file mining address differs from the selected wallet")
+		}
+	}
 	return km, nil
 }
 

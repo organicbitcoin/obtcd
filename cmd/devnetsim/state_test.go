@@ -163,3 +163,32 @@ func TestAddressOnlyCommandsPersistIndex(t *testing.T) {
 	require.Len(t, km.scripts, 3)
 	require.NotEqual(t, km.addrs[1], km.addrs[2])
 }
+
+func TestStateWalletIdentity(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{"next_index":4}`), 0o600))
+	args := []string{"--statefile=" + file, "--network=obtcregtest", "--seed-tag=sample-namespace"}
+	require.NoError(t, runNewAddr(args))
+	before, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.NotContains(t, string(before), "sample-namespace")
+	var saved persistedState
+	require.NoError(t, json.Unmarshal(before, &saved))
+	require.Equal(t, chaincfg.ObtcRegTestParams.Name, saved.Network)
+	require.NotEmpty(t, saved.MiningAddress)
+	require.EqualValues(t, 5, saved.NextIndex)
+
+	require.ErrorContains(t, runNewAddr([]string{
+		"--statefile=" + file, "--network=simnet", "--seed-tag=sample-namespace",
+	}), "network")
+	require.ErrorContains(t, runNewAddr([]string{
+		"--statefile=" + file, "--network=obtcregtest", "--seed-tag=other",
+	}), "mining address")
+	after, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NoError(t, runNewAddr(args))
+	km, err := loadKeyManager(file, &chaincfg.ObtcRegTestParams, "sample-namespace")
+	require.NoError(t, err)
+	require.EqualValues(t, 6, km.nextIndex)
+}
