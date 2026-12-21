@@ -1,0 +1,84 @@
+//go:build rpctest
+// +build rpctest
+
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package integration
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/integration/rpctest"
+	"github.com/stretchr/testify/require"
+)
+
+// Build the single-file commands as documented for use from the node root.
+func buildValidationTool(t *testing.T, name, source string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if runtime.GOOS == "windows" {
+		path += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-mod=readonly", "-o", path, "./scripts/validation/"+source)
+	cmd.Dir = repoRootFromIntegration(t)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	return path
+}
+
+func validationNode(t *testing.T) (*rpctest.Harness, []string) {
+	t.Helper()
+	h, err := rpctest.New(&chaincfg.ObtcRegTestParams, nil, []string{"--expiryindex"}, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.TearDown()) })
+	require.NoError(t, h.SetUp(true, 44))
+	conn := h.RPCConfig()
+	cert := filepath.Join(t.TempDir(), "rpc.cert")
+	require.NoError(t, os.WriteFile(cert, conn.Certificates, 0600))
+	return h, []string{"-rpchost=" + conn.Host, "-rpcuser=" + conn.User, "-rpcpass=" + conn.Pass, "-rpccert=" + cert}
+}
+
+func TestExpiryValidatorCLI(t *testing.T) {
+	tool := buildValidationTool(t, "validator", "utxo_expiry_validator.go")
+	_, args := validationNode(t)
+	report := filepath.Join(t.TempDir(), "validation.json")
+	out := runCLI(t, tool, append(args, "-start=145", "-end=288", "-max=3", "-output="+report)...)
+	require.Contains(t, out, "completed successfully")
+	var parsed struct {
+		Summary struct {
+			Tests   int    `json:"total_tests"`
+			Passed  int    `json:"passed"`
+			Network string `json:"network"`
+		} `json:"validation_summary"`
+		Results []struct {
+			Name    string         `json:"test_name"`
+			Details map[string]any `json:"details"`
+		} `json:"test_results"`
+	}
+	data, err := os.ReadFile(report)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &parsed))
+	require.Equal(t, "obtcregtest", parsed.Summary.Network)
+	require.Equal(t, 6, parsed.Summary.Tests)
+	require.Equal(t, 6, parsed.Summary.Passed)
+
+	// A full first page and a real second page exercise both the
+	// optional outpoint parameter and the returned cursor format.
+	byName := make(map[string]map[string]any)
+	for _, result := range parsed.Results {
+		byName[result.Name] = result.Details
+	}
+	require.EqualValues(t, 144, byName["index_availability"]["tip_height"])
+	require.EqualValues(t, 3, byName["basic_query"]["total_results"])
+	require.EqualValues(t, 1, byName["pagination"]["total_results"])
+	require.EqualValues(t, 3, byName["pagination"]["next_total_results"])
+	require.EqualValues(t, 0, byName["edge_cases"]["future_results"])
+}
