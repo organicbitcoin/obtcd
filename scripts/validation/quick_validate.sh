@@ -1,236 +1,88 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Run read-only checks against an already running node.
+set -euo pipefail
 
-# OBTC UTXO Expiry Index Quick Validation Script
-# This script provides quick validation of expiry index RPC behavior
-# across OBTC networks with minimal setup.
-
-set -e  # Exit on any error
-
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-
-print_error() {
+usage_error() {
     printf '%s\n' "$1" >&2
+    exit 2
 }
 
-# Help function
 show_help() {
-    cat << EOF
-OBTC UTXO Expiry Index Quick Validation
+    cat <<'EOF'
+Usage
+    quick_validate.sh [NETWORK] --rpcuser USER --rpcpass PASS [OPTIONS]
 
-USAGE:
-    $0 [OPTIONS] NETWORK
+Networks
+    obtcregtest (default), obtctestnet, obtcmainnet, obtcmainnet72h
+    regtest, testnet and mainnet select the corresponding legacy network.
 
-NETWORKS:
-    obtcregtest  - OBTC regression test network (default)
-    obtctestnet  - OBTC testnet
-    obtcmainnet  - OBTC mainnet (read-only validation)
-    obtcmainnet72h - OBTC private 72h REAP-active rehearsal network
-    regtest      - Legacy alias accepted by the validator
-    testnet      - Legacy alias accepted by the validator
-    mainnet      - Legacy alias accepted by the validator
+Options
+    -h, --help              Show this help
+    -v, --verbose           Print details
+    -o, --output FILE       Write the JSON report even when a check fails
+    -s, --stress            Repeat queries
+    --stress-iterations N   Set the number of repetitions (default 10)
+    -b, --bench             Run the benchmark queries
+    --rpchost HOST:PORT     Override the network default
+    --rpccert FILE          Use TLS and trust this certificate
+    --start HEIGHT          First height to query
+    --end HEIGHT            Last height to query
+    --max N                 Maximum results per query (default 100)
 
-OPTIONS:
-    -h, --help          Show this help message
-    -v, --verbose       Enable verbose output
-    -o, --output FILE   Save results to JSON file
-    -s, --stress        Enable stress testing
-    -b, --bench         Enable performance benchmarking
-    --rpcuser USER      RPC username (required)
-    --rpcpass PASS      RPC password (required)
-    --rpchost HOST      RPC host:port (default: auto-detect)
-    --start HEIGHT      Start height for testing
-    --end HEIGHT        End height for testing
-    --max RESULTS       Maximum results per query (default: 100)
+Use --option=value for values starting with a flag. Relative file paths
+are resolved from the directory in which you launch this script.
 
-EXAMPLES:
-    # Quick OBTC regtest validation
-    $0 obtcregtest --rpcuser=test --rpcpass=test
-
-    # OBTC testnet validation with custom range
-    $0 obtctestnet --rpcuser=user --rpcpass=pass --start=2800000 --end=2810000
-
-    # Comprehensive OBTC mainnet validation
-    $0 obtcmainnet --rpcuser=user --rpcpass=pass --stress --bench --verbose
-
-    # Private 72h REAP-active rehearsal validation
-    $0 obtcmainnet72h --rpcuser=user --rpcpass=pass --stress --bench --verbose
-
-    # Save results to file
-    $0 obtcregtest --rpcuser=test --rpcpass=test -o validation_results.json
-
-PREREQUISITES:
-    1. Build OBTCD: go build -o obtcd .
-    2. Start OBTCD with expiry index enabled:
-       ./obtcd --obtcregtest --expiryindex --rpcuser=test --rpcpass=test
-    3. Wait for initial sync and index build to complete
-
+Example
+    quick_validate.sh obtcregtest --rpcuser="$RPC_USER" --rpcpass="$RPC_PASS" \
+        --rpccert ./rpc.cert -o validation.json
 EOF
 }
 
-# Parse command line arguments
-NETWORK=""
-VERBOSE=false
-OUTPUT_FILE=""
-STRESS=false
-BENCH=false
-RPC_USER=""
-RPC_PASS=""
-RPC_HOST=""
-START_HEIGHT=""
-END_HEIGHT=""
-MAX_RESULTS="100"
-
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        -h|--help)
-            show_help
-            exit 0
-            ;;
-        -v|--verbose)
-            VERBOSE=true
-            shift
-            ;;
-        -o|--output)
-            OUTPUT_FILE="$2"
-            shift 2
-            ;;
-        -s|--stress)
-            STRESS=true
-            shift
-            ;;
-        -b|--bench)
-            BENCH=true
-            shift
-            ;;
-        --rpcuser)
-            RPC_USER="$2"
-            shift 2
-            ;;
-        --rpcuser=*)
-            RPC_USER="${1#*=}"
-            shift
-            ;;
-        --rpcpass)
-            RPC_PASS="$2"
-            shift 2
-            ;;
-        --rpcpass=*)
-            RPC_PASS="${1#*=}"
-            shift
-            ;;
-        --rpchost)
-            RPC_HOST="$2"
-            shift 2
-            ;;
-        --rpchost=*)
-            RPC_HOST="${1#*=}"
-            shift
-            ;;
-        --start)
-            START_HEIGHT="$2"
-            shift 2
-            ;;
-        --start=*)
-            START_HEIGHT="${1#*=}"
-            shift
-            ;;
-        --end)
-            END_HEIGHT="$2"
-            shift 2
-            ;;
-        --end=*)
-            END_HEIGHT="${1#*=}"
-            shift
-            ;;
-        --max)
-            MAX_RESULTS="$2"
-            shift 2
-            ;;
-        --max=*)
-            MAX_RESULTS="${1#*=}"
-            shift
-            ;;
+network=
+have_user=false
+have_pass=false
+args=()
+while (( $# )); do
+    arg=$1
+    shift
+    case "$arg" in
+        -h|--help) show_help; exit 0 ;;
+        -v|--verbose) args+=(-verbose) ;;
+        -s|--stress) args+=(-stress) ;;
+        -b|--bench) args+=(-bench) ;;
         obtcregtest|obtctestnet|obtcmainnet|obtcmainnet72h|regtest|testnet|mainnet)
-            NETWORK="$1"
-            shift
+            [[ -z "$network" ]] || usage_error "Specify only one network"
+            network=$arg
             ;;
         *)
-            print_error "Unknown option: $1"
-            echo "Use --help for usage information"
-            exit 1
+            key=${arg%%=*}
+            case "$key" in
+                -o) key=--output ;;
+                --rpcuser|--rpcpass|--rpchost|--rpccert|--start|--end|--max|--stress-iterations|--output) ;;
+                *) usage_error "Unknown network or option. See --help" ;;
+            esac
+            if [[ "$arg" == *=* ]]; then
+                value=${arg#*=}
+            else
+                if (( $# == 0 )) || [[ "$1" == --* || "$1" == -[hbvos] ]]; then
+                    usage_error "$key requires a value"
+                fi
+                value=$1
+                shift
+            fi
+            [[ -n "$value" ]] || usage_error "$key requires a nonempty value"
+            case "$key" in
+                --rpcuser) have_user=true ;;
+                --rpcpass) have_pass=true ;;
+            esac
+            args+=("-${key#--}=$value")
             ;;
     esac
 done
-
-# Validate required parameters
-if [[ -z "$NETWORK" ]]; then
-    NETWORK="obtcregtest"
+if [[ "$have_user" != true || "$have_pass" != true ]]; then
+    usage_error "Specify both --rpcuser and --rpcpass"
 fi
 
-if [[ -z "$RPC_USER" || -z "$RPC_PASS" ]]; then
-    print_error "RPC username and password are required"
-    echo "Use --rpcuser and --rpcpass options"
-    exit 1
-fi
-
-# Auto-detect RPC host if not specified
-if [[ -z "$RPC_HOST" ]]; then
-    case $NETWORK in
-        obtcregtest)
-            RPC_HOST="localhost:29528"
-            ;;
-        obtctestnet)
-            RPC_HOST="localhost:19528"
-            ;;
-        obtcmainnet)
-            RPC_HOST="localhost:9528"
-            ;;
-        obtcmainnet72h)
-            RPC_HOST="localhost:39528"
-            ;;
-        regtest)
-            RPC_HOST="localhost:18334"
-            ;;
-        testnet)
-            RPC_HOST="localhost:18334"
-            ;;
-        mainnet)
-            RPC_HOST="localhost:8334"
-            ;;
-    esac
-fi
-
-# Build validation tool arguments
-TOOL_ARGS=(
-    "-rpcuser=$RPC_USER"
-    "-rpcpass=$RPC_PASS"
-    "-rpchost=$RPC_HOST"
-    "-network=$NETWORK"
-    "-max=$MAX_RESULTS"
-)
-
-if [[ "$VERBOSE" == true ]]; then
-    TOOL_ARGS+=("-verbose")
-fi
-
-if [[ -n "$OUTPUT_FILE" ]]; then
-    TOOL_ARGS+=("-output=$OUTPUT_FILE")
-fi
-
-if [[ "$STRESS" == true ]]; then
-    TOOL_ARGS+=("-stress")
-fi
-
-if [[ "$BENCH" == true ]]; then
-    TOOL_ARGS+=("-bench")
-fi
-
-if [[ -n "$START_HEIGHT" ]]; then
-    TOOL_ARGS+=("-start=$START_HEIGHT")
-fi
-
-if [[ -n "$END_HEIGHT" ]]; then
-    TOOL_ARGS+=("-end=$END_HEIGHT")
-fi
-
-exec bash "$SCRIPT_DIR/run_tool.sh" utxo_expiry_validator.go "${TOOL_ARGS[@]}"
+# Leave network-specific RPC ports and numeric defaults to the Go command.
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec bash "$script_dir/run_tool.sh" utxo_expiry_validator.go "-network=${network:-obtcregtest}" "${args[@]}"

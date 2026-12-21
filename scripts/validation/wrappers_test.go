@@ -137,3 +137,49 @@ func TestQuickWrapperBuildAndExit(t *testing.T) {
 		})
 	}
 }
+
+func TestQuickWrapperForwardsLiteralOptions(t *testing.T) {
+	f := newWrapperFixture(t)
+	code, out := f.run(t, "quick_validate.sh", "", "0", "--rpcuser", "user name", "--rpcpass=--fixture*?",
+		"obtctestnet", "--rpchost=localhost:1001", "--rpccert", "my cert.pem", "--start", "0", "--end=100",
+		"--max=5", "-s", "--stress-iterations", "2", "--bench", "-v", "--output=my report.json")
+	if code != 0 || strings.Contains(out, "fixture") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	got := f.read(t, "args")
+	want := []string{f.caller, "-rpcuser=user name", "-rpcpass=--fixture*?", "-network=obtctestnet",
+		"-rpchost=localhost:1001", "-rpccert=my cert.pem", "-start=0", "-end=100", "-max=5",
+		"-stress", "-stress-iterations=2", "-bench", "-verbose", "-output=my report.json"}
+	if len(got) != len(want) {
+		t.Errorf("wrong argument count: %q", got)
+	}
+	for _, arg := range want {
+		if !slices.Contains(got, arg) {
+			t.Errorf("missing argument %q in %q", arg, got)
+		}
+	}
+}
+
+func TestQuickWrapperRejectsMalformedOptionsBeforeBuild(t *testing.T) {
+	for _, args := range [][]string{
+		{"--end"}, {"--output="}, {"--rpccert", "--verbose"}, {"--max", "-s"}, {"--stress-iterations"},
+		{"obtctestnet", "obtcmainnet"}, {"--bogus=fixture"}, {"--rpcuser="}, {"--rpcpass", ""},
+	} {
+		f := newWrapperFixture(t)
+		code, out := f.run(t, "quick_validate.sh", "", "0", append([]string{"--rpcuser=a", "--rpcpass=fixture"}, args...)...)
+		if code != 2 || strings.TrimSpace(out) == "" || strings.Contains(out, "fixture") {
+			t.Errorf("args %q exit %d: %s", args, code, out)
+		}
+		if _, err := os.Stat(f.trace + ".build"); !os.IsNotExist(err) {
+			t.Errorf("built despite invalid arguments %q", args)
+		}
+	}
+	f := newWrapperFixture(t)
+	code, out := f.run(t, "quick_validate.sh", "", "0", "--help")
+	if code != 0 || !strings.Contains(out, "--rpccert") || !strings.Contains(out, "--stress-iterations") {
+		t.Error("help incomplete")
+	}
+	if _, err := os.Stat(f.trace + ".build"); !os.IsNotExist(err) {
+		t.Error("built just to print help")
+	}
+}
