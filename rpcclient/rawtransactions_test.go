@@ -5,10 +5,13 @@
 package rpcclient
 
 import (
+	"encoding/hex"
 	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -118,4 +121,87 @@ func TestSendRawTransactionOptions(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, got)
 	}
+}
+
+func rpcAddress(t *testing.T) btcutil.Address {
+	t.Helper()
+	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), &chaincfg.ObtcRegTestParams)
+	require.NoError(t, err)
+	return addr
+}
+
+func TestRawTransactionReads(t *testing.T) {
+	tx := rpcTransaction(true)
+	raw := encodeTxHex(t, tx)
+	id := tx.TxHash()
+	bytes, err := hex.DecodeString(raw)
+	require.NoError(t, err)
+	verbose := fmt.Sprintf(`{"txid":%q,"hex":%q}`, id.String(), raw)
+	client := scriptedRPC(t,
+		rpcStep{"getrawtransaction", fmt.Sprintf(`[%q,0]`, id.String()), replyJSON(t, raw)},
+		rpcStep{"getrawtransaction", fmt.Sprintf(`[%q,1]`, id.String()), verbose},
+		rpcStep{"decoderawtransaction", fmt.Sprintf(`[%q]`, raw), verbose},
+		rpcStep{"decodescript", `["51"]`, `{"asm":"1","type":"nonstandard"}`},
+	)
+	got, err := client.GetRawTransaction(&id)
+	require.NoError(t, err)
+	require.Equal(t, raw, encodeTxHex(t, got.MsgTx()))
+	details, err := client.GetRawTransactionVerbose(&id)
+	require.NoError(t, err)
+	require.Equal(t, id.String(), details.Txid)
+	decoded, err := client.DecodeRawTransaction(bytes)
+	require.NoError(t, err)
+	require.Equal(t, details, decoded)
+	script, err := client.DecodeScript([]byte{0x51})
+	require.NoError(t, err)
+	require.Equal(t, "1", script.Asm)
+}
+
+func TestRawTransactionFraming(t *testing.T) {
+	raw := encodeTxHex(t, rpcTransaction(true))
+	for _, value := range []string{"xx", "00", raw + "00", raw + raw} {
+		data := replyJSON(t, value)
+		got, err := FutureGetRawTransactionResult(snapshotResult(data)).Receive()
+		require.Error(t, err)
+		require.Nil(t, got)
+		created, err := FutureCreateRawTransactionResult(snapshotResult(data)).Receive()
+		require.Error(t, err)
+		require.Nil(t, created)
+		list, err := FutureSearchRawTransactionsResult(snapshotResult(replyJSON(t, []string{raw, value}))).Receive()
+		require.Error(t, err)
+		require.Nil(t, list)
+	}
+	for _, body := range []string{"null", "{}", `{"txid":"1"}`} {
+		details, err := FutureGetRawTransactionVerboseResult(snapshotResult(body)).Receive()
+		require.Error(t, err)
+		require.Nil(t, details)
+		decoded, err := FutureDecodeRawTransactionResult(snapshotResult(body)).Receive()
+		require.Error(t, err)
+		require.Nil(t, decoded)
+	}
+	script, err := FutureDecodeScriptResult(snapshotResult("null")).Receive()
+	require.Error(t, err)
+	require.Nil(t, script)
+}
+
+func TestRawTransactionTemplates(t *testing.T) {
+	draft := wire.NewMsgTx(2)
+	draft.AddTxOut(wire.NewTxOut(42, []byte{0x51}))
+	addr := rpcAddress(t)
+	raw := encodeTxHex(t, draft)
+	funded := rpcTransaction(true)
+	client := scriptedRPC(t,
+		rpcStep{"createrawtransaction", fmt.Sprintf(`[[],{%q:4.2e-7},7]`, addr.String()), replyJSON(t, raw)},
+		rpcStep{"fundrawtransaction", fmt.Sprintf(`[%q,{},true]`, raw),
+			fmt.Sprintf(`{"hex":%q,"fee":0.00000001,"changepos":-1}`, encodeTxHex(t, funded))},
+	)
+	lockTime := int64(7)
+	created, err := client.CreateRawTransaction([]btcjson.TransactionInput{}, map[btcutil.Address]btcutil.Amount{addr: 42}, &lockTime)
+	require.NoError(t, err)
+	require.Equal(t, raw, encodeTxHex(t, created))
+	got, err := client.FundRawTransaction(created, btcjson.FundRawTransactionOpts{}, btcjson.Bool(true))
+	require.NoError(t, err)
+	require.Equal(t, funded.TxHash(), got.Transaction.TxHash())
+	require.EqualValues(t, 1, got.Fee)
+	require.Equal(t, -1, got.ChangePosition)
 }
