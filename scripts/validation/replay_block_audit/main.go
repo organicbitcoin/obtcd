@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,6 +51,7 @@ type config struct {
 	CheckReapSelection bool
 	BlockCacheDir      string
 	Offline            bool
+	cachedHashes       map[int32]*chainhash.Hash
 	CheckpointFile     string
 	CheckpointEvery    int32
 	Resume             bool
@@ -342,11 +344,7 @@ func resolveNetwork(name string) (*chaincfg.Params, string, error) {
 
 func resolveTipHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Params) (int32, error) {
 	if cfg.Offline {
-		height, err := maxCachedHeight(cfg, net)
-		if err != nil {
-			return 0, err
-		}
-		return height, nil
+		return indexOfflineCache(cfg, net)
 	}
 	tipHeight, err := getBlockCountWithRetry(client, cfg)
 	if err != nil {
@@ -437,60 +435,85 @@ func sleepBeforeRPCRetry(cfg *config, operation string, attempt int, err error) 
 }
 
 func cacheNetworkDir(cfg *config, net *chaincfg.Params) string {
-	return filepath.Join(filepath.Clean(cfg.BlockCacheDir), sanitizePathComponent(net.Name))
+	return filepath.Join(cfg.BlockCacheDir, net.Name)
 }
 
 func cachedBlockPath(cfg *config, net *chaincfg.Params, height int32, hash *chainhash.Hash) string {
 	return filepath.Join(cacheNetworkDir(cfg, net), fmt.Sprintf("%09d-%s.block", height, hash))
 }
 
-func cachedBlockGlob(cfg *config, net *chaincfg.Params, height int32) string {
-	return filepath.Join(cacheNetworkDir(cfg, net), fmt.Sprintf("%09d-*.block", height))
-}
-
-func maxCachedHeight(cfg *config, net *chaincfg.Params) (int32, error) {
-	matches, err := filepath.Glob(filepath.Join(cacheNetworkDir(cfg, net), "*.block"))
+// indexOfflineCache takes one snapshot of the directory, instead of
+// globbing the full cache again for each replayed height. A nil hash
+// marks an ambiguous height. Forks beyond the requested end do not
+// prevent auditing an earlier, unambiguous prefix.
+func indexOfflineCache(cfg *config, net *chaincfg.Params) (int32, error) {
+	cfg.cachedHashes = nil
+	dir, err := os.Open(cacheNetworkDir(cfg, net))
 	if err != nil {
 		return 0, err
 	}
-	if len(matches) == 0 {
-		return 0, fmt.Errorf("no cached blocks found under %s", cacheNetworkDir(cfg, net))
-	}
+	defer dir.Close()
 
-	var maxHeight int32 = -1
-	for _, match := range matches {
-		base := filepath.Base(match)
-		var height int32
-		if _, err := fmt.Sscanf(base, "%09d-", &height); err != nil {
-			continue
+	index := make(map[int32]*chainhash.Hash)
+	tip := int32(-1)
+	for {
+		entries, err := dir.ReadDir(512)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
 		}
-		if height > maxHeight {
-			maxHeight = height
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".block") {
+				continue
+			}
+			height, hash, parseErr := parseCacheName(name)
+			if parseErr != nil || !entry.Type().IsRegular() {
+				return 0, fmt.Errorf("invalid block cache entry %q", name)
+			}
+			if _, ok := index[height]; ok {
+				hash = nil
+			}
+			index[height] = hash
+			tip = max(tip, height)
+		}
+		if errors.Is(err, io.EOF) {
+			break
 		}
 	}
-	if maxHeight < 0 {
-		return 0, fmt.Errorf("no height-prefixed cached block files found under %s", cacheNetworkDir(cfg, net))
+	if tip < 0 {
+		return 0, fmt.Errorf("no cached blocks found under %s", dir.Name())
 	}
-	return maxHeight, nil
+	cfg.cachedHashes = index
+	return tip, nil
+}
+
+func parseCacheName(name string) (int32, *chainhash.Hash, error) {
+	// Nine digits are a minimum width, not an upper bound.
+	prefix, id, _ := strings.Cut(strings.TrimSuffix(name, ".block"), "-")
+	h, err := strconv.ParseUint(prefix, 10, 31)
+	if err != nil {
+		return 0, nil, err
+	}
+	hash, err := chainhash.NewHashFromStr(id)
+	if err != nil || fmt.Sprintf("%09d-%s.block", h, hash) != name {
+		return 0, nil, errors.New("noncanonical block cache filename")
+	}
+	return int32(h), hash, nil
 }
 
 func readCachedBlockAtHeight(cfg *config, net *chaincfg.Params, height int32) (*wire.MsgBlock, *chainhash.Hash, error) {
-	matches, err := filepath.Glob(cachedBlockGlob(cfg, net, height))
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(matches) == 0 {
+	hash, ok := cfg.cachedHashes[height]
+	if !ok {
 		return nil, nil, fmt.Errorf("cached block missing at height %d", height)
 	}
-	if len(matches) > 1 {
-		return nil, nil, fmt.Errorf("multiple cached blocks at height %d: %v", height, matches)
+	if hash == nil {
+		return nil, nil, fmt.Errorf("multiple cached blocks at height %d", height)
 	}
-	block, err := readBlockFile(matches[0])
+	block, err := readCachedBlock(cfg, net, height, hash)
 	if err != nil {
 		return nil, nil, err
 	}
-	hash := block.BlockHash()
-	return block, &hash, nil
+	return block, hash, nil
 }
 
 func readCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *chainhash.Hash) (*wire.MsgBlock, error) {
@@ -530,27 +553,6 @@ func writeCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *cha
 		return fmt.Errorf("commit cached block %d: %w", height, err)
 	}
 	return nil
-}
-
-func sanitizePathComponent(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "unknown"
-	}
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z':
-			return r
-		case r >= 'A' && r <= 'Z':
-			return r
-		case r >= '0' && r <= '9':
-			return r
-		case r == '-' || r == '_' || r == '.':
-			return r
-		default:
-			return '_'
-		}
-	}, s)
 }
 
 func createRPCClient(cfg *config) (*rpcclient.Client, error) {
