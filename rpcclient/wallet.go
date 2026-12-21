@@ -1210,19 +1210,7 @@ type FutureGetAccountResult chan *Response
 // Receive waits for the Response promised by the future and returns the account
 // associated with the passed address.
 func (r FutureGetAccountResult) Receive() (string, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return "", err
-	}
-
-	// Unmarshal result as a string.
-	var account string
-	err = json.Unmarshal(res, &account)
-	if err != nil {
-		return "", err
-	}
-
-	return account, nil
+	return receiveJSON[string](r)
 }
 
 // GetAccountAsync returns an instance of a type that can be used to get the
@@ -1231,6 +1219,9 @@ func (r FutureGetAccountResult) Receive() (string, error) {
 //
 // See GetAccount for the blocking version and more details.
 func (c *Client) GetAccountAsync(address btcutil.Address) FutureGetAccountResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewGetAccountCmd(addr)
 	return c.SendCmd(cmd)
@@ -1258,6 +1249,9 @@ func (r FutureSetAccountResult) Receive() error {
 //
 // See SetAccount for the blocking version and more details.
 func (c *Client) SetAccountAsync(address btcutil.Address, account string) FutureSetAccountResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSetAccountCmd(addr, account)
 	return c.SendCmd(cmd)
@@ -1320,19 +1314,7 @@ type FutureMoveResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of the move operation.
 func (r FutureMoveResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal result as a boolean.
-	var moveResult bool
-	err = json.Unmarshal(res, &moveResult)
-	if err != nil {
-		return false, err
-	}
-
-	return moveResult, nil
+	return receiveJSON[bool](r)
 }
 
 // MoveAsync returns an instance of a type that can be used to get the result of
