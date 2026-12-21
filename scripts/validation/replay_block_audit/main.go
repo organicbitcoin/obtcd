@@ -609,12 +609,6 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 		if resumed != nil {
 			auditor = resumed
 			nextHeight = completedHeight + 1
-			auditor.cfg = cfg
-			auditor.net = net
-			auditor.expiryParams = chaincfg.GetExpiryParams(net)
-			auditor.reapParams = reap.DefaultREAPParamsForNet(net, reap.SortModeStrict)
-			auditor.report.Summary.EndHeight = cfg.EndHeight
-			auditor.report.Summary.TipHeight = tipHeight
 			if cfg.Verbose {
 				fmt.Fprintf(cfg.logOutput, "[audit] resumed checkpoint height=%d next=%d utxos=%d issues=%d\n",
 					completedHeight, nextHeight, len(auditor.liveUTXOs), auditor.report.Summary.IssueCount)
@@ -639,12 +633,6 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 			}
 		}
 	}
-	if cfg.CheckpointFile != "" {
-		if err := saveCheckpoint(cfg, auditor, cfg.EndHeight, tipHeight); err != nil {
-			return nil, err
-		}
-	}
-
 	return &auditor.report, nil
 }
 
@@ -665,10 +653,9 @@ func printProgress(a *replayAuditor, height int32, startedAt time.Time) {
 }
 
 func shouldWriteCheckpoint(cfg *config, height int32) bool {
-	if cfg.CheckpointFile == "" || cfg.CheckpointEvery <= 0 {
-		return false
-	}
-	return height == cfg.EndHeight || height%cfg.CheckpointEvery == 0
+	// A zero interval disables intermediate saves only.
+	return cfg.CheckpointFile != "" && (height == cfg.EndHeight ||
+		(cfg.CheckpointEvery > 0 && height%cfg.CheckpointEvery == 0))
 }
 
 func saveCheckpoint(cfg *config, a *replayAuditor, completedHeight, tipHeight int32) error {
