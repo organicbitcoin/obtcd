@@ -1228,12 +1228,20 @@ func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash stri
 		}
 	}
 
+	a.auditRefunds(tx, height, blockHash, txHashStr)
+}
+
+// auditRefunds compares the aggregate payment to each script, allowing
+// several outputs to pay the same script.
+func (a *replayAuditor) auditRefunds(tx *wire.MsgTx, height int32, blockHash, txHashStr string) {
 	expectedRefunds := make(map[string]int64)
+	complete := true
 	var expectedRefundTotal int64
 	for _, txIn := range tx.TxIn {
 		utxo, ok := a.liveUTXOs[txIn.PreviousOutPoint]
 		if !ok {
-			continue
+			complete = false
+			break
 		}
 		tax := reapTax(utxo.Value, a.expiryParams)
 		refund := utxo.Value - tax
@@ -1254,6 +1262,11 @@ func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash stri
 		actualRefunds[string(txOut.PkScript)] += txOut.Value
 		actualRefundTotal += txOut.Value
 	}
+	// Output signs are independently checkable. A missing input,
+	// already reported by auditTransaction, leaves totals unknown.
+	if !complete {
+		return
+	}
 	if actualRefundTotal != expectedRefundTotal {
 		a.addIssue("consensus", height, blockHash, txHashStr,
 			"reap_refund_total", fmt.Sprintf("got %d want %d", actualRefundTotal, expectedRefundTotal))
@@ -1261,14 +1274,20 @@ func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash stri
 	if len(actualRefunds) != len(expectedRefunds) {
 		a.addIssue("consensus", height, blockHash, txHashStr,
 			"reap_refund_set_size", fmt.Sprintf("got %d want %d", len(actualRefunds), len(expectedRefunds)))
-	} else {
-		for script, expected := range expectedRefunds {
-			if actualRefunds[script] != expected {
-				a.addIssue("consensus", height, blockHash, txHashStr,
-					"reap_refund_distribution", fmt.Sprintf("script=%x got=%d want=%d", []byte(script), actualRefunds[script], expected))
-				break
-			}
+		return
+	}
+	// Keep the sampled script stable across fresh and resumed audits.
+	var first string
+	found := false
+	for script, expected := range expectedRefunds {
+		if actualRefunds[script] != expected && (!found || script < first) {
+			first, found = script, true
 		}
+	}
+	if found {
+		a.addIssue("consensus", height, blockHash, txHashStr,
+			"reap_refund_distribution", fmt.Sprintf("script=%x got=%d want=%d",
+				first, actualRefunds[first], expectedRefunds[first]))
 	}
 }
 
