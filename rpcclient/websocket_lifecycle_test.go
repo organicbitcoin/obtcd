@@ -593,3 +593,39 @@ func TestReconnectUsesSentParameters(t *testing.T) {
 	peer.reply(replayed, "145")
 	require.NoError(t, awaitRPC(t, pending).err)
 }
+
+func TestWebsocketMalformedReply(t *testing.T) {
+	client, accept := wsClient(t, true, &NotificationHandlers{})
+	peer := accept()
+	// A failed integer decode can allocate a pointer to zero. Only a
+	// correctly decoded ID may complete the outstanding request for zero.
+	atomic.StoreUint64(&client.id, ^uint64(0))
+	count := client.GetBlockCountAsync()
+	first := peer.read("getblockcount")
+	require.EqualValues(t, 0, first.ID)
+	require.NoError(t, peer.WriteJSON(map[string]any{"id": 0.5, "result": 999}))
+
+	registered := client.NotifyBlocksAsync()
+	second := peer.read("notifyblocks")
+	require.NoError(t, peer.WriteJSON(map[string]any{"id": second.ID, "error": "unstructured"}))
+	// The valid reply is a barrier for the two frames above.
+	peer.reply(first, "145")
+	reply := awaitRPC(t, count)
+	require.NoError(t, reply.err)
+	require.Equal(t, "145", string(reply.result))
+	select {
+	case response := <-registered:
+		var typeErr *json.UnmarshalTypeError
+		require.ErrorAs(t, response.err, &typeErr)
+	default:
+		t.Fatal("valid response ID left a request pending after a decode error")
+	}
+
+	require.NoError(t, peer.Close())
+	next := accept()
+	// A malformed acknowledgment must neither register a subscription
+	// nor cause the command to be replayed as a pending request.
+	f := client.GetBlockCountAsync()
+	next.reply(next.read("getblockcount"), "146")
+	require.Equal(t, "146", string(awaitRPC(t, f).result))
+}

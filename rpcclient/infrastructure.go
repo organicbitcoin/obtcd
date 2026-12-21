@@ -359,8 +359,13 @@ func (c *Client) handleMessage(msg []byte) {
 	in.rawNotification = new(rawNotification)
 	err := json.Unmarshal(msg, &in)
 	if err != nil {
-		log.Warnf("Remote server sent invalid message: %v", err)
-		return
+		// If the ID is valid we can still fail that one future. Leaving
+		// it queued could hang a caller or retry it on the next socket.
+		in.ID = decodeReplyID(msg)
+		if in.ID == nil {
+			log.Warnf("Remote server sent invalid message: %v", err)
+			return
+		}
 	}
 
 	// JSON-RPC 1.0 notifications are requests with a null id.
@@ -397,9 +402,14 @@ func (c *Client) handleMessage(msg []byte) {
 		return
 	}
 
-	result, err := in.rawResponse.result()
-	if err == nil && result == nil {
-		err = errors.New("missing websocket RPC result")
+	var result []byte
+	if err != nil {
+		err = fmt.Errorf("invalid websocket RPC response for id %d: %w", id, err)
+	} else {
+		result, err = in.rawResponse.result()
+		if err == nil && result == nil {
+			err = errors.New("missing websocket RPC result")
+		}
 	}
 	if err == nil && request.onAck != nil {
 		c.ntfnStateLock.Lock()
@@ -1359,6 +1369,18 @@ func (c *Client) Send() error {
 	return err
 }
 
+// A type error may leave the ID pointer allocated with a spurious zero.
+// Recover only an independently decodable ID from a malformed reply.
+func decodeReplyID(raw []byte) *uint64 {
+	var identity struct {
+		ID *uint64 `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &identity); err != nil {
+		return nil
+	}
+	return identity.ID
+}
+
 // Keep a member's type error separate from errors in the whole envelope.
 // Otherwise a bad ID or error object discards every correctly paired reply.
 type batchItem struct {
@@ -1369,15 +1391,7 @@ type batchItem struct {
 func (item *batchItem) UnmarshalJSON(raw []byte) error {
 	item.decodeErr = json.Unmarshal(raw, &item.rpcReply)
 	if item.decodeErr != nil {
-		// Unmarshal can allocate a zero-valued ID even for a rejected
-		// number. Recover only IDs that decode independently.
-		var identity struct {
-			ID *uint64 `json:"id"`
-		}
-		item.ID = nil
-		if json.Unmarshal(raw, &identity) == nil {
-			item.ID = identity.ID
-		}
+		item.ID = decodeReplyID(raw)
 	}
 	return nil
 }
