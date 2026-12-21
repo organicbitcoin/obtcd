@@ -173,5 +173,15 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("  - OBTC smoke", run.stdout)
 
 
+    def test_docs_and_runner_checks_are_required(self):
+        for target in ("check-doc-links", "check-obtc-parameters", "check-obtc-parameters-tests",
+                       "check-go-modules", "check-ci-runner"):
+            with self.subTest(target=target):
+                run = self.invoke(f"make {target}")
+                self.assertIn("fixture failure", run.stdout)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("  - OBTC smoke", run.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
