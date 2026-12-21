@@ -38,6 +38,21 @@ func receiveHash(future chan *Response) (*chainhash.Hash, error) {
 	return decodeChainHash(value)
 }
 
+func receiveHashes(future chan *Response, method string) ([]*chainhash.Hash, error) {
+	ids, err := receiveJSON[[]string](future)
+	if err != nil {
+		return nil, err
+	}
+	hashes := make([]*chainhash.Hash, len(ids))
+	for i, id := range ids {
+		hashes[i], err = decodeChainHash(id)
+		if err != nil {
+			return nil, fmt.Errorf("%s entry %d: %w", method, i, err)
+		}
+	}
+	return hashes, nil
+}
+
 // FutureGetBestBlockHashResult is a future promise to deliver the result of a
 // GetBestBlockAsync RPC invocation (or an applicable error).
 type FutureGetBestBlockHashResult chan *Response
@@ -773,31 +788,7 @@ type FutureGetRawMempoolResult chan *Response
 // Receive waits for the Response promised by the future and returns the hashes
 // of all transactions in the memory pool.
 func (r FutureGetRawMempoolResult) Receive() ([]*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal the result as an array of strings.
-	var txHashStrs []string
-	err = json.Unmarshal(res, &txHashStrs)
-	if err != nil {
-		return nil, err
-	}
-
-	if txHashStrs == nil {
-		return nil, fmt.Errorf("getrawmempool returned null")
-	}
-	txHashes := make([]*chainhash.Hash, 0, len(txHashStrs))
-	for i, hashStr := range txHashStrs {
-		txHash, err := decodeChainHash(hashStr)
-		if err != nil {
-			return nil, fmt.Errorf("getrawmempool entry %d: %w", i, err)
-		}
-		txHashes = append(txHashes, txHash)
-	}
-
-	return txHashes, nil
+	return receiveHashes(r, "getrawmempool")
 }
 
 // GetRawMempoolAsync returns an instance of a type that can be used to get the
