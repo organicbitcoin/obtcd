@@ -50,11 +50,9 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	// Some checks run after log initialization. Close the log on those
 	// failures too, even when loadConfig does not return a configuration.
 	defer func() {
-		if logRotator != nil {
-			if err := logRotator.Close(); err != nil {
-				fmt.Fprintln(os.Stderr, "Closing log file:", err)
-				result = errors.Join(result, fmt.Errorf("close log file: %w", err))
-			}
+		if err := closeLogRotator(); err != nil {
+			fmt.Fprintln(os.Stderr, "Closing log file:", err)
+			result = errors.Join(result, fmt.Errorf("close log file: %w", err))
 		}
 	}()
 	tcfg, args, err := loadConfig()

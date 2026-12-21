@@ -6,9 +6,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/btcsuite/btcd/addrmgr"
 	"github.com/btcsuite/btcd/blockchain"
@@ -34,11 +36,16 @@ import (
 type logWriter struct{}
 
 func (logWriter) Write(p []byte) (n int, err error) {
-	os.Stdout.Write(p)
+	n, err = os.Stdout.Write(p)
+	// The rotator maintains its own byte count. Serialize file writes
+	// with one another and with detaching the sink at shutdown.
+	logRotatorMu.Lock()
+	defer logRotatorMu.Unlock()
 	if logRotator != nil {
-		logRotator.Write(p)
+		_, fileErr := logRotator.Write(p)
+		err = errors.Join(err, fileErr)
 	}
-	return len(p), nil
+	return n, err
 }
 
 // Loggers per subsystem.  A single backend logger is created and all subsystem
@@ -46,18 +53,15 @@ func (logWriter) Write(p []byte) (n int, err error) {
 // subsystems, add the subsystem logger variable here and to the
 // subsystemLoggers map.
 //
-// Loggers can not be used before the log rotator has been initialized with a
-// log file.  This must be performed early during application startup by calling
-// initLogRotator.
+// Before file logging starts or after it stops, diagnostics still go to
+// standard output.
 var (
 	// backendLog is the logging backend used to create all subsystem loggers.
-	// The backend must not be used before the log rotator has been initialized,
-	// or data races and/or nil pointer dereferences will occur.
 	backendLog = btclog.NewBackend(logWriter{})
 
-	// logRotator is one of the logging outputs.  It should be closed on
-	// application shutdown.
-	logRotator *rotator.Rotator
+	// logRotatorMu protects the file sink and writes through it.
+	logRotatorMu sync.Mutex
+	logRotator   *rotator.Rotator
 
 	adxrLog = backendLog.Logger("ADXR")
 	amgrLog = backendLog.Logger("AMGR")
@@ -115,9 +119,7 @@ var subsystemLoggers = map[string]btclog.Logger{
 	v2transport.Subsystem: v2trLog,
 }
 
-// initLogRotator initializes the logging rotater to write logs to logFile and
-// create roll files in the same directory.  It must be called before the
-// package-global log rotater variables are used.
+// initLogRotator enables file logging and rotation in logFile's directory.
 func initLogRotator(logFile string) error {
 	logDir, _ := filepath.Split(logFile)
 	err := os.MkdirAll(logDir, 0700)
@@ -129,8 +131,23 @@ func initLogRotator(logFile string) error {
 		return fmt.Errorf("open log file: %w", err)
 	}
 
+	logRotatorMu.Lock()
 	logRotator = r
+	logRotatorMu.Unlock()
 	return nil
+}
+
+// closeLogRotator waits for an in-flight write and detaches the file so
+// late diagnostics cannot race with Close or write to a closed sink.
+func closeLogRotator() error {
+	logRotatorMu.Lock()
+	r := logRotator
+	logRotator = nil
+	logRotatorMu.Unlock()
+	if r == nil {
+		return nil
+	}
+	return r.Close()
 }
 
 // setLogLevel sets the logging level for provided subsystem.  Invalid
