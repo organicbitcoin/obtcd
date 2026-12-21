@@ -5,7 +5,6 @@
 package rpcclient
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -2053,19 +2052,14 @@ type FutureSignMessageResult chan *Response
 // Receive waits for the Response promised by the future and returns the message
 // signed with the private key of the specified address.
 func (r FutureSignMessageResult) Receive() (string, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[string](r)
 	if err != nil {
 		return "", err
 	}
-
-	// Unmarshal result as a string.
-	var b64 string
-	err = json.Unmarshal(res, &b64)
-	if err != nil {
-		return "", err
+	if result == "" {
+		return "", fmt.Errorf("empty signmessage result")
 	}
-
-	return b64, nil
+	return result, nil
 }
 
 // SignMessageAsync returns an instance of a type that can be used to get the
@@ -2074,6 +2068,9 @@ func (r FutureSignMessageResult) Receive() (string, error) {
 //
 // See SignMessage for the blocking version and more details.
 func (c *Client) SignMessageAsync(address btcutil.Address, message string) FutureSignMessageResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSignMessageCmd(addr, message)
 	return c.SendCmd(cmd)
@@ -2094,19 +2091,7 @@ type FutureVerifyMessageResult chan *Response
 // Receive waits for the Response promised by the future and returns whether or
 // not the message was successfully verified.
 func (r FutureVerifyMessageResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal result as a boolean.
-	var verified bool
-	err = json.Unmarshal(res, &verified)
-	if err != nil {
-		return false, err
-	}
-
-	return verified, nil
+	return receiveJSON[bool](r)
 }
 
 // VerifyMessageAsync returns an instance of a type that can be used to get the
@@ -2115,6 +2100,9 @@ func (r FutureVerifyMessageResult) Receive() (bool, error) {
 //
 // See VerifyMessage for the blocking version and more details.
 func (c *Client) VerifyMessageAsync(address btcutil.Address, signature, message string) FutureVerifyMessageResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewVerifyMessageCmd(addr, signature, message)
 	return c.SendCmd(cmd)
@@ -2140,19 +2128,11 @@ type FutureDumpPrivKeyResult chan *Response
 // key corresponding to the passed address encoded in the wallet import format
 // (WIF)
 func (r FutureDumpPrivKeyResult) Receive() (*btcutil.WIF, error) {
-	res, err := ReceiveFuture(r)
+	encoded, err := receiveJSON[string](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var privKeyWIF string
-	err = json.Unmarshal(res, &privKeyWIF)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeWIF(privKeyWIF)
+	return btcutil.DecodeWIF(encoded)
 }
 
 // DumpPrivKeyAsync returns an instance of a type that can be used to get the
@@ -2161,6 +2141,9 @@ func (r FutureDumpPrivKeyResult) Receive() (*btcutil.WIF, error) {
 //
 // See DumpPrivKey for the blocking version and more details.
 func (c *Client) DumpPrivKeyAsync(address btcutil.Address) FutureDumpPrivKeyResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewDumpPrivKeyCmd(addr)
 	return c.SendCmd(cmd)
@@ -2275,19 +2258,20 @@ func (r FutureImportPrivKeyResult) Receive() error {
 	return err
 }
 
+func (c *Client) importPrivKey(input *btcutil.WIF, label *string, rescan *bool) FutureImportPrivKeyResult {
+	if input == nil || input.PrivKey == nil {
+		return newFutureError(fmt.Errorf("%w: missing import key", ErrInvalidParam))
+	}
+	return c.SendCmd(btcjson.NewImportPrivKeyCmd(input.String(), label, rescan))
+}
+
 // ImportPrivKeyAsync returns an instance of a type that can be used to get the
 // result of the RPC at some future time by invoking the Receive function on the
 // returned instance.
 //
 // See ImportPrivKey for the blocking version and more details.
 func (c *Client) ImportPrivKeyAsync(privKeyWIF *btcutil.WIF) FutureImportPrivKeyResult {
-	wif := ""
-	if privKeyWIF != nil {
-		wif = privKeyWIF.String()
-	}
-
-	cmd := btcjson.NewImportPrivKeyCmd(wif, nil, nil)
-	return c.SendCmd(cmd)
+	return c.importPrivKey(privKeyWIF, nil, nil)
 }
 
 // ImportPrivKey imports the passed private key which must be the wallet import
@@ -2302,13 +2286,7 @@ func (c *Client) ImportPrivKey(privKeyWIF *btcutil.WIF) error {
 //
 // See ImportPrivKey for the blocking version and more details.
 func (c *Client) ImportPrivKeyLabelAsync(privKeyWIF *btcutil.WIF, label string) FutureImportPrivKeyResult {
-	wif := ""
-	if privKeyWIF != nil {
-		wif = privKeyWIF.String()
-	}
-
-	cmd := btcjson.NewImportPrivKeyCmd(wif, &label, nil)
-	return c.SendCmd(cmd)
+	return c.importPrivKey(privKeyWIF, &label, nil)
 }
 
 // ImportPrivKeyLabel imports the passed private key which must be the wallet import
@@ -2323,13 +2301,7 @@ func (c *Client) ImportPrivKeyLabel(privKeyWIF *btcutil.WIF, label string) error
 //
 // See ImportPrivKey for the blocking version and more details.
 func (c *Client) ImportPrivKeyRescanAsync(privKeyWIF *btcutil.WIF, label string, rescan bool) FutureImportPrivKeyResult {
-	wif := ""
-	if privKeyWIF != nil {
-		wif = privKeyWIF.String()
-	}
-
-	cmd := btcjson.NewImportPrivKeyCmd(wif, &label, &rescan)
-	return c.SendCmd(cmd)
+	return c.importPrivKey(privKeyWIF, &label, &rescan)
 }
 
 // ImportPrivKeyRescan imports the passed private key which must be the wallet import

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -53,4 +54,44 @@ func TestWalletImportMissingStatus(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, rows)
 	}
+}
+
+func TestWalletMissingParametersStayLocal(t *testing.T) {
+	client := scriptedRPC(t)
+	for _, addr := range []btcutil.Address{nil, (*btcutil.AddressScriptHash)(nil)} {
+		_, err := client.SignMessage(addr, "text")
+		require.ErrorIs(t, err, ErrInvalidParam)
+		_, err = client.VerifyMessage(addr, "example", "text")
+		require.ErrorIs(t, err, ErrInvalidParam)
+		_, err = client.DumpPrivKey(addr)
+		require.ErrorIs(t, err, ErrInvalidParam)
+	}
+	for _, input := range []*btcutil.WIF{nil, {}} {
+		require.ErrorIs(t, client.ImportPrivKey(input), ErrInvalidParam)
+		require.ErrorIs(t, client.ImportPrivKeyLabel(input, "acct"), ErrInvalidParam)
+		require.ErrorIs(t, client.ImportPrivKeyRescan(input, "acct", false), ErrInvalidParam)
+	}
+}
+
+// These are scripted RPC messages only. The client treats the result as
+// an opaque string, and a negative verification response is not an RPC error.
+func TestWalletMessageResults(t *testing.T) {
+	addr := rpcAddress(t)
+	key := replyJSON(t, addr.EncodeAddress())
+	client := scriptedRPC(t,
+		rpcStep{"signmessage", `[` + key + `,"text"]`, `"example"`},
+		rpcStep{"verifymessage", `[` + key + `,"example","text"]`, `false`},
+	)
+	reply, err := client.SignMessage(addr, "text")
+	require.NoError(t, err)
+	require.Equal(t, "example", reply)
+	valid, err := client.VerifyMessage(addr, reply, "text")
+	require.NoError(t, err)
+	require.False(t, valid)
+	_, err = FutureVerifyMessageResult(snapshotResult(`null`)).Receive()
+	require.Error(t, err)
+	_, err = FutureSignMessageResult(snapshotResult(`null`)).Receive()
+	require.Error(t, err)
+	_, err = FutureDumpPrivKeyResult(snapshotResult(`null`)).Receive()
+	require.Error(t, err)
 }
