@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -98,5 +99,85 @@ func TestPaginationRejectsBadFirstCursor(t *testing.T) {
 				t.Fatal("invalid cursor accepted")
 			}
 		})
+	}
+}
+
+func TestBasicQueryChecksRows(t *testing.T) {
+	row := sampleRow(7, 1, 0)
+	zero := row
+	zero.AmountSat = 0
+	stale := sampleRow(6, 1, 1)
+	stale.BlocksToExpiry++
+	earlier := sampleRow(6, 1, 1)
+	badID := row
+	badID.TxID = "1234"
+	negative := row
+	negative.AmountSat = -1
+	badHeight := row
+	badHeight.CreateHeight = 8
+	tests := []struct {
+		name string
+		rows []btcjson.ExpiringUTXOResult
+		fail bool
+	}{
+		{"empty", nil, false},
+		{"zero amount", []btcjson.ExpiringUTXOResult{zero}, false},
+		{"explicit zeroes", []btcjson.ExpiringUTXOResult{earlier, row}, false},
+		{"repeated", []btcjson.ExpiringUTXOResult{row, row}, true},
+		{"out of order", []btcjson.ExpiringUTXOResult{row, earlier}, true},
+		{"short ID", []btcjson.ExpiringUTXOResult{badID}, true},
+		{"negative amount", []btcjson.ExpiringUTXOResult{negative}, true},
+		{"out of range", []btcjson.ExpiringUTXOResult{sampleRow(8, 1, 0)}, true},
+		{"inverted heights", []btcjson.ExpiringUTXOResult{badHeight}, true},
+		{"inconsistent tip", []btcjson.ExpiringUTXOResult{stale, row}, true},
+		{"over limit", []btcjson.ExpiringUTXOResult{sampleRow(2, 1, 0), sampleRow(3, 2, 0), earlier, row}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := samplePage(0, 7, false, tc.rows...)
+			ctx := fixtureContext(t, rpcStep{"listexpiring", "[0,7,3]", p})
+			details, err := testBasicQuery(ctx)
+			if (err != nil) != tc.fail {
+				t.Fatalf("details %+v, error %v", details, err)
+			}
+		})
+	}
+}
+
+func TestExpiryFieldPresence(t *testing.T) {
+	whole, err := json.Marshal(samplePage(0, 7, false, sampleRow(7, 1, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"start_height", "end_height", "total_results", "expiring_utxos", "txid", "vout", "create_height", "expiry_height", "amount_sat", "blocks_to_expiry"} {
+		for _, missing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/missing_%t", k, missing), func(t *testing.T) {
+				var obj map[string]any
+				if err := json.Unmarshal(whole, &obj); err != nil {
+					t.Fatal(err)
+				}
+				fields := obj
+				if _, ok := obj[k]; !ok {
+					fields = obj["expiring_utxos"].([]any)[0].(map[string]any)
+				}
+				if missing {
+					delete(fields, k)
+				} else {
+					fields[k] = nil
+				}
+				ctx := fixtureContext(t, rpcStep{"listexpiring", "[0,7,3]", obj})
+				if _, err := testBasicQuery(ctx); err == nil {
+					t.Fatalf("accepted %s", k)
+				}
+			})
+		}
+	}
+	for i, reply := range []any{nil, map[string]any{}, map[string]any{
+		"expiring_utxos": nil, "total_results": 0, "start_height": 0, "end_height": 0,
+	}} {
+		ctx := fixtureContext(t, rpcStep{"listexpiring", "[]", reply})
+		if _, err := callListExpiring(ctx.client, nil, nil, nil); err == nil {
+			t.Errorf("accepted incomplete default page %d", i)
+		}
 	}
 }

@@ -10,8 +10,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -306,13 +308,6 @@ func testBasicQuery(ctx *testContext) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("listexpiring query failed: %v", err)
 	}
 
-	if result.StartHeight != startHeight || result.EndHeight != endHeight {
-		return nil, fmt.Errorf("unexpected response range: got %d-%d", result.StartHeight, result.EndHeight)
-	}
-	if result.TotalResults != len(result.ExpiringUTXOs) {
-		return nil, fmt.Errorf("result count mismatch: total_results=%d len=%d", result.TotalResults, len(result.ExpiringUTXOs))
-	}
-
 	details := map[string]interface{}{
 		"start_height":  startHeight,
 		"end_height":    endHeight,
@@ -570,23 +565,70 @@ func getExpiryStats(client *rpcclient.Client) (*btcjson.ExpiryIndexStatsResult, 
 	return &stats, nil
 }
 
-func callListExpiring(client *rpcclient.Client, start *int32, end *int32, max *int) (*btcjson.ListExpiringResult, error) {
+// Pointer fields distinguish a missing or null number from an explicit
+// zero. Query bounds guarantee that returned heights fit in int32.
+type expiryRow struct {
+	TxID           string  `json:"txid"`
+	Vout           *uint32 `json:"vout"`
+	ExpiryHeight   *int32  `json:"expiry_height"`
+	CreateHeight   *int32  `json:"create_height"`
+	BlocksToExpiry *int64  `json:"blocks_to_expiry"`
+	AmountSat      *int64  `json:"amount_sat"`
+}
+
+type expiryPage struct {
+	StartHeight   int32       `json:"start_height"`
+	EndHeight     int32       `json:"end_height"`
+	TotalResults  int         `json:"total_results"`
+	ExpiringUTXOs []expiryRow `json:"expiring_utxos"`
+	NextHeight    *int32      `json:"next_height"`
+	NextOutpoint  *string     `json:"next_outpoint"`
+}
+
+func (p *expiryPage) checkRows() error {
+	var tip int64
+	for i, row := range p.ExpiringUTXOs {
+		if len(row.TxID) != 64 || strings.Trim(row.TxID, "0123456789abcdef") != "" ||
+			row.Vout == nil || row.AmountSat == nil || *row.AmountSat < 0 ||
+			row.ExpiryHeight == nil || row.CreateHeight == nil || row.BlocksToExpiry == nil {
+			return fmt.Errorf("incomplete or invalid listexpiring row %d", i)
+		}
+		h := *row.ExpiryHeight
+		if h < p.StartHeight || h > p.EndHeight || *row.CreateHeight < 0 || *row.CreateHeight > h {
+			return fmt.Errorf("invalid heights at listexpiring row %d", i)
+		}
+		// All rows on a page are measured at one tip, even if a block
+		// arrives between RPCs. Past expiries have negative offsets.
+		remaining := *row.BlocksToExpiry
+		if remaining > int64(h) || remaining < int64(h)-math.MaxInt32 {
+			return fmt.Errorf("invalid expiry offset at row %d", i)
+		}
+		if i == 0 {
+			tip = int64(h) - remaining
+		} else if int64(h)-remaining != tip || !beforeOutput(p.ExpiringUTXOs[i-1], row) {
+			return fmt.Errorf("inconsistent tip or output order at listexpiring row %d", i)
+		}
+	}
+	return nil
+}
+
+func callListExpiring(client *rpcclient.Client, start *int32, end *int32, max *int) (*expiryPage, error) {
 	return callExpiringPage(client, start, end, max, nil)
 }
 
 // Order by expiry height, displayed transaction ID, then numeric output
 // index. Comparing the complete "txid:vout" string misorders 9 and 10.
-func beforeOutput(a, b btcjson.ExpiringUTXOResult) bool {
-	if a.ExpiryHeight != b.ExpiryHeight {
-		return a.ExpiryHeight < b.ExpiryHeight
+func beforeOutput(a, b expiryRow) bool {
+	if *a.ExpiryHeight != *b.ExpiryHeight {
+		return *a.ExpiryHeight < *b.ExpiryHeight
 	}
 	if a.TxID != b.TxID {
 		return a.TxID < b.TxID
 	}
-	return a.Vout < b.Vout
+	return *a.Vout < *b.Vout
 }
 
-func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cursor *string) (*btcjson.ListExpiringResult, error) {
+func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cursor *string) (*expiryPage, error) {
 	params := buildListExpiringParams(start, end, max)
 	if cursor != nil {
 		if len(params) != 3 {
@@ -599,13 +641,17 @@ func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cur
 		return nil, err
 	}
 
-	var list btcjson.ListExpiringResult
+	list := expiryPage{StartHeight: -1, EndHeight: -1, TotalResults: -1}
 	if err := json.Unmarshal(result, &list); err != nil {
 		return nil, err
 	}
-	if (start != nil && list.StartHeight != *start) || (end != nil && list.EndHeight != *end) ||
+	if list.StartHeight < 0 || list.EndHeight < list.StartHeight || list.ExpiringUTXOs == nil ||
+		(start != nil && list.StartHeight != *start) || (end != nil && list.EndHeight != *end) ||
 		list.TotalResults != len(list.ExpiringUTXOs) || (max != nil && list.TotalResults > *max) {
 		return nil, errors.New("inconsistent listexpiring range or result count")
+	}
+	if err := list.checkRows(); err != nil {
+		return nil, err
 	}
 	// The validator never filters by amount. A continuation always
 	// identifies the last visible row on this page.
@@ -614,8 +660,8 @@ func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cur
 			return nil, errors.New("incomplete listexpiring cursor")
 		}
 		last := list.ExpiringUTXOs[list.TotalResults-1]
-		if *list.NextHeight < 0 || uint64(*list.NextHeight) != last.ExpiryHeight ||
-			*list.NextOutpoint != fmt.Sprintf("%s:%d", last.TxID, last.Vout) {
+		if *list.NextHeight != *last.ExpiryHeight ||
+			*list.NextOutpoint != fmt.Sprintf("%s:%d", last.TxID, *last.Vout) {
 			return nil, errors.New("listexpiring cursor does not match the last output")
 		}
 	}
