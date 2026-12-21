@@ -220,3 +220,30 @@ func TestLegacyHomeSymlinks(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyHomeInvalidArguments(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+	}{
+		{"positional", []string{"extra"}},
+		{"after delimiter", []string{"--", "--testnet"}},
+		{"unknown option", []string{"--no-such-option"}},
+		{"missing option value", []string{"--maxpeers"}},
+		{"bad number", []string{"--maxpeers=bad"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := legacyFixture(t)
+			configPath := filepath.Join(p.old, defaultConfigFilename)
+			dataPath := filepath.Join(p.old, "data", "testnet", "record")
+			legacyFile(t, configPath, "maxpeers=37\n")
+			legacyFile(t, dataPath, "saved")
+			c, err := loadLegacyConfig(t, p, test.args...)
+			require.Error(t, err)
+			require.Nil(t, c)
+			require.NoDirExists(t, p.home)
+			checkLegacyFile(t, configPath, "maxpeers=37\n")
+			checkLegacyFile(t, dataPath, "saved")
+		})
+	}
+}

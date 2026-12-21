@@ -498,24 +498,30 @@ func loadConfig() (*config, []string, error) {
 	// Service options which are only added on Windows.
 	serviceOpts := serviceOptions{}
 
-	// Pre-parse the command line options to see if an alternative config
-	// file or the version flag was specified.  Any errors aside from the
-	// help message error can be ignored here since they will be caught by
-	// the final parse below.
+	// Reject malformed options and positional arguments before migrating
+	// an existing home or creating a new config file. Match the final
+	// parser's treatment of the "--" delimiter.
 	preCfg := cfg
-	preParser := newConfigParser(&preCfg, &serviceOpts, flags.HelpFlag)
-	_, err := preParser.Parse()
-	if err != nil {
-		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			fmt.Fprintln(os.Stdout, err)
-			return nil, nil, err
-		}
+	preParser := newConfigParser(&preCfg, &serviceOpts, flags.HelpFlag|flags.PassDoubleDash)
+	positional, err := preParser.Parse()
+	if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
+		fmt.Fprintln(os.Stdout, err)
+		return nil, nil, err
 	}
 
-	// Show the version and exit if the version flag was specified.
 	appName := filepath.Base(os.Args[0])
 	appName = strings.TrimSuffix(appName, filepath.Ext(appName))
 	usageMessage := fmt.Sprintf("Use %s -h to show usage", appName)
+	if err == nil && len(positional) != 0 {
+		err = errors.New("obtcd does not accept positional arguments")
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, usageMessage)
+		return nil, nil, err
+	}
+
+	// Show the version and exit if the version flag was specified.
 	if preCfg.ShowVersion {
 		fmt.Println(appName, "version", version())
 		os.Exit(0)
@@ -534,7 +540,7 @@ func loadConfig() (*config, []string, error) {
 
 	// Preserve a legacy default configuration before creating a fresh
 	// file at the new location. Explicit paths select a separate node.
-	if err == nil && preCfg.ConfigFile == defaultConfigFile &&
+	if preCfg.ConfigFile == defaultConfigFile &&
 		preCfg.DataDir == defaultDataDir && !preCfg.RegressionTest &&
 		!preCfg.SimNet && !preCfg.SigNet {
 		if err := upgradeDataPaths(); err != nil {
