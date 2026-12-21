@@ -65,6 +65,30 @@ func (s SigHashType) String() string {
 	return string(s)
 }
 
+// serializeRPCTransaction checks pointers before SerializeSize walks
+// them. The encoded copy belongs to the request.
+func serializeRPCTransaction(tx *wire.MsgTx) ([]byte, error) {
+	if tx == nil {
+		return nil, fmt.Errorf("%w: missing transaction", ErrInvalidParam)
+	}
+	for i, in := range tx.TxIn {
+		if in == nil {
+			return nil, fmt.Errorf("%w: missing input %d", ErrInvalidParam, i)
+		}
+	}
+	for i, out := range tx.TxOut {
+		if out == nil {
+			return nil, fmt.Errorf("%w: missing output %d", ErrInvalidParam, i)
+		}
+	}
+	var buf bytes.Buffer
+	buf.Grow(tx.SerializeSize())
+	if err := tx.Serialize(&buf); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidParam, err)
+	}
+	return buf.Bytes(), nil
+}
+
 // FutureGetRawTransactionResult is a future promise to deliver the result of a
 // GetRawTransactionAsync RPC invocation (or an applicable error).
 type FutureGetRawTransactionResult chan *Response
@@ -964,33 +988,19 @@ func (c *Client) TestMempoolAcceptAsync(txns []*wire.MsgTx,
 		return newFutureError(err)
 	}
 
-	// Iterate all the transactions and turn them into hex strings.
-	rawTxns := make([]string, 0, len(txns))
-	for _, tx := range txns {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-
-		// TODO(yy): add similar checks found in `BtcDecode` to
-		// `BtcEncode` - atm it just serializes bytes without any
-		// bitcoin-specific checks.
-		if err := tx.Serialize(buf); err != nil {
-			err = fmt.Errorf("%w: %v", ErrInvalidParam, err)
-			return newFutureError(err)
+	rawTxns := make([]string, len(txns))
+	for i, tx := range txns {
+		data, err := serializeRPCTransaction(tx)
+		if err != nil {
+			return newFutureError(fmt.Errorf("transaction %d: %w", i, err))
 		}
-
-		rawTx := hex.EncodeToString(buf.Bytes())
-		rawTxns = append(rawTxns, rawTx)
-
-		// Sanity check the provided tx is valid, which can be removed
-		// once we have similar checks added in `BtcEncode`.
-		//
-		// NOTE: must be performed after buf.Bytes is copied above.
-		//
-		// TODO(yy): remove it once the above TODO is addressed.
-		if err := tx.Deserialize(buf); err != nil {
-			err = fmt.Errorf("%w: %v", ErrInvalidParam, err)
-			return newFutureError(err)
+		// Serialization does not perform all the decoder's structural
+		// checks. Validate a fresh value, never the caller's transaction.
+		var decoded wire.MsgTx
+		if err := decoded.Deserialize(bytes.NewReader(data)); err != nil {
+			return newFutureError(fmt.Errorf("%w: transaction %d: %v", ErrInvalidParam, i, err))
 		}
+		rawTxns[i] = hex.EncodeToString(data)
 	}
 
 	cmd := btcjson.NewTestMempoolAcceptCmd(rawTxns, maxFeeRate)
