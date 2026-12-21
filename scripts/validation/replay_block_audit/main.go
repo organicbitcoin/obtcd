@@ -142,12 +142,6 @@ type replayAuditor struct {
 	prevHash     *chainhash.Hash
 }
 
-type reapCandidate struct {
-	OutPoint wire.OutPoint
-	Expiry   uint64
-	Amount   int64
-}
-
 func main() {
 	os.Exit(runCommand(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -1219,9 +1213,12 @@ func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash stri
 
 	if height >= a.expiryParams.ReapConsensusAtHeight {
 		for i := 1; i < len(tx.TxIn); i++ {
-			prev := tx.TxIn[i-1].PreviousOutPoint
-			cur := tx.TxIn[i].PreviousOutPoint
-			if compareCandidates(a.makeCandidate(prev), a.makeCandidate(cur)) > 0 {
+			prev := a.liveUTXOs[tx.TxIn[i-1].PreviousOutPoint]
+			cur := a.liveUTXOs[tx.TxIn[i].PreviousOutPoint]
+			if prev == nil || cur == nil {
+				continue
+			}
+			if blockchain.CompareReapCandidates(a.makeCandidate(prev), a.makeCandidate(cur)) > 0 {
 				a.addIssue("consensus", height, blockHash, txHashStr,
 					"reap_input_order", fmt.Sprintf("inputs out of canonical order at positions %d and %d", i-1, i))
 				break
@@ -1326,20 +1323,14 @@ func (a *replayAuditor) expectedReapInputs(height int32) []wire.OutPoint {
 		return nil
 	}
 
-	candidates := make([]reapCandidate, 0, len(a.liveUTXOs))
+	candidates := make([]blockchain.ReapPrefixCandidate, 0, len(a.liveUTXOs))
 	for _, utxo := range a.liveUTXOs {
 		if !a.isExpiredAtHeight(utxo, height) {
 			continue
 		}
-		candidates = append(candidates, reapCandidate{
-			OutPoint: utxo.OutPoint,
-			Expiry:   a.expiryParams.CalculateExpiryKey(utxo.BlockHeight),
-			Amount:   utxo.Value,
-		})
+		candidates = append(candidates, a.makeCandidate(utxo))
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return compareCandidates(candidates[i], candidates[j]) < 0
-	})
+	slices.SortFunc(candidates, blockchain.CompareReapCandidates)
 
 	selected := make([]wire.OutPoint, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -1363,15 +1354,9 @@ func (a *replayAuditor) isExpiredAtHeight(utxo *trackedUTXO, spendHeight int32) 
 	return uint64(spendHeight) >= a.expiryParams.CalculateExpiryKey(utxo.BlockHeight)
 }
 
-func (a *replayAuditor) makeCandidate(op wire.OutPoint) reapCandidate {
-	utxo := a.liveUTXOs[op]
-	if utxo == nil {
-		return reapCandidate{OutPoint: op}
-	}
-	return reapCandidate{
-		OutPoint: op,
-		Expiry:   a.expiryParams.CalculateExpiryKey(utxo.BlockHeight),
-		Amount:   utxo.Value,
+func (a *replayAuditor) makeCandidate(utxo *trackedUTXO) blockchain.ReapPrefixCandidate {
+	return blockchain.ReapPrefixCandidate{
+		OutPoint: utxo.OutPoint, ExpiryKey: a.expiryParams.CalculateExpiryKey(utxo.BlockHeight), Amount: utxo.Value,
 	}
 }
 
@@ -1395,33 +1380,6 @@ func (a *replayAuditor) addIssue(category string, height int32, blockHash, txid,
 			Kind:      kind,
 			Detail:    detail,
 		})
-	}
-}
-
-func compareCandidates(a, b reapCandidate) int {
-	if a.Expiry != b.Expiry {
-		if a.Expiry < b.Expiry {
-			return -1
-		}
-		return 1
-	}
-	if a.Amount != b.Amount {
-		if a.Amount < b.Amount {
-			return -1
-		}
-		return 1
-	}
-	hcmp := bytes.Compare(a.OutPoint.Hash[:], b.OutPoint.Hash[:])
-	if hcmp != 0 {
-		return hcmp
-	}
-	switch {
-	case a.OutPoint.Index < b.OutPoint.Index:
-		return -1
-	case a.OutPoint.Index > b.OutPoint.Index:
-		return 1
-	default:
-		return 0
 	}
 }
 

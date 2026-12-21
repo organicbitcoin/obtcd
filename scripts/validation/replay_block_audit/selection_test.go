@@ -59,3 +59,33 @@ func TestExpiryHeightDoesNotNarrowFutureKeys(t *testing.T) {
 		t.Error("expiry on legacy network")
 	}
 }
+
+func TestOrderingUsesOnlyKnownPrevouts(t *testing.T) {
+	a := testAuditor()
+	first := addTestOutput(a, 1, 1, 50)
+	missing := wire.OutPoint{Index: 2}
+	tx := markerTx(t, 200, first, missing)
+	a.auditTransaction(tx, 200, "block", true)
+	a.auditReapTx(tx, 200, "block", nil)
+	if issueCount(a, "missing_prevout") != 1 || issueCount(a, "reap_input_order") != 0 {
+		t.Fatalf("reported an order for a missing output: %+v", a.report.FirstIssues)
+	}
+}
+
+func TestREAPCanonicalOrdering(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		a := testAuditor()
+		ops := []wire.OutPoint{
+			addTestOutput(a, 10, 1, 50), addTestOutput(a, 11, 1, 50),
+			addTestOutput(a, 1, 1, 60), addTestOutput(a, 2, 2, 1),
+		}
+		if reverse {
+			ops[0], ops[1] = ops[1], ops[0]
+		}
+		tx := markerTx(t, 200, ops...)
+		a.auditReapTx(tx, 200, "block", nil)
+		if (issueCount(a, "reap_input_order") == 1) != reverse {
+			t.Errorf("reverse=%t issues=%+v", reverse, a.report.FirstIssues)
+		}
+	}
+}
