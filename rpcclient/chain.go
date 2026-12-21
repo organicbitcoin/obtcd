@@ -1336,19 +1336,16 @@ type FutureDeriveAddressesResult chan *Response
 // Receive waits for the Response promised by the future and derives one or more addresses
 // corresponding to the given output descriptor.
 func (r FutureDeriveAddressesResult) Receive() (*btcjson.DeriveAddressesResult, error) {
-	res, err := ReceiveFuture(r)
+	addresses, err := receiveJSON[btcjson.DeriveAddressesResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var deriveAddressesResult btcjson.DeriveAddressesResult
-
-	err = json.Unmarshal(res, &deriveAddressesResult)
-	if err != nil {
-		return nil, err
+	for i, addr := range addresses {
+		if addr == "" {
+			return nil, fmt.Errorf("deriveaddresses returned an empty address at index %d", i)
+		}
 	}
-
-	return &deriveAddressesResult, nil
+	return &addresses, nil
 }
 
 // DeriveAddressesAsync returns an instance of a type that can be used to get the result
@@ -1375,19 +1372,14 @@ type FutureGetDescriptorInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the analysed
 // info of the descriptor.
 func (r FutureGetDescriptorInfoResult) Receive() (*btcjson.GetDescriptorInfoResult, error) {
-	res, err := ReceiveFuture(r)
+	info, err := receiveJSON[*btcjson.GetDescriptorInfoResult](r, "isrange", "issolvable", "hasprivatekeys")
 	if err != nil {
 		return nil, err
 	}
-
-	var descriptorInfo btcjson.GetDescriptorInfoResult
-
-	err = json.Unmarshal(res, &descriptorInfo)
-	if err != nil {
-		return nil, err
+	if info.Descriptor == "" {
+		return nil, fmt.Errorf("getdescriptorinfo returned an empty descriptor")
 	}
-
-	return &descriptorInfo, nil
+	return info, nil
 }
 
 // GetDescriptorInfoAsync returns an instance of a type that can be used to get
