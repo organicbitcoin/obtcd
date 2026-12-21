@@ -304,6 +304,27 @@ func (g *GetBlockChainInfoResult) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("expected a softforks array or object")
 		}
 	}
+	// The collection itself can be absent, but null entries would leave
+	// apparently successful replies with nil deployment pointers.
+	if result.SoftForks != nil {
+		for i, fork := range result.SoftForks.SoftForks {
+			if fork == nil {
+				return fmt.Errorf("null softforks entry at index %d", i)
+			}
+		}
+		for name, fork := range result.Bip9SoftForks {
+			if fork == nil {
+				return fmt.Errorf("null bip9_softforks entry %q", name)
+			}
+		}
+	}
+	if result.UnifiedSoftForks != nil {
+		for name, fork := range result.UnifiedSoftForks.SoftForks {
+			if fork == nil {
+				return fmt.Errorf("null softforks entry %q", name)
+			}
+		}
+	}
 	*g = GetBlockChainInfoResult(result.info)
 	return nil
 }

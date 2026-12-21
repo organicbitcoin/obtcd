@@ -88,7 +88,7 @@ func TestChainInfoOmittedSoftForks(t *testing.T) {
 		info, err := future.Receive()
 		require.NoError(t, err)
 		require.NotNil(t, info.SoftForks)
-		require.Contains(t, info.SoftForks.Bip9SoftForks, "csv")
+		require.Contains(t, info.Bip9SoftForks, "csv")
 		require.Equal(t, version.SupportUnifiedSoftForks(), info.UnifiedSoftForks != nil)
 	}
 }

@@ -19,7 +19,7 @@ func TestChainInfoDecodeForkLayouts(t *testing.T) {
 	require.NotNil(t, info.SoftForks)
 	require.Len(t, info.SoftForks.SoftForks, 1)
 	require.Equal(t, "bip34", info.SoftForks.SoftForks[0].ID)
-	require.Equal(t, "active", info.SoftForks.Bip9SoftForks["csv"].Status)
+	require.Equal(t, "active", info.Bip9SoftForks["csv"].Status)
 	require.Nil(t, info.UnifiedSoftForks)
 
 	unified := `{"chain":"unified","softforks":{"bip34":{"type":"buried","height":2,"active":true}}}`
@@ -33,7 +33,7 @@ func TestChainInfoDecodeForkLayouts(t *testing.T) {
 	require.NotNil(t, info.SoftForks)
 	require.NotNil(t, info.UnifiedSoftForks)
 	require.NotNil(t, info.UnifiedSoftForks.SoftForks["csv"])
-	require.Equal(t, info.SoftForks.Bip9SoftForks["csv"], info.UnifiedSoftForks.SoftForks["csv"].BIP9SoftForkDescription)
+	require.Equal(t, info.Bip9SoftForks["csv"], info.UnifiedSoftForks.SoftForks["csv"].BIP9SoftForkDescription)
 
 	for _, raw := range []string{`{"softforks":123}`, `{"softforks":["invalid"]}`, `{"softforks":{"csv":true}}`} {
 		require.Error(t, json.Unmarshal([]byte(raw), &info))
@@ -43,7 +43,7 @@ func TestChainInfoDecodeForkLayouts(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"bip9_softforks":{"csv":{"status":"active"}}}`), &info))
 	require.Nil(t, info.UnifiedSoftForks)
 	require.NotNil(t, info.SoftForks)
-	require.Equal(t, "active", info.SoftForks.Bip9SoftForks["csv"].Status)
+	require.Equal(t, "active", info.Bip9SoftForks["csv"].Status)
 	require.NoError(t, json.Unmarshal([]byte(`{}`), &info))
 	require.Equal(t, GetBlockChainInfoResult{}, info)
 }
@@ -93,7 +93,7 @@ func TestChainInfoEncodeForkLayouts(t *testing.T) {
 			require.Equal(t, tc.unified, got.UnifiedSoftForks)
 			if tc.legacy != nil {
 				require.NotNil(t, got.SoftForks)
-				require.Equal(t, tc.legacy.Bip9SoftForks, got.SoftForks.Bip9SoftForks)
+				require.Equal(t, tc.legacy.Bip9SoftForks, got.Bip9SoftForks)
 				if tc.unified == nil {
 					require.Equal(t, tc.legacy.SoftForks, got.SoftForks.SoftForks)
 				}
@@ -115,4 +115,21 @@ func TestUnifiedSoftForkHeightPresence(t *testing.T) {
 		require.NoError(t, err)
 		require.JSONEq(t, tc.want, string(data))
 	}
+}
+
+func TestChainInfoRejectsNullDeploymentEntries(t *testing.T) {
+	// An absent collection is allowed. A present entry must be usable by
+	// clients that iterate the deployment statuses.
+	for _, raw := range []string{
+		`{"chain":"new","softforks":[{"id":"bip34"},null]}`,
+		`{"chain":"new","softforks":{"bip34":null}}`,
+		`{"chain":"new","bip9_softforks":{"csv":null}}`,
+	} {
+		got := GetBlockChainInfoResult{Chain: "previous", Blocks: 100}
+		require.Error(t, json.Unmarshal([]byte(raw), &got), raw)
+		require.Equal(t, GetBlockChainInfoResult{Chain: "previous", Blocks: 100}, got)
+	}
+	var empty GetBlockChainInfoResult
+	require.NoError(t, json.Unmarshal([]byte(`{"softforks":null,"bip9_softforks":null}`), &empty))
+	require.Nil(t, empty.UnifiedSoftForks)
 }

@@ -122,8 +122,8 @@ func TestOBTCChainReadTransports(t *testing.T) {
 	require.Equal(t, "buried", forks["bip34"].Type)
 	require.Equal(t, h.ActiveNet.BIP0034Height, forks["bip34"].Height)
 	require.Equal(t, chain.Blocks >= h.ActiveNet.BIP0034Height, forks["bip34"].Active)
-	require.NotEmpty(t, chain.SoftForks.Bip9SoftForks)
-	for name, deployment := range chain.SoftForks.Bip9SoftForks {
+	require.NotEmpty(t, chain.Bip9SoftForks)
+	for name, deployment := range chain.Bip9SoftForks {
 		require.NotNil(t, forks[name], name)
 		require.Equal(t, "bip9", forks[name].Type)
 		require.Equal(t, deployment, forks[name].BIP9SoftForkDescription)

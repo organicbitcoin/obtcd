@@ -1338,7 +1338,7 @@ func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan str
 			Timeout:             endTime,
 			MinActivationHeight: int32(deploymentDetails.MinActivationHeight),
 		}
-		chainInfo.SoftForks.Bip9SoftForks[forkName] = description
+		chainInfo.Bip9SoftForks[forkName] = description
 		forks[forkName] = &btcjson.UnifiedSoftFork{
 			Type:                    "bip9",
 			Active:                  deploymentStatus == blockchain.ThresholdActive,
