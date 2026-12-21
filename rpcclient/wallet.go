@@ -2423,19 +2423,17 @@ type FutureWalletCreateFundedPsbtResult chan *Response
 // partially signed transaction in PSBT format along with the resulting fee
 // and change output index.
 func (r FutureWalletCreateFundedPsbtResult) Receive() (*btcjson.WalletCreateFundedPsbtResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.WalletCreateFundedPsbtResult](r, "psbt", "fee", "changepos")
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a getinfo result object.
-	var psbtRes btcjson.WalletCreateFundedPsbtResult
-	err = json.Unmarshal(res, &psbtRes)
-	if err != nil {
+	if result.Psbt == "" || result.ChangePos < -1 || result.Fee < 0 {
+		return nil, fmt.Errorf("invalid funded PSBT result")
+	}
+	if _, err := rpcAmount(result.Fee); err != nil {
 		return nil, err
 	}
-
-	return &psbtRes, nil
+	return result, nil
 }
 
 // WalletCreateFundedPsbtAsync returns an instance of a type that can be used
@@ -2469,19 +2467,14 @@ type FutureWalletProcessPsbtResult chan *Response
 // PSBT with signed inputs from the wallet and a boolean indicating if the
 // transaction has a complete set of signatures.
 func (r FutureWalletProcessPsbtResult) Receive() (*btcjson.WalletProcessPsbtResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.WalletProcessPsbtResult](r, "psbt", "complete")
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a getinfo result object.
-	var psbtRes btcjson.WalletProcessPsbtResult
-	err = json.Unmarshal(res, &psbtRes)
-	if err != nil {
-		return nil, err
+	if result.Psbt == "" {
+		return nil, fmt.Errorf("missing processed PSBT")
 	}
-
-	return &psbtRes, nil
+	return result, nil
 }
 
 // WalletProcessPsbtAsync returns an instance of a type that can be used
