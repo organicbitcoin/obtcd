@@ -6,9 +6,12 @@ package main
 
 import (
 	"bytes"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/btcsuite/btcd/blockchain/expiryindex"
 )
 
 func TestCheckpointWrittenOnceAtEnd(t *testing.T) {
@@ -66,5 +69,34 @@ func TestCheckpointIntervals(t *testing.T) {
 	cfg.CheckpointFile = ""
 	if shouldWriteCheckpoint(cfg, 7) {
 		t.Error("checkpoint without a destination")
+	}
+}
+
+func TestResumeAtMaximumHeight(t *testing.T) {
+	// Start at a synthetic checkpoint just below the maximum height to
+	// exercise the loop boundary without requiring billions of blocks.
+	cfg := cachedGenesis(t)
+	storeBlock(t, cfg, math.MaxInt32-1, testNet.GenesisBlock)
+	storeBlock(t, cfg, math.MaxInt32, emptyBlock(*testNet.GenesisHash))
+	cfg.StartHeight = math.MaxInt32
+	cfg.Resume = true
+	cfg.CheckpointFile = filepath.Join(t.TempDir(), "state.json")
+	a := &replayAuditor{
+		cfg: cfg, net: testNet, accumulator: expiryindex.NewMuHash(), prevHash: testNet.GenesisHash,
+		report: auditReport{Summary: auditSummary{Network: testNet.Name, StartHeight: cfg.StartHeight,
+			EndHeight: cfg.EndHeight, TipHeight: cfg.EndHeight}},
+	}
+	if err := saveCheckpoint(cfg, a, math.MaxInt32-1, cfg.EndHeight); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		report, err := executeAudit(cfg)
+		if err != nil {
+			t.Fatalf("run %d: %v", i, err)
+		}
+		if report.Summary.AuditedBlocks != 1 || report.Summary.IssueCount != 1 ||
+			len(report.FirstIssues) != 1 || report.FirstIssues[0].Height != math.MaxInt32 {
+			t.Fatalf("run %d: %+v", i, report)
+		}
 	}
 }

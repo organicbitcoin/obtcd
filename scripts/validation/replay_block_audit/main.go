@@ -600,7 +600,8 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 		},
 	}
 
-	nextHeight := int32(0)
+	// The exclusive successor of the last valid height needs 33 bits.
+	var nextHeight int64
 	if cfg.Resume && cfg.CheckpointFile != "" {
 		resumed, completedHeight, err := loadCheckpoint(cfg, net, tipHeight)
 		if err != nil {
@@ -608,7 +609,7 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 		}
 		if resumed != nil {
 			auditor = resumed
-			nextHeight = completedHeight + 1
+			nextHeight = int64(completedHeight) + 1
 			if cfg.Verbose {
 				fmt.Fprintf(cfg.logOutput, "[audit] resumed checkpoint height=%d next=%d utxos=%d issues=%d\n",
 					completedHeight, nextHeight, len(auditor.liveUTXOs), auditor.report.Summary.IssueCount)
@@ -617,7 +618,8 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 	}
 
 	startedAt := time.Now()
-	for height := nextHeight; height <= cfg.EndHeight; height++ {
+	for next := nextHeight; next <= int64(cfg.EndHeight); next++ {
+		height := int32(next)
 		if shouldPrintProgress(cfg, height) {
 			printProgress(auditor, height, startedAt)
 		}
