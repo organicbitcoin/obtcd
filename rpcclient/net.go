@@ -104,19 +104,16 @@ type FutureGetAddedNodeInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about manually added (persistent) peers.
 func (r FutureGetAddedNodeInfoResult) Receive() ([]btcjson.GetAddedNodeInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
+	return receiveValues[btcjson.GetAddedNodeInfoResult](r)
+}
 
-	// Unmarshal as an array of getaddednodeinfo result objects.
-	var nodeInfo []btcjson.GetAddedNodeInfoResult
-	err = json.Unmarshal(res, &nodeInfo)
-	if err != nil {
-		return nil, err
+// An explicit empty string selects a peer with an empty host. Omit
+// the optional argument when asking the server for all added nodes.
+func addedNodeFilter(peer string) *string {
+	if peer == "" {
+		return nil
 	}
-
-	return nodeInfo, nil
+	return &peer
 }
 
 // GetAddedNodeInfoAsync returns an instance of a type that can be used to get
@@ -125,11 +122,12 @@ func (r FutureGetAddedNodeInfoResult) Receive() ([]btcjson.GetAddedNodeInfoResul
 //
 // See GetAddedNodeInfo for the blocking version and more details.
 func (c *Client) GetAddedNodeInfoAsync(peer string) FutureGetAddedNodeInfoResult {
-	cmd := btcjson.NewGetAddedNodeInfoCmd(true, &peer)
+	cmd := btcjson.NewGetAddedNodeInfoCmd(true, addedNodeFilter(peer))
 	return c.SendCmd(cmd)
 }
 
 // GetAddedNodeInfo returns information about manually added (persistent) peers.
+// Pass an empty string to list all added peers.
 //
 // See GetAddedNodeInfoNoDNS to retrieve only a list of the added (persistent)
 // peers.
@@ -144,19 +142,7 @@ type FutureGetAddedNodeInfoNoDNSResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // manually added (persistent) peers.
 func (r FutureGetAddedNodeInfoNoDNSResult) Receive() ([]string, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of strings.
-	var nodes []string
-	err = json.Unmarshal(res, &nodes)
-	if err != nil {
-		return nil, err
-	}
-
-	return nodes, nil
+	return receiveValues[string](r)
 }
 
 // GetAddedNodeInfoNoDNSAsync returns an instance of a type that can be used to
@@ -165,11 +151,12 @@ func (r FutureGetAddedNodeInfoNoDNSResult) Receive() ([]string, error) {
 //
 // See GetAddedNodeInfoNoDNS for the blocking version and more details.
 func (c *Client) GetAddedNodeInfoNoDNSAsync(peer string) FutureGetAddedNodeInfoNoDNSResult {
-	cmd := btcjson.NewGetAddedNodeInfoCmd(false, &peer)
+	cmd := btcjson.NewGetAddedNodeInfoCmd(false, addedNodeFilter(peer))
 	return c.SendCmd(cmd)
 }
 
 // GetAddedNodeInfoNoDNS returns a list of manually added (persistent) peers.
+// Pass an empty string to list all added peers.
 // This works by setting the dns flag to false in the underlying RPC.
 //
 // See GetAddedNodeInfo to obtain more information about each added (persistent)
