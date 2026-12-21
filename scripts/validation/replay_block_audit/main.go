@@ -564,11 +564,25 @@ func readCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *chai
 // before trusting a cached body or populating the cache from an RPC.
 func checkTransactionList(block *wire.MsgBlock, height int32) error {
 	var root chainhash.Hash
-	if len(block.Transactions) > 0 {
-		root = blockchain.CalcMerkleRoot(btcutil.NewBlock(block).Transactions(), false)
+	txs := btcutil.NewBlock(block).Transactions()
+	if len(txs) > 0 {
+		root = blockchain.CalcMerkleRoot(txs, false)
 	}
 	if root != block.Header.MerkleRoot {
 		return fmt.Errorf("transaction list does not match the header at height %d", height)
+	}
+	// Check basic transaction structure before applying outputs. A bad
+	// amount or a repeated transaction can leave an unusable checkpoint.
+	seen := make(map[chainhash.Hash]struct{}, len(txs))
+	for i, tx := range txs {
+		if err := blockchain.CheckTransactionSanity(tx); err != nil {
+			return fmt.Errorf("transaction %d at height %d: %w", i, height, err)
+		}
+		hash := *tx.Hash()
+		if _, ok := seen[hash]; ok {
+			return fmt.Errorf("duplicate transaction %s at height %d", hash, height)
+		}
+		seen[hash] = struct{}{}
 	}
 	return nil
 }
