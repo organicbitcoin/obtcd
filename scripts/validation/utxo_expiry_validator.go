@@ -324,27 +324,28 @@ func testBasicQuery(ctx *testContext) (map[string]interface{}, error) {
 
 func testParameterValidation(ctx *testContext) (map[string]interface{}, error) {
 	var failures []string
-
-	startNegative := int32(-1)
-	endZero := int32(0)
-	maxOne := 1
-	if _, err := callListExpiring(ctx.client, &startNegative, &endZero, &maxOne); err == nil {
-		failures = append(failures, "expected error for negative start height")
+	cases := []struct {
+		name       string
+		start, end int32
+		limit      int
+	}{
+		{"negative start height", -1, 0, 1},
+		{"reversed range", 10, 9, 1},
+		{"zero result limit", 10, 10, 0},
 	}
-
-	startTen := int32(10)
-	endNine := int32(9)
-	if _, err := callListExpiring(ctx.client, &startTen, &endNine, &maxOne); err == nil {
-		failures = append(failures, "expected error for end < start")
-	}
-
-	maxZero := 0
-	if _, err := callListExpiring(ctx.client, &startTen, &startTen, &maxZero); err == nil {
-		failures = append(failures, "expected error for max_results <= 0")
+	for _, probe := range cases {
+		_, err := callListExpiring(ctx.client, &probe.start, &probe.end, &probe.limit)
+		var failure *btcjson.RPCError
+		switch {
+		case err == nil:
+			failures = append(failures, probe.name+" was accepted")
+		case !errors.As(err, &failure) || failure.Code != btcjson.ErrRPCInvalidParameter:
+			failures = append(failures, fmt.Sprintf("%s returned an unexpected error: %v", probe.name, err))
+		}
 	}
 
 	details := map[string]interface{}{
-		"checks": 3,
+		"checks": len(cases),
 		"failed": len(failures),
 	}
 
