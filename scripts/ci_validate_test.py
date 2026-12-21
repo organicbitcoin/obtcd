@@ -118,5 +118,31 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn("All selected local workflow simulations passed", run.stdout)
 
 
+    def test_existing_files_survive_success_and_failure(self):
+        for fail in ("", "go run ", "make unit-cover"):
+            with self.subTest(fail=fail):
+                for name in ("validate_obtc_local.go", "btcec/coverage.txt.bak"):
+                    (self.root / name).write_bytes(b"keep this file")
+                run = self.invoke(fail)
+                self.assertEqual(run.returncode == 0, not fail, run.stdout)
+                for name in ("validate_obtc_local.go", "btcec/coverage.txt.bak"):
+                    path = self.root / name
+                    self.assertTrue(path.exists(), name)
+                    self.assertEqual(path.read_bytes(), b"keep this file")
+                self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_docker_only_leaves_go_inputs_alone(self):
+        original = self.root / "validate_obtc_local.go"
+        original.write_bytes(b"untouched")
+        run = self.invoke("", "--docker-only")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertTrue(original.exists())
+        self.assertEqual(original.read_bytes(), b"untouched")
+        calls = self.calls.read_text(encoding="utf-8")
+        self.assertIn("docker buildx build ", calls)
+        self.assertNotIn("make ", calls)
+        self.assertNotIn("go run", calls)
+
+
 if __name__ == "__main__":
     unittest.main()

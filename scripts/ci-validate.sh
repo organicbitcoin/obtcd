@@ -128,25 +128,16 @@ require_command bash
 
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/obtc-ci.XXXXXX")"
 go_cache_root="${OBTC_GO_CACHE_ROOT:-${TMPDIR:-/tmp}/obtc-go-cache}"
-validate_file="${repo_root}/validate_obtc_local.go"
-btcec_coverage_backup_existed=0
+validate_file="${tmp_root}/validate_obtc_local.go"
 
 export GOCACHE="${GOCACHE:-${go_cache_root}/build}"
 export GOTMPDIR="${GOTMPDIR:-${go_cache_root}/tmp}"
-mkdir -p "${GOCACHE}" "${GOTMPDIR}"
-
-if [[ -e btcec/coverage.txt.bak ]]; then
-    btcec_coverage_backup_existed=1
-fi
 
 cleanup() {
     rm -rf "${tmp_root}"
-    rm -f "${validate_file}"
-    if [[ "${btcec_coverage_backup_existed}" -eq 0 ]]; then
-        rm -f btcec/coverage.txt.bak
-    fi
 }
 trap cleanup EXIT
+mkdir -p "${GOCACHE}" "${GOTMPDIR}"
 
 check_go_version() {
     local expected current
@@ -234,7 +225,6 @@ func main() {
 }
 EOF
     go run "${validate_file}" || return 1
-    rm -f "${validate_file}" || return 1
 
     run_cmd "Listing scripts directory" ls -la scripts/ || return 1
 
