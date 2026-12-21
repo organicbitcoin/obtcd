@@ -372,6 +372,9 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 	if err != nil {
 		return nil, nil, fmt.Errorf("get block %s: %w", blockHash, err)
 	}
+	if err := checkTransactionList(block, height); err != nil {
+		return nil, nil, err
+	}
 	if cfg.BlockCacheDir != "" {
 		if err := writeCachedBlock(cfg, net, height, blockHash, block); err != nil {
 			return nil, nil, err
@@ -543,7 +546,23 @@ func readCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *chai
 	if got := block.BlockHash(); got != *hash {
 		return nil, fmt.Errorf("cached block %d has hash %s, expected %s", height, got, hash)
 	}
+	if err := checkTransactionList(&block, height); err != nil {
+		return nil, err
+	}
 	return &block, nil
+}
+
+// The block hash covers the header. Check the transaction list as well
+// before trusting a cached body or populating the cache from an RPC.
+func checkTransactionList(block *wire.MsgBlock, height int32) error {
+	var root chainhash.Hash
+	if len(block.Transactions) > 0 {
+		root = blockchain.CalcMerkleRoot(btcutil.NewBlock(block).Transactions(), false)
+	}
+	if root != block.Header.MerkleRoot {
+		return fmt.Errorf("transaction list does not match the header at height %d", height)
+	}
+	return nil
 }
 
 func writeCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *chainhash.Hash, block *wire.MsgBlock) error {

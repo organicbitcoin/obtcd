@@ -121,3 +121,25 @@ func TestCacheWriteRefusesLinksAndMissingParents(t *testing.T) {
 		t.Error("replaced a linked cache entry")
 	}
 }
+
+func TestCacheChecksTransactionsAgainstHeader(t *testing.T) {
+	cfg := cachedGenesis(t)
+	id := testNet.GenesisHash
+	path := cachedBlockPath(cfg, testNet, 0, id)
+	for _, edit := range []func(*wire.MsgBlock){
+		func(block *wire.MsgBlock) { block.Transactions[0].TxOut[0].Value-- },
+		func(block *wire.MsgBlock) { block.Transactions = nil },
+	} {
+		b := testNet.GenesisBlock.Copy()
+		edit(b)
+		if b.BlockHash() != *id {
+			t.Fatal("fixture changed block header")
+		}
+		if err := os.WriteFile(path, blockBytes(t, b), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readCachedBlock(cfg, testNet, 0, id); err == nil {
+			t.Error("accepted a different transaction list under a matching header")
+		}
+	}
+}
