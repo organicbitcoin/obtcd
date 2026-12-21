@@ -5,9 +5,11 @@
 package rpcclient
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
@@ -380,19 +382,15 @@ func (r FutureSubmitBlockResult) Receive() error {
 	if err != nil {
 		return err
 	}
-
-	if string(res) != "null" {
-		var result string
-		err = json.Unmarshal(res, &result)
-		if err != nil {
-			return err
-		}
-
-		return errors.New(result)
+	// A JSON null means acceptance. Rejections are strings.
+	var reason *string
+	if err := json.Unmarshal(res, &reason); err != nil {
+		return err
 	}
-
+	if reason != nil {
+		return errors.New(*reason)
+	}
 	return nil
-
 }
 
 // SubmitBlockAsync returns an instance of a type that can be used to get the
@@ -401,16 +399,23 @@ func (r FutureSubmitBlockResult) Receive() error {
 //
 // See SubmitBlock for the blocking version and more details.
 func (c *Client) SubmitBlockAsync(block *btcutil.Block, options *btcjson.SubmitBlockOptions) FutureSubmitBlockResult {
-	blockHex := ""
-	if block != nil {
-		blockBytes, err := block.Bytes()
-		if err != nil {
-			return newFutureError(err)
-		}
-
-		blockHex = hex.EncodeToString(blockBytes)
+	if block == nil || block.MsgBlock() == nil {
+		return newFutureError(fmt.Errorf("%w: missing block", ErrInvalidParam))
 	}
-
+	msg := block.MsgBlock()
+	for i, tx := range msg.Transactions {
+		if err := checkRPCTransaction(tx); err != nil {
+			return newFutureError(fmt.Errorf("block transaction %d: %w", i, err))
+		}
+	}
+	// Block.Bytes populates a cache on the caller's block. Serialize
+	// directly into request-local storage for concurrent submissions.
+	var encoded bytes.Buffer
+	encoded.Grow(msg.SerializeSize())
+	if err := msg.Serialize(&encoded); err != nil {
+		return newFutureError(err)
+	}
+	blockHex := hex.EncodeToString(encoded.Bytes())
 	cmd := btcjson.NewSubmitBlockCmd(blockHex, options)
 	return c.SendCmd(cmd)
 }

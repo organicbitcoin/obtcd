@@ -65,21 +65,27 @@ func (s SigHashType) String() string {
 	return string(s)
 }
 
-// serializeRPCTransaction checks pointers before SerializeSize walks
-// them. The encoded copy belongs to the request.
-func serializeRPCTransaction(tx *wire.MsgTx) ([]byte, error) {
+// checkRPCTransaction checks pointers before SerializeSize walks them.
+func checkRPCTransaction(tx *wire.MsgTx) error {
 	if tx == nil {
-		return nil, fmt.Errorf("%w: missing transaction", ErrInvalidParam)
+		return fmt.Errorf("%w: missing transaction", ErrInvalidParam)
 	}
 	for i, in := range tx.TxIn {
 		if in == nil {
-			return nil, fmt.Errorf("%w: missing input %d", ErrInvalidParam, i)
+			return fmt.Errorf("%w: missing input %d", ErrInvalidParam, i)
 		}
 	}
 	for i, out := range tx.TxOut {
 		if out == nil {
-			return nil, fmt.Errorf("%w: missing output %d", ErrInvalidParam, i)
+			return fmt.Errorf("%w: missing output %d", ErrInvalidParam, i)
 		}
+	}
+	return nil
+}
+
+func serializeRPCTransaction(tx *wire.MsgTx) ([]byte, error) {
+	if err := checkRPCTransaction(tx); err != nil {
+		return nil, err
 	}
 	var buf bytes.Buffer
 	buf.Grow(tx.SerializeSize())
