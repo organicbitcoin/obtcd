@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -220,4 +221,116 @@ func TestMirrorFailureKeepsPrimaryState(t *testing.T) {
 	for _, msg := range []string{"Already have transaction", "already exists", "already in the mempool"} {
 		require.True(t, isIgnorableMirrorErr(errors.New(msg)))
 	}
+}
+
+func TestPrepareStateLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "main.json")
+	recipient := filepath.Join(dir, "peer.json")
+	host := simulatorEndpoint(t,
+		simulationRPC{"getcurrentnet", `[]`, ""},
+		simulationRPC{"getmempoolinfo", `[]`, `{"size":0,"bytes":0}`},
+		simulationRPC{"getmempoolinfo", `[]`, ""},
+	)
+	args := []string{"prepare", "--statefile=" + primary, "--network=obtcregtest",
+		"--recipient-statefile=" + recipient, "--recipient-seed-tag=recipient", "--rpcserver=" + host}
+	require.ErrorContains(t, run(append(args, "--mirror-rpcserver=bad:port")), "mirror rpc")
+	require.ErrorContains(t, run(append(args, "--utxos=1")), "operation failed")
+	require.NoFileExists(t, primary)
+	require.NoFileExists(t, recipient)
+	require.NoError(t, os.WriteFile(recipient, []byte(`{}`), 0o600))
+	require.ErrorContains(t, run(args), "next_index")
+	require.NoFileExists(t, primary)
+	require.NoError(t, os.WriteFile(recipient, []byte(`{"next_index":4}`), 0o600))
+	// A zero target requires no block generation or payments.
+	require.NoError(t, run(append(args, "--utxos=0")))
+	first, err := readState(primary)
+	require.NoError(t, err)
+	second, err := readState(recipient)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, first.NextIndex)
+	require.EqualValues(t, 4, second.NextIndex)
+	require.NotEmpty(t, first.MiningAddress)
+	require.NotEqual(t, first.MiningAddress, second.MiningAddress)
+	require.Equal(t, chaincfg.ObtcRegTestParams.Name, second.Network)
+	require.ErrorContains(t, run(append(args, "--utxos=0")), "get mempool info")
+	for _, path := range []string{primary, recipient} {
+		release, err := lockStateFile(path, 0)
+		require.NoError(t, err)
+		release()
+	}
+}
+
+func TestCommandOutputFailures(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	args := []string{"--statefile=" + path, "--network=obtcregtest"}
+	w := newTestWalletWithNet(t, &chaincfg.ObtcRegTestParams)
+	statusHost, _ := snapshotServer(t, w, "stable")
+	prepareHost := simulatorEndpoint(t,
+		simulationRPC{"getmempoolinfo", `[]`, `{"size":0,"bytes":0}`})
+
+	// Use a closed file so the failure is deterministic even on systems
+	// that deliver SIGPIPE for a closed standard output pipe.
+	f, err := os.CreateTemp(dir, "closed")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	previous := os.Stdout
+	defer func() { os.Stdout = previous }()
+	os.Stdout = f
+	miningErr := runMiningAddr(args)
+	statusErr := runStatus(append(args, "--rpcserver="+statusHost))
+	require.NoFileExists(t, path)
+	newErr := runNewAddr(args)
+	prepareErr := runPrepare(append(args, "--rpcserver="+prepareHost, "--utxos=0"))
+
+	// Losing the output cannot roll back a published address or leave
+	// the next command waiting on a lock.
+	saved, err := readState(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, saved.NextIndex)
+	release, err := lockStateFile(path, 0)
+	require.NoError(t, err)
+	release()
+	for name, err := range map[string]error{
+		"miningaddr": miningErr, "status": statusErr,
+		"newaddr": newErr, "prepare": prepareErr,
+	} {
+		if !errors.Is(err, os.ErrClosed) {
+			t.Errorf("%s lost the output failure: got %v", name, err)
+		}
+	}
+}
+
+func TestCommandSummaries(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "primary.json")
+	recipient := filepath.Join(dir, "other wallet.json")
+	args := []string{"--statefile=" + path, "--network=obtcregtest"}
+	w := newTestWalletWithNet(t, &chaincfg.ObtcRegTestParams)
+	address, err := w.km.miningAddress()
+	require.NoError(t, err)
+	statusHost, _ := snapshotServer(t, w, "stable")
+	prepareHost := simulatorEndpoint(t,
+		simulationRPC{"getmempoolinfo", `[]`, `{"size":3,"bytes":700}`})
+
+	out, err := os.CreateTemp(dir, "summaries")
+	require.NoError(t, err)
+	previous := os.Stdout
+	defer func() { os.Stdout = previous }()
+	os.Stdout = out
+	statusErr := runStatus(append(args, "--rpcserver="+statusHost))
+	prepareErr := runPrepare(append(args, "--rpcserver="+prepareHost, "--utxos=0",
+		"--recipient-statefile="+recipient, "--recipient-seed-tag=recipient"))
+	require.NoError(t, out.Close())
+	require.NoError(t, statusErr)
+	require.NoError(t, prepareErr)
+	got, err := os.ReadFile(out.Name())
+	require.NoError(t, err)
+	// Keep the line-oriented output used by scripts, including paths
+	// with spaces. Status uses its snapshot, prepare the post-save count.
+	want := "network=obtcregtest\nheight=1\nmining_address=" + address.EncodeAddress() +
+		"\nnext_index=1\nconfirmed_utxos=0\nspendable_utxos=0\nspendable_balance_sat=0\nmempool_txs=2\n" +
+		"prepared_utxos=0\nprepared_balance_sat=0\nmempool_txs=3\nrecipient_statefile=" + recipient + "\n"
+	require.Equal(t, want, string(got))
 }

@@ -917,8 +917,10 @@ func runNewAddr(args []string) error {
 		return err
 	}
 
-	_, err = fmt.Fprintln(os.Stdout, addr.EncodeAddress())
-	return err
+	if _, err := fmt.Fprintln(os.Stdout, addr.EncodeAddress()); err != nil {
+		return fmt.Errorf("address index saved but could not print address: %w", err)
+	}
+	return nil
 }
 
 func runStatus(args []string) error {
@@ -945,15 +947,13 @@ func runStatus(args []string) error {
 		return err
 	}
 
-	fmt.Printf("network=%s\n", sim.net.Name)
-	fmt.Printf("height=%d\n", sim.wallet.currentHeight)
-	fmt.Printf("mining_address=%s\n", addr.EncodeAddress())
-	fmt.Printf("next_index=%d\n", sim.wallet.km.nextIndex)
-	fmt.Printf("confirmed_utxos=%d\n", sim.wallet.totalConfirmedCount())
-	fmt.Printf("spendable_utxos=%d\n", sim.wallet.spendableCount())
-	fmt.Printf("spendable_balance_sat=%d\n", int64(sim.wallet.spendableBalance()))
-	fmt.Printf("mempool_txs=%d\n", mempoolCount)
-	return nil
+	_, err = fmt.Fprintf(os.Stdout,
+		"network=%s\nheight=%d\nmining_address=%s\nnext_index=%d\n"+
+			"confirmed_utxos=%d\nspendable_utxos=%d\nspendable_balance_sat=%d\nmempool_txs=%d\n",
+		sim.net.Name, sim.wallet.currentHeight, addr.EncodeAddress(), sim.wallet.km.nextIndex,
+		sim.wallet.totalConfirmedCount(), sim.wallet.spendableCount(),
+		int64(sim.wallet.spendableBalance()), mempoolCount)
+	return err
 }
 
 func runPrepare(args []string) error {
@@ -1012,11 +1012,14 @@ func runPrepare(args []string) error {
 		return err
 	}
 
-	fmt.Printf("prepared_utxos=%d\n", recipientWallet.spendableCount())
-	fmt.Printf("prepared_balance_sat=%d\n", int64(recipientWallet.spendableBalance()))
-	fmt.Printf("mempool_txs=%d\n", mempoolCount)
-	if recipientStateFile != "" {
-		fmt.Printf("recipient_statefile=%s\n", recipientStateFile)
+	_, err = fmt.Fprintf(os.Stdout,
+		"prepared_utxos=%d\nprepared_balance_sat=%d\nmempool_txs=%d\n",
+		recipientWallet.spendableCount(), int64(recipientWallet.spendableBalance()), mempoolCount)
+	if err == nil && recipientStateFile != "" {
+		_, err = fmt.Fprintf(os.Stdout, "recipient_statefile=%s\n", recipientStateFile)
+	}
+	if err != nil {
+		return fmt.Errorf("wallet state saved but could not print prepare result: %w", err)
 	}
 	return nil
 }
