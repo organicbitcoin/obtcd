@@ -155,3 +155,37 @@ func TestAddressInfoEmbeddedFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"address":"other","embedded":null}`), &result))
 	require.Equal(t, GetAddressInfoResult{embeddedAddressInfo: embeddedAddressInfo{Address: "other"}}, result)
 }
+
+func TestWalletScanningVariants(t *testing.T) {
+	var state ScanningOrFalse
+	for _, tc := range []struct {
+		input string
+		want  any
+	}{
+		{`false`, false},
+		{`true`, true},
+		{`{"duration":0,"progress":0}`, ScanProgress{}},
+		{`{"progress":0.5,"duration":2,"extra":1}`, ScanProgress{Duration: 2, Progress: 0.5}},
+		{`{"progress":1,"duration":2}`, ScanProgress{Duration: 2, Progress: 1}},
+	} {
+		require.NoError(t, json.Unmarshal([]byte(tc.input), &state))
+		require.Equal(t, tc.want, state.Value)
+		raw, err := json.Marshal(state)
+		require.NoError(t, err)
+		var roundTrip ScanningOrFalse
+		require.NoError(t, json.Unmarshal(raw, &roundTrip))
+		require.Equal(t, state, roundTrip)
+	}
+	for _, input := range []string{
+		`{}`, `null`, `"false"`, `0`, `[]`,
+		`{"duration":1}`, `{"progress":0}`,
+		`{"duration":null,"progress":0}`, `{"duration":2,"progress":null}`,
+		`{"duration":1,"progress":"0.5"}`, `{"duration":true,"progress":1}`,
+		`{"duration":1.5,"progress":0}`, `{"duration":1e25,"progress":0}`,
+		`{"duration":-1,"progress":0}`, `{"duration":0,"progress":-1}`, `{"duration":1,"progress":1.01}`,
+	} {
+		before := state
+		require.Error(t, json.Unmarshal([]byte(input), &state), input)
+		require.Equal(t, before, state, input)
+	}
+}

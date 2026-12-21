@@ -5,6 +5,7 @@
 package btcjson
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -135,10 +136,12 @@ type GetTransactionResult struct {
 	Hex             string                        `json:"hex"`
 }
 
+// ScanningOrFalse holds a boolean status or the current wallet scan progress.
 type ScanningOrFalse struct {
 	Value interface{}
 }
 
+// ScanProgress reports the elapsed seconds and the fraction completed.
 type ScanProgress struct {
 	Duration int     `json:"duration"`
 	Progress float64 `json:"progress"`
@@ -149,25 +152,31 @@ func (h ScanningOrFalse) MarshalJSON() ([]byte, error) {
 	return json.Marshal(h.Value)
 }
 
-// UnmarshalJSON implements the json.Unmarshaler interface
+// UnmarshalJSON accepts the legacy boolean or a complete progress report.
 func (h *ScanningOrFalse) UnmarshalJSON(data []byte) error {
-	var unmarshalled interface{}
-	if err := json.Unmarshal(data, &unmarshalled); err != nil {
+	switch string(bytes.TrimSpace(data)) {
+	case "false":
+		h.Value = false
+		return nil
+	case "true":
+		h.Value = true
+		return nil
+	}
+
+	var scan struct {
+		Duration *int     `json:"duration"`
+		Progress *float64 `json:"progress"`
+	}
+	if err := json.Unmarshal(data, &scan); err != nil {
 		return err
 	}
-
-	switch v := unmarshalled.(type) {
-	case bool:
-		h.Value = v
-	case map[string]interface{}:
-		h.Value = ScanProgress{
-			Duration: int(v["duration"].(float64)),
-			Progress: v["progress"].(float64),
-		}
-	default:
-		return fmt.Errorf("invalid scanning value: %v", unmarshalled)
+	if scan.Duration == nil || scan.Progress == nil {
+		return fmt.Errorf("incomplete wallet scan progress")
 	}
-
+	if *scan.Duration < 0 || *scan.Progress < 0 || *scan.Progress > 1 {
+		return fmt.Errorf("wallet scan progress out of range")
+	}
+	h.Value = ScanProgress{Duration: *scan.Duration, Progress: *scan.Progress}
 	return nil
 }
 
