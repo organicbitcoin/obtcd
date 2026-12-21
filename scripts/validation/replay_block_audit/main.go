@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"os"
@@ -115,6 +116,7 @@ type auditCheckpoint struct {
 	Accumulator        string           `json:"accumulator"`
 	Report             auditReport      `json:"report"`
 	LiveUTXOs          []checkpointUTXO `json:"live_utxos"`
+	LiveCRC            *uint32          `json:"live_utxos_crc32c,omitempty"`
 }
 
 // A zero output index, zero value, empty script and false coinbase flag
@@ -702,6 +704,21 @@ func shouldWriteCheckpoint(cfg *config, height int32) bool {
 		(cfg.CheckpointEvery > 0 && height%cfg.CheckpointEvery == 0))
 }
 
+// Version 1 originally carried no checksum for amounts, scripts or
+// coinbase flags. New files add CRC32C over the sorted, compact JSON
+// rows (one newline per row), without allocating a second full payload.
+// This detects accidental damage. It does not authenticate the file.
+func liveChecksum(rows []checkpointUTXO) (uint32, error) {
+	h := crc32.New(crc32.MakeTable(crc32.Castagnoli))
+	enc := json.NewEncoder(h)
+	for i := range rows {
+		if err := enc.Encode(&rows[i]); err != nil {
+			return 0, err
+		}
+	}
+	return h.Sum32(), nil
+}
+
 func saveCheckpoint(cfg *config, a *replayAuditor, completedHeight, tipHeight int32) error {
 	accumulator := a.accumulator.Serialize()
 	prevHash := ""
@@ -721,6 +738,11 @@ func saveCheckpoint(cfg *config, a *replayAuditor, completedHeight, tipHeight in
 		Report:             a.report,
 		LiveUTXOs:          checkpointUTXOs(a.liveUTXOs),
 	}
+	checksum, err := liveChecksum(cp.LiveUTXOs)
+	if err != nil {
+		return fmt.Errorf("checksum checkpoint: %w", err)
+	}
+	cp.LiveCRC = &checksum
 	path := filepath.Clean(cfg.CheckpointFile)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create checkpoint dir: %w", err)
@@ -835,6 +857,15 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 	liveUTXOs, err := restoreCheckpointUTXOs(cp.LiveUTXOs, cp.CompletedHeight)
 	if err != nil {
 		return nil, -1, err
+	}
+	if cp.LiveCRC != nil {
+		checksum, err := liveChecksum(cp.LiveUTXOs)
+		if err != nil {
+			return nil, -1, fmt.Errorf("checksum checkpoint: %w", err)
+		}
+		if checksum != *cp.LiveCRC {
+			return nil, -1, errors.New("checkpoint live UTXO checksum mismatch")
+		}
 	}
 	// The saved accumulator and the live rows must describe the same
 	// set of outpoints and expiry heights. Rebuild once on resume, not

@@ -109,6 +109,7 @@ func TestCheckpointLiveSetMatchesAccumulator(t *testing.T) {
 	for _, edit := range []string{"dropped row", "replaced ID", "different set"} {
 		t.Run(edit, func(t *testing.T) {
 			cp := valid
+			cp.LiveCRC = nil // A legacy checkpoint still has the expiry accumulator.
 			cp.LiveUTXOs = append([]checkpointUTXO{}, valid.LiveUTXOs...)
 			switch edit {
 			case "dropped row":
