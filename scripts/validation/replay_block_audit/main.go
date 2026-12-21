@@ -88,13 +88,13 @@ type auditSummary struct {
 	StartHeight         int32            `json:"start_height"`
 	EndHeight           int32            `json:"end_height"`
 	TipHeight           int32            `json:"tip_height"`
-	AuditedBlocks       int              `json:"audited_blocks"`
-	ReapBlocks          int              `json:"reap_blocks"`
+	AuditedBlocks       int64            `json:"audited_blocks"`
+	ReapBlocks          int64            `json:"reap_blocks"`
 	MaxReapInputs       int              `json:"max_reap_inputs"`
 	MaxBlockTxs         int              `json:"max_block_txs"`
-	IssueCount          int              `json:"issue_count"`
-	ConsensusIssueCount int              `json:"consensus_issue_count"`
-	AuditIssueCount     int              `json:"audit_issue_count"`
+	IssueCount          int64            `json:"issue_count"`
+	ConsensusIssueCount int64            `json:"consensus_issue_count"`
+	AuditIssueCount     int64            `json:"audit_issue_count"`
 	HeavyReapBlocks     []heavyReapBlock `json:"heavy_reap_blocks,omitempty"`
 }
 
@@ -734,6 +734,27 @@ func (cp *auditCheckpoint) validateHeader(cfg *config, net *chaincfg.Params) (*c
 	return hash, nil
 }
 
+func (cp *auditCheckpoint) validateSummary() error {
+	s := &cp.Report.Summary
+	// Check the saved bounds before extending a report to a newer tip.
+	count := max(int64(0), int64(cp.CompletedHeight)-int64(cp.StartHeight)+1)
+	if s.StartHeight != cp.StartHeight || s.EndHeight != cp.EndHeight || s.TipHeight != cp.TipHeight ||
+		s.AuditedBlocks != count {
+		return errors.New("checkpoint report does not match the saved block range")
+	}
+	if s.ReapBlocks < 0 || s.MaxReapInputs < 0 || s.MaxBlockTxs < 0 ||
+		(s.ReapBlocks == 0 && (s.MaxReapInputs != 0 || len(s.HeavyReapBlocks) > 0)) {
+		return errors.New("invalid checkpoint block statistics")
+	}
+	// Subtraction after ordering avoids overflow on inconsistent totals.
+	if s.ConsensusIssueCount < 0 || s.ConsensusIssueCount > s.IssueCount ||
+		s.AuditIssueCount != s.IssueCount-s.ConsensusIssueCount ||
+		int64(len(cp.Report.FirstIssues)) > s.IssueCount {
+		return errors.New("inconsistent checkpoint issue totals")
+	}
+	return nil
+}
+
 func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replayAuditor, int32, error) {
 	path := filepath.Clean(cfg.CheckpointFile)
 	payload, err := os.ReadFile(path)
@@ -746,6 +767,10 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 	// Zero is a valid height. Preseed negative values so missing or null
 	// fields cannot be mistaken for an explicit genesis boundary.
 	cp := auditCheckpoint{StartHeight: -1, EndHeight: -1, TipHeight: -1, CompletedHeight: -1}
+	cp.Report.Summary = auditSummary{
+		StartHeight: -1, EndHeight: -1, TipHeight: -1, AuditedBlocks: -1, ReapBlocks: -1,
+		MaxReapInputs: -1, MaxBlockTxs: -1, IssueCount: -1, ConsensusIssueCount: -1, AuditIssueCount: -1,
+	}
 	if err := json.Unmarshal(payload, &cp); err != nil {
 		return nil, -1, fmt.Errorf("decode checkpoint: %w", err)
 	}
@@ -754,6 +779,9 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 		return nil, -1, err
 	}
 
+	if err := cp.validateSummary(); err != nil {
+		return nil, -1, err
+	}
 	accumulatorBytes, err := hex.DecodeString(cp.Accumulator)
 	if err != nil {
 		return nil, -1, fmt.Errorf("decode checkpoint accumulator: %w", err)
