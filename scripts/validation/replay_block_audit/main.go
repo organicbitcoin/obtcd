@@ -679,20 +679,12 @@ func saveCheckpoint(cfg *config, a *replayAuditor, completedHeight, tipHeight in
 		Report:             a.report,
 		LiveUTXOs:          checkpointUTXOs(a.liveUTXOs),
 	}
-	payload, err := json.MarshalIndent(cp, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal checkpoint: %w", err)
-	}
 	path := filepath.Clean(cfg.CheckpointFile)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create checkpoint dir: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+	if err := validationfile.WriteJSON(path, cp); err != nil {
 		return fmt.Errorf("write checkpoint: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("commit checkpoint: %w", err)
 	}
 	if cfg.Verbose {
 		fmt.Fprintf(cfg.logOutput, "[audit] checkpoint height=%d path=%s utxos=%d\n",
