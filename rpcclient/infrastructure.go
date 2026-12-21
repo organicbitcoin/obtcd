@@ -591,9 +591,27 @@ func NewFutureError(err error) chan *Response {
 // futureResult and the error in the reply from the server.  This will block
 // until the result is available on the passed channel.
 func ReceiveFuture(f chan *Response) ([]byte, error) {
-	// Wait for a response on the returned channel.
+	r, err := receiveResponse(f)
+	if err != nil {
+		return nil, err
+	}
+	return r.result, nil
+}
+
+// Channel-backed futures are public types and can also be constructed by
+// callers. Neither a nil channel nor a closed one can deliver a response.
+func receiveResponse(f chan *Response) (*Response, error) {
+	if f == nil {
+		return nil, fmt.Errorf("%w: nil RPC future", ErrInvalidParam)
+	}
 	r := <-f
-	return r.result, r.err
+	if r == nil {
+		return nil, errors.New("RPC future has no response")
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r, nil
 }
 
 // sendRequest sends the passed json request to the associated server using the
