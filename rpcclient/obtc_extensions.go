@@ -7,6 +7,7 @@ package rpcclient
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
 )
@@ -93,16 +94,23 @@ type FutureGetReapPlanResult chan *Response
 // Receive waits for the Response promised by the future and returns the REAP
 // dry-run plan.
 func (r FutureGetReapPlanResult) Receive() (*btcjson.GetReapPlanResult, error) {
-	res, err := ReceiveFuture(r)
+	plan, err := receiveJSON[*btcjson.GetReapPlanResult](r, "height", "enabled", "active",
+		"picked", "tax_total", "refund_total", "est_weight")
 	if err != nil {
 		return nil, err
 	}
-
-	var result btcjson.GetReapPlanResult
-	if err := json.Unmarshal(res, &result); err != nil {
-		return nil, err
+	if plan.Height < 0 || plan.Picked < 0 || plan.TaxTotal < 0 || plan.RefundTotal < 0 || plan.EstWeight < 0 {
+		return nil, errors.New("negative height or totals in REAP preview")
 	}
-	return &result, nil
+	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
+		return nil, errors.New("inconsistent REAP preview status")
+	}
+	if plan.Picked > 0 || plan.MarkerHash != "" {
+		if _, err := decodeChainHash(plan.MarkerHash); err != nil {
+			return nil, fmt.Errorf("invalid REAP marker: %w", err)
+		}
+	}
+	return plan, nil
 }
 
 // GetReapPlanAsync returns an instance of a type that can be used to get the
@@ -130,16 +138,23 @@ type FutureGetExpiryCommitmentResult chan *Response
 // Receive waits for the Response promised by the future and returns the expiry
 // commitment snapshot.
 func (r FutureGetExpiryCommitmentResult) Receive() (*btcjson.GetExpiryCommitmentResult, error) {
-	res, err := ReceiveFuture(r)
+	tip, err := receiveJSON[*btcjson.GetExpiryCommitmentResult](r, "enabled", "tip_height",
+		"enable_at_height", "active", "active_at_next_height")
 	if err != nil {
 		return nil, err
 	}
-
-	var result btcjson.GetExpiryCommitmentResult
-	if err := json.Unmarshal(res, &result); err != nil {
-		return nil, err
+	if tip.TipHeight < -1 || !tip.Enabled && (tip.Active || tip.ActiveAtNextHeight) {
+		return nil, errors.New("inconsistent expiry commitment status")
 	}
-	return &result, nil
+	if tip.Enabled {
+		if _, err := decodeChainHash(tip.Root); err != nil {
+			return nil, fmt.Errorf("invalid expiry commitment root: %w", err)
+		}
+		if _, err := decodeChainHash(tip.TipHash); err != nil {
+			return nil, fmt.Errorf("invalid expiry commitment tip: %w", err)
+		}
+	}
+	return tip, nil
 }
 
 // GetExpiryCommitmentAsync returns an instance of a type that can be used to

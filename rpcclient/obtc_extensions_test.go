@@ -85,3 +85,52 @@ func TestExpiryIndexStatsReplies(t *testing.T) {
 	require.ErrorIs(t, err, offline)
 	require.Nil(t, got)
 }
+
+func TestExpiryReapPreview(t *testing.T) {
+	for _, want := range []btcjson.GetReapPlanResult{
+		{Height: 1, Reason: "disabled"},
+		{Height: 99, Enabled: true, Reason: "not yet active"},
+		{Height: 100, Enabled: true, Active: true},
+	} {
+		got, err := FutureGetReapPlanResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
+	for _, data := range []string{"null", "{}", `{"height":0,"enabled":false}`,
+		replyJSON(t, btcjson.GetReapPlanResult{Height: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{Active: true}),
+		replyJSON(t, btcjson.GetReapPlanResult{Picked: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{TaxTotal: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{RefundTotal: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{EstWeight: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{Enabled: true, Active: true, Picked: 1, MarkerHash: "00"}),
+		replyJSON(t, btcjson.GetReapPlanResult{Enabled: true, Active: true, Picked: 1}),
+	} {
+		got, err := FutureGetReapPlanResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+}
+
+func TestExpiryCommitmentReplies(t *testing.T) {
+	id := strings.Repeat("AB", 32)
+	for _, want := range []btcjson.GetExpiryCommitmentResult{
+		{},
+		{Enabled: true, Root: id, TipHash: id, TipHeight: 0, EnableAtHeight: 1, ActiveAtNextHeight: true},
+		{Enabled: true, Root: id, TipHash: id, TipHeight: math.MaxInt32, Active: true, ActiveAtNextHeight: true},
+	} {
+		got, err := FutureGetExpiryCommitmentResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
+	for _, data := range []string{"null", "{}", `{"enabled":true}`,
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Enabled: true, Root: "ab", TipHash: id}),
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Enabled: true, Root: id, TipHash: strings.Repeat("z", 64)}),
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Enabled: true, Root: id, TipHash: id, TipHeight: -2}),
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Active: true}),
+	} {
+		got, err := FutureGetExpiryCommitmentResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+}
