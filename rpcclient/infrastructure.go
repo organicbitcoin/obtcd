@@ -108,8 +108,9 @@ type jsonRequest struct {
 	marshalledJSON []byte
 	responseChan   chan *Response
 	replyContext
-	isBatch bool // HTTP envelope containing multiple RPCs
-	restore bool // connection-specific subscription restoration
+	isBatch  bool // HTTP envelope containing multiple RPCs
+	noReplay bool // may allocate new resources or repeat a payment
+	restore  bool // connection-specific subscription restoration
 }
 
 // Client represents a Bitcoin RPC client which allows easy access to the
@@ -441,8 +442,23 @@ func (c *Client) shouldLogReadError(err error) bool {
 	return true
 }
 
-// sendPost sends one HTTP request, retrying transport failures until the
-// client shuts down or the retry limit is reached.
+// noAutomaticReplay covers commands where executing the same arguments
+// twice can create additional payments, reserve more resources, or generate
+// more blocks. This policy applies equally to typed and raw RPC calls.
+// Custom methods retain their existing retry behavior.
+func noAutomaticReplay(method string) bool {
+	switch method {
+	case "generate", "generatetoaddress",
+		"getnewaddress", "getrawchangeaddress",
+		"move", "sendfrom", "sendmany", "sendtoaddress",
+		"fundrawtransaction", "walletcreatefundedpsbt":
+		return true
+	}
+	return false
+}
+
+// sendPost retries eligible requests on transport failures until shutdown
+// or the retry limit. A missing reply does not tell us if the node ran it.
 func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 	const tries = 10
 	var httpResponse *http.Response
@@ -451,6 +467,10 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		httpReq, err := http.NewRequestWithContext(c.ctx, "POST", c.postURL, body)
 		if err != nil {
 			return nil, err
+		}
+		if jReq.noReplay {
+			// Also prevent net/http from re-posting the body on 307/308.
+			httpReq.GetBody = nil
 		}
 		httpReq.Close = true
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -468,7 +488,7 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		if err == nil {
 			break
 		}
-		if i == tries-1 {
+		if jReq.noReplay || i == tries-1 {
 			return nil, err
 		}
 
@@ -616,6 +636,7 @@ func receiveResponse(f chan *Response) (*Response, error) {
 // provided response channel for the reply.  It handles both websocket and HTTP
 // POST mode depending on the configuration of the client.
 func (c *Client) sendRequest(jReq *jsonRequest, batch bool) {
+	jReq.noReplay = noAutomaticReplay(jReq.method)
 	if c.config.HTTPPostMode && !batch {
 		c.sendPostRequest(jReq)
 		return
@@ -1337,11 +1358,13 @@ func (c *Client) Send() error {
 
 	// Reserve an entry for each submitted ID before the POST. Replies
 	// may arrive in any order.
+	var noReplay bool
 	results := make(map[uint64]*Response, requests.Len())
 	body := []byte{'['}
 	for e := requests.Front(); e != nil; e = e.Next() {
 		req := e.Value.(*jsonRequest)
 		results[req.id] = nil
+		noReplay = noReplay || req.noReplay
 		body = append(body, req.marshalledJSON...)
 		body = append(body, ',')
 	}
@@ -1352,6 +1375,7 @@ func (c *Client) Send() error {
 		marshalledJSON: body,
 		responseChan:   make(chan *Response, 1),
 		isBatch:        true,
+		noReplay:       noReplay,
 	}
 	c.sendPostRequest(batch)
 	raw, err := ReceiveFuture(batch.responseChan)

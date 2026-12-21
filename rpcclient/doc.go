@@ -90,6 +90,16 @@ will cause a deadlock as more server responses won't be read until the callback
 returns, but the callback would be waiting for a response.   Thus, any
 additional RPCs must be issued an a completely decoupled manner.
 
+# Retrying HTTP requests
+
+The client retries transport failures for most requests. It does not retry
+generate, generatetoaddress, getnewaddress, getrawchangeaddress, move,
+sendfrom, sendmany, sendtoaddress, fundrawtransaction or walletcreatefundedpsbt.
+This also applies to RawRequest with these method names and to the entire
+HTTP batch if it contains one of these calls. A failure is not proof that
+the operation failed on the server. Check the server state before repeating
+it. Custom method names are not automatically recognized as writes.
+
 # Automatic Reconnection
 
 By default, when running in websockets mode, this client will automatically
