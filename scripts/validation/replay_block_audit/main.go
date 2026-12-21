@@ -374,9 +374,17 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 	if err != nil {
 		return nil, nil, fmt.Errorf("get block hash at %d: %w", height, err)
 	}
+	var cacheErr error
 	if cfg.BlockCacheDir != "" {
-		if block, err := readCachedBlock(cfg, net, height, blockHash); err == nil {
+		block, err := readCachedBlock(cfg, net, height, blockHash)
+		if err == nil {
 			return block, blockHash, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			cacheErr = fmt.Errorf("read cached block %d: %w", height, err)
+			if cfg.Verbose {
+				fmt.Fprintf(cfg.logOutput, "[audit] ignoring invalid cache entry at height %d: %v\n", height, err)
+			}
 		}
 	}
 
@@ -384,14 +392,14 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 		return client.GetBlock(blockHash)
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("get block %s: %w", blockHash, err)
+		return nil, nil, errors.Join(cacheErr, fmt.Errorf("get block %s: %w", blockHash, err))
 	}
 	if err := checkTransactionList(block, height); err != nil {
-		return nil, nil, err
+		return nil, nil, errors.Join(cacheErr, err)
 	}
 	if cfg.BlockCacheDir != "" {
 		if err := writeCachedBlock(cfg, net, height, blockHash, block); err != nil {
-			return nil, nil, err
+			return nil, nil, errors.Join(cacheErr, err)
 		}
 	}
 	return block, blockHash, nil
