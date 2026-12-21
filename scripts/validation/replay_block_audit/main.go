@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -1331,18 +1332,52 @@ func (a *replayAuditor) auditSelection(txs []*wire.MsgTx, height int32, blockHas
 	}
 }
 
+// candidateHeap keeps the largest member of the retained prefix at
+// the root. The full expired set can be much larger than the input cap.
+type candidateHeap []blockchain.ReapPrefixCandidate
+
+func (h candidateHeap) Len() int           { return len(h) }
+func (h candidateHeap) Less(i, j int) bool { return blockchain.CompareReapCandidates(h[i], h[j]) > 0 }
+func (h candidateHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *candidateHeap) Push(x any)        { *h = append(*h, x.(blockchain.ReapPrefixCandidate)) }
+func (h *candidateHeap) Pop() any {
+	last := len(*h) - 1
+	item := (*h)[last]
+	*h = (*h)[:last]
+	return item
+}
+
+func (a *replayAuditor) candidatePrefix(height int32) []blockchain.ReapPrefixCandidate {
+	limit := min(a.reapParams.PrefixCandidateLimit(), len(a.liveUTXOs))
+	if limit == 0 {
+		return nil
+	}
+	prefix := make(candidateHeap, 0, limit)
+	for _, utxo := range a.liveUTXOs {
+		if !a.isExpiredAtHeight(utxo, height) {
+			continue
+		}
+		item := a.makeCandidate(utxo)
+		if len(prefix) < limit {
+			prefix = append(prefix, item)
+			if len(prefix) == limit {
+				heap.Init(&prefix)
+			}
+		} else if blockchain.CompareReapCandidates(item, prefix[0]) < 0 {
+			prefix[0] = item
+			heap.Fix(&prefix, 0)
+		}
+	}
+	slices.SortFunc(prefix, blockchain.CompareReapCandidates)
+	return prefix
+}
+
 func (a *replayAuditor) expectedReapInputs(height int32) ([]wire.OutPoint, error) {
 	if a.expiryParams == nil || height < a.expiryParams.EnableAtHeight {
 		return nil, nil
 	}
 
-	var candidates []blockchain.ReapPrefixCandidate
-	for _, utxo := range a.liveUTXOs {
-		if a.isExpiredAtHeight(utxo, height) {
-			candidates = append(candidates, a.makeCandidate(utxo))
-		}
-	}
-	slices.SortFunc(candidates, blockchain.CompareReapCandidates)
+	candidates := a.candidatePrefix(height)
 	// Compare against the node's default policy. Miners may choose a
 	// smaller block budget, so a different choice is an audit finding.
 	p := a.reapParams
