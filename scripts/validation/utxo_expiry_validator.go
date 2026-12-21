@@ -6,13 +6,17 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,47 +75,53 @@ type testContext struct {
 }
 
 type testCase struct {
-	name string
-	fn   func(*testContext) (map[string]interface{}, error)
+	name     string
+	required bool
+	fn       func(*testContext) (map[string]interface{}, error)
 }
 
 func main() {
-	config := parseFlags()
-
-	if err := validateConfig(config); err != nil {
-		fatalf("Configuration error: %v", err)
+	if err := runValidator(parseFlags(), os.Stdout); err != nil {
+		fatalf("%v", err)
 	}
+}
 
+func runValidator(config *Config, stdout io.Writer) error {
+	if err := validateConfig(config); err != nil {
+		return fmt.Errorf("configuration error: %w", err)
+	}
 	client, err := createRPCClient(config)
 	if err != nil {
-		fatalf("Failed to create RPC client: %v", err)
+		return fmt.Errorf("create RPC client: %w", err)
 	}
-	defer client.Shutdown()
+	defer func() {
+		client.Shutdown()
+		client.WaitForShutdown()
+	}()
 
-	tipHeight, err := getBlockCount(client)
-	if err != nil {
-		fatalf("Failed to query block count: %v", err)
+	out := bufio.NewWriter(stdout)
+	ctx := &testContext{client: client, config: config}
+	report := buildReport(ctx, runTests(ctx, out))
+	printResults(out, report.Summary)
+
+	// A failed check is precisely when operators need the JSON report.
+	// Preserve both failures if the destination is also unavailable.
+	var validationErr, reportErr error
+	if report.Summary.Failed != 0 {
+		validationErr = fmt.Errorf("%d of %d validation checks failed",
+			report.Summary.Failed, report.Summary.TotalTests)
 	}
-
-	ctx := &testContext{
-		client:    client,
-		config:    config,
-		tipHeight: tipHeight,
-	}
-
-	results := runTests(ctx)
-
-	printResults(results)
-
 	if config.OutputFile != "" {
-		report := buildReport(ctx, results)
 		if err := writeReport(config.OutputFile, report); err != nil {
-			fatalf("Failed to write report: %v", err)
-		}
-		if config.Verbose {
-			fmt.Printf("\nReport saved to: %s\n", config.OutputFile)
+			reportErr = fmt.Errorf("write validation report: %w", err)
+		} else if config.Verbose {
+			fmt.Fprintf(out, "\nReport saved to: %s\n", config.OutputFile)
 		}
 	}
+	if validationErr == nil && reportErr == nil {
+		fmt.Fprintln(out, "\n✅ Validation completed successfully!")
+	}
+	return errors.Join(validationErr, reportErr, out.Flush())
 }
 
 func parseFlags() *Config {
@@ -218,10 +228,10 @@ func createRPCClient(config *Config) (*rpcclient.Client, error) {
 	return rpcclient.New(rpcConfig, nil)
 }
 
-func runTests(ctx *testContext) []ValidationResult {
+func runTests(ctx *testContext, out *bufio.Writer) []ValidationResult {
 	tests := []testCase{
-		{name: "connectivity", fn: testConnectivity},
-		{name: "index_availability", fn: testIndexAvailability},
+		{name: "connectivity", required: true, fn: testConnectivity},
+		{name: "index_availability", required: true, fn: testIndexAvailability},
 		{name: "basic_query", fn: testBasicQuery},
 		{name: "parameter_validation", fn: testParameterValidation},
 		{name: "pagination", fn: testPagination},
@@ -238,7 +248,9 @@ func runTests(ctx *testContext) []ValidationResult {
 	results := make([]ValidationResult, 0, len(tests))
 
 	for _, test := range tests {
-		fmt.Printf("🧪 Running test: %s...", test.name)
+		fmt.Fprintf(out, "🧪 Running test: %s...", test.name)
+		// Flush errors persist until runValidator checks the final flush.
+		_ = out.Flush()
 		start := time.Now()
 		details, err := test.fn(ctx)
 		duration := time.Since(start)
@@ -254,29 +266,33 @@ func runTests(ctx *testContext) []ValidationResult {
 
 		if err != nil {
 			result.ErrorMessage = err.Error()
-			fmt.Printf(" ❌ FAILED (%s)\n", duration)
+			fmt.Fprintf(out, " ❌ FAILED (%s)\n", duration)
 			if ctx.config.Verbose {
-				fmt.Printf("   Error: %v\n", err)
+				fmt.Fprintf(out, "   Error: %v\n", err)
 			}
 		} else {
-			fmt.Printf(" ✅ PASSED (%s)\n", duration)
+			fmt.Fprintf(out, " ✅ PASSED (%s)\n", duration)
 			if ctx.config.Verbose && len(details) > 0 {
-				printDetails(details)
+				printDetails(out, details)
 			}
 		}
 
 		results = append(results, result)
+		if err != nil && test.required {
+			break
+		}
 	}
 
 	return results
 }
 
 func testConnectivity(ctx *testContext) (map[string]interface{}, error) {
-	_, err := ctx.client.GetBlockCount()
+	height, err := getBlockCount(ctx.client)
 	if err != nil {
-		return nil, fmt.Errorf("RPC connectivity test failed: %v", err)
+		return nil, fmt.Errorf("RPC connectivity test failed: %w", err)
 	}
-	return nil, nil
+	ctx.tipHeight = height
+	return map[string]interface{}{"tip_height": height}, nil
 }
 
 func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
@@ -726,32 +742,12 @@ func mustMarshal(v interface{}) json.RawMessage {
 	return json.RawMessage(data)
 }
 
-func printResults(results []ValidationResult) {
-	fmt.Printf("\n📊 Validation Summary:\n")
-	passed := 0
-	failed := 0
-	for _, result := range results {
-		if result.Success {
-			passed++
-		} else {
-			failed++
-		}
-	}
-
-	fmt.Printf("   Total Tests: %d\n", len(results))
-	fmt.Printf("   Passed: %d ✅\n", passed)
-	fmt.Printf("   Failed: %d ❌\n", failed)
-	if len(results) > 0 {
-		successRate := float64(passed) / float64(len(results)) * 100
-		fmt.Printf("   Success Rate: %.1f%%\n", successRate)
-	}
-
-	if failed == 0 {
-		fmt.Printf("\n✅ Validation completed successfully!\n")
-	} else {
-		fmt.Printf("\n❌ Some tests failed. Check OBTCD configuration and ensure --expiryindex is enabled.\n")
-		os.Exit(1)
-	}
+func printResults(out io.Writer, summary ValidationSummary) {
+	fmt.Fprintln(out, "\n📊 Validation Summary:")
+	fmt.Fprintf(out, "   Total Tests: %d\n", summary.TotalTests)
+	fmt.Fprintf(out, "   Passed: %d ✅\n", summary.Passed)
+	fmt.Fprintf(out, "   Failed: %d ❌\n", summary.Failed)
+	fmt.Fprintf(out, "   Success Rate: %.1f%%\n", summary.SuccessRate)
 }
 
 func buildReport(ctx *testContext, results []ValidationResult) ValidationReport {
@@ -806,9 +802,9 @@ func successRate(passed int, total int) float64 {
 	return float64(passed) / float64(total) * 100
 }
 
-func printDetails(details map[string]interface{}) {
-	for key, value := range details {
-		fmt.Printf("   %s: %v\n", key, value)
+func printDetails(out io.Writer, details map[string]interface{}) {
+	for _, key := range slices.Sorted(maps.Keys(details)) {
+		fmt.Fprintf(out, "   %s: %v\n", key, details[key])
 	}
 }
 
