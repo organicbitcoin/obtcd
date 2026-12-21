@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -26,7 +27,6 @@ func startupConfig(t *testing.T, ini string, args ...string) (*config, *params, 
 	require.NoError(t, os.WriteFile(file, []byte(ini), 0600))
 	previousArgs, previousHome := os.Args, defaultHomeDir
 	previousNet, previousLog := activeNetParams, logRotator
-	activeNetParams = &mainNetParams
 	defaultHomeDir = home
 	logRotator = nil
 	for _, logger := range subsystemLoggers {
@@ -277,4 +277,74 @@ func TestNodeConfigProfiles(t *testing.T) {
 		require.Equal(t, "cpu.prof", c.CPUProfile)
 		require.Equal(t, "trace.out", c.TraceProfile)
 	}
+}
+
+// Loading one set of options must not change any network template or
+// affect the defaults selected by the next invocation.
+func TestNodeConfigNetworkIsolation(t *testing.T) {
+	previous, original := activeNetParams, sigNetParams
+	defer func() { activeNetParams, sigNetParams = previous, original }()
+	activeNetParams = &obtcRegTestParams
+
+	t.Run("default after regtest", func(t *testing.T) {
+		c, network, err := startupConfig(t, "")
+		require.NoError(t, err)
+		require.Same(t, &mainNetParams, network)
+		require.Equal(t, netName(&mainNetParams), filepath.Base(c.DataDir))
+	})
+
+	t.Run("invalid options", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"--simnet", "--testnet"},
+			{"--testnet", "--profile=1"},
+			{"--signet", "--signetchallenge=xx"},
+			{"--signet", "--signetseednode=example.invalid", "--profile=1"},
+		} {
+			_, network, err := startupConfig(t, "", args...)
+			require.Error(t, err)
+			require.Same(t, &obtcRegTestParams, network)
+			require.Same(t, original.Params, sigNetParams.Params)
+		}
+	})
+
+	t.Run("network specific checks", func(t *testing.T) {
+		// The default network still enforces stall detection after a
+		// regtest invocation that was allowed to disable it.
+		_, network, err := startupConfig(t, "", "--nostalldetect")
+		require.ErrorContains(t, err, "stall handler")
+		require.Same(t, &obtcRegTestParams, network)
+
+		// A recognized Bech32 prefix can decode successfully while
+		// belonging to the previous network instead of the selected one.
+		address := func(p *params) string {
+			t.Helper()
+			a, err := btcutil.NewAddressWitnessPubKeyHash(make([]byte, 20), p.Params)
+			require.NoError(t, err)
+			return a.EncodeAddress()
+		}
+		old := address(&obtcRegTestParams)
+		c, network, err := startupConfig(t, "", "--obtctestnet", "--miningaddr="+old)
+		require.ErrorContains(t, err, "wrong network")
+		require.Nil(t, c)
+		require.Same(t, &obtcRegTestParams, network)
+
+		current := address(&obtcTestNetParams)
+		c, network, err = startupConfig(t, "", "--obtctestnet", "--miningaddr="+current)
+		require.NoError(t, err)
+		require.Same(t, &obtcTestNetParams, network)
+		require.Len(t, c.miningAddrs, 1)
+		require.Equal(t, current, c.miningAddrs[0].EncodeAddress())
+	})
+
+	t.Run("separate signet seeds", func(t *testing.T) {
+		_, first, err := startupConfig(t, "", "--signet", "--signetseednode=first.invalid")
+		require.NoError(t, err)
+		_, second, err := startupConfig(t, "", "--signet", "--signetseednode=second.invalid")
+		require.NoError(t, err)
+		require.Len(t, first.DNSSeeds, 1)
+		require.Len(t, second.DNSSeeds, 1)
+		require.Equal(t, "first.invalid", first.DNSSeeds[0].Host)
+		require.Equal(t, "second.invalid", second.DNSSeeds[0].Host)
+		require.Same(t, original.Params, sigNetParams.Params)
+	})
 }

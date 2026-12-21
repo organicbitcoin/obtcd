@@ -604,47 +604,48 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Multiple networks can't be selected simultaneously.
+	// Resolve the network locally. A rejected config must not change
+	// defaults, active parameters, or a previous signet selection.
+	selectedNet := &mainNetParams
 	numNets := 0
-	// Count number of network flags passed; assign active network params
-	// while we're at it
 	if cfg.TestNet3 {
 		numNets++
-		activeNetParams = &testNet3Params
+		selectedNet = &testNet3Params
 	}
 	if cfg.TestNet4 {
 		numNets++
-		activeNetParams = &testNet4Params
+		selectedNet = &testNet4Params
 	}
 	if cfg.RegressionTest {
 		numNets++
-		activeNetParams = &regressionNetParams
+		selectedNet = &regressionNetParams
 	}
 	if cfg.ObtcMainNet {
 		numNets++
-		activeNetParams = &obtcMainNetParams
+		selectedNet = &obtcMainNetParams
 	}
 	if cfg.ObtcMainNet72h {
 		numNets++
-		activeNetParams = &obtcMainNet72hParams
+		selectedNet = &obtcMainNet72hParams
 	}
 	if cfg.ObtcTestNet {
 		numNets++
-		activeNetParams = &obtcTestNetParams
+		selectedNet = &obtcTestNetParams
 	}
 	if cfg.ObtcRegTest {
 		numNets++
-		activeNetParams = &obtcRegTestParams
+		selectedNet = &obtcRegTestParams
 	}
 	if cfg.SimNet {
 		numNets++
 		// Also disable dns seeding on the simulation test network.
-		activeNetParams = &simNetParams
+		selectedNet = &simNetParams
 		cfg.DisableDNSSeed = true
 	}
 	if cfg.SigNet {
 		numNets++
-		activeNetParams = &sigNetParams
+		signet := sigNetParams
+		selectedNet = &signet
 
 		// Let the user overwrite the default signet parameters. The
 		// challenge defines the actual signet network to join and the
@@ -679,7 +680,7 @@ func loadConfig() (*config, []string, error) {
 		chainParams := chaincfg.CustomSignetParams(
 			sigNetChallenge, sigNetSeeds,
 		)
-		activeNetParams.Params = &chainParams
+		selectedNet.Params = &chainParams
 	}
 	if numNets > 1 {
 		str := "%s: Network params can't be used together -- " +
@@ -700,7 +701,7 @@ func loadConfig() (*config, []string, error) {
 
 	// If mainnet is active, then we won't allow the stall handler to be
 	// disabled.
-	if activeNetParams.Params.Net == wire.MainNet && cfg.DisableStallHandler {
+	if selectedNet.Params.Net == wire.MainNet && cfg.DisableStallHandler {
 		str := "%s: stall handler cannot be disabled on mainnet"
 		err := fmt.Errorf(str, funcName)
 		fmt.Fprintln(os.Stderr, err)
@@ -712,7 +713,7 @@ func loadConfig() (*config, []string, error) {
 	// according to the default of the active network. The set
 	// configuration value takes precedence over the default value for the
 	// selected network.
-	relayNonStd := activeNetParams.RelayNonStdTxs
+	relayNonStd := selectedNet.RelayNonStdTxs
 	switch {
 	case cfg.RelayNonStd && cfg.RejectNonStd:
 		str := "%s: rejectnonstd and relaynonstd cannot be used " +
@@ -735,12 +736,12 @@ func loadConfig() (*config, []string, error) {
 	// means each individual piece of serialized data does not have to
 	// worry about changing names per network and such.
 	cfg.DataDir = cleanAndExpandPath(cfg.DataDir)
-	cfg.DataDir = filepath.Join(cfg.DataDir, netName(activeNetParams))
+	cfg.DataDir = filepath.Join(cfg.DataDir, netName(selectedNet))
 
 	// Append the network type to the log directory so it is "namespaced"
 	// per network in the same fashion as the data directory.
 	cfg.LogDir = cleanAndExpandPath(cfg.LogDir)
-	cfg.LogDir = filepath.Join(cfg.LogDir, netName(activeNetParams))
+	cfg.LogDir = filepath.Join(cfg.LogDir, netName(selectedNet))
 
 	// Special show command to list supported subsystems and exit.
 	if cfg.DebugLevel == "show" {
@@ -853,7 +854,7 @@ func loadConfig() (*config, []string, error) {
 	// we are to connect to.
 	if len(cfg.Listeners) == 0 {
 		cfg.Listeners = []string{
-			net.JoinHostPort("", activeNetParams.DefaultPort),
+			net.JoinHostPort("", selectedNet.DefaultPort),
 		}
 	}
 
@@ -895,7 +896,7 @@ func loadConfig() (*config, []string, error) {
 		}
 		cfg.RPCListeners = make([]string, 0, len(addrs))
 		for _, addr := range addrs {
-			addr = net.JoinHostPort(addr, activeNetParams.rpcPort)
+			addr = net.JoinHostPort(addr, selectedNet.rpcPort)
 			cfg.RPCListeners = append(cfg.RPCListeners, addr)
 		}
 	}
@@ -1020,7 +1021,7 @@ func loadConfig() (*config, []string, error) {
 	}
 
 	// ExpiryIndex is only supported on OBTC networks.
-	if cfg.ExpiryIndex && !chaincfg.IsOBTC(activeNetParams.Params) {
+	if cfg.ExpiryIndex && !chaincfg.IsOBTC(selectedNet.Params) {
 		err := fmt.Errorf("%s: the --expiryindex option is only "+
 			"supported on OBTC networks (obtcmainnet, obtcmainnet72h, obtctestnet, obtcregtest)",
 			funcName)
@@ -1028,7 +1029,7 @@ func loadConfig() (*config, []string, error) {
 		fmt.Fprintln(os.Stderr, usageMessage)
 		return nil, nil, err
 	}
-	if cfg.ReindexExpiry && !chaincfg.IsOBTC(activeNetParams.Params) {
+	if cfg.ReindexExpiry && !chaincfg.IsOBTC(selectedNet.Params) {
 		err := fmt.Errorf("%s: the --reindex-expiry option is only "+
 			"supported on OBTC networks (obtcmainnet, obtcmainnet72h, obtctestnet, obtcregtest)",
 			funcName)
@@ -1050,7 +1051,7 @@ func loadConfig() (*config, []string, error) {
 	// Check mining addresses are valid and saved parsed versions.
 	cfg.miningAddrs = make([]btcutil.Address, 0, len(cfg.MiningAddrs))
 	for _, strAddr := range cfg.MiningAddrs {
-		addr, err := btcutil.DecodeAddress(strAddr, activeNetParams.Params)
+		addr, err := btcutil.DecodeAddress(strAddr, selectedNet.Params)
 		if err != nil {
 			str := "%s: mining address '%s' failed to decode: %v"
 			err := fmt.Errorf(str, funcName, strAddr, err)
@@ -1058,7 +1059,7 @@ func loadConfig() (*config, []string, error) {
 			fmt.Fprintln(os.Stderr, usageMessage)
 			return nil, nil, err
 		}
-		if !addr.IsForNet(activeNetParams.Params) {
+		if !addr.IsForNet(selectedNet.Params) {
 			str := "%s: mining address '%s' is on the wrong network"
 			err := fmt.Errorf(str, funcName, strAddr)
 			fmt.Fprintln(os.Stderr, err)
@@ -1082,12 +1083,12 @@ func loadConfig() (*config, []string, error) {
 	// Add default port to all listener addresses if needed and remove
 	// duplicate addresses.
 	cfg.Listeners = normalizeAddresses(cfg.Listeners,
-		activeNetParams.DefaultPort)
+		selectedNet.DefaultPort)
 
 	// Add default port to all rpc listener addresses if needed and remove
 	// duplicate addresses.
 	cfg.RPCListeners = normalizeAddresses(cfg.RPCListeners,
-		activeNetParams.rpcPort)
+		selectedNet.rpcPort)
 
 	// Only allow TLS to be disabled if the RPC is bound to localhost
 	// addresses.
@@ -1122,9 +1123,9 @@ func loadConfig() (*config, []string, error) {
 	// Add default port to all added peer addresses if needed and remove
 	// duplicate addresses.
 	cfg.AddPeers = normalizeAddresses(cfg.AddPeers,
-		activeNetParams.DefaultPort)
+		selectedNet.DefaultPort)
 	cfg.ConnectPeers = normalizeAddresses(cfg.ConnectPeers,
-		activeNetParams.DefaultPort)
+		selectedNet.DefaultPort)
 
 	// --noonion and --onion do not mix.
 	if cfg.NoOnion && cfg.OnionProxy != "" {
@@ -1290,6 +1291,7 @@ func loadConfig() (*config, []string, error) {
 		btcdLog.Warnf("%v", configFileError)
 	}
 
+	activeNetParams = selectedNet
 	return &cfg, remainingArgs, nil
 }
 
