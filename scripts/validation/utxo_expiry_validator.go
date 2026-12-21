@@ -227,7 +227,7 @@ func validateConfig(config *Config) error {
 		return fmt.Errorf("stress iterations must be in [1,%d]", math.MaxInt32)
 	}
 
-	return nil
+	return validationfile.CheckDistinct(config.RPCCert, config.OutputFile)
 }
 
 func createRPCClient(config *Config) (*rpcclient.Client, error) {

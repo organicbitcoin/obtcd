@@ -30,3 +30,27 @@ func TestPublishReportReplacesCompleteFile(t *testing.T) {
 		t.Fatalf("new report missing: %+v", got)
 	}
 }
+
+func TestRejectCertificateAsReport(t *testing.T) {
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "cert.pem")
+	if err := os.WriteFile(cert, []byte("fixture cert"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{RPCUser: "fixture", RPCPass: t.Name(), Network: "obtcregtest", MaxResults: 3, StressIterations: 1, RPCCert: cert}
+	cfg.OutputFile = filepath.Join(dir, "other.json")
+	if err := validateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.OutputFile = cert
+	if err := validateConfig(cfg); err == nil {
+		t.Error("accepted certificate as report")
+	}
+	cfg.OutputFile = filepath.Join(dir, "alias")
+	if err := os.Symlink(cert, cfg.OutputFile); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := validateConfig(cfg); err == nil {
+		t.Error("accepted symlink to certificate as report")
+	}
+}
