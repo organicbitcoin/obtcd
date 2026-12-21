@@ -547,24 +547,26 @@ func readCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *chai
 }
 
 func writeCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *chainhash.Hash, block *wire.MsgBlock) error {
+	if block.BlockHash() != *hash {
+		return fmt.Errorf("block does not match cache key at height %d", height)
+	}
 	dir := cacheNetworkDir(cfg, net)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create block cache dir: %w", err)
 	}
-	var buf bytes.Buffer
-	if err := block.Serialize(&buf); err != nil {
-		return fmt.Errorf("serialize block %d: %w", height, err)
-	}
 	path := cachedBlockPath(cfg, net, height, hash)
-	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	defer func() {
-		_ = os.Remove(tmp)
-	}()
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
-		return fmt.Errorf("write cached block %d: %w", height, err)
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("invalid cache destination %q", path)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("commit cached block %d: %w", height, err)
+	err := validationfile.Publish(path, func(w io.Writer) error {
+		out := bufio.NewWriter(w)
+		if err := block.Serialize(out); err != nil {
+			return err
+		}
+		return out.Flush()
+	})
+	if err != nil {
+		return fmt.Errorf("write cached block %d: %w", height, err)
 	}
 	return nil
 }

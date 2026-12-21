@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -72,5 +73,51 @@ func TestCacheRejectsOversizedAndLinkedFiles(t *testing.T) {
 	}
 	if _, err := readCachedBlock(cfg, testNet, 0, testNet.GenesisHash); err == nil {
 		t.Fatal("followed a linked cache entry")
+	}
+}
+
+func TestCachePublicationPreservesExistingFiles(t *testing.T) {
+	cfg := cachedGenesis(t)
+	id := testNet.GenesisHash
+	path := cachedBlockPath(cfg, testNet, 0, id)
+	oldTemp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(oldTemp, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCachedBlock(cfg, testNet, 0, id, testNet.GenesisBlock); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(oldTemp); err != nil || string(b) != "existing" {
+		t.Errorf("touched another writer's temporary file: %v", err)
+	}
+	if err := writeCachedBlock(cfg, testNet, 0, id, emptyBlock(*id)); err == nil {
+		t.Error("stored a different block under the genesis hash")
+	}
+	if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, blockBytes(t, testNet.GenesisBlock)) {
+		t.Errorf("damaged prior block: %v", err)
+	}
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 2 {
+		t.Fatalf("unexpected file count %d, %v", len(files), err)
+	}
+}
+
+func TestCacheWriteRefusesLinksAndMissingParents(t *testing.T) {
+	cfg := cachedGenesis(t)
+	id := testNet.GenesisHash
+	path := cachedBlockPath(cfg, testNet, 0, id)
+	cfg.BlockCacheDir = path
+	if err := writeCachedBlock(cfg, testNet, 0, id, testNet.GenesisBlock); err == nil {
+		t.Fatal("accepted a regular file as a directory")
+	}
+	cfg = cachedGenesis(t)
+	other := cachedBlockPath(cfg, testNet, 1, id)
+	if err := os.Symlink(path, other); err != nil {
+		t.Skip(err)
+	}
+	if err := writeCachedBlock(cfg, testNet, 1, id, testNet.GenesisBlock); err == nil {
+		t.Error("accepted a linked cache entry")
+	}
+	if target, err := os.Readlink(other); err != nil || target != path {
+		t.Error("replaced a linked cache entry")
 	}
 }
