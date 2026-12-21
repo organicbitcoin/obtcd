@@ -86,11 +86,12 @@ func TestExpiryValidatorCLI(t *testing.T) {
 func TestReplayAuditCLI(t *testing.T) {
 	tool := buildValidationTool(t, "audit", "replay_block_audit/main.go")
 	h, rpc := validationNode(t)
-	_, err := h.Client.Generate(2)
+	blocks, err := h.Client.Generate(2)
 	require.NoError(t, err)
 	dir := t.TempDir()
 	cache := "-block-cache-dir=" + filepath.Join(dir, "blocks")
-	checkpoint := "-checkpoint=" + filepath.Join(dir, "pause.json")
+	state := filepath.Join(dir, "pause.json")
+	checkpoint := "-checkpoint=" + state
 	opts := []string{cache, "-start=144", "-json", "-check-reap-selection"}
 
 	online := runCLI(t, tool, append(rpc, opts...)...)
@@ -115,4 +116,32 @@ func TestReplayAuditCLI(t *testing.T) {
 	require.JSONEq(t, online, resumed)
 	fromScratch := runCLI(t, tool, offline...)
 	require.JSONEq(t, online, fromScratch)
+
+	// A completed checkpoint now includes removals as well as additions.
+	// Disconnect the last block and ensure that an online retry fails
+	// without replacing the state. Reconsideration must permit reuse.
+	require.Len(t, blocks, 2)
+	before, err := os.ReadFile(state)
+	require.NoError(t, err)
+	require.NoError(t, h.Client.InvalidateBlock(blocks[1]))
+	resumeOnline := append(append(rpc, opts...), checkpoint, "-resume")
+	out, err := exec.Command(tool, resumeOnline...).CombinedOutput()
+	require.Error(t, err)
+	require.Contains(t, string(out), "checkpoint")
+	after, err := os.ReadFile(state)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NoError(t, h.Client.ReconsiderBlock(blocks[1]))
+	require.JSONEq(t, online, runCLI(t, tool, resumeOnline...))
+
+	// Extend after resuming from the post-spend state. Compare every
+	// field to an independent pass through the expanded cache.
+	_, err = h.Client.Generate(1)
+	require.NoError(t, err)
+	extended := runCLI(t, tool, resumeOnline...)
+	require.JSONEq(t, extended, runCLI(t, tool, offline...))
+	require.NoError(t, json.Unmarshal([]byte(extended), &parsed))
+	require.Equal(t, 147, parsed.Summary.Top)
+	require.Equal(t, 4, parsed.Summary.Blocks)
+	require.Equal(t, 3, parsed.Summary.Reap)
 }
