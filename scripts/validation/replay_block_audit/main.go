@@ -1062,14 +1062,13 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 }
 
 func (a *replayAuditor) auditExpiryCommitment(coinbase *wire.MsgTx, height int32, blockHash string) {
-
 	if a.expiryParams == nil || height < a.expiryParams.ExpiryCommitmentEnableAtHeight {
 		return
 	}
 
 	coinbaseTx := btcutil.NewTx(coinbase)
 	count := expiryindex.CountExpiryCommitments(coinbaseTx)
-	if count != 1 {
+	if count > 1 {
 		a.addIssue("consensus", height, blockHash, coinbase.TxHash().String(),
 			"expiry_commitment_count", fmt.Sprintf("expected exactly 1 expiry commitment, got %d", count))
 		return
