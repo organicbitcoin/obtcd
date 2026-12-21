@@ -100,3 +100,28 @@ func TestWalletReceivedMissingAddress(t *testing.T) {
 	_, err = client.GetReceivedByAddressMinConf((*btcutil.AddressPubKeyHash)(nil), 0)
 	require.ErrorIs(t, err, ErrInvalidParam)
 }
+
+func TestLegacyWalletBalanceResponses(t *testing.T) {
+	client := scriptedRPC(t,
+		rpcStep{"getbalance", `["acct"]`, `"0.00000001"`},
+		rpcStep{"getbalance", `["acct",0]`, `"-0.5"`},
+		rpcStep{"getbalance", `["acct"]`, `1.25`},
+		rpcStep{"getbalance", `["acct",1]`, `false`},
+		rpcStep{"getbalance", `["acct"]`, `"1.0"`},
+	)
+	client.config.EnableBCInfoHacks = true
+	got, err := client.GetBalance("acct")
+	require.NoError(t, err)
+	require.Equal(t, btcutil.Amount(1), got)
+	got, err = client.GetBalanceMinConf("acct", 0)
+	require.NoError(t, err)
+	require.Equal(t, btcutil.Amount(-50000000), got)
+	got, err = client.GetBalance("acct")
+	require.NoError(t, err)
+	require.Equal(t, btcutil.Amount(125000000), got)
+	_, err = client.GetBalanceMinConf("acct", 1)
+	require.Error(t, err)
+	client.config.EnableBCInfoHacks = false
+	_, err = client.GetBalance("acct")
+	require.Error(t, err)
+}

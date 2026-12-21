@@ -1689,24 +1689,30 @@ func (r FutureGetBalanceResult) Receive() (btcutil.Amount, error) {
 	return receiveAmount(r)
 }
 
-// FutureGetBalanceParseResult is same as FutureGetBalanceResult except
-// that the result is expected to be a string which is then parsed into
-// a float64 value
-// This is required for compatibility with servers like blockchain.info
+// FutureGetBalanceParseResult also accepts amounts encoded as strings
+// for compatibility with servers like blockchain.info. Asynchronous
+// callers can convert a FutureGetBalanceResult to this type before Receive.
 type FutureGetBalanceParseResult chan *Response
 
 // Receive waits for the Response promised by the future and returns the
 // available balance from the server for the specified account.
 func (r FutureGetBalanceParseResult) Receive() (btcutil.Amount, error) {
-	s, err := receiveJSON[string](r)
+	result, err := receiveJSON[any](r)
 	if err != nil {
 		return 0, err
 	}
-	amount, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return 0, err
+	switch value := result.(type) {
+	case float64:
+		return rpcAmount(value)
+	case string:
+		amount, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return 0, err
+		}
+		return rpcAmount(amount)
+	default:
+		return 0, fmt.Errorf("unexpected balance result type %T", result)
 	}
-	return rpcAmount(amount)
 }
 
 // GetBalanceAsync returns an instance of a type that can be used to get the
@@ -1725,7 +1731,7 @@ func (c *Client) GetBalanceAsync(account string) FutureGetBalanceResult {
 //
 // See GetBalanceMinConf to override the minimum number of confirmations.
 func (c *Client) GetBalance(account string) (btcutil.Amount, error) {
-	return c.GetBalanceAsync(account).Receive()
+	return c.receiveBalance(c.GetBalanceAsync(account))
 }
 
 // GetBalanceMinConfAsync returns an instance of a type that can be used to get
@@ -1744,11 +1750,14 @@ func (c *Client) GetBalanceMinConfAsync(account string, minConfirms int) FutureG
 //
 // See GetBalance to use the default minimum number of confirmations.
 func (c *Client) GetBalanceMinConf(account string, minConfirms int) (btcutil.Amount, error) {
+	return c.receiveBalance(c.GetBalanceMinConfAsync(account, minConfirms))
+}
+
+func (c *Client) receiveBalance(response FutureGetBalanceResult) (btcutil.Amount, error) {
 	if c.config.EnableBCInfoHacks {
-		response := c.GetBalanceMinConfAsync(account, minConfirms)
 		return FutureGetBalanceParseResult(response).Receive()
 	}
-	return c.GetBalanceMinConfAsync(account, minConfirms).Receive()
+	return response.Receive()
 }
 
 // FutureGetBalancesResult is a future promise to deliver the result of a
