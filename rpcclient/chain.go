@@ -232,6 +232,11 @@ func (r FutureGetBlockVerboseResult) Receive() (*btcjson.GetBlockVerboseResult, 
 	if err := checkBlockResultHash(blockResult.Hash, r.hash); err != nil {
 		return nil, err
 	}
+	for i, txid := range blockResult.Tx {
+		if _, err := decodeChainHash(txid); err != nil {
+			return nil, fmt.Errorf("getblock tx[%d]: %w", i, err)
+		}
+	}
 	return &blockResult, nil
 }
 
@@ -289,6 +294,14 @@ func (r FutureGetBlockVerboseTxResult) Receive() (*btcjson.GetBlockVerboseTxResu
 		return nil, err
 	}
 
+	// Core uses tx, while obtcd and older backends return rawtx.
+	for _, entries := range [][]btcjson.TxRawResult{blockResult.Tx, blockResult.RawTx} {
+		for i := range entries {
+			if _, err := decodeChainHash(entries[i].Txid); err != nil {
+				return nil, fmt.Errorf("getblock transaction %d: %w", i, err)
+			}
+		}
+	}
 	return &blockResult, nil
 }
 

@@ -152,3 +152,51 @@ func TestChainSnapshotBlocks(t *testing.T) {
 	_, err = FutureGetBlockHeaderVerboseResult(snapshotResult("null")).Receive()
 	require.Error(t, err)
 }
+
+func TestBlockVerbosityAndTxIDs(t *testing.T) {
+	genesis := chaincfg.ObtcRegTestParams.GenesisBlock
+	hash := genesis.BlockHash()
+	id := genesis.Transactions[0].TxHash().String()
+	var buf bytes.Buffer
+	require.NoError(t, genesis.Serialize(&buf))
+	step := func(level int, data string) rpcStep {
+		return rpcStep{"getblock", fmt.Sprintf(`[%q,%d]`, hash, level), data}
+	}
+	client := scriptedRPC(t,
+		step(0, replyJSON(t, hex.EncodeToString(buf.Bytes()))),
+		step(1, fmt.Sprintf(`{"hash":%q,"tx":[%q]}`, hash, id)),
+		step(2, fmt.Sprintf(`{"hash":%q,"tx":[{"txid":%q}]}`, hash, id)),
+		step(2, fmt.Sprintf(`{"hash":%q,"rawtx":[{"txid":%q}]}`, hash, id)),
+	)
+	raw, err := client.GetBlock(&hash)
+	require.NoError(t, err)
+	require.Equal(t, hash, raw.BlockHash())
+	summary, err := client.GetBlockVerbose(&hash)
+	require.NoError(t, err)
+	require.Equal(t, []string{id}, summary.Tx)
+	current, err := client.GetBlockVerboseTx(&hash)
+	require.NoError(t, err)
+	require.Len(t, current.Tx, 1)
+	require.Equal(t, id, current.Tx[0].Txid)
+	legacy, err := client.GetBlockVerboseTx(&hash)
+	require.NoError(t, err)
+	require.Equal(t, current.Tx, legacy.RawTx)
+}
+
+func TestBlockTransactionEntries(t *testing.T) {
+	hash := chainhash.Hash{1}.String()
+	for _, bad := range []string{`null`, `"01"`, replyJSON(t, strings.Repeat("x", 64))} {
+		raw := fmt.Sprintf(`{"hash":%q,"tx":[%q,%s]}`, hash, hash, bad)
+		block, err := (FutureGetBlockVerboseResult{hash: hash, Response: snapshotResult(raw)}).Receive()
+		require.Error(t, err, raw)
+		require.Nil(t, block)
+	}
+	for _, field := range []string{"tx", "rawtx"} {
+		for _, bad := range []string{`null`, `{}`, `{"txid":"01"}`} {
+			raw := fmt.Sprintf(`{"hash":%q,%q:[{"txid":%q},%s]}`, hash, field, hash, bad)
+			block, err := (FutureGetBlockVerboseTxResult{hash: hash, Response: snapshotResult(raw)}).Receive()
+			require.Error(t, err, raw)
+			require.Nil(t, block)
+		}
+	}
+}
