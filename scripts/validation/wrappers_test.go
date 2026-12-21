@@ -183,3 +183,22 @@ func TestQuickWrapperRejectsMalformedOptionsBeforeBuild(t *testing.T) {
 		t.Error("built just to print help")
 	}
 }
+
+func TestDevnetWrapperKeepsCallerPathsAndOverrides(t *testing.T) {
+	f := newWrapperFixture(t)
+	code, out := f.run(t, "devnet_replay_audit.sh", "", "27", "-end=20", "-rpchost=localhost:1001",
+		"-output=relative path.json", "-block-cache-dir=cache")
+	if code != 27 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	paths := f.read(t, "paths")
+	if len(paths) != 3 || paths[0] != f.dir || paths[2] != "./replay_block_audit" {
+		t.Errorf("unexpected build %q", paths)
+	}
+	got := f.read(t, "args")
+	if len(got) < 5 || got[0] != f.caller || !slices.Contains(got, "-network=obtcregtest") ||
+		!slices.Contains(got, "-check-reap-selection") || !slices.Contains(got, "-rpchost=127.0.0.1:18556") ||
+		!slices.Equal(got[len(got)-4:], []string{"-end=20", "-rpchost=localhost:1001", "-output=relative path.json", "-block-cache-dir=cache"}) {
+		t.Error("devnet invocation lost working directory or default/override order")
+	}
+}
