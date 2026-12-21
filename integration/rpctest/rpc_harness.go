@@ -358,8 +358,8 @@ func (h *Harness) connectRPCClient() error {
 	var client, batchClient *rpcclient.Client
 	var err error
 
-	rpcConf := h.node.config.rpcConnConfig()
-	batchConf := h.node.config.rpcConnConfig()
+	rpcConf := h.RPCConfig()
+	batchConf := h.RPCConfig()
 	batchConf.HTTPPostMode = true
 	for i := 0; i < h.MaxConnRetries; i++ {
 		fail := false
@@ -463,7 +463,9 @@ func (h *Harness) UnlockOutputs(inputs []*wire.TxIn) {
 // potential RPC clients created within tests to connect to a given test
 // harness instance.
 func (h *Harness) RPCConfig() rpcclient.ConnConfig {
-	return h.node.config.rpcConnConfig()
+	cfg := h.node.config.rpcConnConfig()
+	cfg.Params = h.ActiveNet.Name
+	return cfg
 }
 
 // P2PAddress returns the harness' P2P listening address. This allows potential

@@ -21,7 +21,9 @@ between HTTP POST and websockets.
 
 The obtcd fork adds typed client helpers for OBTC observability RPCs including
 expiring UTXO scans, expiry index statistics, REAP dry-run plans, and expiry
-commitment state.
+commitment state. For wallet address decoding, set ConnConfig.Params to the
+network name (obtcmainnet, obtcmainnet72h, obtctestnet, or obtcregtest).
+An empty name retains the upstream Bitcoin mainnet default.
 
 By default, this client assumes the RPC server supports websockets and has
 TLS enabled.  In practice, this currently means it assumes you are talking to
