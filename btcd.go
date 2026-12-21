@@ -13,8 +13,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"runtime/pprof"
-	"runtime/trace"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
@@ -100,40 +98,16 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		}
 	}
 
-	// Write cpu profile if requested.
-	if cfg.CPUProfile != "" {
-		f, err := os.Create(cfg.CPUProfile)
-		if err != nil {
-			btcdLog.Errorf("Unable to create cpu profile: %v", err)
-			return err
+	var profiles fileProfiles
+	defer func() {
+		if err := profiles.stop(); err != nil {
+			btcdLog.Errorf("Closing profile outputs: %v", err)
+			result = errors.Join(result, fmt.Errorf("close profile outputs: %w", err))
 		}
-		pprof.StartCPUProfile(f)
-		defer f.Close()
-		defer pprof.StopCPUProfile()
-	}
-
-	// Write mem profile if requested.
-	if cfg.MemoryProfile != "" {
-		f, err := os.Create(cfg.MemoryProfile)
-		if err != nil {
-			btcdLog.Errorf("Unable to create memory profile: %v", err)
-			return err
-		}
-		defer f.Close()
-		defer pprof.WriteHeapProfile(f)
-		defer runtime.GC()
-	}
-
-	// Write execution trace if requested.
-	if cfg.TraceProfile != "" {
-		f, err := os.Create(cfg.TraceProfile)
-		if err != nil {
-			btcdLog.Errorf("Unable to create execution trace: %v", err)
-			return err
-		}
-		trace.Start(f)
-		defer f.Close()
-		defer trace.Stop()
+	}()
+	if err := profiles.start(cfg); err != nil {
+		btcdLog.Errorf("Unable to start profiling: %v", err)
+		return err
 	}
 
 	// Perform upgrades to btcd as new versions require it.
