@@ -174,3 +174,81 @@ func TestMiningResultErrors(t *testing.T) {
 	require.ErrorIs(t, err, ErrClientShutdown)
 	require.EqualValues(t, -1, net)
 }
+
+func TestBlockTemplateVariants(t *testing.T) {
+	id := replyJSON(t, chainhash.Hash{0x5a}.String())
+	common := `{"previousblockhash":` + id + `,"height":3,"transactions":[],"bits":"207fffff",`
+	proposal := &btcjson.TemplateRequest{Mode: "proposal", Data: "00"}
+	client := scriptedRPC(t,
+		rpcStep{"getblocktemplate", `[]`, common + `"coinbasevalue":0}`},
+		rpcStep{"getblocktemplate", `[{"capabilities":["coinbasetxn"],"sizelimit":false}]`,
+			common + `"coinbasetxn":{"data":"01"},"default_expiry_commitment":"51"}`},
+		rpcStep{"getblocktemplate", `[{"mode":"proposal","data":"00"}]`, `null`},
+		rpcStep{"getblocktemplate", `[{"mode":"proposal","data":"00"}]`, `"bad-prevblk"`},
+	)
+	value, err := client.GetBlockTemplate(nil)
+	require.NoError(t, err)
+	require.NotNil(t, value.CoinbaseValue)
+	require.Zero(t, *value.CoinbaseValue)
+	require.Nil(t, value.CoinbaseTxn)
+	full, err := client.GetBlockTemplate(&btcjson.TemplateRequest{Capabilities: []string{"coinbasetxn"}, SizeLimit: false})
+	require.NoError(t, err)
+	require.Equal(t, value.PreviousHash, full.PreviousHash)
+	require.Nil(t, full.CoinbaseValue)
+	require.NotNil(t, full.CoinbaseTxn)
+	require.Equal(t, "51", full.DefaultExpiryCommitment)
+	_, err = client.GetBlockTemplate(proposal)
+	require.NoError(t, err)
+	_, err = client.GetBlockTemplate(proposal)
+	require.EqualError(t, err, "bad-prevblk")
+}
+
+func TestBlockTemplateRejectionObject(t *testing.T) {
+	result, err := FutureGetBlockTemplateResponse(snapshotResult(`{"reject-reason":"stale"}`)).Receive()
+	require.NoError(t, err)
+	require.Equal(t, "stale", result.RejectReason)
+}
+
+func TestBlockTemplateTransactionRows(t *testing.T) {
+	parent := rpcTransaction(false)
+	child := rpcTransaction(true)
+	child.TxIn[0].PreviousOutPoint = wire.OutPoint{Hash: parent.TxHash()}
+	first := fmt.Sprintf(`{"data":%q}`, encodeTxHex(t, parent))
+	second := fmt.Sprintf(`{"data":%q,"txid":%q,"hash":%q,"depends":[1]}`,
+		encodeTxHex(t, child), child.TxHash().String(), child.WitnessHash().String())
+	decode := func(rows string) (*btcjson.GetBlockTemplateResult, error) {
+		raw := fmt.Sprintf(`{"height":1,"previousblockhash":%q,"coinbasevalue":0,"transactions":%s}`,
+			chainhash.Hash{}.String(), rows)
+		return FutureGetBlockTemplateResponse(snapshotResult(raw)).Receive()
+	}
+	good, err := decode("[" + first + "," + second + "]")
+	require.NoError(t, err)
+	require.Len(t, good.Transactions, 2)
+	require.Equal(t, []int64{1}, good.Transactions[1].Depends)
+	require.NotEqual(t, good.Transactions[1].TxID, good.Transactions[1].Hash)
+	for _, rows := range []string{
+		`null`, `[null]`, `[{}]`, `[{"data":null}]`,
+		`[{"data":"00","hash":"01"}]`, `[{"data":"00","txid":"01"}]`,
+		`[{"data":"00","depends":[0]}]`, `[{"data":"00","depends":[-1]}]`,
+		"[" + second + "]", // The first row cannot depend on itself.
+		"[" + first + `,{"data":"00","depends":[3]}]`,
+	} {
+		got, err := decode(rows)
+		if err == nil || got != nil {
+			t.Errorf("accepted inconsistent template rows %s", rows)
+		}
+	}
+}
+
+func TestBlockTemplateInconsistentFields(t *testing.T) {
+	base := `{"height":1,"transactions":[],"previousblockhash":` + replyJSON(t, chainhash.Hash{}.String())
+	for _, raw := range []string{
+		`{}`, `false`, `{"height":1,"previousblockhash":"ff","coinbasevalue":0,"transactions":[]}`,
+		base + `}`, base + `,"coinbasevalue":-1}`, base + `,"coinbasetxn":{}}`,
+		base + `,"coinbasetxn":{"data":"01"},"coinbasevalue":0}`,
+	} {
+		got, err := FutureGetBlockTemplateResponse(snapshotResult(raw)).Receive()
+		require.Error(t, err, raw)
+		require.Nil(t, got)
+	}
+}

@@ -370,6 +370,31 @@ func (c *Client) SubmitBlock(block *btcutil.Block, options *btcjson.SubmitBlockO
 	return c.SubmitBlockAsync(block, options).Receive()
 }
 
+// Check the envelope without deserializing every transaction in a potentially
+// large template. The IDs are optional on older backends. Dependencies are
+// one-based positions in the non-coinbase list and must precede this entry.
+func checkTemplateTransaction(tx *btcjson.GetBlockTemplateResultTx, preceding int) error {
+	if tx.Data == "" {
+		return errors.New("missing transaction data")
+	}
+	if tx.TxID != "" {
+		if _, err := decodeChainHash(tx.TxID); err != nil {
+			return fmt.Errorf("txid: %w", err)
+		}
+	}
+	if tx.Hash != "" {
+		if _, err := decodeChainHash(tx.Hash); err != nil {
+			return fmt.Errorf("hash: %w", err)
+		}
+	}
+	for _, dep := range tx.Depends {
+		if dep <= 0 || dep > int64(preceding) {
+			return fmt.Errorf("invalid transaction dependency %d", dep)
+		}
+	}
+	return nil
+}
+
 // FutureGetBlockTemplateResponse is a future promise to deliver the result of a
 // GetBlockTemplateAsync RPC invocation (or an applicable error).
 type FutureGetBlockTemplateResponse chan *Response
@@ -381,14 +406,48 @@ func (r FutureGetBlockTemplateResponse) Receive() (*btcjson.GetBlockTemplateResu
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a getwork result object.
+	res = bytes.TrimSpace(res)
+	// Proposal mode shares this future with template mode. A null result
+	// accepts a proposal. A string is the node's rejection reason.
+	if bytes.Equal(res, []byte("null")) {
+		return &btcjson.GetBlockTemplateResult{}, nil
+	}
+	if len(res) > 0 && res[0] == '"' {
+		var reason string
+		if err := json.Unmarshal(res, &reason); err != nil {
+			return nil, err
+		}
+		return nil, errors.New(reason)
+	}
 	var result btcjson.GetBlockTemplateResult
-	err = json.Unmarshal(res, &result)
-	if err != nil {
+	if err := json.Unmarshal(res, &result); err != nil {
 		return nil, err
 	}
-
+	if result.RejectReason != "" {
+		return &result, nil
+	}
+	if _, err := decodeChainHash(result.PreviousHash); err != nil {
+		return nil, fmt.Errorf("block template parent: %w", err)
+	}
+	if result.Height <= 0 || result.Transactions == nil {
+		return nil, fmt.Errorf("incomplete block template")
+	}
+	if (result.CoinbaseTxn == nil) == (result.CoinbaseValue == nil) {
+		return nil, fmt.Errorf("expected exactly one coinbase representation")
+	}
+	if result.CoinbaseTxn != nil {
+		if err := checkTemplateTransaction(result.CoinbaseTxn, 0); err != nil {
+			return nil, fmt.Errorf("template coinbase: %w", err)
+		}
+	}
+	for i := range result.Transactions {
+		if err := checkTemplateTransaction(&result.Transactions[i], i); err != nil {
+			return nil, fmt.Errorf("template transaction %d: %w", i+1, err)
+		}
+	}
+	if result.CoinbaseValue != nil && *result.CoinbaseValue < 0 {
+		return nil, fmt.Errorf("negative template coinbase value")
+	}
 	return &result, nil
 }
 
@@ -402,7 +461,9 @@ func (c *Client) GetBlockTemplateAsync(req *btcjson.TemplateRequest) FutureGetBl
 	return c.SendCmd(cmd)
 }
 
-// GetBlockTemplate returns a new block template for mining.
+// GetBlockTemplate returns a new block template for mining. In proposal
+// mode an accepted proposal yields an empty result. A rejection string
+// from the node is returned as an error.
 func (c *Client) GetBlockTemplate(req *btcjson.TemplateRequest) (*btcjson.GetBlockTemplateResult, error) {
 	return c.GetBlockTemplateAsync(req).Receive()
 }

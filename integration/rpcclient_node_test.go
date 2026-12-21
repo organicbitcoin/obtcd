@@ -7,10 +7,13 @@
 package integration
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
@@ -171,4 +174,34 @@ func TestOBTCChainReadTransports(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, tip, hash)
 	require.ErrorIs(t, batch.Send(), rpcclient.ErrEmptyBatch)
+}
+
+// Propose a valid block from another isolated regtest node. A proposal
+// must leave the tip untouched. Only submitblock should connect it.
+func TestOBTCProposalAndSubmission(t *testing.T) {
+	source := newOBTCRPCNode(t)
+	receiver := newOBTCRPCNode(t)
+	generated, err := source.Client.Generate(1)
+	require.NoError(t, err)
+	require.Len(t, generated, 1)
+	block, err := source.Client.GetBlock(generated[0])
+	require.NoError(t, err)
+	var data bytes.Buffer
+	require.NoError(t, block.Serialize(&data))
+	request := &btcjson.TemplateRequest{Mode: "proposal", Data: hex.EncodeToString(data.Bytes())}
+	_, err = receiver.Client.GetBlockTemplate(request)
+	require.NoError(t, err)
+	best, err := receiver.Client.GetBestBlockHash()
+	require.NoError(t, err)
+	require.Equal(t, receiver.ActiveNet.GenesisHash, best)
+
+	require.NoError(t, receiver.Client.SubmitBlock(btcutil.NewBlock(block), nil))
+	best, err = receiver.Client.GetBestBlockHash()
+	require.NoError(t, err)
+	require.Equal(t, generated[0], best)
+	_, err = receiver.Client.GetBlockTemplate(request)
+	require.EqualError(t, err, "bad-prevblk")
+	count, err := receiver.Client.GetBlockCount()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
 }
