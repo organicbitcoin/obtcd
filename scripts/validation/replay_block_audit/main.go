@@ -1205,9 +1205,10 @@ func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash stri
 				a.addIssue("consensus", height, blockHash, txHashStr,
 					"reap_marker_count", fmt.Sprintf("got %d want %d", markerCount, len(tx.TxIn)))
 			}
-			if markerDigest != reap.MarkerDigest(outPointsFromTx(tx)) {
+			digest := reap.MarkerDigest(outPointsFromTx(tx))
+			if markerDigest != digest {
 				a.addIssue("consensus", height, blockHash, txHashStr,
-					"reap_marker_digest", fmt.Sprintf("got %s want %s", markerDigest, reap.MarkerDigest(outPointsFromTx(tx))))
+					"reap_marker_digest", fmt.Sprintf("got %s want %s", markerDigest, digest))
 			}
 		}
 	}
@@ -1439,29 +1440,18 @@ func parseReapMarker(payload string) (int32, int, string, error) {
 	if len(parts) != 4 || parts[0] != "REAP" {
 		return 0, 0, "", fmt.Errorf("invalid REAP marker payload %q", payload)
 	}
-	height, err := parseInt32(parts[1])
+	height, err := strconv.ParseInt(parts[1], 10, 32)
 	if err != nil {
 		return 0, 0, "", fmt.Errorf("invalid REAP marker height: %w", err)
 	}
-	count, err := parseInt(parts[2])
+	count, err := strconv.Atoi(parts[2])
 	if err != nil {
 		return 0, 0, "", fmt.Errorf("invalid REAP marker count: %w", err)
 	}
 	if _, err := hex.DecodeString(parts[3]); err != nil {
 		return 0, 0, "", fmt.Errorf("invalid REAP marker digest: %w", err)
 	}
-	return height, count, parts[3], nil
-}
-
-func parseInt32(s string) (int32, error) {
-	v, err := parseInt(s)
-	return int32(v), err
-}
-
-func parseInt(s string) (int, error) {
-	var out int
-	_, err := fmt.Sscanf(s, "%d", &out)
-	return out, err
+	return int32(height), count, parts[3], nil
 }
 
 func outPointsFromTx(tx *wire.MsgTx) []wire.OutPoint {
