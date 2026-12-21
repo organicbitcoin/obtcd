@@ -1,4 +1,5 @@
 // Copyright (c) 2016 The btcsuite developers
+// Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
@@ -9,6 +10,7 @@
 package rpctest
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"testing"
@@ -169,6 +171,21 @@ func testActiveHarnesses(r *Harness, t *testing.T) {
 	}
 }
 
+// requireUnsynced checks the initial state before either node can catch up.
+// Keep assertions on the test goroutine and wait for an actual observation.
+func requireUnsynced(t *testing.T, nodes []*Harness, kind JoinType) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), nodeSyncTimeout)
+	defer cancel()
+	match, err := nodesMatch(ctx, nodes, kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if match {
+		t.Fatalf("unexpected agreement before connecting nodes (join type %d)", kind)
+	}
+}
+
 func testJoinMempools(r *Harness, t *testing.T) {
 	// Assert main test harness has no transactions in its mempool.
 	pooledHashes, err := r.Client.GetRawMempool()
@@ -215,42 +232,7 @@ func testJoinMempools(r *Harness, t *testing.T) {
 		t.Fatalf("send transaction failed: %v", err)
 	}
 
-	// Wait until the transaction shows up to ensure the two mempools are
-	// not the same.
-	harnessSynced := make(chan struct{})
-	go func() {
-		for {
-			poolHashes, err := r.Client.GetRawMempool()
-			if err != nil {
-				t.Fatalf("failed to retrieve harness mempool: %v", err)
-			}
-			if len(poolHashes) > 0 {
-				break
-			}
-			time.Sleep(time.Millisecond * 100)
-		}
-		harnessSynced <- struct{}{}
-	}()
-	select {
-	case <-harnessSynced:
-	case <-time.After(time.Minute):
-		t.Fatalf("harness node never received transaction")
-	}
-
-	// This select case should fall through to the default as the goroutine
-	// should be blocked on the JoinNodes call.
-	poolsSynced := make(chan struct{})
-	go func() {
-		if err := JoinNodes(nodeSlice, Mempools); err != nil {
-			t.Fatalf("unable to join node on mempools: %v", err)
-		}
-		poolsSynced <- struct{}{}
-	}()
-	select {
-	case <-poolsSynced:
-		t.Fatalf("mempools detected as synced yet harness has a new tx")
-	default:
-	}
+	requireUnsynced(t, nodeSlice, Mempools)
 
 	// Establish an outbound connection from the local harness to the main
 	// harness and wait for the chains to be synced.
@@ -267,15 +249,8 @@ func testJoinMempools(r *Harness, t *testing.T) {
 		t.Fatalf("send transaction failed: %v", err)
 	}
 
-	// Select once again with a special timeout case after 1 minute. The
-	// goroutine above should now be blocked on sending into the unbuffered
-	// channel. The send should immediately succeed. In order to avoid the
-	// test hanging indefinitely, a 1 minute timeout is in place.
-	select {
-	case <-poolsSynced:
-		// fall through
-	case <-time.After(time.Minute):
-		t.Fatalf("mempools never detected as synced")
+	if err := JoinNodes(nodeSlice, Mempools); err != nil {
+		t.Fatalf("mempools never detected as synced: %v", err)
 	}
 }
 
@@ -292,21 +267,7 @@ func testJoinBlocks(r *Harness, t *testing.T) {
 	defer harness.TearDown()
 
 	nodeSlice := []*Harness{r, harness}
-	blocksSynced := make(chan struct{})
-	go func() {
-		if err := JoinNodes(nodeSlice, Blocks); err != nil {
-			t.Fatalf("unable to join node on blocks: %v", err)
-		}
-		blocksSynced <- struct{}{}
-	}()
-
-	// This select case should fall through to the default as the goroutine
-	// should be blocked on the JoinNodes calls.
-	select {
-	case <-blocksSynced:
-		t.Fatalf("blocks detected as synced yet local harness is behind")
-	default:
-	}
+	requireUnsynced(t, nodeSlice, Blocks)
 
 	// Connect the local harness to the main harness which will sync the
 	// chains.
@@ -314,15 +275,8 @@ func testJoinBlocks(r *Harness, t *testing.T) {
 		t.Fatalf("unable to connect harnesses: %v", err)
 	}
 
-	// Select once again with a special timeout case after 1 minute. The
-	// goroutine above should now be blocked on sending into the unbuffered
-	// channel. The send should immediately succeed. In order to avoid the
-	// test hanging indefinitely, a 1 minute timeout is in place.
-	select {
-	case <-blocksSynced:
-		// fall through
-	case <-time.After(time.Minute):
-		t.Fatalf("blocks never detected as synced")
+	if err := JoinNodes(nodeSlice, Blocks); err != nil {
+		t.Fatalf("blocks never detected as synced: %v", err)
 	}
 }
 

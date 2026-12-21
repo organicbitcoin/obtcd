@@ -65,8 +65,7 @@ func (c *Client) GetBestBlockHash() (*chainhash.Hash, error) {
 }
 
 // legacyGetBlockRequest constructs and sends a legacy getblock request which
-// contains two separate bools to denote verbosity, in contract to a single int
-// parameter.
+// uses separate flags for block and transaction verbosity.
 func (c *Client) legacyGetBlockRequest(hash string, verbose,
 	verboseTx bool) ([]byte, error) {
 
@@ -82,9 +81,11 @@ func (c *Client) legacyGetBlockRequest(hash string, verbose,
 	if err != nil {
 		return nil, err
 	}
-	return c.RawRequest("getblock", []json.RawMessage{
+	// Receive is already processing a submitted batch. Queueing this
+	// fallback in the next batch would require another Send to unblock it.
+	return c.rawRequestAsync("getblock", []json.RawMessage{
 		hashJSON, verboseJSON, verboseTxJSON,
-	})
+	}, false).Receive()
 }
 
 // waitForGetBlockRes waits for the Response of a getblock request. If the
