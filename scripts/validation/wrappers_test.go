@@ -202,3 +202,31 @@ func TestDevnetWrapperKeepsCallerPathsAndOverrides(t *testing.T) {
 		t.Error("devnet invocation lost working directory or default/override order")
 	}
 }
+
+func TestDemoRunsOnlyIsolatedRegtestChecks(t *testing.T) {
+	f := newWrapperFixture(t)
+	for _, arg := range []string{"--help", "--unknown"} {
+		code, _ := f.run(t, "demo.sh", "", "0", arg)
+		if (code == 0) != (arg == "--help") {
+			t.Errorf("%s exit %d", arg, code)
+		}
+	}
+	if _, err := os.Stat(f.trace + ".build"); !os.IsNotExist(err) {
+		t.Error("ran demo for help or an unknown argument")
+	}
+	// The stub records and refuses non-build invocations. The script
+	// should forward the test runner status instead of reporting success.
+	code, _ := f.run(t, "demo.sh", "", "0")
+	if code != 90 {
+		t.Fatalf("expected test runner exit, got %d", code)
+	}
+	builds := f.read(t, "build")
+	if len(builds) != 1 || !strings.HasPrefix(builds[0], "test ") {
+		t.Fatalf("unexpected demo commands %v", builds)
+	}
+	for _, piece := range []string{"-count=1", "-tags=rpctest", "-run", "ExpiryValidatorCLI", "ReplayAuditCLI", "./integration"} {
+		if !strings.Contains(builds[0], piece) {
+			t.Errorf("missing %q in %v", piece, builds)
+		}
+	}
+}
