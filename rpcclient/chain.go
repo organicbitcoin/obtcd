@@ -26,7 +26,7 @@ func decodeChainHash(value string) (*chainhash.Hash, error) {
 	return chainhash.NewHashFromStr(value)
 }
 
-func receiveBlockHash(future chan *Response) (*chainhash.Hash, error) {
+func receiveHash(future chan *Response) (*chainhash.Hash, error) {
 	res, err := ReceiveFuture(future)
 	if err != nil {
 		return nil, err
@@ -45,7 +45,7 @@ type FutureGetBestBlockHashResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash of
 // the best block in the longest block chain.
 func (r FutureGetBestBlockHashResult) Receive() (*chainhash.Hash, error) {
-	return receiveBlockHash(r)
+	return receiveHash(r)
 }
 
 // GetBestBlockHashAsync returns an instance of a type that can be used to get
@@ -593,7 +593,7 @@ type FutureGetBlockHashResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash of
 // the block in the best block chain at the given height.
 func (r FutureGetBlockHashResult) Receive() (*chainhash.Hash, error) {
-	return receiveBlockHash(r)
+	return receiveHash(r)
 }
 
 // GetBlockHashAsync returns an instance of a type that can be used to get the

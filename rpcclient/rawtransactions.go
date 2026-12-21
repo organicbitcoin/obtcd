@@ -89,6 +89,14 @@ func serializeRPCTransaction(tx *wire.MsgTx) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func rpcTransactionHex(tx *wire.MsgTx) (string, error) {
+	data, err := serializeRPCTransaction(tx)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(data), nil
+}
+
 // FutureGetRawTransactionResult is a future promise to deliver the result of a
 // GetRawTransactionAsync RPC invocation (or an applicable error).
 type FutureGetRawTransactionResult chan *Response
@@ -256,12 +264,11 @@ func (r FutureFundRawTransactionResult) Receive() (*btcjson.FundRawTransactionRe
 //
 // See FundRawTransaction for the blocking version and more details.
 func (c *Client) FundRawTransactionAsync(tx *wire.MsgTx, opts btcjson.FundRawTransactionOpts, isWitness *bool) FutureFundRawTransactionResult {
-	var txBuf bytes.Buffer
-	if err := tx.Serialize(&txBuf); err != nil {
+	data, err := serializeRPCTransaction(tx)
+	if err != nil {
 		return newFutureError(err)
 	}
-
-	cmd := btcjson.NewFundRawTransactionCmd(txBuf.Bytes(), opts, isWitness)
+	cmd := btcjson.NewFundRawTransactionCmd(data, opts, isWitness)
 	return c.SendCmd(cmd)
 }
 
@@ -343,19 +350,7 @@ type FutureSendRawTransactionResult chan *Response
 // of submitting the encoded transaction to the server which then relays it to
 // the network.
 func (r FutureSendRawTransactionResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var txHashStr string
-	err = json.Unmarshal(res, &txHashStr)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHashStr)
+	return receiveHash(r)
 }
 
 // SendRawTransactionAsync returns an instance of a type that can be used to get
@@ -364,14 +359,9 @@ func (r FutureSendRawTransactionResult) Receive() (*chainhash.Hash, error) {
 //
 // See SendRawTransaction for the blocking version and more details.
 func (c *Client) SendRawTransactionAsync(tx *wire.MsgTx, allowHighFees bool) FutureSendRawTransactionResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	// Due to differences in the sendrawtransaction API for different
@@ -449,14 +439,9 @@ func (r FutureSignRawTransactionResult) Receive() (*wire.MsgTx, bool, error) {
 //
 // See SignRawTransaction for the blocking version and more details.
 func (c *Client) SignRawTransactionAsync(tx *wire.MsgTx) FutureSignRawTransactionResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, nil, nil, nil)
@@ -480,14 +465,9 @@ func (c *Client) SignRawTransaction(tx *wire.MsgTx) (*wire.MsgTx, bool, error) {
 //
 // See SignRawTransaction2 for the blocking version and more details.
 func (c *Client) SignRawTransaction2Async(tx *wire.MsgTx, inputs []btcjson.RawTxInput) FutureSignRawTransactionResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, &inputs, nil, nil)
@@ -517,14 +497,9 @@ func (c *Client) SignRawTransaction3Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxInput,
 	privKeysWIF []string) FutureSignRawTransactionResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, &inputs, &privKeysWIF,
@@ -565,14 +540,9 @@ func (c *Client) SignRawTransaction4Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxInput, privKeysWIF []string,
 	hashType SigHashType) FutureSignRawTransactionResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, &inputs, &privKeysWIF,
@@ -648,14 +618,9 @@ func (r FutureSignRawTransactionWithWalletResult) Receive() (*wire.MsgTx, bool, 
 //
 // See SignRawTransactionWithWallet for the blocking version and more details.
 func (c *Client) SignRawTransactionWithWalletAsync(tx *wire.MsgTx) FutureSignRawTransactionWithWalletResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionWithWalletCmd(txHex, nil, nil)
@@ -681,14 +646,9 @@ func (c *Client) SignRawTransactionWithWallet(tx *wire.MsgTx) (*wire.MsgTx, bool
 func (c *Client) SignRawTransactionWithWallet2Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxWitnessInput) FutureSignRawTransactionWithWalletResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionWithWalletCmd(txHex, &inputs, nil)
@@ -719,14 +679,9 @@ func (c *Client) SignRawTransactionWithWallet2(tx *wire.MsgTx,
 func (c *Client) SignRawTransactionWithWallet3Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxWitnessInput, hashType SigHashType) FutureSignRawTransactionWithWalletResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionWithWalletCmd(txHex, &inputs, btcjson.String(string(hashType)))
