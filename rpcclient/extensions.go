@@ -25,18 +25,7 @@ type FutureDebugLevelResult chan *Response
 // of setting the debug logging level to the passed level specification or the
 // list of of the available subsystems for the special keyword 'show'.
 func (r FutureDebugLevelResult) Receive() (string, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return "", err
-	}
-
-	// Unmashal the result as a string.
-	var result string
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return "", err
-	}
-	return result, nil
+	return receiveJSON[string](r)
 }
 
 // DebugLevelAsync returns an instance of a type that can be used to get the
@@ -374,19 +363,7 @@ type FutureSessionResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // session result.
 func (r FutureSessionResult) Receive() (*btcjson.SessionResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a session result object.
-	var session btcjson.SessionResult
-	err = json.Unmarshal(res, &session)
-	if err != nil {
-		return nil, err
-	}
-
-	return &session, nil
+	return receiveJSON[*btcjson.SessionResult](r, "sessionid")
 }
 
 // SessionAsync returns an instance of a type that can be used to get the result
@@ -429,19 +406,16 @@ type FutureVersionResult chan *Response
 // github.com/decred/dcrrpcclient.
 func (r FutureVersionResult) Receive() (map[string]btcjson.VersionResult,
 	error) {
-	res, err := ReceiveFuture(r)
+	versions, err := receiveJSON[map[string]btcjson.VersionResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a version result object.
-	var vr map[string]btcjson.VersionResult
-	err = json.Unmarshal(res, &vr)
-	if err != nil {
-		return nil, err
+	for name, version := range versions {
+		if version.VersionString == "" {
+			return nil, fmt.Errorf("version: missing version string for %q", name)
+		}
 	}
-
-	return vr, nil
+	return versions, nil
 }
 
 // VersionAsync returns an instance of a type that can be used to get the result
