@@ -168,16 +168,16 @@ check_go_version() {
 }
 
 job_build() {
-    run_cmd "Running make build" make build
+    run_cmd "Running make build" make build || return 1
 }
 
 job_unit_cover() {
-    run_cmd "Running make unit-cover" make unit-cover
+    run_cmd "Running make unit-cover" make unit-cover || return 1
     print_warn "Coveralls upload is a GitHub-hosted step; local runner only produces coverage artifacts."
 }
 
 job_unit_race() {
-    run_cmd "Running make unit-race" make unit-race
+    run_cmd "Running make unit-race" make unit-race || return 1
 }
 
 job_obtc_tests() {
@@ -190,12 +190,12 @@ job_obtc_tests() {
         scripts/validation/testnet_smoke.sh
     )
 
-    run_cmd "Running OBTC network tests" go test ./chaincfg ./wire -v -run "OBTC"
+    run_cmd "Running OBTC network tests" go test ./chaincfg ./wire -v -run "OBTC" || return 1
 
-    run_cmd "Running OBTC fork height tests" go test ./chaincfg -v -run "Fork"
+    run_cmd "Running OBTC fork height tests" go test ./chaincfg -v -run "Fork" || return 1
 
     print_status "Validating OBTC parameters"
-    cat > "${validate_file}" <<'EOF'
+    cat > "${validate_file}" <<'EOF' || return 1
 package main
 
 import (
@@ -234,13 +234,13 @@ func main() {
 }
 EOF
     go run "${validate_file}" || return 1
-    rm -f "${validate_file}"
+    rm -f "${validate_file}" || return 1
 
-    run_cmd "Listing scripts directory" ls -la scripts/
+    run_cmd "Listing scripts directory" ls -la scripts/ || return 1
 
-    run_cmd "Normalizing script execute bits" chmod +x "${script_files[@]}"
+    run_cmd "Normalizing script execute bits" chmod +x "${script_files[@]}" || return 1
 
-    run_cmd "Checking shell syntax" bash -n "${script_files[@]}"
+    run_cmd "Checking shell syntax" bash -n "${script_files[@]}" || return 1
 
     print_status "Checking help outputs"
     ./scripts/devnet-up.sh help >/dev/null || return 1
@@ -252,18 +252,18 @@ EOF
 }
 
 job_rpctest() {
-    run_cmd "Building btcd for rpctest harness" go build -o btcd .
+    run_cmd "Building btcd for rpctest harness" go build -o btcd . || return 1
 
-    run_cmd "Running rpctest integration suite" go test -p 1 -tags=rpctest ./integration/... -count=1 -v
+    run_cmd "Running rpctest integration suite" go test -p 1 -tags=rpctest ./integration/... -count=1 -v || return 1
 }
 
 job_quality() {
     local unformatted
 
-    run_cmd "Running go vet ./..." go vet ./...
+    run_cmd "Running go vet ./..." go vet ./... || return 1
 
     print_status "Checking gofmt -s -l ."
-    unformatted="$(gofmt -s -l .)"
+    unformatted="$(gofmt -s -l .)" || return 1
     if [[ -n "${unformatted}" ]]; then
         print_error "Code is not properly formatted. Run 'gofmt -s -w .'"
         echo "${unformatted}"
@@ -274,7 +274,7 @@ job_quality() {
 job_build_matrix() {
     local build_dir os suffix
     build_dir="${tmp_root}/build-matrix"
-    mkdir -p "${build_dir}"
+    mkdir -p "${build_dir}" || return 1
 
     for os in linux windows darwin; do
         suffix=""
@@ -317,6 +317,8 @@ job_release_docker() {
         . || return 1
 }
 
+# A function called in an if condition does not inherit errexit.
+# Check each required step explicitly, then continue with other groups.
 run_job() {
     local job_name="$1"
     local job_func="$2"
