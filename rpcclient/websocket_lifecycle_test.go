@@ -6,11 +6,13 @@ package rpcclient
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,13 +56,20 @@ func wsServer(t *testing.T) (*ConnConfig, func() wsPeer) {
 	t.Helper()
 	connections := make(chan *websocket.Conn, 8)
 	stop := make(chan struct{})
+	var handlers sync.WaitGroup
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade: %v", err)
 			return
 		}
-		defer conn.Close()
+		defer func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Errorf("close websocket peer: %v", err)
+			}
+		}()
 		select {
 		case connections <- conn:
 			<-stop
@@ -70,6 +79,8 @@ func wsServer(t *testing.T) (*ConnConfig, func() wsPeer) {
 	t.Cleanup(func() {
 		close(stop)
 		server.Close()
+		// httptest no longer owns connections after the upgrade.
+		handlers.Wait()
 	})
 	return wsConfig(server), func() wsPeer {
 		t.Helper()
@@ -135,7 +146,7 @@ func TestConnectInterruptedHandshake(t *testing.T) {
 func TestConnectInterruptedProxy(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer listener.Close()
+	defer func() { require.NoError(t, listener.Close()) }()
 	require.NoError(t, listener.(*net.TCPListener).SetDeadline(time.Now().Add(4*time.Second)))
 	client, err := New(&ConnConfig{
 		DisableConnectOnNew: true, DisableTLS: true,
@@ -149,7 +160,7 @@ func TestConnectInterruptedProxy(t *testing.T) {
 	// The proxy accepts the connection but never finishes negotiation.
 	conn, err := listener.Accept()
 	require.NoError(t, err)
-	defer conn.Close()
+	defer func() { require.NoError(t, conn.Close()) }()
 	client.Shutdown()
 	require.ErrorIs(t, awaitRPC(t, done), ErrClientShutdown)
 	client.WaitForShutdown()

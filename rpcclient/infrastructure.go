@@ -1040,7 +1040,7 @@ func dialContext(ctx context.Context, config *ConnConfig) (*websocket.Conn, erro
 		if err != nil {
 			return nil, err
 		}
-		stopCancel = context.AfterFunc(ctx, func() { conn.Close() })
+		stopCancel = context.AfterFunc(ctx, func() { closeSocket(conn) })
 		return conn, nil
 	}
 
@@ -1243,7 +1243,7 @@ func (c *Client) Connect(tries int) error {
 		return err
 	}
 	if c.ctx.Err() != nil {
-		conn.Close()
+		closeSocket(conn)
 		return ErrClientShutdown
 	}
 	c.startSocket(conn, true)

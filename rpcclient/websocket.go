@@ -5,6 +5,9 @@
 package rpcclient
 
 import (
+	"errors"
+	"io"
+	"net"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -107,6 +110,14 @@ func (c *Client) notifyConnected(ws *wsConnection) {
 	}()
 }
 
+// On cancellation the dialer and the socket owner can both observe a
+// closed connection. Keep a cleanup error from masking the original failure.
+func closeSocket(conn io.Closer) {
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Debugf("Closing RPC socket: %v", err)
+	}
+}
+
 // disconnectLocked retires the indicated socket once. The caller must
 // hold requestLock. Old handlers cannot disconnect a replacement.
 func (c *Client) disconnectLocked(ws *wsConnection) {
@@ -115,7 +126,7 @@ func (c *Client) disconnectLocked(ws *wsConnection) {
 	}
 	c.ws = nil
 	close(ws.done)
-	ws.conn.Close()
+	closeSocket(ws.conn)
 	if c.config.DisableAutoReconnect {
 		c.doShutdown()
 	}
@@ -189,7 +200,7 @@ func (c *Client) wsReconnectHandler(ws *wsConnection) {
 		c.requestLock.Lock()
 		if c.ctx.Err() != nil {
 			c.requestLock.Unlock()
-			conn.Close()
+			closeSocket(conn)
 			return
 		}
 		ws = c.startSocket(conn, false)
