@@ -5,7 +5,7 @@
 package rpcclient
 
 import (
-	"encoding/json"
+	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
 )
@@ -172,18 +172,13 @@ type FutureGetConnectionCountResult chan *Response
 // Receive waits for the Response promised by the future and returns the number
 // of active connections to other peers.
 func (r FutureGetConnectionCountResult) Receive() (int64, error) {
-	res, err := ReceiveFuture(r)
+	count, err := receiveJSON[int64](r)
 	if err != nil {
 		return 0, err
 	}
-
-	// Unmarshal result as an int64.
-	var count int64
-	err = json.Unmarshal(res, &count)
-	if err != nil {
-		return 0, err
+	if count < 0 {
+		return 0, fmt.Errorf("negative connection count")
 	}
-
 	return count, nil
 }
 
@@ -263,19 +258,7 @@ type FutureGetNodeAddressesResult chan *Response
 // Receive waits for the Response promised by the future and returns data about
 // known node addresses.
 func (r FutureGetNodeAddressesResult) Receive() ([]btcjson.GetNodeAddressesResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of getnodeaddresses result objects.
-	var nodeAddresses []btcjson.GetNodeAddressesResult
-	err = json.Unmarshal(res, &nodeAddresses)
-	if err != nil {
-		return nil, err
-	}
-
-	return nodeAddresses, nil
+	return receiveValues[btcjson.GetNodeAddressesResult](r)
 }
 
 // GetNodeAddressesAsync returns an instance of a type that can be used to get the
@@ -300,19 +283,7 @@ type FutureGetPeerInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns  data about
 // each connected network peer.
 func (r FutureGetPeerInfoResult) Receive() ([]btcjson.GetPeerInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of getpeerinfo result objects.
-	var peerInfo []btcjson.GetPeerInfoResult
-	err = json.Unmarshal(res, &peerInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return peerInfo, nil
+	return receiveValues[btcjson.GetPeerInfoResult](r)
 }
 
 // GetPeerInfoAsync returns an instance of a type that can be used to get the
@@ -337,19 +308,7 @@ type FutureGetNetTotalsResult chan *Response
 // Receive waits for the Response promised by the future and returns network
 // traffic statistics.
 func (r FutureGetNetTotalsResult) Receive() (*btcjson.GetNetTotalsResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a getnettotals result object.
-	var totals btcjson.GetNetTotalsResult
-	err = json.Unmarshal(res, &totals)
-	if err != nil {
-		return nil, err
-	}
-
-	return &totals, nil
+	return receiveJSON[*btcjson.GetNetTotalsResult](r, "totalbytesrecv", "totalbytessent", "timemillis")
 }
 
 // GetNetTotalsAsync returns an instance of a type that can be used to get the
