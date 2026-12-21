@@ -6,7 +6,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -109,7 +108,7 @@ func runValidator(config *Config, stdout io.Writer) error {
 		client.WaitForShutdown()
 	}()
 
-	out := bufio.NewWriter(stdout)
+	out := &validationfile.Printer{Out: stdout}
 	ctx := &testContext{client: client, config: config}
 	report := buildReport(ctx, runTests(ctx, out))
 	printResults(out, report.Summary)
@@ -125,13 +124,13 @@ func runValidator(config *Config, stdout io.Writer) error {
 		if err := writeReport(config.OutputFile, report); err != nil {
 			reportErr = fmt.Errorf("write validation report: %w", err)
 		} else if config.Verbose {
-			fmt.Fprintf(out, "\nReport saved to: %s\n", config.OutputFile)
+			out.Printf("\nReport saved to: %s\n", config.OutputFile)
 		}
 	}
 	if validationErr == nil && reportErr == nil {
-		fmt.Fprintln(out, "\n✅ Validation completed successfully!")
+		out.Printf("\n✅ Validation completed successfully!\n")
 	}
-	return errors.Join(validationErr, reportErr, out.Flush())
+	return errors.Join(validationErr, reportErr, out.Err())
 }
 
 func parseFlags(args []string, usage io.Writer) (*Config, error) {
@@ -157,7 +156,9 @@ func parseFlags(args []string, usage io.Writer) (*Config, error) {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.SetOutput(usage)
-			fmt.Fprintln(usage, "Usage of utxo_expiry_validator:")
+			if _, err := fmt.Fprintln(usage, "Usage of utxo_expiry_validator:"); err != nil {
+				return nil, err
+			}
 			fs.PrintDefaults()
 		}
 		return nil, err
@@ -235,7 +236,7 @@ func createRPCClient(config *Config) (*rpcclient.Client, error) {
 	return validationrpc.NewClient(config.RPCHost, config.RPCUser, config.RPCPass, config.RPCCert)
 }
 
-func runTests(ctx *testContext, out *bufio.Writer) []ValidationResult {
+func runTests(ctx *testContext, out *validationfile.Printer) []ValidationResult {
 	tests := []testCase{
 		{name: "connectivity", required: true, fn: testConnectivity},
 		{name: "index_availability", required: true, fn: testIndexAvailability},
@@ -255,9 +256,7 @@ func runTests(ctx *testContext, out *bufio.Writer) []ValidationResult {
 	results := make([]ValidationResult, 0, len(tests))
 
 	for _, test := range tests {
-		fmt.Fprintf(out, "🧪 Running test: %s...", test.name)
-		// Flush errors persist until runValidator checks the final flush.
-		_ = out.Flush()
+		out.Printf("🧪 Running test: %s...", test.name)
 		start := time.Now()
 		details, err := test.fn(ctx)
 		duration := time.Since(start)
@@ -273,12 +272,12 @@ func runTests(ctx *testContext, out *bufio.Writer) []ValidationResult {
 
 		if err != nil {
 			result.ErrorMessage = err.Error()
-			fmt.Fprintf(out, " ❌ FAILED (%s)\n", duration)
+			out.Printf(" ❌ FAILED (%s)\n", duration)
 			if ctx.config.Verbose {
-				fmt.Fprintf(out, "   Error: %v\n", err)
+				out.Printf("   Error: %v\n", err)
 			}
 		} else {
-			fmt.Fprintf(out, " ✅ PASSED (%s)\n", duration)
+			out.Printf(" ✅ PASSED (%s)\n", duration)
 			if ctx.config.Verbose && len(details) > 0 {
 				printDetails(out, details)
 			}
@@ -765,12 +764,12 @@ func mustMarshal(v interface{}) json.RawMessage {
 	return json.RawMessage(data)
 }
 
-func printResults(out io.Writer, summary ValidationSummary) {
-	fmt.Fprintln(out, "\n📊 Validation Summary:")
-	fmt.Fprintf(out, "   Total Tests: %d\n", summary.TotalTests)
-	fmt.Fprintf(out, "   Passed: %d ✅\n", summary.Passed)
-	fmt.Fprintf(out, "   Failed: %d ❌\n", summary.Failed)
-	fmt.Fprintf(out, "   Success Rate: %.1f%%\n", summary.SuccessRate)
+func printResults(out *validationfile.Printer, summary ValidationSummary) {
+	out.Printf("\n📊 Validation Summary:\n")
+	out.Printf("   Total Tests: %d\n", summary.TotalTests)
+	out.Printf("   Passed: %d ✅\n", summary.Passed)
+	out.Printf("   Failed: %d ❌\n", summary.Failed)
+	out.Printf("   Success Rate: %.1f%%\n", summary.SuccessRate)
 }
 
 func buildReport(ctx *testContext, results []ValidationResult) ValidationReport {
@@ -821,9 +820,9 @@ func successRate(passed int, total int) float64 {
 	return float64(passed) / float64(total) * 100
 }
 
-func printDetails(out io.Writer, details map[string]interface{}) {
+func printDetails(out *validationfile.Printer, details map[string]interface{}) {
 	for _, key := range slices.Sorted(maps.Keys(details)) {
-		fmt.Fprintf(out, "   %s: %v\n", key, details[key])
+		out.Printf("   %s: %v\n", key, details[key])
 	}
 }
 

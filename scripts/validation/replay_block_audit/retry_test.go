@@ -35,7 +35,7 @@ func TestAuditRetriesEachRead(t *testing.T) {
 			calls = append(calls, ok[i:]...)
 			cfg := scriptedNode(t, calls...)
 			var diagnostic bytes.Buffer
-			cfg.RPCRetries, cfg.Verbose, cfg.logOutput = 1, true, &diagnostic
+			cfg.RPCRetries, cfg.Verbose, cfg.log.Out = 1, true, &diagnostic
 			client := nodeClient(t, cfg)
 			if _, err := resolveTipHeight(client, cfg, testNet); err != nil {
 				t.Fatal(err)

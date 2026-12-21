@@ -46,7 +46,7 @@ type config struct {
 	EndHeight          int32
 	EndSet             bool
 	Verbose            bool
-	logOutput          io.Writer
+	log                validationfile.Printer
 	JSON               bool
 	OutputFile         string
 	MaxIssues          int
@@ -157,7 +157,8 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "replay_block_audit: configuration error: %v\n", err)
+		diagnostic := validationfile.Printer{Out: stderr}
+		diagnostic.Printf("replay_block_audit: configuration error: %v\n", err)
 		return 1
 	}
 	report, err := executeAudit(cfg)
@@ -165,10 +166,10 @@ func runCommand(args []string, stdout, stderr io.Writer) int {
 		err = outputReport(cfg, report, stdout)
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "replay_block_audit: %v\n", err)
+		cfg.log.Printf("replay_block_audit: %v\n", err)
 		return 1
 	}
-	if report.Summary.IssueCount > 0 {
+	if report.Summary.IssueCount > 0 || cfg.log.Err() != nil {
 		return 1
 	}
 	return 0
@@ -209,7 +210,8 @@ func executeAudit(cfg *config) (*auditReport, error) {
 }
 
 func parseFlags(args []string, usage io.Writer) (*config, error) {
-	cfg := &config{logOutput: usage}
+	cfg := &config{}
+	cfg.log.Out = usage
 	var network string
 	var startHeight, endHeight, checkpointEvery, progressEvery int64
 	fs := flag.NewFlagSet("replay_block_audit", flag.ContinueOnError)
@@ -237,7 +239,9 @@ func parseFlags(args []string, usage io.Writer) (*config, error) {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.SetOutput(usage)
-			fmt.Fprintln(usage, "Usage of replay_block_audit:")
+			if _, err := fmt.Fprintln(usage, "Usage of replay_block_audit:"); err != nil {
+				return nil, err
+			}
 			fs.PrintDefaults()
 		}
 		return nil, err
@@ -390,7 +394,7 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 		if !errors.Is(err, os.ErrNotExist) {
 			cacheErr = fmt.Errorf("read cached block %d: %w", height, err)
 			if cfg.Verbose {
-				fmt.Fprintf(cfg.logOutput, "[audit] ignoring invalid cache entry at height %d: %v\n", height, err)
+				cfg.log.Printf("[audit] ignoring invalid cache entry at height %d: %v\n", height, err)
 			}
 		}
 	}
@@ -428,7 +432,7 @@ func retryRPC[T any](cfg *config, operation string, read func() (T, error)) (T, 
 		}
 		delay := time.Duration(min(attempt+1, 5)) * time.Second
 		if cfg.Verbose {
-			fmt.Fprintf(cfg.logOutput, "[audit] rpc retry operation=%q attempt=%d/%d delay=%s err=%v\n",
+			cfg.log.Printf("[audit] rpc retry operation=%q attempt=%d/%d delay=%s err=%v\n",
 				operation, attempt+2, cfg.RPCRetries+1, delay, err)
 		}
 		time.Sleep(delay)
@@ -453,9 +457,16 @@ func indexOfflineCache(cfg *config, net *chaincfg.Params) (int32, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer dir.Close()
-
 	index := make(map[int32]*chainhash.Hash)
+	tip, readErr := readCacheDir(dir, net, index)
+	if err := errors.Join(readErr, dir.Close()); err != nil {
+		return 0, err
+	}
+	cfg.cachedHashes = index
+	return tip, nil
+}
+
+func readCacheDir(dir *os.File, net *chaincfg.Params, index map[int32]*chainhash.Hash) (int32, error) {
 	tip := int32(-1)
 	for {
 		entries, err := dir.ReadDir(512)
@@ -487,7 +498,6 @@ func indexOfflineCache(cfg *config, net *chaincfg.Params) (int32, error) {
 	if tip < 0 {
 		return 0, fmt.Errorf("no cached blocks found under %s", dir.Name())
 	}
-	cfg.cachedHashes = index
 	return tip, nil
 }
 
@@ -643,7 +653,7 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 			auditor = resumed
 			nextHeight = int64(completedHeight) + 1
 			if cfg.Verbose {
-				fmt.Fprintf(cfg.logOutput, "[audit] resumed checkpoint height=%d next=%d utxos=%d issues=%d\n",
+				cfg.log.Printf("[audit] resumed checkpoint height=%d next=%d utxos=%d issues=%d\n",
 					completedHeight, nextHeight, len(auditor.liveUTXOs), auditor.report.Summary.IssueCount)
 			}
 		}
@@ -693,7 +703,7 @@ func shouldPrintProgress(cfg *config, height int32) bool {
 }
 
 func printProgress(a *replayAuditor, height int32, startedAt time.Time) {
-	fmt.Fprintf(a.cfg.logOutput, "[audit] replaying block %d/%d elapsed=%s utxos=%d issues=%d reap_blocks=%d\n",
+	a.cfg.log.Printf("[audit] replaying block %d/%d elapsed=%s utxos=%d issues=%d reap_blocks=%d\n",
 		height, a.cfg.EndHeight, time.Since(startedAt).Round(time.Second),
 		len(a.liveUTXOs), a.report.Summary.IssueCount, a.report.Summary.ReapBlocks)
 }
@@ -751,7 +761,7 @@ func saveCheckpoint(cfg *config, a *replayAuditor, completedHeight, tipHeight in
 		return fmt.Errorf("write checkpoint: %w", err)
 	}
 	if cfg.Verbose {
-		fmt.Fprintf(cfg.logOutput, "[audit] checkpoint height=%d path=%s utxos=%d\n",
+		cfg.log.Printf("[audit] checkpoint height=%d path=%s utxos=%d\n",
 			completedHeight, path, len(cp.LiveUTXOs))
 	}
 	return nil
@@ -1440,29 +1450,29 @@ func encodeAccumulatorEntry(op wire.OutPoint, expiryKey uint64) []byte {
 	return data
 }
 
-func printText(out io.Writer, report *auditReport) {
-	fmt.Fprintf(out, "network=%s\n", report.Summary.Network)
-	fmt.Fprintf(out, "range=%d..%d\n", report.Summary.StartHeight, report.Summary.EndHeight)
-	fmt.Fprintf(out, "tip_height=%d\n", report.Summary.TipHeight)
-	fmt.Fprintf(out, "audited_blocks=%d\n", report.Summary.AuditedBlocks)
-	fmt.Fprintf(out, "reap_blocks=%d\n", report.Summary.ReapBlocks)
-	fmt.Fprintf(out, "max_reap_inputs=%d\n", report.Summary.MaxReapInputs)
-	fmt.Fprintf(out, "max_block_txs=%d\n", report.Summary.MaxBlockTxs)
-	fmt.Fprintf(out, "issue_count=%d\n", report.Summary.IssueCount)
-	fmt.Fprintf(out, "consensus_issue_count=%d\n", report.Summary.ConsensusIssueCount)
-	fmt.Fprintf(out, "audit_issue_count=%d\n", report.Summary.AuditIssueCount)
+func printText(out *validationfile.Printer, report *auditReport) {
+	out.Printf("network=%s\n", report.Summary.Network)
+	out.Printf("range=%d..%d\n", report.Summary.StartHeight, report.Summary.EndHeight)
+	out.Printf("tip_height=%d\n", report.Summary.TipHeight)
+	out.Printf("audited_blocks=%d\n", report.Summary.AuditedBlocks)
+	out.Printf("reap_blocks=%d\n", report.Summary.ReapBlocks)
+	out.Printf("max_reap_inputs=%d\n", report.Summary.MaxReapInputs)
+	out.Printf("max_block_txs=%d\n", report.Summary.MaxBlockTxs)
+	out.Printf("issue_count=%d\n", report.Summary.IssueCount)
+	out.Printf("consensus_issue_count=%d\n", report.Summary.ConsensusIssueCount)
+	out.Printf("audit_issue_count=%d\n", report.Summary.AuditIssueCount)
 	// The issue limit controls retained examples only.
 	if report.Summary.IssueCount == 0 {
-		fmt.Fprintln(out, "status=pass")
+		out.Printf("status=pass\n")
 		return
 	}
-	fmt.Fprintln(out, "status=fail")
+	out.Printf("status=fail\n")
 	if len(report.FirstIssues) == 0 {
 		return
 	}
-	fmt.Fprintln(out, "first_issues:")
+	out.Printf("first_issues:\n")
 	for _, issue := range report.FirstIssues {
-		fmt.Fprintf(out, "- [%s] height=%d block=%s tx=%s kind=%s detail=%s\n",
+		out.Printf("- [%s] height=%d block=%s tx=%s kind=%s detail=%s\n",
 			issue.Category, issue.Height, issue.BlockHash, issue.TxID, issue.Kind, issue.Detail)
 	}
 }
@@ -1481,7 +1491,11 @@ func outputReport(cfg *config, report *auditReport, stdout io.Writer) error {
 			return fmt.Errorf("encode report: %w", err)
 		}
 	} else {
-		printText(out, report)
+		printer := validationfile.Printer{Out: out}
+		printText(&printer, report)
+		if err := printer.Err(); err != nil {
+			return fmt.Errorf("write report to stdout: %w", err)
+		}
 	}
 	if err := out.Flush(); err != nil {
 		return fmt.Errorf("write report to stdout: %w", err)

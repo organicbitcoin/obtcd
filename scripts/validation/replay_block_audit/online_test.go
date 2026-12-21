@@ -27,7 +27,7 @@ func TestOnlineCacheRefresh(t *testing.T) {
 			cfg := scriptedNode(t, steps...)
 			cfg.BlockCacheDir = t.TempDir()
 			var diagnostic bytes.Buffer
-			cfg.Verbose, cfg.logOutput = true, &diagnostic
+			cfg.Verbose, cfg.log.Out = true, &diagnostic
 			path := cachedBlockPath(cfg, testNet, 0, testNet.GenesisHash)
 			if state != "missing" {
 				storeBlock(t, cfg, 0, testNet.GenesisBlock)

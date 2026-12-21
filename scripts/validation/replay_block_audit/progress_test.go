@@ -20,7 +20,7 @@ func TestCheckpointWrittenOnceAtEnd(t *testing.T) {
 		cfg.CheckpointFile = filepath.Join(t.TempDir(), "state.json")
 		cfg.CheckpointEvery = interval
 		var output bytes.Buffer
-		cfg.Verbose, cfg.logOutput = true, &output
+		cfg.Verbose, cfg.log.Out = true, &output
 		if _, err := executeAudit(cfg); err != nil {
 			t.Fatal(err)
 		}

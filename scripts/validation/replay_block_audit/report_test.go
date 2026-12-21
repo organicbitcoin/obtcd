@@ -79,3 +79,15 @@ func TestCommandRejectsUnavailableInput(t *testing.T) {
 		t.Errorf("exit %d for stdout error: %q", code, diagnostic.String())
 	}
 }
+
+func TestDiagnosticWriteFailure(t *testing.T) {
+	cfg := cachedGenesis(t)
+	var out bytes.Buffer
+	args := []string{"-offline", "-verbose", "-block-cache-dir=" + cfg.BlockCacheDir, "-json"}
+	if code := runCommand(args, &out, failedOutput{}); code == 0 || !json.Valid(out.Bytes()) {
+		t.Fatalf("exit %d, report %q", code, out.String())
+	}
+	if code := runCommand([]string{"-h"}, &out, failedOutput{}); code == 0 {
+		t.Error("help ignored a write error")
+	}
+}

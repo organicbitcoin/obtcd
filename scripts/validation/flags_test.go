@@ -57,3 +57,9 @@ func TestDefaultRPCHost(t *testing.T) {
 		}
 	}
 }
+
+func TestHelpWriteFailure(t *testing.T) {
+	if _, err := parseFlags([]string{"-h"}, closedStream{}); err != io.ErrClosedPipe {
+		t.Errorf("help failed with %v", err)
+	}
+}
