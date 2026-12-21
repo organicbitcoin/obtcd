@@ -76,19 +76,7 @@ type FutureGetGenerateResult chan *Response
 // Receive waits for the Response promised by the future and returns true if the
 // server is set to mine, otherwise false.
 func (r FutureGetGenerateResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal result as a boolean.
-	var result bool
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return false, err
-	}
-
-	return result, nil
+	return receiveJSON[bool](r)
 }
 
 // GetGenerateAsync returns an instance of a type that can be used to get
@@ -132,6 +120,23 @@ func (c *Client) SetGenerate(enable bool, numCPUs int) error {
 	return c.SetGenerateAsync(enable, numCPUs).Receive()
 }
 
+// Both rate calls distinguish a failed RPC (-1) from a decoding error
+// (0). A successful response may be zero when there is no activity.
+func receiveHashRate[T int64 | float64](future chan *Response) (T, error) {
+	res, err := ReceiveFuture(future)
+	if err != nil {
+		return -1, err
+	}
+	var rate *T
+	if err := json.Unmarshal(res, &rate); err != nil {
+		return 0, err
+	}
+	if rate == nil || *rate < 0 {
+		return 0, fmt.Errorf("invalid hash rate")
+	}
+	return *rate, nil
+}
+
 // FutureGetHashesPerSecResult is a future promise to deliver the result of a
 // GetHashesPerSecAsync RPC invocation (or an applicable error).
 type FutureGetHashesPerSecResult chan *Response
@@ -140,19 +145,7 @@ type FutureGetHashesPerSecResult chan *Response
 // hashes per second performance measurement while generating coins (mining).
 // Zero is returned if the server is not mining.
 func (r FutureGetHashesPerSecResult) Receive() (int64, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return -1, err
-	}
-
-	// Unmarshal result as an int64.
-	var result int64
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return 0, err
-	}
-
-	return result, nil
+	return receiveHashRate[int64](r)
 }
 
 // GetHashesPerSecAsync returns an instance of a type that can be used to get
@@ -179,19 +172,7 @@ type FutureGetMiningInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the mining
 // information.
 func (r FutureGetMiningInfoResult) Receive() (*btcjson.GetMiningInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a getmininginfo result object.
-	var infoResult btcjson.GetMiningInfoResult
-	err = json.Unmarshal(res, &infoResult)
-	if err != nil {
-		return nil, err
-	}
-
-	return &infoResult, nil
+	return receiveJSON[*btcjson.GetMiningInfoResult](r, "blocks", "difficulty")
 }
 
 // GetMiningInfoAsync returns an instance of a type that can be used to get
@@ -217,19 +198,7 @@ type FutureGetNetworkHashPS chan *Response
 // estimated network hashes per second for the block heights provided by the
 // parameters.
 func (r FutureGetNetworkHashPS) Receive() (float64, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return -1, err
-	}
-
-	// Unmarshal result as an float64.
-	var result float64
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return 0, err
-	}
-
-	return result, nil
+	return receiveHashRate[float64](r)
 }
 
 // GetNetworkHashPSAsync returns an instance of a type that can be used to get
@@ -299,19 +268,7 @@ type FutureGetWork chan *Response
 // Receive waits for the Response promised by the future and returns the hash
 // data to work on.
 func (r FutureGetWork) Receive() (*btcjson.GetWorkResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a getwork result object.
-	var result btcjson.GetWorkResult
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return nil, err
-	}
-
-	return &result, nil
+	return receiveJSON[*btcjson.GetWorkResult](r, "data", "target")
 }
 
 // GetWorkAsync returns an instance of a type that can be used to get the result
@@ -338,19 +295,7 @@ type FutureGetWorkSubmit chan *Response
 // Receive waits for the Response promised by the future and returns whether
 // or not the submitted block header was accepted.
 func (r FutureGetWorkSubmit) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal result as a boolean.
-	var accepted bool
-	err = json.Unmarshal(res, &accepted)
-	if err != nil {
-		return false, err
-	}
-
-	return accepted, nil
+	return receiveJSON[bool](r)
 }
 
 // GetWorkSubmitAsync returns an instance of a type that can be used to get the

@@ -110,3 +110,67 @@ func TestSubmitBlockMissingInputs(t *testing.T) {
 		require.ErrorIs(t, client.SubmitBlock(block, nil), ErrInvalidParam)
 	}
 }
+
+func TestMiningStatistics(t *testing.T) {
+	client := scriptedRPC(t,
+		rpcStep{"getgenerate", `[]`, `false`},
+		rpcStep{"setgenerate", `[false,0]`, `null`},
+		rpcStep{"gethashespersec", `[]`, `0`},
+		rpcStep{"getnetworkhashps", `[]`, `12.5`},
+		rpcStep{"getnetworkhashps", `[-1]`, `3.75`},
+		rpcStep{"getnetworkhashps", `[120,0]`, `0`},
+		rpcStep{"getmininginfo", `[]`, `{"blocks":0,"difficulty":1,"networkhashps":0}`},
+		rpcStep{"getwork", `[]`, `{"data":"00","target":"11"}`},
+		rpcStep{"getwork", `["00"]`, `false`},
+	)
+	enabled, err := client.GetGenerate()
+	require.NoError(t, err)
+	require.False(t, enabled)
+	require.NoError(t, client.SetGenerate(false, 0))
+	rate, err := client.GetHashesPerSec()
+	require.NoError(t, err)
+	require.Zero(t, rate)
+	estimate, err := client.GetNetworkHashPS()
+	require.NoError(t, err)
+	require.Equal(t, 12.5, estimate)
+	estimate, err = client.GetNetworkHashPS2(-1)
+	require.NoError(t, err)
+	require.Equal(t, 3.75, estimate)
+	estimate, err = client.GetNetworkHashPS3(120, 0)
+	require.NoError(t, err)
+	require.Zero(t, estimate)
+	info, err := client.GetMiningInfo()
+	require.NoError(t, err)
+	require.Zero(t, info.Blocks)
+	require.Equal(t, 1.0, info.Difficulty)
+	work, err := client.GetWork()
+	require.NoError(t, err)
+	require.Equal(t, "11", work.Target)
+	accepted, err := client.GetWorkSubmit(work.Data)
+	require.NoError(t, err)
+	require.False(t, accepted)
+}
+
+func TestMiningResultErrors(t *testing.T) {
+	for _, raw := range []string{`null`, `{}`, `"0"`, `-1`} {
+		_, err := FutureGetHashesPerSecResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		_, err = FutureGetNetworkHashPS(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		_, err = FutureGetGenerateResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		_, err = FutureGetWorkSubmit(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		_, err = FutureGetWork(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		_, err = FutureGetMiningInfoResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+	}
+	// Preserve the historical -1 indicator for a failed call.
+	local, err := FutureGetHashesPerSecResult(newFutureError(ErrClientShutdown)).Receive()
+	require.ErrorIs(t, err, ErrClientShutdown)
+	require.EqualValues(t, -1, local)
+	net, err := FutureGetNetworkHashPS(newFutureError(ErrClientShutdown)).Receive()
+	require.ErrorIs(t, err, ErrClientShutdown)
+	require.EqualValues(t, -1, net)
+}
