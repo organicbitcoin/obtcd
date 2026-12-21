@@ -7,7 +7,6 @@ package rpcclient
 import (
 	"bytes"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -679,19 +678,16 @@ type FutureSearchRawTransactionsVerboseResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // found raw transactions.
 func (r FutureSearchRawTransactionsVerboseResult) Receive() ([]*btcjson.SearchRawTransactionsResult, error) {
-	res, err := ReceiveFuture(r)
+	items, err := receiveItems[btcjson.SearchRawTransactionsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of raw transaction results.
-	var result []*btcjson.SearchRawTransactionsResult
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return nil, err
+	for i, item := range items {
+		if _, err := decodeChainHash(item.Txid); err != nil {
+			return nil, fmt.Errorf("search result %d: %w", i, err)
+		}
 	}
-
-	return result, nil
+	return items, nil
 }
 
 // SearchRawTransactionsVerboseAsync returns an instance of a type that can be
@@ -761,21 +757,7 @@ type FutureTestMempoolAcceptResult chan *Response
 // response from TestMempoolAccept.
 func (r FutureTestMempoolAcceptResult) Receive() (
 	[]*btcjson.TestMempoolAcceptResult, error) {
-
-	response, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal as an array of TestMempoolAcceptResult items.
-	var results []*btcjson.TestMempoolAcceptResult
-
-	err = json.Unmarshal(response, &results)
-	if err != nil {
-		return nil, err
-	}
-
-	return results, nil
+	return receiveItems[btcjson.TestMempoolAcceptResult](r)
 }
 
 // TestMempoolAcceptAsync returns an instance of a type that can be used to get
@@ -878,21 +860,21 @@ type FutureGetTxSpendingPrevOut chan *Response
 // response from GetTxSpendingPrevOut.
 func (r FutureGetTxSpendingPrevOut) Receive() (
 	[]*btcjson.GetTxSpendingPrevOutResult, error) {
-
-	response, err := ReceiveFuture(r)
+	items, err := receiveItems[btcjson.GetTxSpendingPrevOutResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of GetTxSpendingPrevOutResult items.
-	var results []*btcjson.GetTxSpendingPrevOutResult
-
-	err = json.Unmarshal(response, &results)
-	if err != nil {
-		return nil, err
+	for i, item := range items {
+		if _, err := decodeChainHash(item.Txid); err != nil {
+			return nil, fmt.Errorf("outpoint %d: %w", i, err)
+		}
+		if item.SpendingTxid != "" {
+			if _, err := decodeChainHash(item.SpendingTxid); err != nil {
+				return nil, fmt.Errorf("spending transaction %d: %w", i, err)
+			}
+		}
 	}
-
-	return results, nil
+	return items, nil
 }
 
 // GetTxSpendingPrevOutAsync returns an instance of a type that can be used to

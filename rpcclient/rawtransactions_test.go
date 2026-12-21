@@ -254,3 +254,64 @@ func TestSignedRPCReplies(t *testing.T) {
 		}
 	}
 }
+
+func TestTransactionLists(t *testing.T) {
+	addr := rpcAddress(t)
+	tx := rpcTransaction(false)
+	raw := encodeTxHex(t, tx)
+	id := tx.TxHash()
+	filters := []string{addr.EncodeAddress()}
+	client := scriptedRPC(t,
+		rpcStep{"searchrawtransactions", fmt.Sprintf(`[%q,0,1,2,null,true,[%q]]`, addr.String(), addr.String()), replyJSON(t, []string{raw})},
+		rpcStep{"searchrawtransactions", fmt.Sprintf(`[%q,1,3,4,1,false,[%q]]`, addr.String(), addr.String()),
+			fmt.Sprintf(`[{"txid":%q,"hex":%q}]`, id.String(), raw)},
+		rpcStep{"gettxspendingprevout", fmt.Sprintf(`[[{"txid":%q,"vout":0}]]`, id.String()),
+			fmt.Sprintf(`[{"txid":%q,"vout":0}]`, id.String())},
+	)
+	setBackendVersion(client, BtcdPost2401)
+	results, err := client.SearchRawTransactions(addr, 1, 2, true, filters)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, id, results[0].TxHash())
+	details, err := client.SearchRawTransactionsVerbose(addr, 3, 4, true, false, filters)
+	require.NoError(t, err)
+	require.Len(t, details, 1)
+	require.Equal(t, id.String(), details[0].Txid)
+	spent, err := client.GetTxSpendingPrevOut([]wire.OutPoint{{Hash: id}})
+	require.NoError(t, err)
+	require.Len(t, spent, 1)
+	require.Equal(t, id.String(), spent[0].Txid)
+	require.Empty(t, spent[0].SpendingTxid)
+}
+
+func TestNullTransactionListEntries(t *testing.T) {
+	for _, data := range []string{"null", "[null]", "[{},null]"} {
+		verbose, err := FutureSearchRawTransactionsVerboseResult(snapshotResult(data)).Receive()
+		require.Error(t, err)
+		require.Nil(t, verbose)
+		pool, err := FutureTestMempoolAcceptResult(snapshotResult(data)).Receive()
+		require.Error(t, err)
+		require.Nil(t, pool)
+		spent, err := FutureGetTxSpendingPrevOut(snapshotResult(data)).Receive()
+		require.Error(t, err)
+		require.Nil(t, spent)
+	}
+	empty, err := FutureSearchRawTransactionsVerboseResult(snapshotResult("[]")).Receive()
+	require.NoError(t, err)
+	require.NotNil(t, empty)
+	require.Empty(t, empty)
+}
+
+func TestTransactionListIdentifiers(t *testing.T) {
+	id := rpcTransaction(false).TxHash()
+	data := fmt.Sprintf(`[{"txid":%q,"vout":0,"spendingtxid":"1"}]`, id.String())
+	invalid, err := FutureGetTxSpendingPrevOut(snapshotResult(data)).Receive()
+	require.Error(t, err)
+	require.Nil(t, invalid)
+	search, err := FutureSearchRawTransactionsVerboseResult(snapshotResult(`[{"txid":"1"}]`)).Receive()
+	require.Error(t, err)
+	require.Nil(t, search)
+	invalid, err = FutureGetTxSpendingPrevOut(snapshotResult(`[{"txid":"1","vout":0}]`)).Receive()
+	require.Error(t, err)
+	require.Nil(t, invalid)
+}

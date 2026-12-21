@@ -43,3 +43,18 @@ func receiveJSON[T any](future chan *Response, required ...string) (T, error) {
 	}
 	return result, nil
 }
+
+// receiveItems keeps an explicit empty array, but never returns a list
+// whose callers would have to check each element for a nil pointer.
+func receiveItems[T any](future chan *Response) ([]*T, error) {
+	items, err := receiveJSON[[]*T](future)
+	if err != nil {
+		return nil, err
+	}
+	for i, item := range items {
+		if item == nil {
+			return nil, fmt.Errorf("null RPC result at index %d", i)
+		}
+	}
+	return items, nil
+}
