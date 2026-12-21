@@ -175,7 +175,7 @@ func checkBlockResultHash(value, requested string) error {
 		return err
 	}
 	if requested != "" && hash.String() != requested {
-		return fmt.Errorf("getblock returned a different block than %s", requested)
+		return fmt.Errorf("received a different block than %s", requested)
 	}
 	return nil
 }
@@ -598,23 +598,22 @@ type FutureGetBlockHeaderResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // blockheader requested from the server given its hash.
 func (r FutureGetBlockHeaderResult) Receive() (*wire.BlockHeader, error) {
-	res, err := ReceiveFuture(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var bhHex string
-	err = json.Unmarshal(res, &bhHex)
+	encoded, err := decodeJSON[string](reply.result)
 	if err != nil {
 		return nil, err
 	}
-
-	var bh wire.BlockHeader
-	if err := decodeBlockHeader(bhHex, &bh); err != nil {
+	var header wire.BlockHeader
+	if err := decodeBlockHeader(encoded, &header); err != nil {
 		return nil, err
 	}
-	return &bh, nil
+	if reply.requestedHash != "" && header.BlockHash().String() != reply.requestedHash {
+		return nil, fmt.Errorf("getblockheader returned a different header than %s", reply.requestedHash)
+	}
+	return &header, nil
 }
 
 func decodeBlockHeader(value string, header *wire.BlockHeader) error {
@@ -658,22 +657,18 @@ type FutureGetBlockHeaderVerboseResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // data structure of the blockheader requested from the server given its hash.
 func (r FutureGetBlockHeaderVerboseResult) Receive() (*btcjson.GetBlockHeaderVerboseResult, error) {
-	res, err := ReceiveFuture(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var bh btcjson.GetBlockHeaderVerboseResult
-	err = json.Unmarshal(res, &bh)
+	header, err := decodeJSON[*btcjson.GetBlockHeaderVerboseResult](reply.result)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := decodeChainHash(bh.Hash); err != nil {
+	if err := checkBlockResultHash(header.Hash, reply.requestedHash); err != nil {
 		return nil, err
 	}
-
-	return &bh, nil
+	return header, nil
 }
 
 // GetBlockHeaderVerboseAsync returns an instance of a type that can be used to get the

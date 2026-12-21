@@ -107,6 +107,7 @@ type jsonRequest struct {
 	cmd            interface{}
 	marshalledJSON []byte
 	responseChan   chan *Response
+	requestedHash  string
 	isBatch        bool // HTTP envelope containing multiple RPCs
 	restore        bool // connection-specific subscription restoration
 }
@@ -368,8 +369,17 @@ type rawResponse struct {
 // Response is the raw bytes of a JSON-RPC result, or the error if the response
 // error object was non-null.
 type Response struct {
-	result []byte
-	err    error
+	result        []byte
+	err           error
+	requestedHash string
+}
+
+// Channel-backed futures cannot store the requested object ID themselves.
+// Deliver its snapshot with the response, independent of transport or
+// arrival order. Only typed consumers interpret this field.
+func (r *jsonRequest) deliver(response *Response) {
+	response.requestedHash = r.requestedHash
+	r.responseChan <- response
 }
 
 // result checks whether the unmarshaled response contains a non-nil error,
@@ -437,7 +447,7 @@ func (c *Client) handleMessage(msg []byte) {
 	if err == nil && !request.restore {
 		c.trackRegisteredNtfns(request.cmd)
 	}
-	request.responseChan <- &Response{result: result, err: err}
+	request.deliver(&Response{result: result, err: err})
 }
 
 // shouldLogReadError returns whether or not the passed error, which is expected
@@ -550,7 +560,7 @@ func (c *Client) sendPostHandler() {
 		if err != nil && c.ctx.Err() != nil {
 			err = ErrClientShutdown
 		}
-		req.responseChan <- &Response{result: result, err: err}
+		req.deliver(&Response{result: result, err: err})
 	}
 	log.Tracef("RPC client send handler done for %s", c.config.Host)
 }
@@ -673,13 +683,17 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		return nil, err
 	}
 
-	return &jsonRequest{
+	req := &jsonRequest{
 		id:             id,
 		method:         method,
 		cmd:            cmd,
 		marshalledJSON: marshalledJSON,
 		responseChan:   make(chan *Response, 1),
-	}, nil
+	}
+	if header, ok := cmd.(*btcjson.GetBlockHeaderCmd); ok {
+		req.requestedHash = header.Hash
+	}
+	return req, nil
 }
 
 // sendCmdAndWait sends the passed command to the associated server, waits
@@ -1355,7 +1369,7 @@ func (c *Client) Send() error {
 		if reply == nil {
 			reply = &Response{err: err}
 		}
-		req.responseChan <- reply
+		req.deliver(reply)
 	}
 	return err
 }
