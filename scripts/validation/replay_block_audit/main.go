@@ -12,6 +12,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -136,7 +138,10 @@ type reapCandidate struct {
 }
 
 func main() {
-	cfg, err := parseFlags()
+	cfg, err := parseFlags(os.Args[1:], os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
 	if err != nil {
 		fatalf("configuration error: %v", err)
 	}
@@ -191,33 +196,51 @@ func main() {
 	}
 }
 
-func parseFlags() (*config, error) {
+func parseFlags(args []string, usage io.Writer) (*config, error) {
 	cfg := &config{}
-	var startHeight int
-	var endHeight int
-	var checkpointEvery int
-	var progressEvery int
+	var startHeight, endHeight, checkpointEvery, progressEvery int64
+	fs := flag.NewFlagSet("replay_block_audit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 
-	flag.StringVar(&cfg.RPCHost, "rpchost", "", "RPC server host:port (auto-detected if empty)")
-	flag.StringVar(&cfg.RPCUser, "rpcuser", "", "RPC username")
-	flag.StringVar(&cfg.RPCPass, "rpcpass", "", "RPC password")
-	flag.StringVar(&cfg.RPCCert, "rpccert", "", "RPC TLS certificate path")
-	flag.StringVar(&cfg.Network, "network", "obtcregtest", "network: obtcregtest|obtctestnet|obtcmainnet|obtcmainnet72h|regtest|testnet|mainnet")
-	flag.IntVar(&startHeight, "start", 0, "first block height to count in the audit report")
-	flag.IntVar(&endHeight, "end", -1, "last block height to audit (defaults to tip)")
-	flag.BoolVar(&cfg.Verbose, "verbose", false, "print progress to stderr")
-	flag.BoolVar(&cfg.JSON, "json", false, "print JSON report to stdout")
-	flag.StringVar(&cfg.OutputFile, "output", "", "write JSON report to file")
-	flag.IntVar(&cfg.MaxIssues, "max-issues", 20, "maximum issues to keep in the report body")
-	flag.BoolVar(&cfg.CheckReapSelection, "check-reap-selection", false, "also enforce the current deterministic REAP selection policy")
-	flag.StringVar(&cfg.BlockCacheDir, "block-cache-dir", "", "directory for raw block cache; enables resumable fetch and offline replays")
-	flag.BoolVar(&cfg.Offline, "offline", false, "read blocks only from -block-cache-dir without RPC")
-	flag.StringVar(&cfg.CheckpointFile, "checkpoint", "", "checkpoint file for resumable full-chain audits")
-	flag.IntVar(&checkpointEvery, "checkpoint-every", 100, "write checkpoint every N blocks when -checkpoint is set")
-	flag.BoolVar(&cfg.Resume, "resume", false, "resume from -checkpoint if it exists")
-	flag.IntVar(&progressEvery, "progress-every", 100, "verbose progress interval in blocks")
-	flag.IntVar(&cfg.RPCRetries, "rpc-retries", 5, "number of retries for transient RPC read failures")
-	flag.Parse()
+	fs.StringVar(&cfg.RPCHost, "rpchost", "", "RPC server host:port (auto-detected if empty)")
+	fs.StringVar(&cfg.RPCUser, "rpcuser", "", "RPC username")
+	fs.StringVar(&cfg.RPCPass, "rpcpass", "", "RPC password")
+	fs.StringVar(&cfg.RPCCert, "rpccert", "", "RPC TLS certificate path")
+	fs.StringVar(&cfg.Network, "network", "obtcregtest", "network: obtcregtest|obtctestnet|obtcmainnet|obtcmainnet72h|regtest|testnet|mainnet")
+	fs.Int64Var(&startHeight, "start", 0, "first block height to count in the audit report")
+	fs.Int64Var(&endHeight, "end", -1, "last block height to audit (defaults to tip)")
+	fs.BoolVar(&cfg.Verbose, "verbose", false, "print progress to stderr")
+	fs.BoolVar(&cfg.JSON, "json", false, "print JSON report to stdout")
+	fs.StringVar(&cfg.OutputFile, "output", "", "write JSON report to file")
+	fs.IntVar(&cfg.MaxIssues, "max-issues", 20, "maximum issues to keep in the report body")
+	fs.BoolVar(&cfg.CheckReapSelection, "check-reap-selection", false, "also enforce the current deterministic REAP selection policy")
+	fs.StringVar(&cfg.BlockCacheDir, "block-cache-dir", "", "directory for raw block cache; enables resumable fetch and offline replays")
+	fs.BoolVar(&cfg.Offline, "offline", false, "read blocks only from -block-cache-dir without RPC")
+	fs.StringVar(&cfg.CheckpointFile, "checkpoint", "", "checkpoint file for resumable full-chain audits")
+	fs.Int64Var(&checkpointEvery, "checkpoint-every", 100, "write checkpoint every N blocks when -checkpoint is set")
+	fs.BoolVar(&cfg.Resume, "resume", false, "resume from -checkpoint if it exists")
+	fs.Int64Var(&progressEvery, "progress-every", 100, "verbose progress interval in blocks")
+	fs.IntVar(&cfg.RPCRetries, "rpc-retries", 5, "number of retries for transient RPC read failures")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(usage)
+			fmt.Fprintln(usage, "Usage of replay_block_audit:")
+			fs.PrintDefaults()
+		}
+		return nil, err
+	}
+	if fs.NArg() != 0 {
+		return nil, errors.New("unexpected positional arguments")
+	}
+	if cfg.Resume && cfg.CheckpointFile == "" {
+		return nil, errors.New("-resume requires -checkpoint")
+	}
+	if startHeight < 0 || startHeight > math.MaxInt32 || endHeight < -1 || endHeight > math.MaxInt32 {
+		return nil, fmt.Errorf("block heights must be in [0,%d] or -end=-1 for the tip", math.MaxInt32)
+	}
+	if endHeight >= 0 && startHeight > endHeight {
+		return nil, errors.New("start height exceeds end height")
+	}
 
 	if cfg.Offline && cfg.BlockCacheDir == "" {
 		return nil, errors.New("offline mode requires -block-cache-dir")
@@ -228,14 +251,15 @@ func parseFlags() (*config, error) {
 	if cfg.MaxIssues < 0 {
 		return nil, fmt.Errorf("max-issues must be >= 0")
 	}
-	if checkpointEvery < 0 {
-		return nil, fmt.Errorf("checkpoint-every must be >= 0")
+	if checkpointEvery < 0 || checkpointEvery > math.MaxInt32 {
+		return nil, fmt.Errorf("checkpoint-every must be in [0,%d]", math.MaxInt32)
 	}
-	if progressEvery < 0 {
-		return nil, fmt.Errorf("progress-every must be >= 0")
+	if progressEvery < 0 || progressEvery > math.MaxInt32 {
+		return nil, fmt.Errorf("progress-every must be in [0,%d]", math.MaxInt32)
 	}
-	if cfg.RPCRetries < 0 {
-		return nil, fmt.Errorf("rpc-retries must be >= 0")
+	// Include the first attempt when bounding the loop on 32-bit hosts.
+	if cfg.RPCRetries < 0 || cfg.RPCRetries >= math.MaxInt32 {
+		return nil, fmt.Errorf("rpc-retries must be in [0,%d]", math.MaxInt32-1)
 	}
 	cfg.CheckpointEvery = int32(checkpointEvery)
 	cfg.ProgressEvery = int32(progressEvery)
