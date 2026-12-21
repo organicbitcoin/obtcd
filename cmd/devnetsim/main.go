@@ -68,36 +68,48 @@ type spamRandomizer struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintf(os.Stderr, "devnetsim: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	if len(os.Args) < 2 {
+func run(args []string) error {
+	if len(args) == 0 {
 		printUsage()
 		return fmt.Errorf("missing command")
 	}
 
-	switch os.Args[1] {
+	switch args[0] {
 	case "miningaddr":
-		return runMiningAddr(os.Args[2:])
+		return runMiningAddr(args[1:])
 	case "status":
-		return runStatus(os.Args[2:])
+		return runStatus(args[1:])
 	case "newaddr":
-		return runNewAddr(os.Args[2:])
+		return runNewAddr(args[1:])
 	case "prepare":
-		return runPrepare(os.Args[2:])
+		return runPrepare(args[1:])
 	case "spam":
-		return runSpam(os.Args[2:])
+		return runSpam(args[1:])
 	case "help", "-h", "--help":
 		printUsage()
 		return nil
 	default:
 		printUsage()
-		return fmt.Errorf("unknown command %q", os.Args[1])
+		return fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+// flag stops at the first positional argument. Do not silently drop the
+// remaining options and continue with a default network or state file.
+func parseCommandFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%s: unexpected positional arguments", fs.Name())
+	}
+	return nil
 }
 
 func defaultStateFile() string {
@@ -800,7 +812,7 @@ func runMiningAddr(args []string) error {
 	var cfg cliConfig
 	fs := flag.NewFlagSet("miningaddr", flag.ContinueOnError)
 	addCommonFlags(fs, &cfg, false)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -819,15 +831,15 @@ func runMiningAddr(args []string) error {
 		return err
 	}
 
-	fmt.Println(addr.EncodeAddress())
-	return nil
+	_, err = fmt.Fprintln(os.Stdout, addr.EncodeAddress())
+	return err
 }
 
 func runNewAddr(args []string) error {
 	var cfg cliConfig
 	fs := flag.NewFlagSet("newaddr", flag.ContinueOnError)
 	addCommonFlags(fs, &cfg, false)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -853,15 +865,15 @@ func runNewAddr(args []string) error {
 		return err
 	}
 
-	fmt.Println(addr.EncodeAddress())
-	return nil
+	_, err = fmt.Fprintln(os.Stdout, addr.EncodeAddress())
+	return err
 }
 
 func runStatus(args []string) error {
 	var cfg cliConfig
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	addCommonFlags(fs, &cfg, true)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -911,7 +923,7 @@ func runPrepare(args []string) error {
 	fs.IntVar(&fanoutSize, "fanout-size", defaultFanoutSize, "outputs per fanout transaction")
 	fs.StringVar(&recipientStateFile, "recipient-statefile", "", "optional external recipient wallet state file")
 	fs.StringVar(&recipientSeedTag, "recipient-seed-tag", "", "deterministic namespace for the recipient wallet")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -988,7 +1000,7 @@ func runSpam(args []string) error {
 	fs.Int64Var(&valueMaxSat, "value-max", 0, "maximum recipient value per transaction in sat (uses --value as the other bound if omitted)")
 	fs.BoolVar(&randomInputs, "randomize-inputs", false, "randomize spendable input selection while keeping runs reproducible with --rand-seed")
 	fs.Int64Var(&randSeed, "rand-seed", 0, "seed for randomized traffic; defaults to current time when randomization is enabled")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
