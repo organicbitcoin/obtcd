@@ -816,7 +816,7 @@ func (s *testnetLabServer) collectNode(ctx context.Context, node labNode) labNod
 	pass := resolveSecret(node.RPCPass, node.RPCPassEnv)
 	caller := newRawJSONRPCCaller(node.RPCServer, user, pass, s.timeout, node.UseTLS)
 	defer caller.httpClient.CloseIdleConnections()
-	collector := &statusCollector{rpc: caller, rpcServer: node.RPCServer}
+	collector := &statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}
 	status, err := collector.Snapshot(ctx)
 	if err != nil {
 		return labNodeSnapshot{Node: node, Error: err.Error()}
@@ -899,7 +899,7 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node labNode, startRaw, endRaw, limitRaw string) (*labExpiryIndexDetail, error) {
 	caller := s.labNodeCaller(node)
 	defer caller.httpClient.CloseIdleConnections()
-	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
+	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}).Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1027,7 +1027,7 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, count int) (*labReapDetail, error) {
 	caller := s.labNodeCaller(node)
 	defer caller.httpClient.CloseIdleConnections()
-	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
+	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}).Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1079,7 +1079,7 @@ func labBlockRawTxs(block btcjson.GetBlockVerboseTxResult) []btcjson.TxRawResult
 func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node labNode) (*labCommitmentDetail, error) {
 	caller := s.labNodeCaller(node)
 	defer caller.httpClient.CloseIdleConnections()
-	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
+	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}).Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}

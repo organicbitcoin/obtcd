@@ -101,6 +101,7 @@ func (s *rpcNodeSnapshotSource) Snapshot(ctx context.Context, node devnetNode) (
 	collector := &statusCollector{
 		rpc:       caller,
 		rpcServer: node.RPCServer,
+		network:   s.cfg.NetworkName,
 	}
 	return collector.Snapshot(ctx)
 }

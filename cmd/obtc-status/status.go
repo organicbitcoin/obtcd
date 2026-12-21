@@ -228,6 +228,7 @@ type statusSnapshot struct {
 type statusCollector struct {
 	rpc       rpcCaller
 	rpcServer string
+	network   string
 }
 
 // Sample the best block on both sides of the report. A block can arrive
@@ -237,6 +238,9 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 	var info btcjson.GetBlockChainInfoResult
 	if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
 		return nil, err
+	}
+	if c.network != "" && info.Chain != c.network {
+		return nil, fmt.Errorf("node reports chain %q, expected %q", info.Chain, c.network)
 	}
 	for range 2 {
 		if err := ctx.Err(); err != nil {

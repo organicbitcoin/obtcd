@@ -71,6 +71,7 @@ func runStatus(args []string, out, errOut io.Writer, serve func(string, http.Han
 			collector: &statusCollector{
 				rpc:       rpcCaller,
 				rpcServer: cfg.RPCServer,
+				network:   cfg.NetworkName,
 			},
 			refresh: cfg.Refresh,
 			timeout: cfg.RPCTimeout,
