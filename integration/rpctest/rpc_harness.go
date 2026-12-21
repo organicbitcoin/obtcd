@@ -315,22 +315,7 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 		}
 	}
 
-	// Block until the wallet has fully synced up to the tip of the main
-	// chain.
-	_, height, err := h.Client.GetBestBlock()
-	if err != nil {
-		return err
-	}
-	ticker := time.NewTicker(time.Millisecond * 100)
-	for range ticker.C {
-		walletHeight := h.wallet.SyncedHeight()
-		if walletHeight == height {
-			break
-		}
-	}
-	ticker.Stop()
-
-	return nil
+	return h.waitForWallet(nodeSyncTimeout)
 }
 
 // tearDown stops the running rpc test instance.  All created processes are
