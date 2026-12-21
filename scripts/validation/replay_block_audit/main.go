@@ -1229,11 +1229,15 @@ func printText(report *auditReport) {
 	fmt.Printf("issue_count=%d\n", report.Summary.IssueCount)
 	fmt.Printf("consensus_issue_count=%d\n", report.Summary.ConsensusIssueCount)
 	fmt.Printf("audit_issue_count=%d\n", report.Summary.AuditIssueCount)
-	if len(report.FirstIssues) == 0 {
+	// The issue limit controls retained examples only.
+	if report.Summary.IssueCount == 0 {
 		fmt.Println("status=pass")
 		return
 	}
 	fmt.Println("status=fail")
+	if len(report.FirstIssues) == 0 {
+		return
+	}
 	fmt.Println("first_issues:")
 	for _, issue := range report.FirstIssues {
 		fmt.Printf("- [%s] height=%d block=%s tx=%s kind=%s detail=%s\n",
