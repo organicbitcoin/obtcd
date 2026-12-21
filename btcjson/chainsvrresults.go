@@ -579,50 +579,73 @@ type GetTxOutSetInfoResult struct {
 	TotalAmount    btcutil.Amount `json:"total_amount"`
 }
 
-// UnmarshalJSON unmarshals the result of the gettxoutsetinfo JSON-RPC call
-func (g *GetTxOutSetInfoResult) UnmarshalJSON(data []byte) error {
-	// Step 1: Create type aliases of the original struct.
-	type Alias GetTxOutSetInfoResult
-
-	// Step 2: Create an anonymous struct with raw replacements for the special
-	// fields.
-	aux := &struct {
-		BestBlock      string  `json:"bestblock"`
-		HashSerialized string  `json:"hash_serialized_2"`
-		TotalAmount    float64 `json:"total_amount"`
-		*Alias
-	}{
-		Alias: (*Alias)(g),
+// MarshalJSON uses the same coin units as gettxoutsetinfo. The Go
+// amount is an integer number of satoshis.
+func (g GetTxOutSetInfoResult) MarshalJSON() ([]byte, error) {
+	type result GetTxOutSetInfoResult
+	coins := g.TotalAmount.ToBTC()
+	roundTrip, err := nonNegativeAmount(&coins, "total amount")
+	if err != nil || roundTrip != g.TotalAmount {
+		return nil, fmt.Errorf("cannot represent UTXO total in coin units")
 	}
+	return json.Marshal(struct {
+		result
+		Total float64 `json:"total_amount"`
+	}{result(g), coins})
+}
 
-	// Step 3: Unmarshal the data into the anonymous struct.
+// UnmarshalJSON converts coin amounts and full-width block identifiers.
+// The serialized-set hash can be omitted when a different hash mode is used.
+func (g *GetTxOutSetInfoResult) UnmarshalJSON(data []byte) error {
+	type result GetTxOutSetInfoResult
+	var aux struct {
+		result
+		Height     *int64   `json:"height"`
+		BestBlock  string   `json:"bestblock"`
+		Serialized *string  `json:"hash_serialized_2"`
+		Total      *float64 `json:"total_amount"`
+	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-
-	// Step 4: Convert the raw fields to the desired types
-	blockHash, err := chainhash.NewHashFromStr(aux.BestBlock)
+	if aux.Height == nil || *aux.Height < 0 || aux.TxOuts < 0 || aux.Transactions < 0 ||
+		aux.BogoSize < 0 || aux.DiskSize < 0 {
+		return fmt.Errorf("invalid UTXO set height or count")
+	}
+	if len(aux.BestBlock) != chainhash.MaxHashStringSize {
+		return fmt.Errorf("invalid best block hash length")
+	}
+	best, err := chainhash.NewHashFromStr(aux.BestBlock)
 	if err != nil {
 		return err
 	}
-
-	g.BestBlock = *blockHash
-
-	serializedHash, err := chainhash.NewHashFromStr(aux.HashSerialized)
+	out := GetTxOutSetInfoResult(aux.result)
+	out.Height = *aux.Height
+	out.BestBlock = *best
+	if aux.Serialized != nil {
+		if len(*aux.Serialized) != chainhash.MaxHashStringSize {
+			return fmt.Errorf("invalid serialized UTXO set hash length")
+		}
+		hash, err := chainhash.NewHashFromStr(*aux.Serialized)
+		if err != nil {
+			return err
+		}
+		out.HashSerialized = *hash
+	}
+	out.TotalAmount, err = nonNegativeAmount(aux.Total, "total amount")
 	if err != nil {
 		return err
 	}
-
-	g.HashSerialized = *serializedHash
-
-	amount, err := btcutil.NewAmount(aux.TotalAmount)
-	if err != nil {
-		return err
-	}
-
-	g.TotalAmount = amount
-
+	*g = out
 	return nil
+}
+
+// Check the range before the floating-point to int64 conversion.
+func nonNegativeAmount(coins *float64, field string) (btcutil.Amount, error) {
+	if coins == nil || *coins < 0 || *coins*btcutil.SatoshiPerBitcoin >= 1<<63 {
+		return 0, fmt.Errorf("missing or out-of-range %s", field)
+	}
+	return btcutil.NewAmount(*coins)
 }
 
 // GetNetTotalsResult models the data returned from the getnettotals command.
@@ -930,10 +953,7 @@ func (f *FundRawTransactionResult) UnmarshalJSON(data []byte) error {
 		*rawRes.ChangePosition >= len(tx.TxOut) {
 		return fmt.Errorf("missing or invalid change position")
 	}
-	if rawRes.Fee == nil || *rawRes.Fee < 0 || *rawRes.Fee*btcutil.SatoshiPerBitcoin >= 1<<63 {
-		return fmt.Errorf("missing or out-of-range funding fee")
-	}
-	fee, err := btcutil.NewAmount(*rawRes.Fee)
+	fee, err := nonNegativeAmount(rawRes.Fee, "funding fee")
 	if err != nil {
 		return err
 	}
