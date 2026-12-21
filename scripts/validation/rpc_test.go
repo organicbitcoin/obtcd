@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/scripts/validationrpc"
 )
 
 type rpcStep struct {
@@ -190,7 +191,7 @@ func TestIndexTipComparison(t *testing.T) {
 func TestBlockHeightBounds(t *testing.T) {
 	for _, n := range []int64{-1, 0, 1<<31 - 1, 1 << 31, 1<<32 + 1} {
 		ctx := fixtureContext(t, rpcStep{"getblockcount", "[]", n})
-		height, err := getBlockCount(ctx.client)
+		height, err := validationrpc.Height(ctx.client)
 		valid := n >= 0 && n < 1<<31
 		if (err == nil) != valid || (valid && int64(height) != n) {
 			t.Fatalf("height %d returned %d, %v", n, height, err)

@@ -15,7 +15,7 @@ import (
 	"maps"
 	"math"
 	"os"
-	"path/filepath"
+
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/scripts/validationfile"
+	"github.com/btcsuite/btcd/scripts/validationrpc"
 )
 
 type Config struct {
@@ -231,24 +232,7 @@ func validateConfig(config *Config) error {
 }
 
 func createRPCClient(config *Config) (*rpcclient.Client, error) {
-	rpcConfig := &rpcclient.ConnConfig{
-		Host:         config.RPCHost,
-		User:         config.RPCUser,
-		Pass:         config.RPCPass,
-		HTTPPostMode: true,
-		DisableTLS:   true,
-	}
-
-	if config.RPCCert != "" {
-		cert, err := os.ReadFile(filepath.Clean(config.RPCCert))
-		if err != nil {
-			return nil, fmt.Errorf("unable to read RPC cert: %w", err)
-		}
-		rpcConfig.DisableTLS = false
-		rpcConfig.Certificates = cert
-	}
-
-	return rpcclient.New(rpcConfig, nil)
+	return validationrpc.NewClient(config.RPCHost, config.RPCUser, config.RPCPass, config.RPCCert)
 }
 
 func runTests(ctx *testContext, out *bufio.Writer) []ValidationResult {
@@ -310,31 +294,23 @@ func runTests(ctx *testContext, out *bufio.Writer) []ValidationResult {
 }
 
 func testConnectivity(ctx *testContext) (map[string]interface{}, error) {
-	height, err := getBlockCount(ctx.client)
+	height, err := validationrpc.Height(ctx.client)
 	if err != nil {
 		return nil, fmt.Errorf("RPC connectivity test failed: %w", err)
 	}
-	// A custom RPC host may be reachable but serve a different chain.
-	// Only the name is needed here, not version-specific softfork data.
-	raw, err := ctx.client.RawRequest("getblockchaininfo", nil)
+	chain, err := validationrpc.Chain(ctx.client)
 	if err != nil {
-		return nil, fmt.Errorf("query RPC network: %w", err)
-	}
-	var info struct {
-		Chain string `json:"chain"`
-	}
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return nil, fmt.Errorf("decode RPC network: %w", err)
+		return nil, err
 	}
 	want := ctx.config.Network
 	if want == "testnet" {
 		want = "testnet3"
 	}
-	if info.Chain != want {
-		return nil, fmt.Errorf("RPC chain %q does not match expected %q", info.Chain, want)
+	if chain != want {
+		return nil, fmt.Errorf("RPC chain %q does not match expected %q", chain, want)
 	}
 	ctx.tipHeight = height
-	return map[string]interface{}{"tip_height": height, "chain": info.Chain}, nil
+	return map[string]interface{}{"tip_height": height, "chain": chain}, nil
 }
 
 func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
@@ -348,7 +324,7 @@ func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
 	// A block can arrive (or be disconnected) between the two RPCs.
 	// Recheck a mismatch before trusting a different snapshot height.
 	if stats.TipHeight != ctx.tipHeight {
-		current, err := getBlockCount(ctx.client)
+		current, err := validationrpc.Height(ctx.client)
 		if err != nil {
 			return nil, fmt.Errorf("recheck expiry tip: %w", err)
 		}
@@ -622,17 +598,6 @@ func resolveRange(ctx *testContext) (int32, int32) {
 		start = 0
 	}
 	return start, ctx.tipHeight
-}
-
-func getBlockCount(client *rpcclient.Client) (int32, error) {
-	count, err := client.GetBlockCount()
-	if err != nil {
-		return 0, err
-	}
-	if count < 0 || count > math.MaxInt32 {
-		return 0, fmt.Errorf("block height out of range: %d", count)
-	}
-	return int32(count), nil
 }
 
 func getExpiryStats(client *rpcclient.Client) (*btcjson.ExpiryIndexStatsResult, error) {

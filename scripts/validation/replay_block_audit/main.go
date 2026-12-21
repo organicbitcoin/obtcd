@@ -30,6 +30,7 @@ import (
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/scripts/validationfile"
+	"github.com/btcsuite/btcd/scripts/validationrpc"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -350,7 +351,14 @@ func resolveTipHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 	if err != nil {
 		return 0, fmt.Errorf("get block count: %w", err)
 	}
-	return int32(tipHeight), nil
+	name, err := validationrpc.Chain(client)
+	if err != nil {
+		return 0, err
+	}
+	if name != net.Name {
+		return 0, fmt.Errorf("RPC chain %q does not match expected %q", name, net.Name)
+	}
+	return tipHeight, nil
 }
 
 func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Params, height int32) (*wire.MsgBlock, *chainhash.Hash, error) {
@@ -383,10 +391,10 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 	return block, blockHash, nil
 }
 
-func getBlockCountWithRetry(client *rpcclient.Client, cfg *config) (int64, error) {
+func getBlockCountWithRetry(client *rpcclient.Client, cfg *config) (int32, error) {
 	var lastErr error
 	for attempt := 0; attempt <= cfg.RPCRetries; attempt++ {
-		count, err := client.GetBlockCount()
+		count, err := validationrpc.Height(client)
 		if err == nil {
 			return count, nil
 		}
@@ -588,22 +596,7 @@ func writeCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *cha
 }
 
 func createRPCClient(cfg *config) (*rpcclient.Client, error) {
-	connCfg := &rpcclient.ConnConfig{
-		Host:         cfg.RPCHost,
-		User:         cfg.RPCUser,
-		Pass:         cfg.RPCPass,
-		HTTPPostMode: true,
-		DisableTLS:   true,
-	}
-	if cfg.RPCCert != "" {
-		cert, err := os.ReadFile(filepath.Clean(cfg.RPCCert))
-		if err != nil {
-			return nil, fmt.Errorf("read RPC cert: %w", err)
-		}
-		connCfg.DisableTLS = false
-		connCfg.Certificates = cert
-	}
-	return rpcclient.New(connCfg, nil)
+	return validationrpc.NewClient(cfg.RPCHost, cfg.RPCUser, cfg.RPCPass, cfg.RPCCert)
 }
 
 func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHeight int32) (*auditReport, error) {
