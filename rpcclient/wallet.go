@@ -516,19 +516,7 @@ type FutureSendToAddressResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash
 // of the transaction sending the passed amount to the given address.
 func (r FutureSendToAddressResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var txHash string
-	err = json.Unmarshal(res, &txHash)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHash)
+	return receiveHash(r)
 }
 
 // SendToAddressAsync returns an instance of a type that can be used to get the
@@ -537,6 +525,9 @@ func (r FutureSendToAddressResult) Receive() (*chainhash.Hash, error) {
 //
 // See SendToAddress for the blocking version and more details.
 func (c *Client) SendToAddressAsync(address btcutil.Address, amount btcutil.Amount) FutureSendToAddressResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSendToAddressCmd(addr, amount.ToBTC(), nil, nil)
 	return c.SendCmd(cmd)
@@ -563,6 +554,9 @@ func (c *Client) SendToAddressCommentAsync(address btcutil.Address,
 	amount btcutil.Amount, comment,
 	commentTo string) FutureSendToAddressResult {
 
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSendToAddressCmd(addr, amount.ToBTC(), &comment,
 		&commentTo)
@@ -595,19 +589,7 @@ type FutureSendFromResult chan *Response
 // of the transaction sending amount to the given address using the provided
 // account as a source of funds.
 func (r FutureSendFromResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var txHash string
-	err = json.Unmarshal(res, &txHash)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHash)
+	return receiveHash(r)
 }
 
 // SendFromAsync returns an instance of a type that can be used to get the
@@ -616,6 +598,9 @@ func (r FutureSendFromResult) Receive() (*chainhash.Hash, error) {
 //
 // See SendFrom for the blocking version and more details.
 func (c *Client) SendFromAsync(fromAccount string, toAddress btcutil.Address, amount btcutil.Amount) FutureSendFromResult {
+	if err := checkAddress(toAddress); err != nil {
+		return newFutureError(err)
+	}
 	addr := toAddress.EncodeAddress()
 	cmd := btcjson.NewSendFromCmd(fromAccount, addr, amount.ToBTC(), nil,
 		nil, nil)
@@ -640,6 +625,9 @@ func (c *Client) SendFrom(fromAccount string, toAddress btcutil.Address, amount 
 //
 // See SendFromMinConf for the blocking version and more details.
 func (c *Client) SendFromMinConfAsync(fromAccount string, toAddress btcutil.Address, amount btcutil.Amount, minConfirms int) FutureSendFromResult {
+	if err := checkAddress(toAddress); err != nil {
+		return newFutureError(err)
+	}
 	addr := toAddress.EncodeAddress()
 	cmd := btcjson.NewSendFromCmd(fromAccount, addr, amount.ToBTC(),
 		&minConfirms, nil, nil)
@@ -669,6 +657,9 @@ func (c *Client) SendFromCommentAsync(fromAccount string,
 	toAddress btcutil.Address, amount btcutil.Amount, minConfirms int,
 	comment, commentTo string) FutureSendFromResult {
 
+	if err := checkAddress(toAddress); err != nil {
+		return newFutureError(err)
+	}
 	addr := toAddress.EncodeAddress()
 	cmd := btcjson.NewSendFromCmd(fromAccount, addr, amount.ToBTC(),
 		&minConfirms, &comment, &commentTo)
@@ -703,19 +694,7 @@ type FutureSendManyResult chan *Response
 // of the transaction sending multiple amounts to multiple addresses using the
 // provided account as a source of funds.
 func (r FutureSendManyResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmashal result as a string.
-	var txHash string
-	err = json.Unmarshal(res, &txHash)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHash)
+	return receiveHash(r)
 }
 
 // SendManyAsync returns an instance of a type that can be used to get the

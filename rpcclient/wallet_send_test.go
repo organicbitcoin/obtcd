@@ -67,3 +67,57 @@ func TestMissingOutputDestination(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidParam)
 	}
 }
+
+func TestWalletPaymentVariants(t *testing.T) {
+	addr := rpcAddress(t)
+	id := chainhash.Hash{0x12, 0x33}
+	result := replyJSON(t, id.String())
+	address := replyJSON(t, addr.EncodeAddress())
+	client := scriptedRPC(t,
+		rpcStep{"sendtoaddress", `[` + address + `,1e-8]`, result},
+		rpcStep{"sendtoaddress", `[` + address + `,0.5,"order","recipient"]`, result},
+		rpcStep{"sendfrom", `["acct",` + address + `,1]`, result},
+		rpcStep{"sendfrom", `["acct",` + address + `,1,0]`, result},
+		rpcStep{"sendfrom", `["acct",` + address + `,1,6,"order","recipient"]`, result},
+	)
+	const coin = btcutil.SatoshiPerBitcoin
+	check := func(got *chainhash.Hash, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		require.Equal(t, &id, got)
+	}
+	check(client.SendToAddress(addr, 1))
+	check(client.SendToAddressComment(addr, coin/2, "order", "recipient"))
+	check(client.SendFrom("acct", addr, coin))
+	check(client.SendFromMinConf("acct", addr, coin, 0))
+	check(client.SendFromComment("acct", addr, coin, 6, "order", "recipient"))
+}
+
+func TestWalletPaymentMissingID(t *testing.T) {
+	for _, raw := range []string{`null`, `""`, `"ab"`, `false`} {
+		check := func(got *chainhash.Hash, err error) {
+			t.Helper()
+			require.Error(t, err, raw)
+			require.Nil(t, got)
+		}
+		check(FutureSendToAddressResult(snapshotResult(raw)).Receive())
+		check(FutureSendFromResult(snapshotResult(raw)).Receive())
+		check(FutureSendManyResult(snapshotResult(raw)).Receive())
+	}
+}
+
+func TestWalletPaymentMissingAddress(t *testing.T) {
+	client := scriptedRPC(t)
+	for _, addr := range []btcutil.Address{nil, (*btcutil.AddressScriptHash)(nil)} {
+		for _, future := range []chan *Response{
+			client.SendToAddressAsync(addr, 1),
+			client.SendToAddressCommentAsync(addr, 1, "", ""),
+			client.SendFromAsync("", addr, 1),
+			client.SendFromMinConfAsync("", addr, 1, 1),
+			client.SendFromCommentAsync("", addr, 1, 1, "", ""),
+		} {
+			_, err := ReceiveFuture(future)
+			require.ErrorIs(t, err, ErrInvalidParam)
+		}
+	}
+}
