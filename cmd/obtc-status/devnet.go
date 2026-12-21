@@ -24,6 +24,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -273,27 +274,35 @@ func (f *rpcDevnetBlockFetcher) FetchRecentBlocks(ctx context.Context, node devn
 	return blocks, nil
 }
 
-func resolveBlockHash(ctx context.Context, caller *jsonRPCCaller, height, hash string) (string, error) {
-	blockHash := strings.TrimSpace(hash)
-	if blockHash != "" {
-		return blockHash, nil
+func checkedBlockHash(value string) (string, error) {
+	if len(value) != chainhash.MaxHashStringSize {
+		return "", fmt.Errorf("expected a full block hash")
 	}
-
-	if strings.TrimSpace(height) != "" {
-		h, err := strconv.ParseInt(strings.TrimSpace(height), 10, 64)
-		if err != nil {
-			return "", fmt.Errorf("invalid block height: %w", err)
-		}
-		if err := caller.Call(ctx, "getblockhash", []interface{}{h}, &blockHash); err != nil {
-			return "", err
-		}
-		return blockHash, nil
+	hash, err := chainhash.NewHashFromStr(value)
+	if err != nil {
+		return "", fmt.Errorf("invalid block hash: %w", err)
 	}
+	return hash.String(), nil
+}
 
-	if err := caller.Call(ctx, "getbestblockhash", nil, &blockHash); err != nil {
+func resolveBlockHash(ctx context.Context, caller rpcCaller, height, hash string) (string, error) {
+	if hash = strings.TrimSpace(hash); hash != "" {
+		return checkedBlockHash(hash)
+	}
+	method := "getbestblockhash"
+	var params []any
+	if height = strings.TrimSpace(height); height != "" {
+		h, err := strconv.ParseInt(height, 10, 32)
+		if err != nil || h < 0 {
+			return "", fmt.Errorf("invalid block height %q", height)
+		}
+		method, params = "getblockhash", []any{h}
+	}
+	var blockHash string
+	if err := caller.Call(ctx, method, params, &blockHash); err != nil {
 		return "", err
 	}
-	return blockHash, nil
+	return checkedBlockHash(blockHash)
 }
 
 func fetchPrettyBlockJSON(ctx context.Context, caller *jsonRPCCaller, blockHash string, mode devnetBlockViewMode) (string, error) {
