@@ -71,6 +71,28 @@ type labWallet struct {
 	LogPath        string `json:"log_path,omitempty"`
 }
 
+// Manifest authentication settings are input only. List public fields
+// explicitly so future connection options stay out of JSON reports.
+func (n labNode) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Name      string `json:"name"`
+		Role      string `json:"role"`
+		RPCServer string `json:"rpc_server"`
+		UseTLS    bool   `json:"use_tls,omitempty"`
+		LogPath   string `json:"log_path,omitempty"`
+	}{n.Name, n.Role, n.RPCServer, n.UseTLS, n.LogPath})
+}
+
+func (w labWallet) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Name           string `json:"name"`
+		Behavior       string `json:"behavior"`
+		RPCServer      string `json:"rpc_server"`
+		AgentRPCServer string `json:"agent_rpc_server,omitempty"`
+		LogPath        string `json:"log_path,omitempty"`
+	}{w.Name, w.Behavior, w.RPCServer, w.AgentRPCServer, w.LogPath})
+}
+
 type labLog struct {
 	Name string `json:"name"`
 	Role string `json:"role"`
