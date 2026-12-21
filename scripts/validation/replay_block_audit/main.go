@@ -690,6 +690,12 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 		if err := auditor.auditBlock(block, height, height >= cfg.StartHeight); err != nil {
 			return nil, err
 		}
+		// Pre-range blocks establish the starting state. Never publish
+		// a report or advance a checkpoint across an invalid prefix.
+		if height < cfg.StartHeight && auditor.report.Summary.IssueCount != 0 {
+			return nil, fmt.Errorf("cannot build state at height %d before -start=%d, replay with -start=0 for details",
+				height, cfg.StartHeight)
+		}
 		save := shouldWriteCheckpoint(cfg, height)
 		if !cfg.Offline && (save || height == cfg.EndHeight) {
 			if err := verifyAnchor(client, cfg, net, height, hash); err != nil {
@@ -846,7 +852,7 @@ func (cp *auditCheckpoint) validateSummary() error {
 		}
 	}
 	// Subtraction after ordering avoids overflow on inconsistent totals.
-	if s.ConsensusIssueCount < 0 || s.ConsensusIssueCount > s.IssueCount ||
+	if (count == 0 && s.IssueCount != 0) || s.ConsensusIssueCount < 0 || s.ConsensusIssueCount > s.IssueCount ||
 		s.AuditIssueCount != s.IssueCount-s.ConsensusIssueCount ||
 		int64(len(cp.Report.FirstIssues)) > s.IssueCount {
 		return errors.New("inconsistent checkpoint issue totals")
@@ -857,9 +863,10 @@ func (cp *auditCheckpoint) validateSummary() error {
 func (cp *auditCheckpoint) validateSamples() error {
 	s := &cp.Report.Summary
 	var consensus, audit int64
-	var previous int32
+	previous := cp.StartHeight
 	for i, issue := range cp.Report.FirstIssues {
 		if issue.Height < previous || issue.Height > cp.CompletedHeight || issue.Kind == "" ||
+			(i > 0 && issue.Height == previous && issue.BlockHash != cp.Report.FirstIssues[i-1].BlockHash) ||
 			(issue.Height == cp.CompletedHeight && issue.BlockHash != cp.PrevHash) {
 			return fmt.Errorf("inconsistent checkpoint issue %d", i)
 		}
@@ -1052,7 +1059,7 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 	reapActive := a.expiryParams != nil && height >= a.expiryParams.EnableAtHeight
 	// Only a comparison against an actual REAP transaction needs the
 	// pre-block candidate set. Capture it before applying any inputs.
-	if reapActive && a.cfg.CheckReapSelection {
+	if countInReport && reapActive && a.cfg.CheckReapSelection {
 		a.auditSelection(block.Transactions[1:], height, blockHashStr)
 	}
 	reapCount := 0
