@@ -20,6 +20,11 @@ func receiveJSON[T any](future chan *Response, required ...string) (T, error) {
 	if err != nil {
 		return zero, err
 	}
+	return decodeJSON[T](data, required...)
+}
+
+func decodeJSON[T any](data []byte, required ...string) (T, error) {
+	var zero T
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return zero, errors.New("unexpected null RPC result")
 	}

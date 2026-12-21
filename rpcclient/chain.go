@@ -1027,25 +1027,25 @@ type FutureGetTxOutResult chan *Response
 // Receive waits for the Response promised by the future and returns a
 // transaction given its hash.
 func (r FutureGetTxOutResult) Receive() (*btcjson.GetTxOutResult, error) {
-	res, err := ReceiveFuture(r)
+	data, err := ReceiveFuture(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// take care of the special case where the output has been spent already
-	// it should return the string "null"
-	if string(res) == "null" {
+	// A spent or unknown output is represented by a JSON null.
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return nil, nil
 	}
-
-	// Unmarshal result as an gettxout result object.
-	var txOutInfo *btcjson.GetTxOutResult
-	err = json.Unmarshal(res, &txOutInfo)
+	out, err := decodeJSON[*btcjson.GetTxOutResult](data, "confirmations", "value", "scriptPubKey", "coinbase")
 	if err != nil {
 		return nil, err
 	}
-
-	return txOutInfo, nil
+	if _, err := decodeChainHash(out.BestBlock); err != nil {
+		return nil, err
+	}
+	if out.Confirmations < 0 || out.Value < 0 {
+		return nil, fmt.Errorf("negative output value or confirmations")
+	}
+	return out, nil
 }
 
 // GetTxOutAsync returns an instance of a type that can be used to get
@@ -1054,12 +1054,10 @@ func (r FutureGetTxOutResult) Receive() (*btcjson.GetTxOutResult, error) {
 //
 // See GetTxOut for the blocking version and more details.
 func (c *Client) GetTxOutAsync(txHash *chainhash.Hash, index uint32, mempool bool) FutureGetTxOutResult {
-	hash := ""
-	if txHash != nil {
-		hash = txHash.String()
+	if txHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing transaction hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetTxOutCmd(hash, index, &mempool)
+	cmd := btcjson.NewGetTxOutCmd(txHash.String(), index, &mempool)
 	return c.SendCmd(cmd)
 }
 
@@ -1076,19 +1074,7 @@ type FutureGetTxOutSetInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // results of GetTxOutSetInfoAsync RPC invocation.
 func (r FutureGetTxOutSetInfoResult) Receive() (*btcjson.GetTxOutSetInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an gettxoutsetinfo result object.
-	var txOutSetInfo *btcjson.GetTxOutSetInfoResult
-	err = json.Unmarshal(res, &txOutSetInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return txOutSetInfo, nil
+	return receiveJSON[*btcjson.GetTxOutSetInfoResult](r)
 }
 
 // GetTxOutSetInfoAsync returns an instance of a type that can be used to get
