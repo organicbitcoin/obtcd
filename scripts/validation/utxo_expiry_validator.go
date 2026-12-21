@@ -463,39 +463,48 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 }
 
 func testEdgeCases(ctx *testContext) (map[string]interface{}, error) {
-	// Case 1: Nil parameters (use defaults)
-	if _, err := callListExpiring(ctx.client, nil, nil, nil); err != nil {
-		return nil, fmt.Errorf("listexpiring default parameters failed: %v", err)
-	}
-
-	// Case 2: Far future range should return empty set
-	offset := int32(1000000)
-	if ctx.expiryStats != nil && ctx.expiryStats.NetworkParams != nil {
-		window := ctx.expiryStats.NetworkParams.WindowBlocks
-		if window > 0 {
-			offset = int32(window) + 100
-		}
-	}
-
-	futureStart := ctx.tipHeight + offset
-	futureEnd := futureStart
-	maxResults := ctx.config.MaxResults
-	futureResult, err := callListExpiring(ctx.client, &futureStart, &futureEnd, &maxResults)
+	page, err := callListExpiring(ctx.client, nil, nil, nil)
 	if err != nil {
-		return nil, fmt.Errorf("listexpiring future range failed: %v", err)
+		return nil, fmt.Errorf("listexpiring default parameters failed: %w", err)
+	}
+	// The RPC returns a 144-block horizon, clipped at the maximum height.
+	if int64(page.EndHeight) != min(int64(page.StartHeight)+144, math.MaxInt32) {
+		return nil, errors.New("unexpected listexpiring default end height")
+	}
+	details := map[string]interface{}{"default_call": "ok"}
+
+	// A tip can advance while validation runs. Anchor the probe on the
+	// default page and check the window before addition or conversion.
+	var window uint64
+	if ctx.expiryStats != nil && ctx.expiryStats.NetworkParams != nil {
+		window = ctx.expiryStats.NetworkParams.WindowBlocks
+	}
+	offset := uint64(1000000)
+	if window > 0 {
+		offset = min(window, math.MaxInt32) + 100
+	}
+	if offset > uint64(math.MaxInt32-page.StartHeight) {
+		details["future_probe_skipped"] = "height exceeds the RPC range"
+		return details, nil
 	}
 
-	details := map[string]interface{}{
-		"default_call":   "ok",
-		"future_start":   futureStart,
-		"future_end":     futureEnd,
-		"future_results": futureResult.TotalResults,
+	future := page.StartHeight + int32(offset)
+	maxResults := ctx.config.MaxResults
+	result, err := callListExpiring(ctx.client, &future, &future, &maxResults)
+	if err != nil {
+		return details, fmt.Errorf("listexpiring future range failed: %w", err)
 	}
-
-	if futureResult.TotalResults != 0 {
+	details["future_start"] = future
+	details["future_end"] = future
+	details["future_results"] = result.TotalResults
+	if result.TotalResults > 0 {
+		// All rows on this page share one tip. Blocks may have arrived
+		// between the default and future calls.
+		if window > 0 && *result.ExpiringUTXOs[0].BlocksToExpiry > int64(window) {
+			return details, errors.New("future output exceeds the expiry window")
+		}
 		details["note"] = "future range returned non-empty results"
 	}
-
 	return details, nil
 }
 
@@ -684,6 +693,9 @@ func (p *expiryPage) checkRows() error {
 		remaining := *row.BlocksToExpiry
 		if remaining > int64(h) || remaining < int64(h)-math.MaxInt32 {
 			return fmt.Errorf("invalid expiry offset at row %d", i)
+		}
+		if int64(*row.CreateHeight) > int64(h)-remaining {
+			return fmt.Errorf("creation height exceeds the page tip at row %d", i)
 		}
 		if i == 0 {
 			tip = int64(h) - remaining
