@@ -18,6 +18,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1022,11 +1023,15 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 		}
 	}
 
-	preStateRoot := a.accumulator.Digest()
-	a.auditExpiryCommitment(block.Transactions[0], height, blockHashStr, preStateRoot)
+	a.auditExpiryCommitment(block.Transactions[0], height, blockHashStr)
 
-	expectedReapInputs := a.expectedReapInputs(height)
 	reapActive := a.expiryParams != nil && height >= a.expiryParams.EnableAtHeight
+	// Only a comparison against an actual REAP transaction needs the
+	// pre-block candidate set. Capture it before applying any inputs.
+	var expectedReapInputs []wire.OutPoint
+	if reapActive && a.cfg.CheckReapSelection && slices.ContainsFunc(block.Transactions[1:], reap.IsLikelyREAPTx) {
+		expectedReapInputs = a.expectedReapInputs(height)
+	}
 	reapCount := 0
 	for i, tx := range block.Transactions {
 		isReap := reapActive && i > 0 && reap.IsLikelyREAPTx(tx)
@@ -1061,8 +1066,7 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 	}
 }
 
-func (a *replayAuditor) auditExpiryCommitment(coinbase *wire.MsgTx, height int32, blockHash string,
-	expectedRoot [expiryindex.AccumulatorDigestSize]byte) {
+func (a *replayAuditor) auditExpiryCommitment(coinbase *wire.MsgTx, height int32, blockHash string) {
 
 	if a.expiryParams == nil || height < a.expiryParams.ExpiryCommitmentEnableAtHeight {
 		return
@@ -1087,6 +1091,7 @@ func (a *replayAuditor) auditExpiryCommitment(coinbase *wire.MsgTx, height int32
 			"expiry_commitment_version", fmt.Sprintf("got version=%d want version=%d",
 				version, expiryindex.ExpiryCommitmentVersion))
 	}
+	expectedRoot := a.accumulator.Digest()
 	if root != expectedRoot {
 		a.addIssue("consensus", height, blockHash, coinbase.TxHash().String(),
 			"expiry_commitment_root", fmt.Sprintf("got=%x want=%x", root, expectedRoot))
