@@ -1310,27 +1310,34 @@ type FutureGetBlockStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns statistics
 // of a block at a certain height.
 func (r FutureGetBlockStatsResult) Receive() (*btcjson.GetBlockStatsResult, error) {
-	res, err := ReceiveFuture(r)
+	// A stats selection can omit every field, including blockhash.
+	result, err := receiveJSON[*btcjson.GetBlockStatsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var blockStats btcjson.GetBlockStatsResult
-	err = json.Unmarshal(res, &blockStats)
-	if err != nil {
-		return nil, err
+	if result.Hash != "" {
+		if _, err := decodeChainHash(result.Hash); err != nil {
+			return nil, err
+		}
 	}
-
-	return &blockStats, nil
+	return result, nil
 }
 
 // GetBlockStatsAsync returns an instance of a type that can be used to get
 // the result of the RPC at some future time by invoking the Receive function on
 // the returned instance.
 //
-// See GetBlockStats or the blocking version and more details.
+// See GetBlockStats for the blocking version and more details.
 func (c *Client) GetBlockStatsAsync(hashOrHeight interface{}, stats *[]string) FutureGetBlockStatsResult {
-	if hash, ok := hashOrHeight.(*chainhash.Hash); ok {
+	switch hash := hashOrHeight.(type) {
+	case nil:
+		return newFutureError(fmt.Errorf("%w: missing block hash or height", ErrInvalidParam))
+	case *chainhash.Hash:
+		if hash == nil {
+			return newFutureError(fmt.Errorf("%w: missing block hash", ErrInvalidParam))
+		}
+		hashOrHeight = hash.String()
+	case chainhash.Hash:
 		hashOrHeight = hash.String()
 	}
 

@@ -8,6 +8,7 @@
 package btcjson
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -301,20 +302,22 @@ func (h HashOrHeight) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements the json.Unmarshaler interface
 func (h *HashOrHeight) UnmarshalJSON(data []byte) error {
-	var unmarshalled interface{}
-	if err := json.Unmarshal(data, &unmarshalled); err != nil {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte{'"'}) {
+		var hash string
+		if err := json.Unmarshal(data, &hash); err != nil {
+			return err
+		}
+		h.Value = hash
+		return nil
+	}
+	var height *int
+	if err := json.Unmarshal(data, &height); err != nil {
 		return err
 	}
-
-	switch v := unmarshalled.(type) {
-	case float64:
-		h.Value = int(v)
-	case string:
-		h.Value = v
-	default:
-		return fmt.Errorf("invalid hash_or_height value: %v", unmarshalled)
+	if height == nil {
+		return fmt.Errorf("missing block hash or height")
 	}
-
+	h.Value = *height
 	return nil
 }
 
