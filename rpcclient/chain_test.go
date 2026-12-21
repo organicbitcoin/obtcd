@@ -237,7 +237,8 @@ func TestClientConnectedToWSServerRunner(t *testing.T) {
 
 func makeClient(t *testing.T) (*Client, chan string, func()) {
 	serverReceivedChannel := make(chan string)
-	s := httptest.NewServer(http.HandlerFunc(makeUpgradeOnConnect(serverReceivedChannel)))
+	done := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(makeUpgradeOnConnect(serverReceivedChannel, done)))
 	url := strings.TrimPrefix(s.URL, "http://")
 
 	config := ConnConfig{
@@ -253,13 +254,14 @@ func makeClient(t *testing.T) (*Client, chan string, func()) {
 		t.Fatalf("error when creating new client %s", err.Error())
 	}
 	return client, serverReceivedChannel, func() {
+		close(done)
 		client.Shutdown()
 		client.WaitForShutdown()
 		s.Close()
 	}
 }
 
-func makeUpgradeOnConnect(ch chan string) func(http.ResponseWriter, *http.Request) {
+func makeUpgradeOnConnect(ch chan string, done <-chan struct{}) func(http.ResponseWriter, *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -272,9 +274,11 @@ func makeUpgradeOnConnect(ch chan string) func(http.ResponseWriter, *http.Reques
 				break
 			}
 
-			go func() {
-				ch <- string(message)
-			}()
+			select {
+			case ch <- string(message):
+			case <-done:
+				return
+			}
 		}
 	}
 }
