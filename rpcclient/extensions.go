@@ -1,14 +1,13 @@
 // Copyright (c) 2014-2017 The btcsuite developers
 // Copyright (c) 2015-2017 The Decred developers
+// Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
 package rpcclient
 
 import (
-	"bytes"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
@@ -160,19 +159,24 @@ func (r FutureGetBestBlockResult) Receive() (*chainhash.Hash, int32, error) {
 	}
 
 	// Unmarshal result as a getbestblock result object.
-	var bestBlock btcjson.GetBestBlockResult
+	var bestBlock struct {
+		Hash   string `json:"hash"`
+		Height *int32 `json:"height"`
+	}
 	err = json.Unmarshal(res, &bestBlock)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	// Convert to hash from string.
-	hash, err := chainhash.NewHashFromStr(bestBlock.Hash)
+	if bestBlock.Height == nil || *bestBlock.Height < 0 {
+		return nil, 0, fmt.Errorf("getbestblock returned a missing or negative height")
+	}
+	hash, err := decodeChainHash(bestBlock.Hash)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	return hash, bestBlock.Height, nil
+	return hash, *bestBlock.Height, nil
 }
 
 // GetBestBlockAsync returns an instance of a type that can be used to get the
@@ -207,14 +211,16 @@ func (r FutureGetCurrentNetResult) Receive() (wire.BitcoinNet, error) {
 		return 0, err
 	}
 
-	// Unmarshal result as an int64.
-	var net int64
+	// Decode at the wire width so out-of-range values cannot wrap.
+	var net *wire.BitcoinNet
 	err = json.Unmarshal(res, &net)
 	if err != nil {
 		return 0, err
 	}
-
-	return wire.BitcoinNet(net), nil
+	if net == nil {
+		return 0, fmt.Errorf("getcurrentnet returned null")
+	}
+	return *net, nil
 }
 
 // GetCurrentNetAsync returns an instance of a type that can be used to get the
@@ -261,16 +267,13 @@ func (r FutureGetHeadersResult) Receive() ([]wire.BlockHeader, error) {
 		return nil, err
 	}
 
-	// Deserialize the []string into []wire.BlockHeader.
+	if result == nil {
+		return nil, fmt.Errorf("getheaders returned null")
+	}
 	headers := make([]wire.BlockHeader, len(result))
 	for i, headerHex := range result {
-		serialized, err := hex.DecodeString(headerHex)
-		if err != nil {
-			return nil, err
-		}
-		err = headers[i].Deserialize(bytes.NewReader(serialized))
-		if err != nil {
-			return nil, err
+		if err := decodeBlockHeader(headerHex, &headers[i]); err != nil {
+			return nil, fmt.Errorf("getheaders entry %d: %w", i, err)
 		}
 	}
 	return headers, nil

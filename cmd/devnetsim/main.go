@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -207,44 +208,118 @@ func (s *simulator) saveState() error {
 	return s.wallet.km.save(s.stateFile)
 }
 
+var errWalletTipChanged = errors.New("chain tip changed during wallet sync")
+
 func (s *simulator) syncWallet(target *wallet) error {
-	bestHeight, err := s.client.GetBlockCount()
+	_, err := s.syncSnapshot(target)
+	return err
+}
+
+// syncSnapshot publishes a complete wallet and its matching mempool count.
+// All scans use fresh maps, preserving the previous state on any failure.
+func (s *simulator) syncSnapshot(target *wallet) (int, error) {
+	network, err := s.client.GetCurrentNet()
 	if err != nil {
-		return fmt.Errorf("get block count: %w", err)
+		return 0, fmt.Errorf("get current network: %w", err)
+	}
+	if network != target.km.net.Net {
+		return 0, fmt.Errorf("RPC network %s does not match wallet network %s",
+			network, target.km.net.Name)
 	}
 
-	target.resetConfirmed(int32(bestHeight))
-	for height := int64(0); height <= bestHeight; height++ {
-		blockHash, err := s.client.GetBlockHash(height)
+	view := *target
+	view.clearPending()
+	var previous *chainhash.Hash
+	// Catch up a growing chain without rereading its prefix. Limit the
+	// number of passes so a moving tip cannot keep status blocked forever.
+	for range 3 {
+		if previous == nil {
+			view.resetConfirmed(0)
+			previous = view.km.net.GenesisHash
+		}
+		tip, height, err := s.client.GetBestBlock()
 		if err != nil {
-			return fmt.Errorf("get block hash at %d: %w", height, err)
+			return 0, fmt.Errorf("get best block: %w", err)
+		}
+		err = s.extendSnapshot(&view, *previous, *tip, height)
+		if errors.Is(err, errWalletTipChanged) {
+			previous = nil
+			continue
+		}
+		if err != nil {
+			return 0, err
 		}
 
-		block, err := s.client.GetBlock(blockHash)
+		// Pin the mempool list between two observations of the same tip.
+		// Fetching each transaction by ID preserves this snapshot even if
+		// the live mempool changes while the transactions are retrieved.
+		ids, err := s.client.GetRawMempool()
 		if err != nil {
-			return fmt.Errorf("get block %s: %w", blockHash, err)
+			return 0, fmt.Errorf("get raw mempool: %w", err)
 		}
+		finalTip, finalHeight, err := s.client.GetBestBlock()
+		if err != nil {
+			return 0, fmt.Errorf("recheck best block: %w", err)
+		}
+		if finalHeight > height {
+			previous = tip
+			continue
+		}
+		if *finalTip != *tip || finalHeight != height {
+			previous = nil
+			continue
+		}
+		for _, id := range ids {
+			tx, err := s.client.GetRawTransaction(id)
+			if err != nil {
+				return 0, fmt.Errorf("get raw transaction %s: %w", id, err)
+			}
+			if *tx.Hash() != *id {
+				return 0, fmt.Errorf("mempool transaction hash mismatch for %s", id)
+			}
+			view.applyBroadcast(tx.MsgTx())
+		}
+		*target = view
+		return len(ids), nil
+	}
+	return 0, errWalletTipChanged
+}
 
+// extendSnapshot checks every parent link so a reorg during the scan
+// cannot splice two branches together. Genesis outputs are not spendable.
+func (s *simulator) extendSnapshot(view *wallet, previous, tip chainhash.Hash, height int32) error {
+	if height < 0 {
+		return fmt.Errorf("invalid best height %d", height)
+	}
+	if height < view.currentHeight {
+		return errWalletTipChanged
+	}
+	for h := int64(view.currentHeight) + 1; h <= int64(height); h++ {
+		hash, err := s.client.GetBlockHash(h)
+		if err != nil {
+			return fmt.Errorf("get block hash at %d: %w", h, err)
+		}
+		block, err := s.client.GetBlock(hash)
+		if err != nil {
+			return fmt.Errorf("get block %s: %w", hash, err)
+		}
+		if block.BlockHash() != *hash {
+			return fmt.Errorf("block hash mismatch at height %d", h)
+		}
+		if block.Header.PrevBlock != previous {
+			return errWalletTipChanged
+		}
 		for _, tx := range block.Transactions {
-			if err := target.addConfirmedFromBlock(tx, int32(height)); err != nil {
+			if err := view.addConfirmedFromBlock(tx, int32(h)); err != nil {
 				return err
 			}
 		}
+		previous = *hash
 	}
-
-	target.clearPending()
-	mempoolTxs, err := s.client.GetRawMempool()
-	if err != nil {
-		return fmt.Errorf("get raw mempool: %w", err)
+	if previous != tip {
+		return errWalletTipChanged
 	}
-	for _, txHash := range mempoolTxs {
-		tx, err := s.client.GetRawTransaction(txHash)
-		if err != nil {
-			return fmt.Errorf("get raw transaction %s: %w", txHash, err)
-		}
-		target.applyBroadcast(tx.MsgTx())
-	}
-
+	view.currentHeight = height
 	return nil
 }
 
@@ -771,18 +846,13 @@ func runStatus(args []string) error {
 		return err
 	}
 	defer sim.close()
-	defer saveStateQuietly(sim)
 
-	if err := sim.syncChain(); err != nil {
-		return err
-	}
-
-	addr, err := sim.wallet.km.miningAddress()
+	mempoolCount, err := sim.syncSnapshot(sim.wallet)
 	if err != nil {
 		return err
 	}
 
-	mempoolCount, err := sim.mempoolCount()
+	addr, err := sim.wallet.km.miningAddress()
 	if err != nil {
 		return err
 	}

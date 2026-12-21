@@ -1,10 +1,12 @@
 // Copyright (c) 2016 The btcsuite developers
+// Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
 package rpctest
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -50,7 +52,7 @@ func newConfig(nodeDir, certFile, keyFile string, extra []string,
 		var err error
 		btcdPath, err = btcdExecutablePath()
 		if err != nil {
-			btcdPath = "btcd"
+			return nil, err
 		}
 	}
 
@@ -195,31 +197,41 @@ func (n *node) start() error {
 	}
 
 	n.pidFile = pid.Name()
-	if _, err = fmt.Fprintf(pid, "%d\n", n.cmd.Process.Pid); err != nil {
-		return err
-	}
-
-	if err := pid.Close(); err != nil {
-		return err
-	}
-
-	return nil
+	_, err = fmt.Fprintf(pid, "%d\n", n.cmd.Process.Pid)
+	return errors.Join(err, pid.Close())
 }
 
-// stop interrupts the running btcd process process, and waits until it exits
-// properly. On windows, interrupt is not supported, so a kill signal is used
-// instead
+// stop interrupts and reaps only the process started by this node. A deferred
+// TearDown may run again after an unsuccessful SetUp has already cleaned up.
 func (n *node) stop() error {
-	if n.cmd == nil || n.cmd.Process == nil {
-		// return if not properly initialized
-		// or error starting the process
+	return n.stopAfter(15 * time.Second)
+}
+
+func (n *node) stopAfter(grace time.Duration) error {
+	if n.cmd == nil || n.cmd.Process == nil || n.cmd.ProcessState != nil {
 		return nil
 	}
-	defer n.cmd.Wait()
+	signal := os.Interrupt
 	if runtime.GOOS == "windows" {
-		return n.cmd.Process.Signal(os.Kill)
+		signal = os.Kill
 	}
-	return n.cmd.Process.Signal(os.Interrupt)
+	if err := n.cmd.Process.Signal(signal); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	// A refused or failed RPC connection does not imply the child has
+	// exited. Do not leave an unresponsive test node blocking teardown.
+	process := n.cmd.Process
+	timer := time.AfterFunc(grace, func() {
+		_ = process.Kill()
+	})
+	defer timer.Stop()
+	err := n.cmd.Wait()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		// The requested signal can produce a non-zero exit status.
+		return nil
+	}
+	return err
 }
 
 // cleanup cleanups process and args files. The file housing the pid of the
@@ -227,7 +239,7 @@ func (n *node) stop() error {
 // process.
 func (n *node) cleanup() error {
 	if n.pidFile != "" {
-		if err := os.Remove(n.pidFile); err != nil {
+		if err := os.Remove(n.pidFile); err != nil && !os.IsNotExist(err) {
 			log.Printf("unable to remove file %s: %v", n.pidFile,
 				err)
 		}
