@@ -2250,12 +2250,7 @@ func handleGetChainTips(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 
 	ret := make([]btcjson.GetChainTipsResult, 0, len(chainTips))
 	for _, chainTip := range chainTips {
-		ret = append(ret, struct {
-			Height    int32  "json:\"height\""
-			Hash      string "json:\"hash\""
-			BranchLen int32  "json:\"branchlen\""
-			Status    string "json:\"status\""
-		}{
+		ret = append(ret, btcjson.GetChainTipsResult{
 			Height:    chainTip.Height,
 			Hash:      chainTip.BlockHash.String(),
 			BranchLen: chainTip.BranchLen,

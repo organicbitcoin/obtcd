@@ -369,18 +369,16 @@ type FutureGetChainTxStatsResult chan *Response
 
 // Receive waits for the Response promised by the future and returns transaction statistics
 func (r FutureGetChainTxStatsResult) Receive() (*btcjson.GetChainTxStatsResult, error) {
-	res, err := ReceiveFuture(r)
+	stats, err := receiveJSON[*btcjson.GetChainTxStatsResult](r, "time", "txcount", "window_block_count")
 	if err != nil {
 		return nil, err
 	}
-
-	var chainTxStats btcjson.GetChainTxStatsResult
-	err = json.Unmarshal(res, &chainTxStats)
-	if err != nil {
-		return nil, err
+	if stats.WindowFinalBlockHash != "" {
+		if _, err := decodeChainHash(stats.WindowFinalBlockHash); err != nil {
+			return nil, err
+		}
 	}
-
-	return &chainTxStats, nil
+	return stats, nil
 }
 
 // GetChainTxStatsAsync returns an instance of a type that can be used to get
@@ -443,18 +441,7 @@ type FutureGetDifficultyResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // proof-of-work difficulty as a multiple of the minimum difficulty.
 func (r FutureGetDifficultyResult) Receive() (float64, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return 0, err
-	}
-
-	// Unmarshal the result as a float64.
-	var difficulty float64
-	err = json.Unmarshal(res, &difficulty)
-	if err != nil {
-		return 0, err
-	}
-	return difficulty, nil
+	return receiveJSON[float64](r)
 }
 
 // GetDifficultyAsync returns an instance of a type that can be used to get the
@@ -718,19 +705,19 @@ type FutureGetChainTipsResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // data structure of all the chain tips the node is aware of.
 func (r FutureGetChainTipsResult) Receive() ([]*btcjson.GetChainTipsResult, error) {
-	res, err := ReceiveFuture(r)
+	tips, err := receiveItems[btcjson.GetChainTipsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var chainTips []*btcjson.GetChainTipsResult
-	err = json.Unmarshal(res, &chainTips)
-	if err != nil {
-		return nil, err
+	for i, tip := range tips {
+		if _, err := decodeChainHash(tip.Hash); err != nil {
+			return nil, fmt.Errorf("chain tip %d: %w", i, err)
+		}
+		if tip.Height < 0 || tip.BranchLen < 0 || tip.Status == "" {
+			return nil, fmt.Errorf("invalid chain tip %d", i)
+		}
 	}
-
-	return chainTips, nil
+	return tips, nil
 }
 
 // GetChainTipsAsync returns an instance of a type that can be used to get the
@@ -947,18 +934,7 @@ type FutureVerifyChainResult chan *Response
 // or not the chain verified based on the check level and number of blocks
 // to verify specified in the original call.
 func (r FutureVerifyChainResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal the result as a boolean.
-	var verified bool
-	err = json.Unmarshal(res, &verified)
-	if err != nil {
-		return false, err
-	}
-	return verified, nil
+	return receiveJSON[bool](r)
 }
 
 // VerifyChainAsync returns an instance of a type that can be used to get the
