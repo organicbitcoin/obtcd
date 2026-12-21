@@ -220,3 +220,39 @@ func TestPostResponseIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestClientConfigurationOwnership(t *testing.T) {
+	cfg := &ConnConfig{HTTPPostMode: true, DisableTLS: true, Host: "127.0.0.1:8332",
+		User: "test", Pass: "test", ExtraHeaders: map[string]string{"X-Node": "first"}, Certificates: []byte("first")}
+	client, err := New(cfg, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(); client.WaitForShutdown() })
+	cfg.Host = "127.0.0.1:8333"
+	cfg.ExtraHeaders["X-Node"] = "second"
+	cfg.Certificates[0] = 'x'
+
+	next, err := NewBatch(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { next.Shutdown(); next.WaitForShutdown() })
+	require.Equal(t, "first", string(client.config.Certificates))
+	require.Equal(t, "xirst", string(next.config.Certificates))
+	require.Equal(t, "second", next.config.ExtraHeaders["X-Node"])
+	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "127.0.0.1:8332" || r.Header.Get("X-Node") != "first" {
+			t.Errorf("first client used later configuration: host %s, node %s", r.URL.Host, r.Header.Get("X-Node"))
+		}
+		return postResponse(`{"id":1,"result":12}`), nil
+	})
+	height, err := client.GetBlockCount()
+	require.NoError(t, err)
+	require.EqualValues(t, 12, height)
+}
+
+func TestMissingConnectionConfiguration(t *testing.T) {
+	client, err := New(nil, nil)
+	require.Error(t, err)
+	require.Nil(t, client)
+	batch, err := NewBatch(nil)
+	require.Error(t, err)
+	require.Nil(t, batch)
+}

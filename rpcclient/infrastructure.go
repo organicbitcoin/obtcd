@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -748,7 +749,8 @@ func (c *Client) WaitForShutdown() {
 }
 
 // ConnConfig describes the connection configuration parameters for the client.
-// This
+// New and NewBatch snapshot the configuration, including ExtraHeaders and
+// Certificates. Subsequent edits to the caller's copy affect future clients.
 type ConnConfig struct {
 	// Host is the IP address and port of the RPC server you want to connect
 	// to.
@@ -1069,6 +1071,15 @@ func (config *ConnConfig) networkParams() (*chaincfg.Params, error) {
 // interested in receiving notifications and will be ignored if the
 // configuration is set to run in HTTP POST mode.
 func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error) {
+	if config == nil {
+		return nil, errors.New("missing connection configuration")
+	}
+	// Each client also owns its mutable connection state when a caller
+	// uses the same configuration to open several clients.
+	cfg := *config
+	cfg.ExtraHeaders = maps.Clone(config.ExtraHeaders)
+	cfg.Certificates = bytes.Clone(config.Certificates)
+	config = &cfg
 	params, err := config.networkParams()
 	if err != nil {
 		return nil, err
@@ -1131,7 +1142,7 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 // asynchronous calls, call Send, then receive each result. Internal backend
 // version probes are issued separately when a method needs them.
 func NewBatch(config *ConnConfig) (*Client, error) {
-	if !config.HTTPPostMode {
+	if config == nil || !config.HTTPPostMode {
 		return nil, errors.New("http post mode is required to use batch client")
 	}
 	// notification parameter is nil since notifications are not supported in POST mode.
