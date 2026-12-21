@@ -260,3 +260,21 @@ func TestNodeConfigHelp(t *testing.T) {
 		require.Nil(t, logRotator)
 	}
 }
+
+func TestNodeConfigProfiles(t *testing.T) {
+	for _, port := range []string{"-1", "1023", "65536", "1.5", "bad"} {
+		_, _, err := startupConfig(t, "", "--obtcregtest", "--profile="+port)
+		require.ErrorContains(t, err, "between 1024 and 65535", port)
+	}
+	for _, tc := range []struct{ port, want string }{
+		{"1024", "1024"}, {"65535", "65535"}, {"+01024", "1024"},
+	} {
+		c, _, err := startupConfig(t, "profile=6512\nmemprofile=heap.prof\n", "--obtcregtest",
+			"--profile="+tc.port, "--cpuprofile=cpu.prof", "--traceprofile=trace.out")
+		require.NoError(t, err)
+		require.Equal(t, tc.want, c.Profile)
+		require.Equal(t, "heap.prof", c.MemoryProfile)
+		require.Equal(t, "cpu.prof", c.CPUProfile)
+		require.Equal(t, "trace.out", c.TraceProfile)
+	}
+}
