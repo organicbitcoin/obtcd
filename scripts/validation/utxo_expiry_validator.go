@@ -81,7 +81,15 @@ type testCase struct {
 }
 
 func main() {
-	if err := runValidator(parseFlags(), os.Stdout); err != nil {
+	config, err := parseFlags(os.Args[1:], os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if err := runValidator(config, os.Stdout); err != nil {
 		fatalf("%v", err)
 	}
 }
@@ -124,26 +132,40 @@ func runValidator(config *Config, stdout io.Writer) error {
 	return errors.Join(validationErr, reportErr, out.Flush())
 }
 
-func parseFlags() *Config {
+func parseFlags(args []string, usage io.Writer) (*Config, error) {
 	config := &Config{}
-	var startHeight int
-	var endHeight int
+	var startHeight, endHeight int64
+	fs := flag.NewFlagSet("utxo_expiry_validator", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 
-	flag.StringVar(&config.RPCHost, "rpchost", "", "RPC server host:port (auto-detected if empty)")
-	flag.StringVar(&config.RPCUser, "rpcuser", "", "RPC username (required)")
-	flag.StringVar(&config.RPCPass, "rpcpass", "", "RPC password (required)")
-	flag.StringVar(&config.RPCCert, "rpccert", "", "RPC TLS certificate path (optional)")
-	flag.StringVar(&config.Network, "network", "obtcregtest", "Network (obtcregtest/obtctestnet/obtcmainnet/obtcmainnet72h or regtest/testnet/mainnet)")
-	flag.BoolVar(&config.Verbose, "verbose", false, "Enable verbose output")
-	flag.IntVar(&config.MaxResults, "max", 100, "Maximum results per query")
-	flag.StringVar(&config.OutputFile, "output", "", "Write JSON report to file")
-	flag.BoolVar(&config.Stress, "stress", false, "Enable stress testing")
-	flag.IntVar(&config.StressIterations, "stress-iterations", 10, "Stress test iterations")
-	flag.BoolVar(&config.Bench, "bench", false, "Enable performance benchmarking")
-	flag.IntVar(&startHeight, "start", -1, "Start height for testing")
-	flag.IntVar(&endHeight, "end", -1, "End height for testing")
+	fs.StringVar(&config.RPCHost, "rpchost", "", "RPC server host:port (auto-detected if empty)")
+	fs.StringVar(&config.RPCUser, "rpcuser", "", "RPC username (required)")
+	fs.StringVar(&config.RPCPass, "rpcpass", "", "RPC password (required)")
+	fs.StringVar(&config.RPCCert, "rpccert", "", "RPC TLS certificate path (optional)")
+	fs.StringVar(&config.Network, "network", "obtcregtest", "Network (obtcregtest/obtctestnet/obtcmainnet/obtcmainnet72h or regtest/testnet/mainnet)")
+	fs.BoolVar(&config.Verbose, "verbose", false, "Enable verbose output")
+	fs.IntVar(&config.MaxResults, "max", 100, "Maximum results per query")
+	fs.StringVar(&config.OutputFile, "output", "", "Write JSON report to file")
+	fs.BoolVar(&config.Stress, "stress", false, "Enable stress testing")
+	fs.IntVar(&config.StressIterations, "stress-iterations", 10, "Stress test iterations")
+	fs.BoolVar(&config.Bench, "bench", false, "Enable performance benchmarking")
+	fs.Int64Var(&startHeight, "start", -1, "Start height for testing")
+	fs.Int64Var(&endHeight, "end", -1, "End height for testing")
 
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(usage)
+			fmt.Fprintln(usage, "Usage of utxo_expiry_validator:")
+			fs.PrintDefaults()
+		}
+		return nil, err
+	}
+	if fs.NArg() != 0 {
+		return nil, errors.New("unexpected positional arguments")
+	}
+	if startHeight < -1 || endHeight < -1 || startHeight > math.MaxInt32 || endHeight > math.MaxInt32 {
+		return nil, fmt.Errorf("start and end must be -1 (automatic) or in [0,%d]", math.MaxInt32)
+	}
 
 	if startHeight >= 0 {
 		config.StartHeight = int32(startHeight)
@@ -175,7 +197,7 @@ func parseFlags() *Config {
 		}
 	}
 
-	return config
+	return config, nil
 }
 
 func validateConfig(config *Config) error {
