@@ -1127,16 +1127,59 @@ func (a *replayAuditor) auditTransaction(tx *wire.MsgTx, height int32, blockHash
 	}
 }
 
+func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash, txID string) {
+	p := a.expiryParams
+	if p.ReapMaxWeight > 0 {
+		w := blockchain.GetTransactionWeight(btcutil.NewTx(tx))
+		if w > p.ReapMaxWeight {
+			a.addIssue("consensus", height, blockHash, txID, "reap_max_weight",
+				fmt.Sprintf("weight %d exceeds %d", w, p.ReapMaxWeight))
+		}
+	}
+	if p.ReapDustMaxInputs <= 0 {
+		if p.ReapMaxInputs > 0 && len(tx.TxIn) > p.ReapMaxInputs {
+			a.addIssue("consensus", height, blockHash, txID, "reap_max_inputs",
+				fmt.Sprintf("got %d inputs want <= %d", len(tx.TxIn), p.ReapMaxInputs))
+		}
+		return
+	}
+
+	// Once either tier fills, no input from either tier may follow.
+	var dust, normal int
+	for i, in := range tx.TxIn {
+		u := a.liveUTXOs[in.PreviousOutPoint]
+		if u == nil {
+			// auditTransaction reports missing outputs. Their tier is unknown.
+			return
+		}
+		isDust := u.Value > 0 && u.Value < p.ReapDustThresholdSat
+		if dust >= p.ReapDustMaxInputs || normal >= p.ReapMaxInputs {
+			kind := "reap_after_tier_cap"
+			if isDust && dust >= p.ReapDustMaxInputs {
+				kind = "reap_dust_max_inputs"
+			} else if !isDust && normal >= p.ReapMaxInputs {
+				kind = "reap_max_inputs"
+			}
+			a.addIssue("consensus", height, blockHash, txID, kind,
+				fmt.Sprintf("input %d follows %d dust and %d normal inputs", i, dust, normal))
+			return
+		}
+		if isDust {
+			dust++
+		} else {
+			normal++
+		}
+	}
+}
+
 func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash string, expectedInputs []wire.OutPoint) {
 	txHashStr := tx.TxHash().String()
 	if a.expiryParams == nil {
 		return
 	}
 
-	if height >= a.expiryParams.ReapConsensusAtHeight && a.expiryParams.ReapMaxInputs > 0 &&
-		len(tx.TxIn) > a.expiryParams.ReapMaxInputs {
-		a.addIssue("consensus", height, blockHash, txHashStr,
-			"reap_max_inputs", fmt.Sprintf("got %d inputs want <= %d", len(tx.TxIn), a.expiryParams.ReapMaxInputs))
+	if height >= a.expiryParams.ReapConsensusAtHeight {
+		a.auditReapLimits(tx, height, blockHash, txHashStr)
 	}
 
 	if len(tx.TxOut) == 0 {
