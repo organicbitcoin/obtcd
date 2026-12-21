@@ -433,13 +433,15 @@ func (s *simulator) sendRawTx(tx *wire.MsgTx) (string, error) {
 		return "", err
 	}
 
+	// The primary has already accepted the transaction. A secondary
+	// failure must not make its inputs appear available again.
+	s.wallet.applyBroadcast(tx)
 	if s.mirrorClient != nil {
 		if _, err := s.mirrorClient.SendRawTransaction(tx, true); err != nil && !isIgnorableMirrorErr(err) {
-			return "", fmt.Errorf("mirror broadcast: %w", err)
+			return txHash.String(), fmt.Errorf("primary accepted %s, mirror broadcast: %w", txHash, err)
 		}
 	}
 
-	s.wallet.applyBroadcast(tx)
 	return txHash.String(), nil
 }
 

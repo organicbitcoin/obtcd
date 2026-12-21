@@ -5,7 +5,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -160,4 +163,61 @@ func TestFundingStaleHeight(t *testing.T) {
 	require.ErrorContains(t, s.prepareUTXOs(1, 10000, 1, 1), "did not advance")
 	require.Zero(t, s.wallet.currentHeight)
 	require.EqualValues(t, 1, s.wallet.km.nextIndex)
+}
+
+// Only these in-memory HTTP fixtures see the unsigned payment.
+func TestMirrorFailureKeepsPrimaryState(t *testing.T) {
+	w := newTestWalletWithNet(t, &chaincfg.ObtcRegTestParams)
+	prev := wire.OutPoint{Hash: chainhash.Hash{7}}
+	tx := walletPayment(t, w, prev, 90000)
+	var raw bytes.Buffer
+	require.NoError(t, tx.Serialize(&raw))
+	params := fmt.Sprintf(`["%x",0]`, raw.Bytes())
+	id := tx.TxHash().String()
+	info := simulationRPC{"getinfo", `[]`, `{"version":250000}`}
+	success := simulationRPC{"sendrawtransaction", params, fmt.Sprintf("%q", id)}
+	failure := simulationRPC{"sendrawtransaction", params, ""}
+
+	for _, tc := range []struct {
+		name      string
+		primary   simulationRPC
+		mirror    []simulationRPC
+		wantError string
+	}{
+		{"primary failed", failure, nil, "operation failed"},
+		{"mirror failed", success, []simulationRPC{info, failure}, "mirror broadcast"},
+		{"both accepted", success, []simulationRPC{info, success}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := newSimulator(cliConfig{
+				rpcServer: simulatorEndpoint(t, info, tc.primary), rpcUser: "test", rpcPass: "test",
+				mirrorRPCServer: simulatorEndpoint(t, tc.mirror...), mirrorRPCUser: "test", mirrorRPCPass: "test",
+				network: "obtcregtest", stateFile: filepath.Join(t.TempDir(), "state.json"),
+			})
+			require.NoError(t, err)
+			defer s.close()
+			addConfirmedUTXO(t, s.wallet, 0, 100000, 7)
+			got, err := s.sendRawTx(tx)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.primary == failure {
+				require.Empty(t, got)
+				require.Contains(t, s.wallet.confirmed, prev)
+				require.Empty(t, s.wallet.pending)
+				return
+			}
+			require.Equal(t, id, got)
+			require.Empty(t, s.wallet.confirmed)
+			require.Contains(t, s.wallet.pendingSpends, prev)
+			require.Contains(t, s.wallet.pending, wire.OutPoint{Hash: tx.TxHash()})
+		})
+	}
+	require.False(t, isIgnorableMirrorErr(nil))
+	require.False(t, isIgnorableMirrorErr(errors.New("rejected")))
+	for _, msg := range []string{"Already have transaction", "already exists", "already in the mempool"} {
+		require.True(t, isIgnorableMirrorErr(errors.New(msg)))
+	}
 }
