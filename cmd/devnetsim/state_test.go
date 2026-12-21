@@ -192,3 +192,55 @@ func TestStateWalletIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 6, km.nextIndex)
 }
+
+func TestStateWriterExclusion(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.json")
+	release, err := lockStateFile(file, 0)
+	require.NoError(t, err)
+	_, err = lockStateFile(file, 0)
+	require.ErrorIs(t, err, errStateLocked)
+	km := newTestWallet(t).km
+	require.NoError(t, km.save(file))
+	_, err = lockStateFile(file, 0)
+	require.ErrorIs(t, err, errStateLocked)
+	// Readers can inspect the published state during an update.
+	require.NoError(t, runMiningAddr([]string{"--statefile=" + file}))
+	release()
+	again, err := lockStateFile(file, 0)
+	require.NoError(t, err)
+	again()
+}
+
+func TestStateParallelAddressCommands(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.json")
+	args := []string{"--network=obtcregtest", "--statefile=" + file}
+	const writers = 8
+	results := make(chan error, writers)
+	start := make(chan struct{})
+	for range writers {
+		go func() {
+			<-start
+			results <- runNewAddr(args)
+		}()
+	}
+	close(start)
+	for range writers {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	saved, err := readState(file)
+	require.NoError(t, err)
+	require.EqualValues(t, writers+1, saved.NextIndex)
+}
+
+func TestStateLockReleasedAfterSetupFailure(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.json")
+	require.NoError(t, os.WriteFile(file, []byte(`{}`), 0o600))
+	_, err := newUpdatingSimulator(cliConfig{network: "obtcregtest", stateFile: file,
+		rpcServer: "127.0.0.1:18444", rpcUser: "test", rpcPass: "test"})
+	require.ErrorContains(t, err, "next_index")
+	release, err := lockStateFile(file, 0)
+	require.NoError(t, err)
+	release()
+}

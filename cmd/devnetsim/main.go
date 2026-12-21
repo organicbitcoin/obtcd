@@ -48,6 +48,7 @@ type simulator struct {
 	stateFile    string
 	wallet       *wallet
 	ownsClient   bool
+	unlockState  func()
 }
 
 type spamStats struct {
@@ -178,6 +179,23 @@ func newSimulator(cfg cliConfig) (*simulator, error) {
 	return sim, nil
 }
 
+func newUpdatingSimulator(cfg cliConfig) (*simulator, error) {
+	if _, err := resolveNetwork(cfg.network); err != nil {
+		return nil, err
+	}
+	release, err := lockStateFile(cfg.stateFile, 0)
+	if err != nil {
+		return nil, err
+	}
+	sim, err := newSimulator(cfg)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	sim.unlockState = release
+	return sim, nil
+}
+
 func newSimulatorWithClient(client *rpcclient.Client, stateFile, seedTag string,
 	net *chaincfg.Params, ownsClient bool) (*simulator, error) {
 
@@ -203,6 +221,10 @@ func (s *simulator) close() {
 	if s.client != nil && s.ownsClient {
 		s.client.Shutdown()
 		s.client.WaitForShutdown()
+	}
+	if s.unlockState != nil {
+		s.unlockState()
+		s.unlockState = nil
 	}
 }
 
@@ -820,11 +842,15 @@ func runNewAddr(args []string) error {
 		return err
 	}
 
+	release, err := lockStateFile(cfg.stateFile, time.Second)
+	if err != nil {
+		return err
+	}
+	defer release()
 	km, err := openKeyManager(cfg.stateFile, net, cfg.seedTag)
 	if err != nil {
 		return err
 	}
-
 	addr, _, err := km.newAddress()
 	if err != nil {
 		return err
@@ -895,7 +921,7 @@ func runPrepare(args []string) error {
 		return err
 	}
 
-	sim, err := newSimulator(cfg)
+	sim, err := newUpdatingSimulator(cfg)
 	if err != nil {
 		return err
 	}
@@ -908,6 +934,11 @@ func runPrepare(args []string) error {
 		if err != nil {
 			return err
 		}
+		release, err := lockStateFile(recipientStateFile, 0)
+		if err != nil {
+			return err
+		}
+		defer release()
 		recipientKM, err := loadKeyManager(recipientStateFile, net, recipientSeedTag)
 		if err != nil {
 			return err
@@ -974,7 +1005,7 @@ func runSpam(args []string) error {
 		return err
 	}
 
-	sim, err := newSimulator(cfg)
+	sim, err := newUpdatingSimulator(cfg)
 	if err != nil {
 		return err
 	}

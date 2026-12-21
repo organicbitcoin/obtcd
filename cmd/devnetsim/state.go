@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 type persistedState struct {
@@ -106,4 +107,30 @@ func (km *keyManager) save(path string) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
+}
+
+// lockStateFile protects the whole read, allocate and publish sequence.
+// A lock on the state file itself would be lost on the first rename.
+// Read-only operations can use the last published snapshot without a lock.
+func lockStateFile(path string, wait time.Duration) (func(), error) {
+	path, err := resolveStateFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	// Short address allocations can wait for one another. Operations
+	// that may need two files never wait while holding the first lock.
+	deadline := time.Now().Add(wait)
+	for {
+		release, err := tryStateLock(path + ".lock")
+		if err == nil {
+			return release, nil
+		}
+		if !errors.Is(err, errStateLocked) || time.Until(deadline) <= 0 {
+			return nil, fmt.Errorf("cannot lock state file %q: %w", path, err)
+		}
+		time.Sleep(min(10*time.Millisecond, time.Until(deadline)))
+	}
 }
