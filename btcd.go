@@ -75,7 +75,8 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	// Get a channel that will be closed when a shutdown signal has been
 	// triggered either from an OS signal such as SIGINT (Ctrl+C) or from
 	// another subsystem such as the RPC server.
-	interrupt := interruptListener()
+	interrupt, stopInterrupts := interruptListener()
+	defer stopInterrupts()
 	defer btcdLog.Info("Shutdown complete")
 
 	// Show version at startup.
@@ -224,7 +225,11 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	}()
 	server.Start()
 	if serverChan != nil {
-		serverChan <- server
+		select {
+		case serverChan <- server:
+		case <-interrupt:
+			return nil
+		}
 	}
 
 	// Wait until the interrupt signal is received from an OS signal or

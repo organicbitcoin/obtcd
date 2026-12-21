@@ -7,6 +7,7 @@ package main
 import (
 	"os"
 	"os/signal"
+	"sync"
 )
 
 // shutdownRequestChannel is used to initiate shutdown from one of the
@@ -17,44 +18,44 @@ var shutdownRequestChannel = make(chan struct{})
 // shutdown.  This may be modified during init depending on the platform.
 var interruptSignals = []os.Signal{os.Interrupt}
 
-// interruptListener listens for OS Signals such as SIGINT (Ctrl+C) and shutdown
-// requests from shutdownRequestChannel.  It returns a channel that is closed
-// when either signal is received.
-func interruptListener() <-chan struct{} {
-	c := make(chan struct{})
+// interruptListener notifies the node of the first shutdown request and
+// consumes repeated requests while it shuts down. Its caller must stop the
+// listener even when startup fails before a signal arrives.
+func interruptListener() (<-chan struct{}, func()) {
+	interrupt := make(chan struct{})
+	signals := make(chan os.Signal, 1)
+	requests := shutdownRequestChannel
+	stop, done := make(chan struct{}), make(chan struct{})
+	signal.Notify(signals, interruptSignals...)
+
 	go func() {
-		interruptChannel := make(chan os.Signal, 1)
-		signal.Notify(interruptChannel, interruptSignals...)
-
-		// Listen for initial shutdown signal and close the returned
-		// channel to notify the caller.
-		select {
-		case sig := <-interruptChannel:
-			btcdLog.Infof("Received signal (%s).  Shutting down...",
-				sig)
-
-		case <-shutdownRequestChannel:
-			btcdLog.Info("Shutdown requested.  Shutting down...")
-		}
-		close(c)
-
-		// Listen for repeated signals and display a message so the user
-		// knows the shutdown is in progress and the process is not
-		// hung.
+		defer close(done)
+		stopping := false
 		for {
+			var reason string
 			select {
-			case sig := <-interruptChannel:
-				btcdLog.Infof("Received signal (%s).  Already "+
-					"shutting down...", sig)
-
-			case <-shutdownRequestChannel:
-				btcdLog.Info("Shutdown requested.  Already " +
-					"shutting down...")
+			case <-stop:
+				return
+			case sig := <-signals:
+				reason = "Received signal (" + sig.String() + ")"
+			case <-requests:
+				reason = "Shutdown requested"
 			}
+			if stopping {
+				btcdLog.Infof("%s.  Already shutting down...", reason)
+				continue
+			}
+			btcdLog.Infof("%s.  Shutting down...", reason)
+			stopping = true
+			close(interrupt)
 		}
 	}()
 
-	return c
+	return interrupt, sync.OnceFunc(func() {
+		signal.Stop(signals)
+		close(stop)
+		<-done
+	})
 }
 
 // interruptRequested returns true when the channel returned by
