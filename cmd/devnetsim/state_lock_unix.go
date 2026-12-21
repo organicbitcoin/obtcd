@@ -7,6 +7,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 
 	"golang.org/x/sys/unix"
@@ -16,14 +17,13 @@ const errStateLocked = unix.EWOULDBLOCK
 
 // Keep the sidecar inode in place. Removing it after unlocking would
 // allow another process to lock a different file under the same name.
-func tryStateLock(path string) (func(), error) {
+func tryStateLock(path string) (func() error, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		f.Close()
-		return nil, err
+		return nil, errors.Join(err, f.Close())
 	}
-	return func() { f.Close() }, nil
+	return f.Close, nil
 }

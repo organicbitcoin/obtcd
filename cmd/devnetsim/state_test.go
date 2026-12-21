@@ -79,7 +79,7 @@ func TestStatePublication(t *testing.T) {
 	} else {
 		reader, err := os.Open(target)
 		require.NoError(t, err)
-		defer reader.Close()
+		defer func() { require.NoError(t, reader.Close()) }()
 		require.NoError(t, km.save(target))
 		previous, err := io.ReadAll(reader)
 		require.NoError(t, err)
@@ -115,9 +115,16 @@ func TestStateExistingSymlink(t *testing.T) {
 	km := newTestWallet(t).km
 	require.Error(t, km.save(link), "do not overwrite a dangling link")
 	require.NoError(t, km.save(name))
-	_, _, err := km.newAddress()
+	release, err := lockStateFile(link, 0)
+	require.NoError(t, err)
+	defer release()
+	_, err = lockStateFile(name, 0)
+	require.ErrorIs(t, err, errStateLocked, "link and target must share the same lock")
+	_, _, err = km.newAddress()
 	require.NoError(t, err)
 	require.NoError(t, km.save(link))
+	_, err = lockStateFile(name, 0)
+	require.ErrorIs(t, err, errStateLocked, "lock must survive replacement")
 	info, err := os.Lstat(link)
 	require.NoError(t, err)
 	require.NotZero(t, info.Mode()&os.ModeSymlink)
@@ -287,4 +294,24 @@ func TestStateSaveAfterPartialFailure(t *testing.T) {
 	require.EqualValues(t, 2, state.NextIndex)
 	require.ErrorContains(t, saveUpdates(nil, updates...), "save state")
 	require.NoError(t, saveUpdates(nil, updates[1]))
+}
+
+func TestStateUnavailableLock(t *testing.T) {
+	_, err := lockStateFile("", 0)
+	require.ErrorContains(t, err, "missing state file path")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	original := []byte(`{"next_index":4}`)
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+	// A directory at the lock path is not a usable lock file. Never
+	// continue to allocation without ownership of the lock.
+	require.NoError(t, os.Mkdir(path+".lock", 0o700))
+	release, err := lockStateFile(path, 0)
+	require.ErrorContains(t, err, "cannot lock state file")
+	require.Nil(t, release)
+	require.Error(t, runNewAddr([]string{"--statefile=" + path}))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, original, got)
+	require.DirExists(t, path+".lock")
 }

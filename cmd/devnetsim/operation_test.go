@@ -57,11 +57,15 @@ func simulatorEndpoint(t *testing.T, steps ...simulationRPC) string {
 		i := len(calls)
 		calls = append(calls, req)
 		mu.Unlock()
+		var err error
 		if i >= len(steps) || req.Method != steps[i].method || steps[i].result == "" {
-			fmt.Fprintf(w, `{"id":%v,"error":{"code":-1,"message":"operation failed"}}`, req.ID)
-			return
+			_, err = fmt.Fprintf(w, `{"id":%v,"error":{"code":-1,"message":"operation failed"}}`, req.ID)
+		} else {
+			_, err = fmt.Fprintf(w, `{"id":%v,"result":%s}`, req.ID, steps[i].result)
 		}
-		fmt.Fprintf(w, `{"id":%v,"result":%s}`, req.ID, steps[i].result)
+		if err != nil {
+			t.Errorf("write %s response: %v", req.Method, err)
+		}
 	}))
 	t.Cleanup(server.Close)
 	return strings.TrimPrefix(server.URL, "http://")

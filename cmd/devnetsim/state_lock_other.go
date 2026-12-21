@@ -6,19 +6,21 @@
 
 package main
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
 var errStateLocked = os.ErrExist
 
 // Platforms without the supported advisory locks use exclusive creation.
 // An interrupted process can leave a stale lock on these platforms.
-func tryStateLock(path string) (func(), error) {
+func tryStateLock(path string) (func() error, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	return func() {
-		f.Close()
-		os.Remove(path)
+	return func() error {
+		return errors.Join(f.Close(), os.Remove(path))
 	}, nil
 }

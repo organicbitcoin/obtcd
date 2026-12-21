@@ -94,7 +94,6 @@ func (km *keyManager) save(path string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
 	err = enc.Encode(persistedState{
@@ -103,10 +102,13 @@ func (km *keyManager) save(path string) error {
 	if err == nil {
 		err = f.Sync()
 	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = os.Rename(f.Name(), path)
 	}
-	return os.Rename(f.Name(), path)
+	if err != nil {
+		return errors.Join(err, os.Remove(f.Name()))
+	}
+	return nil
 }
 
 // lockStateFile protects the whole read, allocate and publish sequence.
@@ -126,7 +128,13 @@ func lockStateFile(path string, wait time.Duration) (func(), error) {
 	for {
 		release, err := tryStateLock(path + ".lock")
 		if err == nil {
-			return release, nil
+			// A lock cleanup failure does not roll back a published cursor.
+			// Report it without telling the caller to repeat the operation.
+			return func() {
+				if err := release(); err != nil {
+					_, _ = fmt.Fprintf(os.Stderr, "devnetsim: release state lock %q: %v\n", path, err)
+				}
+			}, nil
 		}
 		if !errors.Is(err, errStateLocked) || time.Until(deadline) <= 0 {
 			return nil, fmt.Errorf("cannot lock state file %q: %w", path, err)
