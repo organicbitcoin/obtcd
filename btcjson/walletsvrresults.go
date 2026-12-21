@@ -63,67 +63,44 @@ type GetAddressInfoResult struct {
 	Embedded    *embeddedAddressInfo `json:"embedded,omitempty"`
 }
 
-// UnmarshalJSON provides a custom unmarshaller for GetAddressInfoResult.
-// It is adapted to avoid creating a duplicate raw struct for unmarshalling
-// the JSON bytes into.
-//
-// Reference: http://choly.ca/post/go-json-marshalling
+// UnmarshalJSON decodes the script names on the outer and embedded
+// address. Decode into a fresh value so neither a bad script name nor
+// an omitted field can leave a mixture of two different addresses.
 func (e *GetAddressInfoResult) UnmarshalJSON(data []byte) error {
-	// Step 1: Create type aliases of the original struct, including the
-	// embedded one.
-	type Alias GetAddressInfoResult
-	type EmbeddedAlias embeddedAddressInfo
-
-	// Step 2: Create an anonymous struct with raw replacements for the special
-	// fields.
-	aux := &struct {
-		ScriptType *string `json:"script,omitempty"`
+	type addressInfo GetAddressInfoResult
+	var aux struct {
+		addressInfo
+		ScriptName *string `json:"script"`
 		Embedded   *struct {
-			ScriptType *string `json:"script,omitempty"`
-			*EmbeddedAlias
-		} `json:"embedded,omitempty"`
-		*Alias
-	}{
-		Alias: (*Alias)(e),
+			// Even an empty object or one with only a script name
+			// must have storage for the converted script class.
+			embeddedAddressInfo
+			ScriptName *string `json:"script"`
+		} `json:"embedded"`
 	}
-
-	// Step 3: Unmarshal the data into the anonymous struct.
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 
-	// Step 4: Convert the raw fields to the desired types
-	var (
-		sc  *txscript.ScriptClass
-		err error
-	)
-
-	if aux.ScriptType != nil {
-		sc, err = txscript.NewScriptClass(*aux.ScriptType)
+	result := GetAddressInfoResult(aux.addressInfo)
+	if aux.ScriptName != nil {
+		class, err := txscript.NewScriptClass(*aux.ScriptName)
 		if err != nil {
 			return err
 		}
+		result.ScriptType = class
 	}
-
-	e.ScriptType = sc
-
-	if aux.Embedded != nil {
-		var (
-			embeddedSc *txscript.ScriptClass
-			err        error
-		)
-
-		if aux.Embedded.ScriptType != nil {
-			embeddedSc, err = txscript.NewScriptClass(*aux.Embedded.ScriptType)
+	if inner := aux.Embedded; inner != nil {
+		result.Embedded = &inner.embeddedAddressInfo
+		if inner.ScriptName != nil {
+			class, err := txscript.NewScriptClass(*inner.ScriptName)
 			if err != nil {
 				return err
 			}
+			result.Embedded.ScriptType = class
 		}
-
-		e.Embedded = (*embeddedAddressInfo)(aux.Embedded.EmbeddedAlias)
-		e.Embedded.ScriptType = embeddedSc
 	}
-
+	*e = result
 	return nil
 }
 
