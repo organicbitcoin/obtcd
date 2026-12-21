@@ -36,7 +36,7 @@ type config struct {
 	RPCUser            string
 	RPCPass            string
 	RPCCert            string
-	Network            string
+	Network            *chaincfg.Params
 	StartHeight        int32
 	EndHeight          int32
 	EndSet             bool
@@ -146,10 +146,7 @@ func main() {
 		fatalf("configuration error: %v", err)
 	}
 
-	net, err := resolveNetwork(cfg.Network)
-	if err != nil {
-		fatalf("resolve network: %v", err)
-	}
+	net := cfg.Network
 
 	var client *rpcclient.Client
 	if !cfg.Offline {
@@ -198,6 +195,7 @@ func main() {
 
 func parseFlags(args []string, usage io.Writer) (*config, error) {
 	cfg := &config{}
+	var network string
 	var startHeight, endHeight, checkpointEvery, progressEvery int64
 	fs := flag.NewFlagSet("replay_block_audit", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -206,7 +204,7 @@ func parseFlags(args []string, usage io.Writer) (*config, error) {
 	fs.StringVar(&cfg.RPCUser, "rpcuser", "", "RPC username")
 	fs.StringVar(&cfg.RPCPass, "rpcpass", "", "RPC password")
 	fs.StringVar(&cfg.RPCCert, "rpccert", "", "RPC TLS certificate path")
-	fs.StringVar(&cfg.Network, "network", "obtcregtest", "network: obtcregtest|obtctestnet|obtcmainnet|obtcmainnet72h|regtest|testnet|mainnet")
+	fs.StringVar(&network, "network", "obtcregtest", "network: obtcregtest|obtctestnet|obtcmainnet|obtcmainnet72h|regtest|testnet|mainnet")
 	fs.Int64Var(&startHeight, "start", 0, "first block height to count in the audit report")
 	fs.Int64Var(&endHeight, "end", -1, "last block height to audit (defaults to tip)")
 	fs.BoolVar(&cfg.Verbose, "verbose", false, "print progress to stderr")
@@ -268,48 +266,37 @@ func parseFlags(args []string, usage io.Writer) (*config, error) {
 		cfg.EndSet = true
 	}
 	cfg.StartHeight = int32(startHeight)
-	if cfg.RPCHost == "" {
-		switch strings.ToLower(cfg.Network) {
-		case "obtcregtest":
-			cfg.RPCHost = "127.0.0.1:29528"
-		case "obtctestnet":
-			cfg.RPCHost = "127.0.0.1:19528"
-		case "obtcmainnet":
-			cfg.RPCHost = "127.0.0.1:9528"
-		case "obtcmainnet72h":
-			cfg.RPCHost = "127.0.0.1:39528"
-		case "regtest":
-			cfg.RPCHost = "127.0.0.1:18334"
-		case "testnet":
-			cfg.RPCHost = "127.0.0.1:18334"
-		case "mainnet":
-			cfg.RPCHost = "127.0.0.1:8334"
-		default:
-			cfg.RPCHost = "127.0.0.1:18556"
-		}
+	net, port, err := resolveNetwork(network)
+	if err != nil {
+		return nil, err
 	}
-
+	cfg.Network = net
+	if cfg.RPCHost == "" {
+		cfg.RPCHost = "127.0.0.1:" + port
+	}
 	return cfg, nil
 }
 
-func resolveNetwork(name string) (*chaincfg.Params, error) {
+// Resolve the chain and the matching RPC port together. An alias must
+// never silently route a request to a different network.
+func resolveNetwork(name string) (*chaincfg.Params, string, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "obtcregtest", "obtc-regtest":
-		return &chaincfg.ObtcRegTestParams, nil
+		return &chaincfg.ObtcRegTestParams, "29528", nil
 	case "obtctestnet", "obtc-testnet":
-		return &chaincfg.ObtcTestNetParams, nil
+		return &chaincfg.ObtcTestNetParams, "19528", nil
 	case "obtcmainnet", "obtc-mainnet":
-		return &chaincfg.ObtcMainNetParams, nil
+		return &chaincfg.ObtcMainNetParams, "9528", nil
 	case "obtcmainnet72h", "obtc-mainnet-72h":
-		return &chaincfg.ObtcMainNet72hParams, nil
+		return &chaincfg.ObtcMainNet72hParams, "39528", nil
 	case "regtest":
-		return &chaincfg.RegressionNetParams, nil
+		return &chaincfg.RegressionNetParams, "18334", nil
 	case "testnet", "testnet3":
-		return &chaincfg.TestNet3Params, nil
+		return &chaincfg.TestNet3Params, "18334", nil
 	case "mainnet":
-		return &chaincfg.MainNetParams, nil
+		return &chaincfg.MainNetParams, "8334", nil
 	default:
-		return nil, fmt.Errorf("unsupported network %q", name)
+		return nil, "", fmt.Errorf("unsupported network %q", name)
 	}
 }
 

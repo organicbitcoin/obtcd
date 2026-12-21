@@ -19,7 +19,7 @@ var testNet = &chaincfg.ObtcRegTestParams
 // submitted to a node or used as examples of valid proof of work.
 func cachedGenesis(t *testing.T) *config {
 	t.Helper()
-	cfg := &config{Network: testNet.Name, Offline: true, BlockCacheDir: t.TempDir(), MaxIssues: 20, EndSet: true}
+	cfg := &config{Network: testNet, Offline: true, BlockCacheDir: t.TempDir(), MaxIssues: 20, EndSet: true}
 	storeBlock(t, cfg, 0, testNet.GenesisBlock)
 	return cfg
 }
