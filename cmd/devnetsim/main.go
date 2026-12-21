@@ -512,7 +512,11 @@ func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.
 		}
 	}
 
+	// Funding may have matured enough outputs without a fanout transaction.
 	missing := target - recipient.spendableCount()
+	if missing <= 0 {
+		return nil
+	}
 	for missing > 0 {
 		batch := fanoutSize
 		if batch > missing {
@@ -561,6 +565,9 @@ func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.
 		}
 	}
 
+	if count := recipient.spendableCount(); count < target {
+		return fmt.Errorf("prepared %d spendable UTXOs, expected at least %d", count, target)
+	}
 	return nil
 }
 

@@ -76,9 +76,34 @@ func TestFundingMaturityWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, s.syncChain())
 	require.Zero(t, s.wallet.spendableBalance())
-	require.NoError(t, s.ensureSpendableBalance(100000))
-	require.EqualValues(t, 100000, s.wallet.spendableBalance())
 	before := s.wallet.currentHeight
 	require.NoError(t, s.prepareUTXOs(1, 10000, 1, 1))
+	require.Equal(t, before+int32(h.ActiveNet.CoinbaseMaturity), s.wallet.currentHeight,
+		"no confirmation block is needed when maturity alone meets the target")
+	require.EqualValues(t, 100000, s.wallet.spendableBalance())
+	before = s.wallet.currentHeight
+	require.NoError(t, s.prepareUTXOs(1, 10000, 1, 1))
 	require.Equal(t, before, s.wallet.currentHeight)
+
+	// A separate test wallet starts with no outputs. It should see the
+	// requested amount in the next block and no residual pending spends.
+	recipient := newTestWalletWithNet(t, h.ActiveNet)
+	require.NoError(t, s.prepareWalletUTXOs(1, 10000, 10, 1, recipient))
+	require.Equal(t, before+1, recipient.currentHeight)
+	require.EqualValues(t, 10000, recipient.spendableBalance())
+	require.Equal(t, 1, recipient.spendableCount())
+	require.Empty(t, recipient.pendingSpends)
+	require.EqualValues(t, 2, recipient.km.nextIndex)
+
+	path := filepath.Join(t.TempDir(), "recipient.json")
+	require.NoError(t, recipient.km.save(path))
+	reopened, err := newSimulatorWithClient(h.Client, path, "primary", h.ActiveNet, false)
+	require.NoError(t, err)
+	require.NoError(t, reopened.syncChain())
+	require.Equal(t, recipient.spendableBalance(), reopened.wallet.spendableBalance())
+	reopened.close()
+	// The RPC connection belongs to the harness.
+	height, err := h.Client.GetBlockCount()
+	require.NoError(t, err)
+	require.EqualValues(t, recipient.currentHeight, height)
 }
