@@ -28,7 +28,7 @@ func BenchmarkPolicySelection(b *testing.B) {
 			a := populatedAuditor(count)
 			b.ReportAllocs()
 			for b.Loop() {
-				ops, err := a.expectedReapInputs(500)
+				_, ops, err := a.expectedReapInputs(500)
 				if err != nil || len(ops) == 0 {
 					b.Fatalf("inputs=%d err=%v", len(ops), err)
 				}

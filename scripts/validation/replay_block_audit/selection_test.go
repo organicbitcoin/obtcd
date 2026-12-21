@@ -49,7 +49,7 @@ func TestExpiryHeightDoesNotNarrowFutureKeys(t *testing.T) {
 	}
 	op := addTestOutput(a, 0, math.MaxInt32-144, 50)
 	addTestOutput(a, 1, math.MaxInt32-143, 50)
-	if got, err := a.expectedReapInputs(math.MaxInt32); err != nil || len(got) != 1 || got[0] != op {
+	if _, got, err := a.expectedReapInputs(math.MaxInt32); err != nil || len(got) != 1 || got[0] != op {
 		t.Errorf("selected outputs outside expiry boundary %v", got)
 	}
 	if a.isExpiredAtHeight(nil, 200) {
@@ -136,14 +136,14 @@ func TestSelectionHonorsFinalSerializedWeight(t *testing.T) {
 	// at its actual serialized length.
 	a.liveUTXOs[second].PkScript = bytes.Repeat([]byte{0x51}, 500)
 	a.reapParams.WeightBudget = 1300
-	if got, err := a.expectedReapInputs(200); err != nil || len(got) != 1 || got[0] != first {
+	if _, got, err := a.expectedReapInputs(200); err != nil || len(got) != 1 || got[0] != first {
 		t.Fatalf("trimmed inputs %+v, %v", got, err)
 	}
 	a.reapParams.WeightBudget = 1
-	if got, err := a.expectedReapInputs(200); err != nil || len(got) != 0 {
+	if _, got, err := a.expectedReapInputs(200); err != nil || len(got) != 0 {
 		t.Fatalf("oversized first input %+v, %v", got, err)
 	}
-	if got, err := a.expectedReapInputs(1); err != nil || len(got) != 0 {
+	if _, got, err := a.expectedReapInputs(1); err != nil || len(got) != 0 {
 		t.Errorf("before activation: %+v %v", got, err)
 	}
 }

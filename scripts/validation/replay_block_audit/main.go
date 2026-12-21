@@ -1377,7 +1377,7 @@ func (a *replayAuditor) auditSelection(txs []*wire.MsgTx, height int32, blockHas
 	if !slices.ContainsFunc(txs, reap.IsLikelyREAPTx) {
 		return
 	}
-	expected, err := a.expectedReapInputs(height)
+	prefix, expected, err := a.expectedReapInputs(height)
 	if err != nil {
 		a.addIssue("audit", height, blockHash, "", "reap_selection_error", err.Error())
 		return
@@ -1387,11 +1387,38 @@ func (a *replayAuditor) auditSelection(txs []*wire.MsgTx, height int32, blockHas
 			continue
 		}
 		actual := outPointsFromTx(tx)
-		if !slices.Equal(actual, expected) {
-			a.addIssue("audit", height, blockHash, tx.TxHash().String(), "reap_selection_mismatch",
-				fmt.Sprintf("actual_inputs=%d expected_inputs=%d", len(actual), len(expected)))
+		if slices.Equal(actual, expected) {
+			continue
+		}
+		// Missing, live and over-limit inputs are diagnosed by the
+		// transaction checks, without assuming their selection order.
+		if len(actual) > len(prefix) || slices.ContainsFunc(actual, func(op wire.OutPoint) bool {
+			return !a.isExpiredAtHeight(a.liveUTXOs[op], height)
+		}) {
+			continue
+		}
+		// The protocol allows a shorter prefix. A miner may select
+		// fewer entries than the default policy, but cannot skip an
+		// earlier eligible output once the prefix rule is active.
+		if height >= a.expiryParams.ReapConsensusAtHeight {
+			if i := firstPrefixMismatch(actual, prefix); i >= 0 {
+				a.addIssue("consensus", height, blockHash, tx.TxHash().String(), "reap_global_prefix",
+					fmt.Sprintf("input %d got %s want %s", i, actual[i], prefix[i].OutPoint))
+				continue
+			}
+		}
+		a.addIssue("audit", height, blockHash, tx.TxHash().String(), "reap_selection_mismatch",
+			fmt.Sprintf("actual_inputs=%d expected_inputs=%d", len(actual), len(expected)))
+	}
+}
+
+func firstPrefixMismatch(actual []wire.OutPoint, prefix []blockchain.ReapPrefixCandidate) int {
+	for i, op := range actual {
+		if prefix[i].OutPoint != op {
+			return i
 		}
 	}
+	return -1
 }
 
 // candidateHeap keeps the largest member of the retained prefix at
@@ -1434,9 +1461,9 @@ func (a *replayAuditor) candidatePrefix(height int32) []blockchain.ReapPrefixCan
 	return prefix
 }
 
-func (a *replayAuditor) expectedReapInputs(height int32) ([]wire.OutPoint, error) {
+func (a *replayAuditor) expectedReapInputs(height int32) ([]blockchain.ReapPrefixCandidate, []wire.OutPoint, error) {
 	if a.expiryParams == nil || height < a.expiryParams.EnableAtHeight {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	candidates := a.candidatePrefix(height)
@@ -1445,7 +1472,7 @@ func (a *replayAuditor) expectedReapInputs(height int32) ([]wire.OutPoint, error
 	p := a.reapParams
 	plan, err := reap.SelectPrefixCandidates(context.Background(), height, candidates, p)
 	if err != nil || len(plan.Inputs) == 0 {
-		return nil, err
+		return candidates, nil, err
 	}
 	view := blockchain.NewUtxoViewpoint()
 	for _, op := range plan.Inputs {
@@ -1454,9 +1481,9 @@ func (a *replayAuditor) expectedReapInputs(height int32) ([]wire.OutPoint, error
 	}
 	tx, trimmed, _, err := reap.BuildBudgetedBlueprint(plan, view, p, 0)
 	if err != nil || tx == nil {
-		return nil, err
+		return candidates, nil, err
 	}
-	return trimmed.Inputs, nil
+	return candidates, trimmed.Inputs, nil
 }
 
 func (a *replayAuditor) isExpiredAtHeight(utxo *trackedUTXO, spendHeight int32) bool {
