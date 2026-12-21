@@ -63,7 +63,7 @@ func newWrapperFixture(t *testing.T) *wrapperFixture {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"quick_validate.sh", "run_tool.sh", "devnet_replay_audit.sh", "demo.sh", "utxo_expiry_validator.go"} {
+	for _, name := range []string{"quick_validate.sh", "run_tool.sh", "devnet_replay_audit.sh", "demo.sh", "testnet_smoke.sh"} {
 		data, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)

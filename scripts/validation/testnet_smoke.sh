@@ -10,6 +10,7 @@ BTCCTL_BIN="${BTCCTL_BIN:-${DEFAULT_BTCCTL}}"
 RPC_USER="${RPC_USER:-}"
 RPC_PASS="${RPC_PASS:-}"
 RPC_SERVER="${RPC_SERVER:-127.0.0.1:19528}"
+RPC_CERT="${RPC_CERT:-}"
 STRICT_EXPIRYINDEX=0
 
 usage() {
@@ -17,48 +18,52 @@ usage() {
 OBTC Testnet Smoke Check
 
 Usage:
-  $0 --rpcuser <user> --rpcpass <pass> [--rpcserver host:port] [--btcctl path] [--strict-expiryindex]
+  $0 --rpcuser <user> --rpcpass <pass> [--rpcserver host:port] [--rpccert path] [--btcctl path] [--strict-expiryindex]
 
 Options:
   --rpcuser <user>          RPC username (required)
   --rpcpass <pass>          RPC password (required)
   --rpcserver <host:port>   RPC endpoint (default: 127.0.0.1:19528)
+  --rpccert <path>          RPC TLS certificate path
   --btcctl <path>           btcctl binary path (default: ./cmd/btcctl/btcctl)
   --strict-expiryindex      fail when getexpiryindexstats is unavailable
   -h, --help                show this help
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --rpcuser)
-            RPC_USER="$2"
-            shift 2
-            ;;
-        --rpcpass)
-            RPC_PASS="$2"
-            shift 2
-            ;;
-        --rpcserver)
-            RPC_SERVER="$2"
-            shift 2
-            ;;
-        --btcctl)
-            BTCCTL_BIN="$2"
-            shift 2
-            ;;
-        --strict-expiryindex)
-            STRICT_EXPIRYINDEX=1
-            shift
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
+while (( $# )); do
+    arg=$1
+    shift
+    case "$arg" in
+        --strict-expiryindex) STRICT_EXPIRYINDEX=1 ;;
+        -h|--help) usage; exit 0 ;;
         *)
-            echo "Unknown option: $1" >&2
-            usage
-            exit 1
+            key=${arg%%=*}
+            case "$key" in
+                --rpcuser|--rpcpass|--rpcserver|--rpccert|--btcctl) ;;
+                *) echo "Unknown option. See --help" >&2; exit 2 ;;
+            esac
+            if [[ "$arg" == *=* ]]; then
+                value=${arg#*=}
+            else
+                if (( $# == 0 )) || [[ "$1" == --* || "$1" == -h ]]; then
+                    echo "$key requires a value" >&2
+                    exit 2
+                fi
+                value=$1
+                shift
+            fi
+            if [[ -z "$value" ]]; then
+                echo "$key requires a nonempty value" >&2
+                exit 2
+            fi
+            case "$key" in
+                --rpcuser) RPC_USER=$value ;;
+                --rpcpass) RPC_PASS=$value ;;
+                --rpcserver) RPC_SERVER=$value ;;
+                --rpccert) RPC_CERT=$value ;;
+                --btcctl) BTCCTL_BIN=$value ;;
+            esac
             ;;
     esac
 done
@@ -75,12 +80,11 @@ if [[ ! -x "${BTCCTL_BIN}" ]]; then
 fi
 
 run_rpc() {
-    "${BTCCTL_BIN}" \
-        --obtctestnet \
-        "--rpcuser=${RPC_USER}" \
-        "--rpcpass=${RPC_PASS}" \
-        "--rpcserver=${RPC_SERVER}" \
-        "$@"
+    local -a options=(--obtctestnet "--rpcuser=$RPC_USER" "--rpcpass=$RPC_PASS" "--rpcserver=$RPC_SERVER")
+    if [[ -n "$RPC_CERT" ]]; then
+        options+=("--rpccert=$RPC_CERT")
+    fi
+    "$BTCCTL_BIN" "${options[@]}" "$@"
 }
 
 check_required() {
