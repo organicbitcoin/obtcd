@@ -371,35 +371,20 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 		"total_results": result.TotalResults,
 	}
 
-	if result.TotalResults == 0 {
-		details["note"] = "no results to paginate"
-		return details, nil
-	}
-
-	if result.TotalResults < maxResults {
-		details["note"] = "insufficient results for pagination"
-		return details, nil
-	}
-
+	// An exact page-sized result can be the last page. Only the pair
+	// next_height and next_outpoint signals that more rows exist.
 	if result.NextHeight == nil {
-		return details, fmt.Errorf("expected next_height for pagination but got nil")
+		details["note"] = "last page"
+		return details, nil
 	}
-
 	nextStart := *result.NextHeight
-	horizon := endHeight - startHeight
-	if horizon < 1 {
-		horizon = 1
-	}
-	nextEnd := nextStart + horizon
 	maxNext := ctx.config.MaxResults
-
-	nextResult, err := callListExpiring(ctx.client, &nextStart, &nextEnd, &maxNext)
+	nextResult, err := callExpiringPage(ctx.client, &nextStart, &endHeight, &maxNext, result.NextOutpoint)
 	if err != nil {
-		return details, fmt.Errorf("pagination follow-up query failed: %v", err)
+		return details, fmt.Errorf("pagination follow-up query failed: %w", err)
 	}
-
-	if nextResult.StartHeight != nextStart {
-		return details, fmt.Errorf("pagination next start height mismatch: got %d want %d", nextResult.StartHeight, nextStart)
+	if len(nextResult.ExpiringUTXOs) == 0 || !beforeOutput(result.ExpiringUTXOs[0], nextResult.ExpiringUTXOs[0]) {
+		return details, errors.New("pagination did not advance beyond the first output")
 	}
 
 	details["next_height"] = nextStart
@@ -586,7 +571,29 @@ func getExpiryStats(client *rpcclient.Client) (*btcjson.ExpiryIndexStatsResult, 
 }
 
 func callListExpiring(client *rpcclient.Client, start *int32, end *int32, max *int) (*btcjson.ListExpiringResult, error) {
+	return callExpiringPage(client, start, end, max, nil)
+}
+
+// Order by expiry height, displayed transaction ID, then numeric output
+// index. Comparing the complete "txid:vout" string misorders 9 and 10.
+func beforeOutput(a, b btcjson.ExpiringUTXOResult) bool {
+	if a.ExpiryHeight != b.ExpiryHeight {
+		return a.ExpiryHeight < b.ExpiryHeight
+	}
+	if a.TxID != b.TxID {
+		return a.TxID < b.TxID
+	}
+	return a.Vout < b.Vout
+}
+
+func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cursor *string) (*btcjson.ListExpiringResult, error) {
 	params := buildListExpiringParams(start, end, max)
+	if cursor != nil {
+		if len(params) != 3 {
+			return nil, errors.New("missing pagination range or limit")
+		}
+		params = append(params, mustMarshal(*cursor))
+	}
 	result, err := client.RawRequest("listexpiring", params)
 	if err != nil {
 		return nil, err
@@ -595,6 +602,22 @@ func callListExpiring(client *rpcclient.Client, start *int32, end *int32, max *i
 	var list btcjson.ListExpiringResult
 	if err := json.Unmarshal(result, &list); err != nil {
 		return nil, err
+	}
+	if (start != nil && list.StartHeight != *start) || (end != nil && list.EndHeight != *end) ||
+		list.TotalResults != len(list.ExpiringUTXOs) || (max != nil && list.TotalResults > *max) {
+		return nil, errors.New("inconsistent listexpiring range or result count")
+	}
+	// The validator never filters by amount. A continuation always
+	// identifies the last visible row on this page.
+	if list.NextHeight != nil || list.NextOutpoint != nil {
+		if list.NextHeight == nil || list.NextOutpoint == nil || list.TotalResults == 0 {
+			return nil, errors.New("incomplete listexpiring cursor")
+		}
+		last := list.ExpiringUTXOs[list.TotalResults-1]
+		if *list.NextHeight < 0 || uint64(*list.NextHeight) != last.ExpiryHeight ||
+			*list.NextOutpoint != fmt.Sprintf("%s:%d", last.TxID, last.Vout) {
+			return nil, errors.New("listexpiring cursor does not match the last output")
+		}
 	}
 	return &list, nil
 }
