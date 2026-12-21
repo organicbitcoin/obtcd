@@ -108,9 +108,10 @@ type jsonRequest struct {
 	marshalledJSON []byte
 	responseChan   chan *Response
 	replyContext
-	isBatch  bool // HTTP envelope containing multiple RPCs
-	noReplay bool // may allocate new resources or repeat a payment
-	restore  bool // connection-specific subscription restoration
+	isBatch          bool // HTTP envelope containing multiple RPCs
+	noReplay         bool // may allocate new resources or repeat a payment
+	restore          bool // connection-specific subscription restoration
+	failOnDisconnect bool // set under requestLock when a non-repeatable write begins
 }
 
 // Client represents a Bitcoin RPC client which allows easy access to the

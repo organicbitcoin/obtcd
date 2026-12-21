@@ -407,7 +407,7 @@ func TestReconnectDuringReplay(t *testing.T) {
 	// full socket queue without relying on the kernel's TCP buffer size.
 	c, err := New(&ConnConfig{DisableConnectOnNew: true}, nil)
 	require.NoError(t, err)
-	ws := &wsConnection{out: make(chan []byte), done: make(chan struct{})}
+	ws := &wsConnection{out: make(chan *jsonRequest), done: make(chan struct{})}
 	c.ws, c.connectedOnce = ws, true
 	defer func() {
 		close(ws.done)
@@ -428,7 +428,7 @@ func TestReconnectDuringReplay(t *testing.T) {
 	read := func(want string) {
 		t.Helper()
 		var request btcjson.Request
-		require.NoError(t, json.Unmarshal(awaitRPC(t, ws.out), &request))
+		require.NoError(t, json.Unmarshal(awaitRPC(t, ws.out).marshalledJSON, &request))
 		require.Equal(t, want, request.Method)
 	}
 	read("first")

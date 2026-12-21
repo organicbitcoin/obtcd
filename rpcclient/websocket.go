@@ -18,7 +18,7 @@ import (
 // messages intended for the next socket.
 type wsConnection struct {
 	conn       *websocket.Conn
-	out        chan []byte
+	out        chan *jsonRequest
 	done       chan struct{}
 	readerDone chan struct{}
 	// Protected by Client.requestLock. During registration new commands
@@ -30,7 +30,7 @@ type wsConnection struct {
 
 func (ws *wsConnection) send(req *jsonRequest) bool {
 	select {
-	case ws.out <- req.marshalledJSON:
+	case ws.out <- req:
 		log.Tracef("Sending command [%s] with id %d", req.method, req.id)
 		return true
 	case <-ws.done:
@@ -71,7 +71,7 @@ func (c *Client) connectSocket(tries int) (*websocket.Conn, error) {
 // On reconnect only restoration commands are sent until replay starts.
 func (c *Client) startSocket(conn *websocket.Conn, initial bool) *wsConnection {
 	ws := &wsConnection{
-		conn: conn, out: make(chan []byte, sendBufferSize),
+		conn: conn, out: make(chan *jsonRequest, sendBufferSize),
 		done: make(chan struct{}), readerDone: make(chan struct{}),
 		restored: initial,
 	}
@@ -133,9 +133,9 @@ func (c *Client) disconnectLocked(ws *wsConnection) {
 	for e := c.requestList.Front(); e != nil; {
 		next := e.Next()
 		req := e.Value.(*jsonRequest)
-		// An in-progress rescan cannot be resumed. Interrupted internal
-		// registrations are rebuilt by the next connection.
-		if c.config.DisableAutoReconnect || req.restore || (ws.restored && req.method == "rescan") {
+		// Pending writes still in the queue can go out on a new socket.
+		// Internal registrations are rebuilt on every connection.
+		if c.config.DisableAutoReconnect || req.restore || req.failOnDisconnect {
 			delete(c.requestMap, req.id)
 			c.requestList.Remove(e)
 			req.responseChan <- &Response{err: ErrClientDisconnect}
@@ -171,8 +171,20 @@ func (c *Client) wsOutHandler(ws *wsConnection) {
 	defer c.disconnectSocket(ws)
 	for {
 		select {
-		case msg := <-ws.out:
-			if err := ws.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+		case req := <-ws.out:
+			if req.noReplay || req.method == "rescan" {
+				// Order the first possible write against disconnect, without
+				// holding the request lock across network I/O. A retired
+				// writer must not claim work for the replacement socket.
+				c.requestLock.Lock()
+				if c.ws != ws {
+					c.requestLock.Unlock()
+					return
+				}
+				req.failOnDisconnect = true
+				c.requestLock.Unlock()
+			}
+			if err := ws.conn.WriteMessage(websocket.TextMessage, req.marshalledJSON); err != nil {
 				return
 			}
 		case <-ws.done:
