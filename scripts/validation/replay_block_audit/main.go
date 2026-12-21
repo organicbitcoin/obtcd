@@ -1310,7 +1310,8 @@ func (a *replayAuditor) isExpiredAtHeight(utxo *trackedUTXO, spendHeight int32) 
 	if utxo == nil || a.expiryParams == nil || spendHeight < a.expiryParams.EnableAtHeight {
 		return false
 	}
-	return spendHeight >= int32(a.expiryParams.CalculateExpiryKey(utxo.BlockHeight))
+	// An expiry key may exceed the largest representable chain height.
+	return uint64(spendHeight) >= a.expiryParams.CalculateExpiryKey(utxo.BlockHeight)
 }
 
 func (a *replayAuditor) makeCandidate(op wire.OutPoint) reapCandidate {

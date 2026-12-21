@@ -1,0 +1,61 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"math"
+	"testing"
+
+	"github.com/btcsuite/btcd/blockchain/expiryindex"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/mining/reap"
+	"github.com/btcsuite/btcd/wire"
+)
+
+func testAuditor() *replayAuditor {
+	return &replayAuditor{
+		cfg: &config{Network: testNet, MaxIssues: 100},
+		net: testNet, expiryParams: chaincfg.GetExpiryParams(testNet),
+		reapParams:  reap.DefaultREAPParamsForNet(testNet, reap.SortModeStrict),
+		liveUTXOs:   make(map[wire.OutPoint]*trackedUTXO),
+		accumulator: expiryindex.NewMuHash(),
+	}
+}
+
+func addTestOutput(a *replayAuditor, index uint32, height int32, value int64) wire.OutPoint {
+	op := wire.OutPoint{Index: index}
+	a.liveUTXOs[op] = &trackedUTXO{OutPoint: op, Value: value, PkScript: []byte{0x51}, BlockHeight: height}
+	return op
+}
+
+func TestExpiryHeightDoesNotNarrowFutureKeys(t *testing.T) {
+	a := testAuditor()
+	for _, tc := range []struct {
+		created, spent int32
+		expired        bool
+	}{
+		{1, 109, false}, {1, 144, false}, {1, 145, true}, {1, 146, true},
+		{math.MaxInt32 - 144, math.MaxInt32, true},
+		{math.MaxInt32 - 143, math.MaxInt32, false},
+		{math.MaxInt32, math.MaxInt32, false},
+	} {
+		row := &trackedUTXO{BlockHeight: tc.created}
+		if result := a.isExpiredAtHeight(row, tc.spent); result != tc.expired {
+			t.Errorf("created %d at height %d: expired=%t", tc.created, tc.spent, result)
+		}
+	}
+	op := addTestOutput(a, 0, math.MaxInt32-144, 50)
+	addTestOutput(a, 1, math.MaxInt32-143, 50)
+	if got := a.expectedReapInputs(math.MaxInt32); len(got) != 1 || got[0] != op {
+		t.Errorf("selected outputs outside expiry boundary %v", got)
+	}
+	if a.isExpiredAtHeight(nil, 200) {
+		t.Error("nil UTXO expired")
+	}
+	a.expiryParams = nil
+	if a.isExpiredAtHeight(&trackedUTXO{BlockHeight: 1}, 200) {
+		t.Error("expiry on legacy network")
+	}
+}
