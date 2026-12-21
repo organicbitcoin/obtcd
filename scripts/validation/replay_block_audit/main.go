@@ -1360,7 +1360,7 @@ func (a *replayAuditor) candidatePrefix(height int32) []blockchain.ReapPrefixCan
 		item := a.makeCandidate(utxo)
 		if len(prefix) < limit {
 			prefix = append(prefix, item)
-			if len(prefix) == limit {
+			if len(prefix) == limit && limit < len(a.liveUTXOs) {
 				heap.Init(&prefix)
 			}
 		} else if blockchain.CompareReapCandidates(item, prefix[0]) < 0 {

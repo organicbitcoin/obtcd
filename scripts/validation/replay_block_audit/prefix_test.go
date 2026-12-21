@@ -23,7 +23,7 @@ func populatedAuditor(n int) *replayAuditor {
 }
 
 func BenchmarkPolicySelection(b *testing.B) {
-	for _, count := range []int{1000, 50000} {
+	for _, count := range []int{200, 600, 1000, 50000} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			a := populatedAuditor(count)
 			b.ReportAllocs()
@@ -39,7 +39,7 @@ func BenchmarkPolicySelection(b *testing.B) {
 
 func TestCandidatePrefixMatchesFullSort(t *testing.T) {
 	a := populatedAuditor(3000)
-	for _, maxInputs := range []int{1, 2, 7, 200, 5000} {
+	for _, maxInputs := range []int{1, 2, 7, 200, 499, 500, 501, 999, 1000, 5000} {
 		for _, height := range []int32{10, 145, 146, 171, 500} {
 			a.reapParams.MaxInputs = maxInputs
 			a.reapParams.DustMaxInputs = 2 * maxInputs
