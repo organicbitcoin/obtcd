@@ -64,42 +64,68 @@ type GetAddressInfoResult struct {
 	Embedded    *embeddedAddressInfo `json:"embedded,omitempty"`
 }
 
-// UnmarshalJSON decodes the script names on the outer and embedded
-// address. Decode into a fresh value so neither a bad script name nor
+// The wallet sends script classes by name. Keep the text conversion local
+// to this result so other uses of the ScriptClass enum stay unchanged.
+type addressScript txscript.ScriptClass
+
+func (s addressScript) MarshalText() ([]byte, error) {
+	name := txscript.ScriptClass(s).String()
+	if name == "Invalid" {
+		return nil, fmt.Errorf("%w: %d", txscript.ErrUnsupportedScriptType, s)
+	}
+	return []byte(name), nil
+}
+
+func (s *addressScript) UnmarshalText(text []byte) error {
+	class, err := txscript.NewScriptClass(string(text))
+	if err != nil {
+		return err
+	}
+	*s = addressScript(*class)
+	return nil
+}
+
+type addressInfo GetAddressInfoResult
+
+type embeddedInfoJSON struct {
+	embeddedAddressInfo
+	Script *addressScript `json:"script,omitempty"`
+}
+
+type addressInfoJSON struct {
+	addressInfo
+	Script   *addressScript    `json:"script,omitempty"`
+	Embedded *embeddedInfoJSON `json:"embedded,omitempty"`
+}
+
+// MarshalJSON writes the outer and embedded script names in the same form
+// accepted by UnmarshalJSON.
+func (e GetAddressInfoResult) MarshalJSON() ([]byte, error) {
+	aux := addressInfoJSON{
+		addressInfo: addressInfo(e),
+		Script:      (*addressScript)(e.ScriptType),
+	}
+	if inner := e.Embedded; inner != nil {
+		aux.Embedded = &embeddedInfoJSON{
+			embeddedAddressInfo: *inner,
+			Script:              (*addressScript)(inner.ScriptType),
+		}
+	}
+	return json.Marshal(aux)
+}
+
+// UnmarshalJSON decodes into a fresh value so neither a bad script name nor
 // an omitted field can leave a mixture of two different addresses.
 func (e *GetAddressInfoResult) UnmarshalJSON(data []byte) error {
-	type addressInfo GetAddressInfoResult
-	var aux struct {
-		addressInfo
-		ScriptName *string `json:"script"`
-		Embedded   *struct {
-			// Even an empty object or one with only a script name
-			// must have storage for the converted script class.
-			embeddedAddressInfo
-			ScriptName *string `json:"script"`
-		} `json:"embedded"`
-	}
+	var aux addressInfoJSON
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-
 	result := GetAddressInfoResult(aux.addressInfo)
-	if aux.ScriptName != nil {
-		class, err := txscript.NewScriptClass(*aux.ScriptName)
-		if err != nil {
-			return err
-		}
-		result.ScriptType = class
-	}
+	result.ScriptType = (*txscript.ScriptClass)(aux.Script)
 	if inner := aux.Embedded; inner != nil {
 		result.Embedded = &inner.embeddedAddressInfo
-		if inner.ScriptName != nil {
-			class, err := txscript.NewScriptClass(*inner.ScriptName)
-			if err != nil {
-				return err
-			}
-			result.Embedded.ScriptType = class
-		}
+		result.Embedded.ScriptType = (*txscript.ScriptClass)(inner.Script)
 	}
 	*e = result
 	return nil

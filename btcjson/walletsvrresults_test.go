@@ -189,3 +189,28 @@ func TestWalletScanningVariants(t *testing.T) {
 		require.Equal(t, before, state, input)
 	}
 }
+
+func TestAddressInfoScriptRoundTrip(t *testing.T) {
+	for _, raw := range []string{
+		`{"address":"plain","ismine":true,"labels":["primary"]}`,
+		`{"address":"outer","script":"scripthash","embedded":{"address":"inner","script":"witness_v0_keyhash"}}`,
+		`{"address":"outer","embedded":{"script":"nonstandard"}}`,
+		`{"script":"witness_unknown","embedded":{}}`,
+	} {
+		var original, roundTrip GetAddressInfoResult
+		require.NoError(t, json.Unmarshal([]byte(raw), &original))
+		encoded, err := json.Marshal(original)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(encoded, &roundTrip), string(encoded))
+		require.Equal(t, original, roundTrip)
+	}
+
+	invalid := txscript.ScriptClass(255)
+	for _, info := range []GetAddressInfoResult{
+		{embeddedAddressInfo: embeddedAddressInfo{ScriptType: &invalid}},
+		{Embedded: &embeddedAddressInfo{ScriptType: &invalid}},
+	} {
+		_, err := json.Marshal(info)
+		require.ErrorIs(t, err, txscript.ErrUnsupportedScriptType)
+	}
+}

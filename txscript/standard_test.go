@@ -1176,6 +1176,21 @@ func TestStringifyClass(t *testing.T) {
 			stringed: "nulldata",
 		},
 		{
+			name:     "taproot",
+			class:    WitnessV1TaprootTy,
+			stringed: "witness_v1_taproot",
+		},
+		{
+			name:     "last class",
+			class:    WitnessUnknownTy,
+			stringed: "witness_unknown",
+		},
+		{
+			name:     "first undefined class",
+			class:    ScriptClass(len(scriptClassToName)),
+			stringed: "Invalid",
+		},
+		{
 			name:     "broken",
 			class:    ScriptClass(255),
 			stringed: "Invalid",
