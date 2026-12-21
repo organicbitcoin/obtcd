@@ -465,67 +465,36 @@ type FutureGetBlockChainInfoResult struct {
 	Response chan *Response
 }
 
-// unmarshalPartialGetBlockChainInfoResult unmarshals the response into an
-// instance of GetBlockChainInfoResult without populating the SoftForks and
-// UnifiedSoftForks fields.
-func unmarshalPartialGetBlockChainInfoResult(res []byte) (*btcjson.GetBlockChainInfoResult, error) {
-	var chainInfo btcjson.GetBlockChainInfoResult
-	if err := json.Unmarshal(res, &chainInfo); err != nil {
-		return nil, err
-	}
-	return &chainInfo, nil
-}
-
-// unmarshalGetBlockChainInfoResultSoftForks properly unmarshals the softforks
-// related fields into the GetBlockChainInfoResult instance.
-func unmarshalGetBlockChainInfoResultSoftForks(chainInfo *btcjson.GetBlockChainInfoResult,
-	version BackendVersion, res []byte) error {
-
-	// Versions of bitcoind on or after v0.19.0 use the unified format.
-	if version.SupportUnifiedSoftForks() {
-		var softForks btcjson.UnifiedSoftForks
-		if err := json.Unmarshal(res, &softForks); err != nil {
-			return err
-		}
-		chainInfo.UnifiedSoftForks = &softForks
-	} else {
-
-		// All other versions use the original format.
-		var softForks btcjson.SoftForks
-		if err := json.Unmarshal(res, &softForks); err != nil {
-			return err
-		}
-		chainInfo.SoftForks = &softForks
-	}
-
-	return nil
-}
-
-// Receive waits for the Response promised by the future and returns chain info
-// result provided by the server.
+// Receive waits for the response and returns chain information in the
+// softfork format used by the connected backend.
 func (r FutureGetBlockChainInfoResult) Receive() (*btcjson.GetBlockChainInfoResult, error) {
-	res, err := ReceiveFuture(r.Response)
+	info, err := receiveJSON[*btcjson.GetBlockChainInfoResult](r.Response)
 	if err != nil {
 		return nil, err
 	}
-	chainInfo, err := unmarshalPartialGetBlockChainInfoResult(res)
-	if err != nil {
-		return nil, err
-	}
-
-	// Inspect the version to determine how we'll need to parse the
-	// softforks from the response.
 	version, err := r.client.BackendVersion()
 	if err != nil {
 		return nil, err
 	}
 
-	err = unmarshalGetBlockChainInfoResultSoftForks(chainInfo, version, res)
-	if err != nil {
-		return nil, err
+	// Older nodes may omit softforks but still send bip9_softforks.
+	// Keep the expected container available even in that case.
+	if version.SupportUnifiedSoftForks() {
+		if info.SoftForks != nil && info.SoftForks.SoftForks != nil {
+			return nil, fmt.Errorf("expected a unified softforks object")
+		}
+		if info.UnifiedSoftForks == nil {
+			info.UnifiedSoftForks = &btcjson.UnifiedSoftForks{}
+		}
+	} else {
+		if info.UnifiedSoftForks != nil {
+			return nil, fmt.Errorf("expected a legacy softforks array")
+		}
+		if info.SoftForks == nil {
+			info.SoftForks = &btcjson.SoftForks{}
+		}
 	}
-
-	return chainInfo, nil
+	return info, nil
 }
 
 // GetBlockChainInfoAsync returns an instance of a type that can be used to get

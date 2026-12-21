@@ -241,6 +241,42 @@ type GetBlockChainInfoResult struct {
 	*UnifiedSoftForks
 }
 
+// UnmarshalJSON disambiguates the two embedded fields named softforks.
+// encoding/json would otherwise silently ignore both. The separate
+// bip9_softforks field can accompany either layout and is decoded by info.
+func (g *GetBlockChainInfoResult) UnmarshalJSON(data []byte) error {
+	type info GetBlockChainInfoResult
+	var result struct {
+		info
+		Forks json.RawMessage `json:"softforks"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return err
+	}
+
+	forks := result.Forks
+	if len(forks) > 0 && string(forks) != "null" {
+		switch forks[0] {
+		case '[':
+			if result.SoftForks == nil {
+				result.SoftForks = &SoftForks{}
+			}
+			if err := json.Unmarshal(forks, &result.SoftForks.SoftForks); err != nil {
+				return err
+			}
+		case '{':
+			result.UnifiedSoftForks = &UnifiedSoftForks{}
+			if err := json.Unmarshal(forks, &result.UnifiedSoftForks.SoftForks); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("expected a softforks array or object")
+		}
+	}
+	*g = GetBlockChainInfoResult(result.info)
+	return nil
+}
+
 // GetBlockFilterResult models the data returned from the getblockfilter
 // command.
 type GetBlockFilterResult struct {
