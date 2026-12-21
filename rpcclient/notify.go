@@ -843,32 +843,16 @@ func (r FutureNotifySpentResult) Receive() error {
 	return err
 }
 
-// notifySpentInternal is the same as notifySpentAsync except it accepts
-// the converted outpoints as a parameter so the client can more efficiently
-// recreate the previous notification state on reconnect.
-func (c *Client) notifySpentInternal(outpoints []btcjson.OutPoint) FutureNotifySpentResult {
-	// Not supported in HTTP POST mode.
-	if c.config.HTTPPostMode {
-		return newFutureError(ErrWebsocketsRequired)
+// notificationOutpoints validates every pointer before queueing a request.
+func notificationOutpoints(outpoints []*wire.OutPoint) ([]btcjson.OutPoint, error) {
+	ops := make([]btcjson.OutPoint, len(outpoints))
+	for i, op := range outpoints {
+		if op == nil {
+			return nil, fmt.Errorf("%w: missing outpoint %d", ErrInvalidParam, i)
+		}
+		ops[i] = btcjson.OutPoint{Hash: op.Hash.String(), Index: op.Index}
 	}
-
-	// Ignore the notification if the client is not interested in
-	// notifications.
-	if c.ntfnHandlers == nil {
-		return newNilFutureResult()
-	}
-
-	cmd := btcjson.NewNotifySpentCmd(outpoints)
-	return c.SendCmd(cmd)
-}
-
-// newOutPointFromWire constructs the btcjson representation of a transaction
-// outpoint from the wire type.
-func newOutPointFromWire(op *wire.OutPoint) btcjson.OutPoint {
-	return btcjson.OutPoint{
-		Hash:  op.Hash.String(),
-		Index: op.Index,
-	}
+	return ops, nil
 }
 
 // NotifySpentAsync returns an instance of a type that can be used to get the
@@ -892,9 +876,9 @@ func (c *Client) NotifySpentAsync(outpoints []*wire.OutPoint) FutureNotifySpentR
 		return newNilFutureResult()
 	}
 
-	ops := make([]btcjson.OutPoint, 0, len(outpoints))
-	for _, outpoint := range outpoints {
-		ops = append(ops, newOutPointFromWire(outpoint))
+	ops, err := notificationOutpoints(outpoints)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewNotifySpentCmd(ops)
 	return c.SendCmd(cmd)
@@ -978,26 +962,6 @@ func (r FutureNotifyReceivedResult) Receive() error {
 	return err
 }
 
-// notifyReceivedInternal is the same as notifyReceivedAsync except it accepts
-// the converted addresses as a parameter so the client can more efficiently
-// recreate the previous notification state on reconnect.
-func (c *Client) notifyReceivedInternal(addresses []string) FutureNotifyReceivedResult {
-	// Not supported in HTTP POST mode.
-	if c.config.HTTPPostMode {
-		return newFutureError(ErrWebsocketsRequired)
-	}
-
-	// Ignore the notification if the client is not interested in
-	// notifications.
-	if c.ntfnHandlers == nil {
-		return newNilFutureResult()
-	}
-
-	// Convert addresses to strings.
-	cmd := btcjson.NewNotifyReceivedCmd(addresses)
-	return c.SendCmd(cmd)
-}
-
 // NotifyReceivedAsync returns an instance of a type that can be used to get the
 // result of the RPC at some future time by invoking the Receive function on
 // the returned instance.
@@ -1019,10 +983,9 @@ func (c *Client) NotifyReceivedAsync(addresses []btcutil.Address) FutureNotifyRe
 		return newNilFutureResult()
 	}
 
-	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewNotifyReceivedCmd(addrs)
 	return c.SendCmd(cmd)
@@ -1083,6 +1046,12 @@ func (c *Client) RescanAsync(startBlock *chainhash.Hash,
 	addresses []btcutil.Address,
 	outpoints []*wire.OutPoint) FutureRescanResult {
 
+	return c.rescanAsync(startBlock, addresses, outpoints, nil)
+}
+
+func (c *Client) rescanAsync(startBlock *chainhash.Hash, addresses []btcutil.Address,
+	outpoints []*wire.OutPoint, endBlock *string) FutureRescanResult {
+
 	// Not supported in HTTP POST mode.
 	if c.config.HTTPPostMode {
 		return newFutureError(ErrWebsocketsRequired)
@@ -1094,26 +1063,19 @@ func (c *Client) RescanAsync(startBlock *chainhash.Hash,
 		return newNilFutureResult()
 	}
 
-	// Convert block hashes to strings.
-	var startBlockHashStr string
+	var start string
 	if startBlock != nil {
-		startBlockHashStr = startBlock.String()
+		start = startBlock.String()
 	}
-
-	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return newFutureError(err)
 	}
-
-	// Convert outpoints.
-	ops := make([]btcjson.OutPoint, 0, len(outpoints))
-	for _, op := range outpoints {
-		ops = append(ops, newOutPointFromWire(op))
+	ops, err := notificationOutpoints(outpoints)
+	if err != nil {
+		return newFutureError(err)
 	}
-
-	cmd := btcjson.NewRescanCmd(startBlockHashStr, addrs, ops, nil)
-	return c.SendCmd(cmd)
+	return c.SendCmd(btcjson.NewRescanCmd(start, addrs, ops, endBlock))
 }
 
 // Rescan rescans the block chain starting from the provided starting block to
@@ -1164,41 +1126,12 @@ func (c *Client) RescanEndBlockAsync(startBlock *chainhash.Hash,
 	addresses []btcutil.Address, outpoints []*wire.OutPoint,
 	endBlock *chainhash.Hash) FutureRescanResult {
 
-	// Not supported in HTTP POST mode.
-	if c.config.HTTPPostMode {
-		return newFutureError(ErrWebsocketsRequired)
-	}
-
-	// Ignore the notification if the client is not interested in
-	// notifications.
-	if c.ntfnHandlers == nil {
-		return newNilFutureResult()
-	}
-
-	// Convert block hashes to strings.
-	var startBlockHashStr, endBlockHashStr string
-	if startBlock != nil {
-		startBlockHashStr = startBlock.String()
-	}
+	// Preserve the legacy explicit empty end hash for a nil bound.
+	var end string
 	if endBlock != nil {
-		endBlockHashStr = endBlock.String()
+		end = endBlock.String()
 	}
-
-	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
-	}
-
-	// Convert outpoints.
-	ops := make([]btcjson.OutPoint, 0, len(outpoints))
-	for _, op := range outpoints {
-		ops = append(ops, newOutPointFromWire(op))
-	}
-
-	cmd := btcjson.NewRescanCmd(startBlockHashStr, addrs, ops,
-		&endBlockHashStr)
-	return c.SendCmd(cmd)
+	return c.rescanAsync(startBlock, addresses, outpoints, &end)
 }
 
 // RescanEndHeight rescans the block chain starting from the provided starting
@@ -1258,9 +1191,12 @@ func (r FutureLoadTxFilterResult) Receive() error {
 func (c *Client) LoadTxFilterAsync(reload bool, addresses []btcutil.Address,
 	outPoints []wire.OutPoint) FutureLoadTxFilterResult {
 
-	addrStrs := make([]string, len(addresses))
-	for i, a := range addresses {
-		addrStrs[i] = a.EncodeAddress()
+	if c.config.HTTPPostMode {
+		return newFutureError(ErrWebsocketsRequired)
+	}
+	addrStrs, err := addressStrings(addresses, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
 	outPointObjects := make([]btcjson.OutPoint, len(outPoints))
 	for i := range outPoints {
