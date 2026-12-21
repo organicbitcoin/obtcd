@@ -1367,11 +1367,35 @@ func dial(config *ConnConfig) (*websocket.Conn, error) {
 	return wsConn, nil
 }
 
+// networkParams selects the network used to decode wallet replies. Validate
+// it before opening a WebSocket so a configuration error cannot leak a connection.
+func (config *ConnConfig) networkParams() (*chaincfg.Params, error) {
+	if config.Params == "" {
+		return &chaincfg.MainNetParams, nil
+	}
+	for _, params := range []*chaincfg.Params{
+		&chaincfg.MainNetParams, &chaincfg.TestNet3Params, &chaincfg.TestNet4Params,
+		&chaincfg.RegressionNetParams, &chaincfg.SigNetParams, &chaincfg.SimNetParams,
+		&chaincfg.ObtcMainNetParams, &chaincfg.ObtcMainNet72hParams,
+		&chaincfg.ObtcTestNetParams, &chaincfg.ObtcRegTestParams,
+	} {
+		if config.Params == params.Name {
+			return params, nil
+		}
+	}
+	return nil, fmt.Errorf("rpcclient.New: Unknown chain %s", config.Params)
+}
+
 // New creates a new RPC client based on the provided connection configuration
 // details.  The notification handlers parameter may be nil if you are not
 // interested in receiving notifications and will be ignored if the
 // configuration is set to run in HTTP POST mode.
 func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error) {
+	params, err := config.networkParams()
+	if err != nil {
+		return nil, err
+	}
+
 	// Either open a websocket connection or create an HTTP client depending
 	// on the HTTP POST mode.  Also, set the notification handlers to nil
 	// when running in HTTP POST mode.
@@ -1383,14 +1407,12 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		ntfnHandlers = nil
 		start = true
 
-		var err error
 		httpClient, err = newHTTPClient(config)
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		if !config.DisableConnectOnNew {
-			var err error
 			wsConn, err = dial(config)
 			if err != nil {
 				return nil, err
@@ -1414,27 +1436,7 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		connEstablished: connEstablished,
 		disconnect:      make(chan struct{}),
 	}
-
-	// Default network is mainnet, no parameters are necessary but if mainnet
-	// is specified it will be the param
-	switch config.Params {
-	case "":
-		fallthrough
-	case chaincfg.MainNetParams.Name:
-		client.chainParams = &chaincfg.MainNetParams
-	case chaincfg.TestNet3Params.Name:
-		client.chainParams = &chaincfg.TestNet3Params
-	case chaincfg.TestNet4Params.Name:
-		client.chainParams = &chaincfg.TestNet4Params
-	case chaincfg.RegressionNetParams.Name:
-		client.chainParams = &chaincfg.RegressionNetParams
-	case chaincfg.SigNetParams.Name:
-		client.chainParams = &chaincfg.SigNetParams
-	case chaincfg.SimNetParams.Name:
-		client.chainParams = &chaincfg.SimNetParams
-	default:
-		return nil, fmt.Errorf("rpcclient.New: Unknown chain %s", config.Params)
-	}
+	client.chainParams = params
 
 	client.ctx, client.cancel = context.WithCancel(context.Background())
 
