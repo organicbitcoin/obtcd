@@ -87,7 +87,7 @@ func TestValidatorPreservesOutputErrors(t *testing.T) {
 }
 
 func TestIndexFailureStopsDependentChecks(t *testing.T) {
-	cfg := fixtureConfig(t, rpcStep{"getblockcount", "[]", 7},
+	cfg := fixtureConfig(t, rpcStep{"getblockcount", "[]", 7}, chainReply("obtcregtest"),
 		rpcStep{"getexpiryindexstats", "[]", map[string]any{
 			"disabled": true, "tip_height": 7, "total_utxos": 0, "total_expiry_keys": 0,
 		}})

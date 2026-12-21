@@ -197,3 +197,47 @@ func TestBlockHeightBounds(t *testing.T) {
 		}
 	}
 }
+
+func chainReply(chain string) rpcStep {
+	return rpcStep{"getblockchaininfo", "[]", map[string]string{"chain": chain}}
+}
+
+func TestConnectivityMatchesSelectedNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		network string
+		chain   string
+		fail    bool
+	}{
+		{"mainnet", "mainnet", false},
+		{"testnet", "testnet3", false},
+		{"regtest", "regtest", false},
+		{"obtcmainnet", "obtcmainnet", false},
+		{"obtcmainnet72h", "obtcmainnet72h", false},
+		{"obtctestnet", "obtctestnet", false},
+		{"obtcregtest", "obtcregtest", false},
+		{"obtcmainnet", "obtcmainnet72h", true},
+		{"obtcregtest", "regtest", true},
+		{"testnet", "testnet4", true},
+		{"obtctestnet", "", true},
+	} {
+		t.Run(tc.network+"/"+tc.chain, func(t *testing.T) {
+			ctx := fixtureContext(t, rpcStep{"getblockcount", "[]", 9}, chainReply(tc.chain))
+			ctx.config.Network = tc.network
+			details, err := testConnectivity(ctx)
+			if (err != nil) != tc.fail || (tc.fail && ctx.tipHeight != 7) ||
+				(!tc.fail && (ctx.tipHeight != 9 || details["chain"] != tc.chain)) {
+				t.Fatalf("tip %d, details %+v, error %v", ctx.tipHeight, details, err)
+			}
+		})
+	}
+}
+
+func TestUnreadableNetworkReply(t *testing.T) {
+	for _, reply := range []any{nil, true, map[string]string{}, btcjson.NewRPCError(btcjson.ErrRPCMisc, "not ready")} {
+		ctx := fixtureContext(t, rpcStep{"getblockcount", "[]", 9},
+			rpcStep{"getblockchaininfo", "[]", reply})
+		if _, err := testConnectivity(ctx); err == nil || ctx.tipHeight != 7 {
+			t.Errorf("accepted %v", reply)
+		}
+	}
+}

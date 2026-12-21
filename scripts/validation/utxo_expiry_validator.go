@@ -313,8 +313,27 @@ func testConnectivity(ctx *testContext) (map[string]interface{}, error) {
 	if err != nil {
 		return nil, fmt.Errorf("RPC connectivity test failed: %w", err)
 	}
+	// A custom RPC host may be reachable but serve a different chain.
+	// Only the name is needed here, not version-specific softfork data.
+	raw, err := ctx.client.RawRequest("getblockchaininfo", nil)
+	if err != nil {
+		return nil, fmt.Errorf("query RPC network: %w", err)
+	}
+	var info struct {
+		Chain string `json:"chain"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return nil, fmt.Errorf("decode RPC network: %w", err)
+	}
+	want := ctx.config.Network
+	if want == "testnet" {
+		want = "testnet3"
+	}
+	if info.Chain != want {
+		return nil, fmt.Errorf("RPC chain %q does not match expected %q", info.Chain, want)
+	}
 	ctx.tipHeight = height
-	return map[string]interface{}{"tip_height": height}, nil
+	return map[string]interface{}{"tip_height": height, "chain": info.Chain}, nil
 }
 
 func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
