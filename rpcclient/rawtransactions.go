@@ -345,6 +345,24 @@ func (c *Client) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (*chainh
 	return c.SendRawTransactionAsync(tx, allowHighFees).Receive()
 }
 
+// Both signing methods return the same envelope. A partial result
+// explicitly reports complete=false, which differs from a missing flag.
+func receiveSignedTransaction(future chan *Response) (*wire.MsgTx, bool, error) {
+	result, err := receiveJSON[btcjson.SignRawTransactionResult](future, "hex", "complete")
+	if err != nil {
+		return nil, false, err
+	}
+	data, err := hex.DecodeString(result.Hex)
+	if err != nil {
+		return nil, false, err
+	}
+	tx, err := rpcwire.DecodeTx(data)
+	if err != nil {
+		return nil, false, err
+	}
+	return tx, result.Complete, nil
+}
+
 // FutureSignRawTransactionResult is a future promise to deliver the result
 // of one of the SignRawTransactionAsync family of RPC invocations (or an
 // applicable error).
@@ -353,31 +371,7 @@ type FutureSignRawTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // signed transaction as well as whether or not all inputs are now signed.
 func (r FutureSignRawTransactionResult) Receive() (*wire.MsgTx, bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Unmarshal as a signrawtransaction result.
-	var signRawTxResult btcjson.SignRawTransactionResult
-	err = json.Unmarshal(res, &signRawTxResult)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Decode the serialized transaction hex to raw bytes.
-	serializedTx, err := hex.DecodeString(signRawTxResult.Hex)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Deserialize the transaction and return it.
-	var msgTx wire.MsgTx
-	if err := msgTx.Deserialize(bytes.NewReader(serializedTx)); err != nil {
-		return nil, false, err
-	}
-
-	return &msgTx, signRawTxResult.Complete, nil
+	return receiveSignedTransaction(r)
 }
 
 // SignRawTransactionAsync returns an instance of a type that can be used to get
@@ -532,31 +526,7 @@ type FutureSignRawTransactionWithWalletResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // signed transaction as well as whether or not all inputs are now signed.
 func (r FutureSignRawTransactionWithWalletResult) Receive() (*wire.MsgTx, bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Unmarshal as a signtransactionwithwallet result.
-	var signRawTxWithWalletResult btcjson.SignRawTransactionWithWalletResult
-	err = json.Unmarshal(res, &signRawTxWithWalletResult)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Decode the serialized transaction hex to raw bytes.
-	serializedTx, err := hex.DecodeString(signRawTxWithWalletResult.Hex)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Deserialize the transaction and return it.
-	var msgTx wire.MsgTx
-	if err := msgTx.Deserialize(bytes.NewReader(serializedTx)); err != nil {
-		return nil, false, err
-	}
-
-	return &msgTx, signRawTxWithWalletResult.Complete, nil
+	return receiveSignedTransaction(r)
 }
 
 // SignRawTransactionWithWalletAsync returns an instance of a type that can be used

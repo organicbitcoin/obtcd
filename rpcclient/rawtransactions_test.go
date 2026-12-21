@@ -205,3 +205,52 @@ func TestRawTransactionTemplates(t *testing.T) {
 	require.EqualValues(t, 1, got.Fee)
 	require.Equal(t, -1, got.ChangePosition)
 }
+
+// Check only request and response framing. The in-memory server never
+// signs a transaction or accesses a wallet.
+func TestSignedRPCReplies(t *testing.T) {
+	tx := rpcTransaction(true)
+	raw := encodeTxHex(t, tx)
+	inputs := []btcjson.RawTxInput{}
+	witnessInputs := []btcjson.RawTxWitnessInput{}
+	type call func(*Client) (*wire.MsgTx, bool, error)
+	checks := []struct {
+		method, params string
+		call           call
+	}{
+		{"signrawtransaction", "", func(c *Client) (*wire.MsgTx, bool, error) { return c.SignRawTransaction(tx) }},
+		{"signrawtransaction", ",[]", func(c *Client) (*wire.MsgTx, bool, error) { return c.SignRawTransaction2(tx, inputs) }},
+		{"signrawtransaction", ",[],[]", func(c *Client) (*wire.MsgTx, bool, error) { return c.SignRawTransaction3(tx, inputs, []string{}) }},
+		{"signrawtransaction", `,[],[],"ALL"`, func(c *Client) (*wire.MsgTx, bool, error) {
+			return c.SignRawTransaction4(tx, inputs, []string{}, SigHashAll)
+		}},
+		{"signrawtransactionwithwallet", "", func(c *Client) (*wire.MsgTx, bool, error) { return c.SignRawTransactionWithWallet(tx) }},
+		{"signrawtransactionwithwallet", ",[]", func(c *Client) (*wire.MsgTx, bool, error) { return c.SignRawTransactionWithWallet2(tx, witnessInputs) }},
+		{"signrawtransactionwithwallet", `,[],"ALL"`, func(c *Client) (*wire.MsgTx, bool, error) {
+			return c.SignRawTransactionWithWallet3(tx, witnessInputs, SigHashAll)
+		}},
+	}
+	for i, check := range checks {
+		complete := i%2 == 0
+		client := scriptedRPC(t, rpcStep{check.method, fmt.Sprintf("[%q%s]", raw, check.params),
+			fmt.Sprintf(`{"hex":%q,"complete":%t}`, raw, complete)})
+		got, done, err := check.call(client)
+		require.NoError(t, err)
+		require.Equal(t, complete, done)
+		require.Equal(t, raw, encodeTxHex(t, got))
+	}
+	for _, data := range []string{"null", "{}", fmt.Sprintf(`{"hex":%q}`, raw),
+		fmt.Sprintf(`{"hex":%q,"complete":null}`, raw),
+		fmt.Sprintf(`{"hex":%q,"complete":true}`, raw+"00"),
+		`{"hex":"bad","complete":true}`} {
+		for _, recv := range []func() (*wire.MsgTx, bool, error){
+			FutureSignRawTransactionResult(snapshotResult(data)).Receive,
+			FutureSignRawTransactionWithWalletResult(snapshotResult(data)).Receive,
+		} {
+			got, done, err := recv()
+			require.Error(t, err)
+			require.False(t, done)
+			require.Nil(t, got)
+		}
+	}
+}
