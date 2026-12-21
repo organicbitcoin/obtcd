@@ -736,6 +736,32 @@ func (c *Client) GetChainTips() ([]*btcjson.GetChainTipsResult, error) {
 	return c.GetChainTipsAsync().Receive()
 }
 
+// FutureGetMempoolInfoResult delivers the aggregate mempool counters.
+type FutureGetMempoolInfoResult chan *Response
+
+// Receive waits for the aggregate transaction count and serialized size.
+func (r FutureGetMempoolInfoResult) Receive() (*btcjson.GetMempoolInfoResult, error) {
+	info, err := receiveJSON[*btcjson.GetMempoolInfoResult](r, "size", "bytes")
+	if err != nil {
+		return nil, err
+	}
+	if info.Size < 0 || info.Bytes < 0 {
+		return nil, fmt.Errorf("negative mempool count or size")
+	}
+	return info, nil
+}
+
+// GetMempoolInfoAsync requests the current mempool statistics.
+func (c *Client) GetMempoolInfoAsync() FutureGetMempoolInfoResult {
+	return c.SendCmd(btcjson.NewGetMempoolInfoCmd())
+}
+
+// GetMempoolInfo returns the number of transactions and their total size
+// without downloading a list of transaction identifiers.
+func (c *Client) GetMempoolInfo() (*btcjson.GetMempoolInfoResult, error) {
+	return c.GetMempoolInfoAsync().Receive()
+}
+
 // FutureGetMempoolEntryResult is a future promise to deliver the result of a
 // GetMempoolEntryAsync RPC invocation (or an applicable error).
 type FutureGetMempoolEntryResult chan *Response

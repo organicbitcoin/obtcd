@@ -17,6 +17,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -204,4 +205,54 @@ func TestOBTCProposalAndSubmission(t *testing.T) {
 	count, err := receiver.Client.GetBlockCount()
 	require.NoError(t, err)
 	require.EqualValues(t, 1, count)
+}
+
+func TestOBTCMempoolCounters(t *testing.T) {
+	h, err := rpctest.New(&chaincfg.ObtcRegTestParams, nil, nil, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.TearDown()) })
+	require.NoError(t, h.SetUp(true, 2))
+	check := func(size int64) {
+		t.Helper()
+		ids := h.BatchClient.GetRawMempoolAsync()
+		stats := h.BatchClient.GetMempoolInfoAsync()
+		require.NoError(t, h.BatchClient.Send())
+		info, err := stats.Receive()
+		require.NoError(t, err)
+		hashes, err := ids.Receive()
+		require.NoError(t, err)
+		require.Equal(t, size, info.Size)
+		require.EqualValues(t, len(hashes), info.Size)
+		var total int64
+		for _, id := range hashes {
+			tx, err := h.Client.GetRawTransaction(id)
+			require.NoError(t, err)
+			require.Equal(t, id, tx.Hash())
+			total += int64(tx.MsgTx().SerializeSize())
+		}
+		require.Equal(t, total, info.Bytes)
+	}
+	check(0)
+	addr, err := h.NewAddress()
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	id, err := h.SendOutputs([]*wire.TxOut{wire.NewTxOut(10000000, script)}, 10)
+	require.NoError(t, err)
+	check(1)
+	unconfirmed, err := h.Client.GetTxOut(id, 0, true)
+	require.NoError(t, err)
+	require.NotNil(t, unconfirmed)
+	require.Zero(t, unconfirmed.Confirmations)
+	missing, err := h.Client.GetTxOut(id, 0, false)
+	require.NoError(t, err)
+	require.Nil(t, missing)
+	_, err = h.Client.Generate(1)
+	require.NoError(t, err)
+	check(0)
+	mined, err := h.Client.GetTxOut(id, 0, false)
+	require.NoError(t, err)
+	require.NotNil(t, mined)
+	require.EqualValues(t, 1, mined.Confirmations)
+	require.Equal(t, unconfirmed.Value, mined.Value)
 }
