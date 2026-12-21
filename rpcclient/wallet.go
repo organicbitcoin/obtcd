@@ -6,6 +6,7 @@ package rpcclient
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -383,6 +384,20 @@ func (c *Client) ListSinceBlockMinConfWatchOnly(blockHash *chainhash.Hash, minCo
 // Transaction Send Functions
 // **************************
 
+// The success result for lockunspent and settxfee is a boolean.
+// Their public client methods expose only an error, so propagate a
+// negative acknowledgement instead of reporting success.
+func receiveWalletSuccess(future chan *Response, method string) error {
+	ok, err := receiveJSON[bool](future)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%s returned false", method)
+	}
+	return nil
+}
+
 // FutureLockUnspentResult is a future promise to deliver the error result of a
 // LockUnspentAsync RPC invocation.
 type FutureLockUnspentResult chan *Response
@@ -390,8 +405,7 @@ type FutureLockUnspentResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of locking or unlocking the unspent output(s).
 func (r FutureLockUnspentResult) Receive() error {
-	_, err := ReceiveFuture(r)
-	return err
+	return receiveWalletSuccess(r, "lockunspent")
 }
 
 // LockUnspentAsync returns an instance of a type that can be used to get the
@@ -402,6 +416,9 @@ func (r FutureLockUnspentResult) Receive() error {
 func (c *Client) LockUnspentAsync(unlock bool, ops []*wire.OutPoint) FutureLockUnspentResult {
 	outputs := make([]btcjson.TransactionInput, len(ops))
 	for i, op := range ops {
+		if op == nil {
+			return newFutureError(fmt.Errorf("%w: missing outpoint %d", ErrInvalidParam, i))
+		}
 		outputs[i] = btcjson.TransactionInput{
 			Txid: op.Hash.String(),
 			Vout: op.Index,
@@ -439,28 +456,26 @@ type FutureListLockUnspentResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of all currently locked unspent outputs.
 func (r FutureListLockUnspentResult) Receive() ([]*wire.OutPoint, error) {
-	res, err := ReceiveFuture(r)
+	// Output zero is valid. An absent output index is not.
+	type lockedOutput struct {
+		TxID string  `json:"txid"`
+		Vout *uint32 `json:"vout"`
+	}
+	inputs, err := receiveJSON[[]lockedOutput](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of transaction inputs.
-	var inputs []btcjson.TransactionInput
-	err = json.Unmarshal(res, &inputs)
-	if err != nil {
-		return nil, err
-	}
-
-	// Create a slice of outpoints from the transaction input structs.
 	ops := make([]*wire.OutPoint, len(inputs))
 	for i, input := range inputs {
-		sha, err := chainhash.NewHashFromStr(input.Txid)
+		if input.Vout == nil {
+			return nil, fmt.Errorf("missing output index for locked output %d", i)
+		}
+		hash, err := decodeChainHash(input.TxID)
 		if err != nil {
 			return nil, err
 		}
-		ops[i] = wire.NewOutPoint(sha, input.Vout)
+		ops[i] = wire.NewOutPoint(hash, *input.Vout)
 	}
-
 	return ops, nil
 }
 
@@ -489,8 +504,7 @@ type FutureSetTxFeeResult chan *Response
 // of setting an optional transaction fee per KB that helps ensure transactions
 // are processed quickly.  Most transaction are 1KB.
 func (r FutureSetTxFeeResult) Receive() error {
-	_, err := ReceiveFuture(r)
-	return err
+	return receiveWalletSuccess(r, "settxfee")
 }
 
 // SetTxFeeAsync returns an instance of a type that can be used to get the
