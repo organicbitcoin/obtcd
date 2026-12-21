@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1022,9 +1023,8 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 	reapActive := a.expiryParams != nil && height >= a.expiryParams.EnableAtHeight
 	// Only a comparison against an actual REAP transaction needs the
 	// pre-block candidate set. Capture it before applying any inputs.
-	var expectedReapInputs []wire.OutPoint
-	if reapActive && a.cfg.CheckReapSelection && slices.ContainsFunc(block.Transactions[1:], reap.IsLikelyREAPTx) {
-		expectedReapInputs = a.expectedReapInputs(height)
+	if reapActive && a.cfg.CheckReapSelection {
+		a.auditSelection(block.Transactions[1:], height, blockHashStr)
 	}
 	reapCount := 0
 	for i, tx := range block.Transactions {
@@ -1054,7 +1054,7 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 		}
 		a.auditTransaction(tx, height, blockHashStr, isReap)
 		if isReap {
-			a.auditReapTx(tx, height, blockHashStr, expectedReapInputs)
+			a.auditReapTx(tx, height, blockHashStr)
 		}
 		a.applyTransaction(tx, height)
 	}
@@ -1171,7 +1171,7 @@ func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash,
 	}
 }
 
-func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash string, expectedInputs []wire.OutPoint) {
+func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash string) {
 	txHashStr := tx.TxHash().String()
 	if a.expiryParams == nil {
 		return
@@ -1223,14 +1223,6 @@ func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash stri
 					"reap_input_order", fmt.Sprintf("inputs out of canonical order at positions %d and %d", i-1, i))
 				break
 			}
-		}
-	}
-
-	if a.cfg.CheckReapSelection {
-		actualInputs := outPointsFromTx(tx)
-		if !sameOutPoints(actualInputs, expectedInputs) {
-			a.addIssue("audit", height, blockHash, txHashStr,
-				"reap_selection_mismatch", fmt.Sprintf("actual_inputs=%d expected_inputs=%d", len(actualInputs), len(expectedInputs)))
 		}
 	}
 
@@ -1318,32 +1310,56 @@ func (a *replayAuditor) applyTransaction(tx *wire.MsgTx, height int32) {
 	}
 }
 
-func (a *replayAuditor) expectedReapInputs(height int32) []wire.OutPoint {
-	if a.expiryParams == nil || height < a.expiryParams.EnableAtHeight {
-		return nil
+func (a *replayAuditor) auditSelection(txs []*wire.MsgTx, height int32, blockHash string) {
+	if !slices.ContainsFunc(txs, reap.IsLikelyREAPTx) {
+		return
 	}
-
-	candidates := make([]blockchain.ReapPrefixCandidate, 0, len(a.liveUTXOs))
-	for _, utxo := range a.liveUTXOs {
-		if !a.isExpiredAtHeight(utxo, height) {
+	expected, err := a.expectedReapInputs(height)
+	if err != nil {
+		a.addIssue("audit", height, blockHash, "", "reap_selection_error", err.Error())
+		return
+	}
+	for _, tx := range txs {
+		if !reap.IsLikelyREAPTx(tx) {
 			continue
 		}
-		candidates = append(candidates, a.makeCandidate(utxo))
+		actual := outPointsFromTx(tx)
+		if !slices.Equal(actual, expected) {
+			a.addIssue("audit", height, blockHash, tx.TxHash().String(), "reap_selection_mismatch",
+				fmt.Sprintf("actual_inputs=%d expected_inputs=%d", len(actual), len(expected)))
+		}
+	}
+}
+
+func (a *replayAuditor) expectedReapInputs(height int32) ([]wire.OutPoint, error) {
+	if a.expiryParams == nil || height < a.expiryParams.EnableAtHeight {
+		return nil, nil
+	}
+
+	var candidates []blockchain.ReapPrefixCandidate
+	for _, utxo := range a.liveUTXOs {
+		if a.isExpiredAtHeight(utxo, height) {
+			candidates = append(candidates, a.makeCandidate(utxo))
+		}
 	}
 	slices.SortFunc(candidates, blockchain.CompareReapCandidates)
-
-	selected := make([]wire.OutPoint, 0, len(candidates))
-	for _, candidate := range candidates {
-		if a.reapParams.MaxInputs > 0 && len(selected) >= a.reapParams.MaxInputs {
-			break
-		}
-		if a.reapParams.WeightBudget > 0 &&
-			reap.EstimateBlueprintWeight(len(selected)+1) > a.reapParams.WeightBudget {
-			break
-		}
-		selected = append(selected, candidate.OutPoint)
+	// Compare against the node's default policy. Miners may choose a
+	// smaller block budget, so a different choice is an audit finding.
+	p := a.reapParams
+	plan, err := reap.SelectPrefixCandidates(context.Background(), height, candidates, p)
+	if err != nil || len(plan.Inputs) == 0 {
+		return nil, err
 	}
-	return selected
+	view := blockchain.NewUtxoViewpoint()
+	for _, op := range plan.Inputs {
+		u := a.liveUTXOs[op]
+		view.Entries()[op] = blockchain.NewUtxoEntry(wire.NewTxOut(u.Value, u.PkScript), u.BlockHeight, u.IsCoinbase)
+	}
+	tx, trimmed, _, err := reap.BuildBudgetedBlueprint(plan, view, p, 0)
+	if err != nil || tx == nil {
+		return nil, err
+	}
+	return trimmed.Inputs, nil
 }
 
 func (a *replayAuditor) isExpiredAtHeight(utxo *trackedUTXO, spendHeight int32) bool {
@@ -1419,18 +1435,6 @@ func outPointsFromTx(tx *wire.MsgTx) []wire.OutPoint {
 		out = append(out, txIn.PreviousOutPoint)
 	}
 	return out
-}
-
-func sameOutPoints(a, b []wire.OutPoint) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func reapTax(value int64, params *chaincfg.ExpiryParams) int64 {

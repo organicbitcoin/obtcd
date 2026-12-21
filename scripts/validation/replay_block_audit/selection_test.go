@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"math"
 	"testing"
 
@@ -48,7 +49,7 @@ func TestExpiryHeightDoesNotNarrowFutureKeys(t *testing.T) {
 	}
 	op := addTestOutput(a, 0, math.MaxInt32-144, 50)
 	addTestOutput(a, 1, math.MaxInt32-143, 50)
-	if got := a.expectedReapInputs(math.MaxInt32); len(got) != 1 || got[0] != op {
+	if got, err := a.expectedReapInputs(math.MaxInt32); err != nil || len(got) != 1 || got[0] != op {
 		t.Errorf("selected outputs outside expiry boundary %v", got)
 	}
 	if a.isExpiredAtHeight(nil, 200) {
@@ -66,7 +67,7 @@ func TestOrderingUsesOnlyKnownPrevouts(t *testing.T) {
 	missing := wire.OutPoint{Index: 2}
 	tx := markerTx(t, 200, first, missing)
 	a.auditTransaction(tx, 200, "block", true)
-	a.auditReapTx(tx, 200, "block", nil)
+	a.auditReapTx(tx, 200, "block")
 	if issueCount(a, "missing_prevout") != 1 || issueCount(a, "reap_input_order") != 0 {
 		t.Fatalf("reported an order for a missing output: %+v", a.report.FirstIssues)
 	}
@@ -83,9 +84,72 @@ func TestREAPCanonicalOrdering(t *testing.T) {
 			ops[0], ops[1] = ops[1], ops[0]
 		}
 		tx := markerTx(t, 200, ops...)
-		a.auditReapTx(tx, 200, "block", nil)
+		a.auditReapTx(tx, 200, "block")
 		if (issueCount(a, "reap_input_order") == 1) != reverse {
 			t.Errorf("reverse=%t issues=%+v", reverse, a.report.FirstIssues)
 		}
+	}
+}
+
+func TestOptionalSelectionUsesMiningTiers(t *testing.T) {
+	for _, tiers := range []string{"DDD", "DNDN", "NDDN", "NN"} {
+		for _, enabled := range []bool{false, true} {
+			a, tx := tierFixture(t, tiers)
+			a.cfg.CheckReapSelection = enabled
+			a.reapParams.MaxInputs = 2
+			a.reapParams.DustMaxInputs = 3
+			b := withCommitment(a, 200)
+			b.Transactions = append(b.Transactions, tx)
+			a.auditBlock(b, 200, true)
+			if a.report.Summary.IssueCount != 0 {
+				t.Errorf("tiers %s enabled=%t: %+v", tiers, enabled, a.report.FirstIssues)
+			}
+		}
+	}
+}
+
+func TestOptionalSelectionSeparatesPolicyFromConsensus(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		a, tx := tierFixture(t, "DD")
+		a.cfg.CheckReapSelection = enabled
+		// A third eligible output is not selected in the fixture.
+		addTestOutput(a, 42, 3, 7)
+		b := withCommitment(a, 200)
+		b.Transactions = append(b.Transactions, tx)
+		a.auditBlock(b, 200, true)
+		if a.report.Summary.ConsensusIssueCount != 0 ||
+			(issueCount(a, "reap_selection_mismatch") == 1) != enabled {
+			t.Errorf("enabled=%t report=%+v", enabled, a.report)
+		}
+	}
+}
+
+func TestSelectionHonorsFinalSerializedWeight(t *testing.T) {
+	a := testAuditor()
+	first := addTestOutput(a, 0, 1, 1000)
+	second := addTestOutput(a, 1, 2, 1000)
+	// Both inputs fit the estimate, but the second refund is too large
+	// at its actual serialized length.
+	a.liveUTXOs[second].PkScript = bytes.Repeat([]byte{0x51}, 500)
+	a.reapParams.WeightBudget = 1300
+	if got, err := a.expectedReapInputs(200); err != nil || len(got) != 1 || got[0] != first {
+		t.Fatalf("trimmed inputs %+v, %v", got, err)
+	}
+	a.reapParams.WeightBudget = 1
+	if got, err := a.expectedReapInputs(200); err != nil || len(got) != 0 {
+		t.Fatalf("oversized first input %+v, %v", got, err)
+	}
+	if got, err := a.expectedReapInputs(1); err != nil || len(got) != 0 {
+		t.Errorf("before activation: %+v %v", got, err)
+	}
+}
+
+func TestInconclusiveSelectionIsNotAMismatch(t *testing.T) {
+	a, tx := tierFixture(t, "D")
+	a.reapParams.MaxInputs = 0
+	a.auditSelection([]*wire.MsgTx{tx}, 200, "block")
+	if a.report.Summary.AuditIssueCount != 1 || a.report.Summary.ConsensusIssueCount != 0 ||
+		issueCount(a, "reap_selection_error") != 1 {
+		t.Errorf("selection error: %+v", a.report)
 	}
 }

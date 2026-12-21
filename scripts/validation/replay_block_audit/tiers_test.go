@@ -47,7 +47,7 @@ func TestAuditUsesSeparateInputTiers(t *testing.T) {
 	} {
 		t.Run(tc.tiers, func(t *testing.T) {
 			a, tx := tierFixture(t, tc.tiers)
-			a.auditReapTx(tx, 200, "block", nil)
+			a.auditReapTx(tx, 200, "block")
 			if tc.wantIssue == "" {
 				if a.report.Summary.IssueCount != 0 {
 					t.Errorf("valid tiers: %+v", a.report.FirstIssues)
@@ -64,21 +64,21 @@ func TestREAPWeightCapAndMode(t *testing.T) {
 		a, tx := tierFixture(t, "DND")
 		a.expiryParams.ReapMaxInputs = 10
 		a.expiryParams.ReapMaxWeight = blockchain.GetTransactionWeight(btcutil.NewTx(tx)) + offset
-		a.auditReapTx(tx, 200, "block", nil)
+		a.auditReapTx(tx, 200, "block")
 		if (issueCount(a, "reap_max_weight") == 1) != (offset < 0) {
 			t.Errorf("weight delta %d: %+v", offset, a.report.FirstIssues)
 		}
 	}
 	a, tx := tierFixture(t, "DDD")
 	a.expiryParams.ReapDustMaxInputs = 0
-	a.auditReapTx(tx, 200, "block", nil)
+	a.auditReapTx(tx, 200, "block")
 	if issueCount(a, "reap_max_inputs") != 1 {
 		t.Error("legacy single cap lost")
 	}
 	a, tx = tierFixture(t, "DDD")
 	a.expiryParams.ReapConsensusAtHeight = 201
 	a.expiryParams.ReapMaxWeight = 1
-	a.auditReapTx(tx, 200, "block", nil)
+	a.auditReapTx(tx, 200, "block")
 	if a.report.Summary.IssueCount != 0 {
 		t.Errorf("enforced future caps %+v", a.report.FirstIssues)
 	}
