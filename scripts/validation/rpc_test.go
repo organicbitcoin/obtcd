@@ -118,3 +118,82 @@ func TestParameterRejectionIsSpecific(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexStatisticsRequireExplicitCounters(t *testing.T) {
+	empty := btcjson.ExpiryIndexStatsResult{TipHeight: -1}
+	zero := btcjson.ExpiryIndexStatsResult{}
+	for _, test := range []struct {
+		name   string
+		result any
+		fail   bool
+	}{
+		{"empty index", empty, false},
+		{"indexed genesis", zero, false},
+		{"disabled", btcjson.ExpiryIndexStatsResult{Disabled: true}, false},
+		{"null", nil, true},
+		{"missing fields", map[string]any{}, true},
+		{"missing disabled", map[string]any{"tip_height": 0, "total_utxos": 0, "total_expiry_keys": 0}, true},
+		{"null counter", map[string]any{"disabled": false, "tip_height": 0, "total_utxos": 0, "total_expiry_keys": nil}, true},
+		{"invalid height", btcjson.ExpiryIndexStatsResult{TipHeight: -2}, true},
+		{"negative outputs", btcjson.ExpiryIndexStatsResult{TotalUTXOs: -1}, true},
+		{"negative keys", btcjson.ExpiryIndexStatsResult{TotalExpiryKeys: -1}, true},
+		{"unavailable", btcjson.NewRPCError(btcjson.ErrRPCMisc, "disabled"), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := fixtureContext(t, rpcStep{"getexpiryindexstats", "[]", test.result})
+			stats, err := getExpiryStats(ctx.client)
+			if (err != nil) != test.fail || (stats == nil) != test.fail {
+				t.Fatalf("stats %+v, error %v", stats, err)
+			}
+			if !test.fail && *stats != test.result {
+				t.Fatalf("changed valid counters: %+v", stats)
+			}
+		})
+	}
+}
+
+func TestIndexTipComparison(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		height   int32
+		head     any
+		disabled bool
+		fail     bool
+	}{
+		{"current", 7, nil, false, false},
+		{"disabled", 0, nil, true, true},
+		{"new tip", 8, 8, false, false},
+		{"rewound", 6, 6, false, false},
+		{"behind", 6, 7, false, true},
+		{"ahead", 8, 7, false, true},
+		{"unavailable", 6, btcjson.NewRPCError(btcjson.ErrRPCMisc, "offline"), false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stats := btcjson.ExpiryIndexStatsResult{TipHeight: test.height, Disabled: test.disabled,
+				NetworkParams: &btcjson.ExpiryParamsResult{WindowBlocks: 144, ListBatchLimit: 100}}
+			steps := []rpcStep{{"getexpiryindexstats", "[]", stats}}
+			if test.head != nil {
+				steps = append(steps, rpcStep{"getblockcount", "[]", test.head})
+			}
+			ctx := fixtureContext(t, steps...)
+			details, err := testIndexAvailability(ctx)
+			if (err != nil) != test.fail || (ctx.expiryStats == nil) != test.fail {
+				t.Fatalf("details %+v, stats %+v, error %v", details, ctx.expiryStats, err)
+			}
+			if !test.fail && (ctx.tipHeight != test.height || details["window_blocks"] != uint64(144)) {
+				t.Fatalf("stale tip or metadata %+v, %d", details, ctx.tipHeight)
+			}
+		})
+	}
+}
+
+func TestBlockHeightBounds(t *testing.T) {
+	for _, n := range []int64{-1, 0, 1<<31 - 1, 1 << 31, 1<<32 + 1} {
+		ctx := fixtureContext(t, rpcStep{"getblockcount", "[]", n})
+		height, err := getBlockCount(ctx.client)
+		valid := n >= 0 && n < 1<<31
+		if (err == nil) != valid || (valid && int64(height) != n) {
+			t.Fatalf("height %d returned %d, %v", n, height, err)
+		}
+	}
+}

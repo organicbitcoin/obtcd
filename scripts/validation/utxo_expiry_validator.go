@@ -278,11 +278,22 @@ func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
 	if err != nil {
 		return nil, fmt.Errorf("expiry index not available: %v", err)
 	}
-	ctx.expiryStats = stats
-
 	if stats.Disabled {
-		return nil, fmt.Errorf("expiry index is disabled")
+		return nil, errors.New("expiry index is disabled")
 	}
+	// A block can arrive (or be disconnected) between the two RPCs.
+	// Recheck a mismatch before trusting a different snapshot height.
+	if stats.TipHeight != ctx.tipHeight {
+		current, err := getBlockCount(ctx.client)
+		if err != nil {
+			return nil, fmt.Errorf("recheck expiry tip: %w", err)
+		}
+		if current != stats.TipHeight {
+			return nil, fmt.Errorf("expiry index tip %d differs from chain height %d", stats.TipHeight, current)
+		}
+		ctx.tipHeight = current
+	}
+	ctx.expiryStats = stats
 
 	details := map[string]interface{}{
 		"total_utxos":       stats.TotalUTXOs,
@@ -549,6 +560,9 @@ func getBlockCount(client *rpcclient.Client) (int32, error) {
 	if err != nil {
 		return 0, err
 	}
+	if count < 0 || count > math.MaxInt32 {
+		return 0, fmt.Errorf("block height out of range: %d", count)
+	}
 	return int32(count), nil
 }
 
@@ -558,11 +572,24 @@ func getExpiryStats(client *rpcclient.Client) (*btcjson.ExpiryIndexStatsResult, 
 		return nil, err
 	}
 
-	var stats btcjson.ExpiryIndexStatsResult
-	if err := json.Unmarshal(result, &stats); err != nil {
+	var reply struct {
+		Disabled *bool                       `json:"disabled"`
+		Tip      *int32                      `json:"tip_height"`
+		Outputs  *int                        `json:"total_utxos"`
+		Keys     *int                        `json:"total_expiry_keys"`
+		Params   *btcjson.ExpiryParamsResult `json:"network_params"`
+	}
+	if err := json.Unmarshal(result, &reply); err != nil {
 		return nil, err
 	}
-	return &stats, nil
+	if reply.Disabled == nil || reply.Tip == nil || *reply.Tip < -1 ||
+		reply.Outputs == nil || *reply.Outputs < 0 || reply.Keys == nil || *reply.Keys < 0 {
+		return nil, errors.New("missing or invalid expiry index statistics")
+	}
+	return &btcjson.ExpiryIndexStatsResult{
+		Disabled: *reply.Disabled, TipHeight: *reply.Tip, TotalUTXOs: *reply.Outputs,
+		TotalExpiryKeys: *reply.Keys, NetworkParams: reply.Params,
+	}, nil
 }
 
 // Pointer fields distinguish a missing or null number from an explicit
