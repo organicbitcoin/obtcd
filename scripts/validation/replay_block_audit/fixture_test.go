@@ -37,3 +37,14 @@ func storeBlock(t *testing.T, cfg *config, height int32, block *wire.MsgBlock) s
 func emptyBlock(prev chainhash.Hash) *wire.MsgBlock {
 	return &wire.MsgBlock{Header: wire.BlockHeader{Version: 1, PrevBlock: prev, Timestamp: time.Unix(1, 0)}}
 }
+
+func coinbaseBlock(prev chainhash.Hash, height int32) *wire.MsgBlock {
+	b := emptyBlock(prev)
+	b.Header.Nonce = uint32(height)
+	tx := wire.NewMsgTx(1)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: wire.MaxPrevOutIndex}, []byte{1, byte(height)}, nil))
+	tx.AddTxOut(wire.NewTxOut(50, []byte{0x51}))
+	b.Transactions = []*wire.MsgTx{tx}
+	b.Header.MerkleRoot = tx.TxHash()
+	return b
+}

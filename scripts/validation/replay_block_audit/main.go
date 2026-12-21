@@ -582,6 +582,25 @@ func createRPCClient(cfg *config) (*rpcclient.Client, error) {
 	return validationrpc.NewClient(cfg.RPCHost, cfg.RPCUser, cfg.RPCPass, cfg.RPCCert)
 }
 
+// A checkpoint may describe a block that was disconnected between runs.
+// Check the completed height even if no blocks remain to be replayed.
+func verifyAnchor(client *rpcclient.Client, cfg *config, net *chaincfg.Params, height int32, want *chainhash.Hash) error {
+	var hash *chainhash.Hash
+	var err error
+	if cfg.Offline {
+		_, hash, err = readCachedBlockAtHeight(cfg, net, height)
+	} else {
+		hash, err = getBlockHashWithRetry(client, cfg, height)
+	}
+	if err != nil {
+		return fmt.Errorf("read anchor at %d: %w", height, err)
+	}
+	if *hash != *want {
+		return fmt.Errorf("block at height %d changed from %s to %s", height, want, hash)
+	}
+	return nil
+}
+
 func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHeight int32) (*auditReport, error) {
 	auditor := &replayAuditor{
 		cfg:          cfg,
@@ -608,6 +627,9 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 			return nil, err
 		}
 		if resumed != nil {
+			if err := verifyAnchor(client, cfg, net, completedHeight, resumed.prevHash); err != nil {
+				return nil, fmt.Errorf("verify checkpoint: %w", err)
+			}
 			auditor = resumed
 			nextHeight = int64(completedHeight) + 1
 			if cfg.Verbose {
