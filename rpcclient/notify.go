@@ -708,9 +708,13 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 	// JSON object.
 	var block *btcjson.BlockDetails
 	if len(params) > 1 {
-		err = json.Unmarshal(params[1], &block)
-		if err != nil {
+		if err := json.Unmarshal(params[1], &block); err != nil {
 			return nil, nil, err
+		}
+		if block != nil {
+			if _, err := decodeChainHash(block.Hash); err != nil {
+				return nil, nil, fmt.Errorf("transaction block hash: %w", err)
+			}
 		}
 	}
 
@@ -784,9 +788,9 @@ func parseTxAcceptedVerboseNtfnParams(params []json.RawMessage) (*btcjson.TxRawR
 		return nil, err
 	}
 
-	// TODO: change txacceptedverbose notification callbacks to use nicer
-	// types for all details about the transaction (i.e. decoding hashes
-	// from their string encoding).
+	if err := checkTxDetails(&rawTx, ""); err != nil {
+		return nil, err
+	}
 	return &rawTx, nil
 }
 

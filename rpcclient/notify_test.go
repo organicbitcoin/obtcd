@@ -264,3 +264,39 @@ func TestNotificationWireFrames(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestNotificationTransactionDetails(t *testing.T) {
+	tx := rpcTransaction(true)
+	id := tx.TxHash().String()
+	encoded := encodeTxHex(t, tx)
+	var delivered []string
+	client := &Client{ntfnHandlers: &NotificationHandlers{
+		OnTxAcceptedVerbose: func(tx *btcjson.TxRawResult) {
+			delivered = append(delivered, tx.Txid)
+		},
+		OnRecvTx: func(tx *btcutil.Tx, block *btcjson.BlockDetails) {
+			delivered = append(delivered, block.Hash)
+		},
+	}}
+	emit := func(cmd any) {
+		t.Helper()
+		message, err := btcjson.MarshalCmd(btcjson.RpcVersion1, nil, cmd)
+		require.NoError(t, err)
+		client.handleMessage(message)
+	}
+	for _, bad := range []btcjson.TxRawResult{
+		{}, {Txid: "ff"}, {Txid: id, Hex: encoded + "00"},
+		{Txid: chainhash.Hash{1}.String(), Hex: encoded},
+	} {
+		emit(btcjson.NewTxAcceptedVerboseNtfn(bad))
+	}
+	emit(btcjson.NewRecvTxNtfn(encoded, &btcjson.BlockDetails{Hash: "ff"}))
+	require.Empty(t, delivered)
+
+	// A missing optional hex field is distinct from a contradictory body.
+	emit(btcjson.NewTxAcceptedVerboseNtfn(btcjson.TxRawResult{Txid: id}))
+	emit(btcjson.NewTxAcceptedVerboseNtfn(btcjson.TxRawResult{Txid: id, Hex: encoded}))
+	block := chainhash.Hash{2}.String()
+	emit(btcjson.NewRecvTxNtfn(encoded, &btcjson.BlockDetails{Hash: block}))
+	require.Equal(t, []string{id, id, block}, delivered)
+}

@@ -121,7 +121,7 @@ func decodeRequestedTx(encoded, requested string) (*wire.MsgTx, error) {
 		return nil, err
 	}
 	if requested != "" && tx.TxHash().String() != requested {
-		return nil, fmt.Errorf("getrawtransaction returned a different transaction than %s", requested)
+		return nil, fmt.Errorf("transaction data does not match %s", requested)
 	}
 	return tx, nil
 }
@@ -135,21 +135,28 @@ func receiveTxDetails(future chan *Response) (*btcjson.TxRawResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, err := decodeChainHash(result.Txid)
-	if err != nil {
-		return nil, fmt.Errorf("invalid transaction identifier: %w", err)
-	}
-	if reply.requestedHash != "" {
-		if id.String() != reply.requestedHash {
-			return nil, fmt.Errorf("getrawtransaction returned a different transaction than %s", reply.requestedHash)
-		}
-		if result.Hex != "" {
-			if _, err := decodeRequestedTx(result.Hex, reply.requestedHash); err != nil {
-				return nil, fmt.Errorf("getrawtransaction hex: %w", err)
-			}
-		}
+	if err := checkTxDetails(result, reply.requestedHash); err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+// Both verbose replies and txacceptedverbose events may carry a serialized
+// transaction. If present, it must agree with the reported non-witness ID.
+func checkTxDetails(result *btcjson.TxRawResult, requested string) error {
+	id, err := decodeChainHash(result.Txid)
+	if err != nil {
+		return fmt.Errorf("invalid transaction identifier: %w", err)
+	}
+	if requested != "" && id.String() != requested {
+		return fmt.Errorf("getrawtransaction returned a different transaction than %s", requested)
+	}
+	if result.Hex != "" {
+		if _, err := decodeRequestedTx(result.Hex, id.String()); err != nil {
+			return fmt.Errorf("invalid transaction hex: %w", err)
+		}
+	}
+	return nil
 }
 
 // FutureGetRawTransactionResult is a future promise to deliver the result of a

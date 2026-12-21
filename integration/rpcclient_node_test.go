@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
@@ -208,7 +209,17 @@ func TestOBTCProposalAndSubmission(t *testing.T) {
 }
 
 func TestOBTCMempoolCounters(t *testing.T) {
-	h, err := rpctest.New(&chaincfg.ObtcRegTestParams, nil, nil, "")
+	accepted := make(chan *btcjson.TxRawResult, 1)
+	handlers := &rpcclient.NotificationHandlers{
+		OnTxAcceptedVerbose: func(tx *btcjson.TxRawResult) {
+			select {
+			case accepted <- tx:
+			default:
+				t.Error("unexpected extra transaction notification")
+			}
+		},
+	}
+	h, err := rpctest.New(&chaincfg.ObtcRegTestParams, handlers, nil, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.TearDown()) })
 	require.NoError(t, h.SetUp(true, 2))
@@ -241,12 +252,35 @@ func TestOBTCMempoolCounters(t *testing.T) {
 		require.Equal(t, total, info.Bytes)
 	}
 	check(0)
+	require.NoError(t, h.Client.NotifyNewTransactions(true))
 	addr, err := h.NewAddress()
 	require.NoError(t, err)
 	script, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
 	id, err := h.SendOutputs([]*wire.TxOut{wire.NewTxOut(10000000, script)}, 10)
 	require.NoError(t, err)
+	select {
+	case event := <-accepted:
+		require.Equal(t, id.String(), event.Txid)
+		require.NotEmpty(t, event.Hex)
+		verbose, err := h.Client.GetRawTransactionVerbose(id)
+		require.NoError(t, err)
+		require.Equal(t, event.Hex, verbose.Hex)
+
+		// Check a nonempty template against the same transaction observed
+		// through both the notification and a direct lookup.
+		template, err := h.Client.GetBlockTemplate(&btcjson.TemplateRequest{
+			Capabilities: []string{"coinbasevalue"},
+		})
+		require.NoError(t, err)
+		require.Len(t, template.Transactions, 1)
+		entry := template.Transactions[0]
+		require.Equal(t, id.String(), entry.TxID)
+		require.Equal(t, event.Hex, entry.Data)
+		require.Empty(t, entry.Depends)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no verbose notification for the pending transaction")
+	}
 	check(1)
 	unconfirmed, err := h.Client.GetTxOut(id, 0, true)
 	require.NoError(t, err)
