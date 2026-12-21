@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -437,16 +438,46 @@ func (s *simulator) prepareUTXOs(target int, outputValue, feeRate btcutil.Amount
 	return s.prepareWalletUTXOs(target, outputValue, feeRate, fanoutSize, s.wallet)
 }
 
+// preparationBudget checks the target before any node calls or allocations.
+// Keep the existing funding margin, but never let a product or sum wrap.
+func preparationBudget(target int, value, feeRate btcutil.Amount, fanout int) (btcutil.Amount, error) {
+	if target < 0 {
+		return 0, fmt.Errorf("negative UTXO target")
+	}
+	if target == 0 {
+		return 0, nil
+	}
+	if value <= defaultDustThreshold {
+		return 0, fmt.Errorf("payment output %d is dust", value)
+	}
+	if fanout <= 0 || min(target, fanout) > wire.MaxBlockPayload/wire.MinTxOutPayload {
+		return 0, fmt.Errorf("invalid fanout size %d", fanout)
+	}
+	if feeRate < 0 || feeRate > (math.MaxInt64-btcutil.Amount(btcutil.MaxSatoshi))/wire.MaxBlockPayload {
+		return 0, fmt.Errorf("invalid fee rate %d", feeRate)
+	}
+	if btcutil.Amount(target) > btcutil.MaxSatoshi/value {
+		return 0, fmt.Errorf("target value exceeds maximum amount")
+	}
+	total := btcutil.Amount(target) * value
+	margin := (btcutil.Amount(target/fanout) + 2) * 20_000
+	if margin > btcutil.MaxSatoshi-total {
+		return 0, fmt.Errorf("funding margin exceeds maximum amount")
+	}
+	return total + margin, nil
+}
+
 func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.Amount,
 	fanoutSize int, recipient *wallet) error {
-	if target <= 0 {
-		return nil
+	if fanoutSize == 0 {
+		fanoutSize = defaultFanoutSize
+	}
+	required, err := preparationBudget(target, outputValue, feeRate, fanoutSize)
+	if err != nil || target == 0 {
+		return err
 	}
 	if recipient == nil {
 		return fmt.Errorf("recipient wallet is nil")
-	}
-	if fanoutSize <= 0 {
-		fanoutSize = defaultFanoutSize
 	}
 
 	if err := s.syncChain(); err != nil {
@@ -461,8 +492,6 @@ func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.
 		return nil
 	}
 
-	margin := btcutil.Amount(target/fanoutSize+2) * 20_000
-	required := btcutil.Amount(target)*outputValue + margin
 	if err := s.ensureSpendableBalance(required); err != nil {
 		return err
 	}
