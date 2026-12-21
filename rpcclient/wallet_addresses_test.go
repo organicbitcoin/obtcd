@@ -80,3 +80,57 @@ func TestWalletAddressVariants(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []btcutil.Address{}, empty)
 }
+
+func TestWalletAddressMetadata(t *testing.T) {
+	addr := rpcAddress(t)
+	encoded := replyJSON(t, addr.EncodeAddress())
+	client := scriptedRPC(t,
+		rpcStep{"getaddressinfo", `[` + encoded + `]`, `{"address":` + encoded + `,"ismine":false,"embedded":{}}`},
+		rpcStep{"validateaddress", `[` + encoded + `]`, `{"isvalid":false}`},
+		rpcStep{"validateaddress", `[` + encoded + `]`, `{"isvalid":true,"address":` + encoded + `}`},
+		rpcStep{"addmultisigaddress", `[1,[` + encoded + `],"acct"]`, encoded},
+		rpcStep{"createmultisig", `[1,[` + encoded + `]]`, `{"address":` + encoded + `,"redeemScript":"51"}`},
+	)
+	client.chainParams = &chaincfg.ObtcRegTestParams
+	info, err := client.GetAddressInfo(addr.EncodeAddress())
+	require.NoError(t, err)
+	require.Equal(t, addr.EncodeAddress(), info.Address)
+	require.NotNil(t, info.Embedded)
+	invalid, err := client.ValidateAddress(addr)
+	require.NoError(t, err)
+	require.False(t, invalid.IsValid)
+	valid, err := client.ValidateAddress(addr)
+	require.NoError(t, err)
+	require.True(t, valid.IsValid)
+	require.Equal(t, addr.EncodeAddress(), valid.Address)
+	added, err := client.AddMultisigAddress(1, []btcutil.Address{addr}, "acct")
+	require.NoError(t, err)
+	require.Equal(t, addr, added)
+	created, err := client.CreateMultisig(1, []btcutil.Address{addr})
+	require.NoError(t, err)
+	require.Equal(t, addr.EncodeAddress(), created.Address)
+	require.Equal(t, "51", created.RedeemScript)
+}
+
+func TestWalletAddressMetadataErrors(t *testing.T) {
+	client := scriptedRPC(t)
+	for _, addr := range []btcutil.Address{nil, (*btcutil.AddressScriptHash)(nil)} {
+		_, err := client.ValidateAddress(addr)
+		require.ErrorIs(t, err, ErrInvalidParam)
+		_, err = client.AddMultisigAddress(1, []btcutil.Address{addr}, "")
+		require.ErrorIs(t, err, ErrInvalidParam)
+		_, err = client.CreateMultisig(1, []btcutil.Address{addr})
+		require.ErrorIs(t, err, ErrInvalidParam)
+	}
+	for _, raw := range []string{`null`, `{}`, `{"isvalid":null,"address":null}`} {
+		val, err := FutureValidateAddressResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, val)
+		info, err := FutureGetAddressInfoResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, info)
+		multi, err := FutureCreateMultisigResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, multi)
+	}
+}

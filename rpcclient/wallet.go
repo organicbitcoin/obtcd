@@ -843,11 +843,10 @@ func (r FutureAddMultisigAddressResult) Receive() (btcutil.Address, error) {
 //
 // See AddMultisigAddress for the blocking version and more details.
 func (c *Client) AddMultisigAddressAsync(requiredSigs int, addresses []btcutil.Address, account string) FutureAddMultisigAddressResult {
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return FutureAddMultisigAddressResult{responseChannel: newFutureError(err)}
 	}
-
 	cmd := btcjson.NewAddMultisigAddressCmd(requiredSigs, addrs, &account)
 	result := FutureAddMultisigAddressResult{
 		network:         c.chainParams,
@@ -869,19 +868,7 @@ type FutureCreateMultisigResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // multisignature address and script needed to redeem it.
 func (r FutureCreateMultisigResult) Receive() (*btcjson.CreateMultiSigResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a createmultisig result object.
-	var multisigRes btcjson.CreateMultiSigResult
-	err = json.Unmarshal(res, &multisigRes)
-	if err != nil {
-		return nil, err
-	}
-
-	return &multisigRes, nil
+	return receiveJSON[*btcjson.CreateMultiSigResult](r, "address", "redeemScript")
 }
 
 // CreateMultisigAsync returns an instance of a type that can be used to get
@@ -890,11 +877,10 @@ func (r FutureCreateMultisigResult) Receive() (*btcjson.CreateMultiSigResult, er
 //
 // See CreateMultisig for the blocking version and more details.
 func (c *Client) CreateMultisigAsync(requiredSigs int, addresses []btcutil.Address) FutureCreateMultisigResult {
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return newFutureError(err)
 	}
-
 	cmd := btcjson.NewCreateMultisigCmd(requiredSigs, addrs)
 	return c.SendCmd(cmd)
 }
@@ -1024,17 +1010,14 @@ type FutureGetAddressInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the information
 // about the given bitcoin address.
 func (r FutureGetAddressInfoResult) Receive() (*btcjson.GetAddressInfoResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.GetAddressInfoResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var getAddressInfoResult btcjson.GetAddressInfoResult
-	err = json.Unmarshal(res, &getAddressInfoResult)
-	if err != nil {
-		return nil, err
+	if result.Address == "" {
+		return nil, fmt.Errorf("missing address in getaddressinfo result")
 	}
-	return &getAddressInfoResult, nil
+	return result, nil
 }
 
 // GetAddressInfoAsync returns an instance of a type that can be used to get the result
@@ -1460,19 +1443,7 @@ type FutureValidateAddressResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about the given bitcoin address.
 func (r FutureValidateAddressResult) Receive() (*btcjson.ValidateAddressWalletResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a validateaddress result object.
-	var addrResult btcjson.ValidateAddressWalletResult
-	err = json.Unmarshal(res, &addrResult)
-	if err != nil {
-		return nil, err
-	}
-
-	return &addrResult, nil
+	return receiveJSON[*btcjson.ValidateAddressWalletResult](r, "isvalid")
 }
 
 // ValidateAddressAsync returns an instance of a type that can be used to get
@@ -1481,6 +1452,9 @@ func (r FutureValidateAddressResult) Receive() (*btcjson.ValidateAddressWalletRe
 //
 // See ValidateAddress for the blocking version and more details.
 func (c *Client) ValidateAddressAsync(address btcutil.Address) FutureValidateAddressResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewValidateAddressCmd(addr)
 	return c.SendCmd(cmd)
