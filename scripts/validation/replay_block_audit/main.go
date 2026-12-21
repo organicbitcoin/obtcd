@@ -1053,25 +1053,23 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 				a.addIssue("consensus", height, blockHashStr, txHashStr,
 					"multiple_reap_txs", "block contains more than one REAP transaction")
 			}
-			if countInReport {
-				if reapCount == 1 {
-					a.report.Summary.ReapBlocks++
-				}
-				if len(tx.TxIn) > a.report.Summary.MaxReapInputs {
-					a.report.Summary.MaxReapInputs = len(tx.TxIn)
-				}
-				if len(tx.TxIn) == a.reapParams.MaxInputs {
-					a.report.Summary.HeavyReapBlocks = append(a.report.Summary.HeavyReapBlocks, heavyReapBlock{
-						Height: height,
-						Inputs: len(tx.TxIn),
-						TxID:   txHashStr,
-					})
-				}
-			}
 		}
 		a.auditTransaction(tx, height, blockHashStr, isReap)
 		if isReap {
-			a.auditReapTx(tx, height, blockHashStr)
+			atCap := a.auditReapTx(tx, height, blockHashStr)
+			if countInReport {
+				s := &a.report.Summary
+				if reapCount == 1 {
+					s.ReapBlocks++
+				}
+				s.MaxReapInputs = max(s.MaxReapInputs, len(tx.TxIn))
+				n := len(s.HeavyReapBlocks)
+				if atCap && (n == 0 || s.HeavyReapBlocks[n-1].Height != height) {
+					s.HeavyReapBlocks = append(s.HeavyReapBlocks, heavyReapBlock{
+						Height: height, Inputs: len(tx.TxIn), TxID: tx.TxHash().String(),
+					})
+				}
+			}
 		}
 		if err := a.applyTransaction(tx, height); err != nil {
 			return err
@@ -1145,7 +1143,8 @@ func (a *replayAuditor) auditTransaction(tx *wire.MsgTx, height int32, blockHash
 	}
 }
 
-func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash, txID string) {
+// auditReapLimits reports whether the last input reached an active cap.
+func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash, txID string) bool {
 	p := a.expiryParams
 	if p.ReapMaxWeight > 0 {
 		w := blockchain.GetTransactionWeight(btcutil.NewTx(tx))
@@ -1159,7 +1158,7 @@ func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash,
 			a.addIssue("consensus", height, blockHash, txID, "reap_max_inputs",
 				fmt.Sprintf("got %d inputs want <= %d", len(tx.TxIn), p.ReapMaxInputs))
 		}
-		return
+		return p.ReapMaxInputs > 0 && len(tx.TxIn) == p.ReapMaxInputs
 	}
 
 	// Once either tier fills, no input from either tier may follow.
@@ -1168,7 +1167,7 @@ func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash,
 		u := a.liveUTXOs[in.PreviousOutPoint]
 		if u == nil {
 			// auditTransaction reports missing outputs. Their tier is unknown.
-			return
+			return false
 		}
 		isDust := u.Value > 0 && u.Value < p.ReapDustThresholdSat
 		if dust >= p.ReapDustMaxInputs || normal >= p.ReapMaxInputs {
@@ -1180,7 +1179,7 @@ func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash,
 			}
 			a.addIssue("consensus", height, blockHash, txID, kind,
 				fmt.Sprintf("input %d follows %d dust and %d normal inputs", i, dust, normal))
-			return
+			return false
 		}
 		if isDust {
 			dust++
@@ -1188,22 +1187,21 @@ func (a *replayAuditor) auditReapLimits(tx *wire.MsgTx, height int32, blockHash,
 			normal++
 		}
 	}
+	return dust == p.ReapDustMaxInputs || normal == p.ReapMaxInputs
 }
 
-func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash string) {
-	txHashStr := tx.TxHash().String()
+func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash string) bool {
 	if a.expiryParams == nil {
-		return
+		return false
 	}
-
-	if height >= a.expiryParams.ReapConsensusAtHeight {
+	txHashStr := tx.TxHash().String()
+	atCap := height >= a.expiryParams.ReapConsensusAtHeight &&
 		a.auditReapLimits(tx, height, blockHash, txHashStr)
-	}
 
 	if len(tx.TxOut) == 0 {
 		a.addIssue("consensus", height, blockHash, txHashStr,
 			"reap_missing_marker", "REAP transaction has no outputs")
-		return
+		return false
 	}
 	payload, ok := reap.ExtractMarkerPayload(tx.TxOut[len(tx.TxOut)-1].PkScript)
 	if !ok {
@@ -1247,6 +1245,7 @@ func (a *replayAuditor) auditReapTx(tx *wire.MsgTx, height int32, blockHash stri
 	}
 
 	a.auditRefunds(tx, height, blockHash, txHashStr)
+	return atCap
 }
 
 // auditRefunds compares the aggregate payment to each script, allowing
