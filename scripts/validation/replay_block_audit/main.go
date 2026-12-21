@@ -374,6 +374,9 @@ func getBlockAtHeight(client *rpcclient.Client, cfg *config, net *chaincfg.Param
 	if err != nil {
 		return nil, nil, fmt.Errorf("get block hash at %d: %w", height, err)
 	}
+	if height == 0 && *blockHash != *net.GenesisHash {
+		return nil, nil, fmt.Errorf("unexpected genesis hash %s for %s", blockHash, net.Name)
+	}
 	var cacheErr error
 	if cfg.BlockCacheDir != "" {
 		block, err := readCachedBlock(cfg, net, height, blockHash)
@@ -463,6 +466,9 @@ func indexOfflineCache(cfg *config, net *chaincfg.Params) (int32, error) {
 			height, hash, parseErr := parseCacheName(name)
 			if parseErr != nil || !entry.Type().IsRegular() {
 				return 0, fmt.Errorf("invalid block cache entry %q", name)
+			}
+			if height == 0 && *hash != *net.GenesisHash {
+				return 0, fmt.Errorf("unexpected cached genesis hash %s for %s", hash, net.Name)
 			}
 			if _, ok := index[height]; ok {
 				hash = nil
@@ -646,12 +652,24 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 			printProgress(auditor, height, startedAt)
 		}
 
-		block, _, err := getBlockAtHeight(client, cfg, net, height)
+		block, hash, err := getBlockAtHeight(client, cfg, net, height)
 		if err != nil {
 			return nil, err
 		}
+		// Never combine UTXO state from disconnected branches. A changed
+		// input is a replay failure and must not advance a checkpoint.
+		if auditor.prevHash != nil && block.Header.PrevBlock != *auditor.prevHash {
+			return nil, fmt.Errorf("prev_hash_mismatch at height %d: got %s, expected %s",
+				height, block.Header.PrevBlock, auditor.prevHash)
+		}
 		auditor.auditBlock(block, height, height >= cfg.StartHeight)
-		if shouldWriteCheckpoint(cfg, height) {
+		save := shouldWriteCheckpoint(cfg, height)
+		if !cfg.Offline && (save || height == cfg.EndHeight) {
+			if err := verifyAnchor(client, cfg, net, height, hash); err != nil {
+				return nil, fmt.Errorf("verify replay branch: %w", err)
+			}
+		}
+		if save {
 			if err := saveCheckpoint(cfg, auditor, height, tipHeight); err != nil {
 				return nil, err
 			}
@@ -885,10 +903,6 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 		}
 	}
 
-	if a.prevHash != nil && block.Header.PrevBlock != *a.prevHash {
-		a.addIssue("consensus", height, blockHashStr, "", "prev_hash_mismatch",
-			fmt.Sprintf("got prev=%s want prev=%s", block.Header.PrevBlock, *a.prevHash))
-	}
 	a.prevHash = &blockHash
 
 	if len(block.Transactions) == 0 {
