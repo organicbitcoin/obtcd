@@ -1,5 +1,6 @@
 // Copyright (c) 2016-2017 The btcsuite developers
 // Copyright (c) 2016-2017 The Lightning Network Developers
+// Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
@@ -37,9 +38,9 @@ func BenchmarkGCSFilterBuild50000(b *testing.B) {
 		binary.BigEndian.PutUint32(testKey[i:], rand.Uint32())
 	}
 
-	randFilterElems, genErr := genRandFilterElements(50000)
+	randFilterElems, err := genRandFilterElements(50000)
 	if err != nil {
-		b.Fatalf("unable to generate random item: %v", genErr)
+		b.Fatalf("unable to generate random item: %v", err)
 	}
 
 	b.ReportAllocs()
@@ -48,7 +49,7 @@ func BenchmarkGCSFilterBuild50000(b *testing.B) {
 	var localFilter *gcs.Filter
 	for i := 0; i < b.N; i++ {
 		localFilter, err = gcs.BuildGCSFilter(
-			P, M, key, randFilterElems,
+			P, M, testKey, randFilterElems,
 		)
 		if err != nil {
 			b.Fatalf("unable to generate filter: %v", err)
@@ -64,9 +65,9 @@ func BenchmarkGCSFilterBuild100000(b *testing.B) {
 		binary.BigEndian.PutUint32(testKey[i:], rand.Uint32())
 	}
 
-	randFilterElems, genErr := genRandFilterElements(100000)
+	randFilterElems, err := genRandFilterElements(100000)
 	if err != nil {
-		b.Fatalf("unable to generate random item: %v", genErr)
+		b.Fatalf("unable to generate random item: %v", err)
 	}
 
 	b.ReportAllocs()
@@ -75,7 +76,7 @@ func BenchmarkGCSFilterBuild100000(b *testing.B) {
 	var localFilter *gcs.Filter
 	for i := 0; i < b.N; i++ {
 		localFilter, err = gcs.BuildGCSFilter(
-			P, M, key, randFilterElems,
+			P, M, testKey, randFilterElems,
 		)
 		if err != nil {
 			b.Fatalf("unable to generate filter: %v", err)

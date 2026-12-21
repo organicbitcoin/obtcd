@@ -1,5 +1,6 @@
 // Copyright (c) 2016-2017 The btcsuite developers
 // Copyright (c) 2016-2017 The Lightning Network Developers
+// Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
@@ -15,21 +16,13 @@ import (
 )
 
 var (
-	// No need to allocate an err variable in every test
-	err error
-
 	// Collision probability for the tests (1/2**19)
 	P = uint8(19)
 
 	// Modulus value for the tests.
 	M uint64 = 784931
 
-	// Filters are conserved between tests but we must define with an
-	// interface which functions we're testing because the gcsFilter type
-	// isn't exported
-	filter, filter2, filter3 *gcs.Filter
-
-	// We need to use the same key for building and querying the filters
+	// Shared input for fixtures and benchmarks. Tests must not change it.
 	key [gcs.KeySize]byte
 
 	// List of values for building a filter
@@ -79,10 +72,11 @@ var (
 // use, deterministic filter generation is desired. Therefore, a key that's
 // derived deterministically would be required.
 func TestGCSFilterBuild(t *testing.T) {
+	var testKey [gcs.KeySize]byte
 	for i := 0; i < gcs.KeySize; i += 4 {
-		binary.BigEndian.PutUint32(key[i:], rand.Uint32())
+		binary.BigEndian.PutUint32(testKey[i:], rand.Uint32())
 	}
-	filter, err = gcs.BuildGCSFilter(P, M, key, contents)
+	_, err := gcs.BuildGCSFilter(P, M, testKey, contents)
 	if err != nil {
 		t.Fatalf("Filter build failed: %s", err.Error())
 	}
@@ -167,13 +161,19 @@ func testGCSMatchZeroHash(t *testing.T, includeZeroHash bool) {
 	}
 }
 
-// TestGCSFilterCopy deserializes and serializes a filter to create a copy.
-func TestGCSFilterCopy(t *testing.T) {
+// testFilters returns a new original and both serialized copies for each
+// test. It must work without running TestGCSFilterBuild first.
+func testFilters(t *testing.T) (*gcs.Filter, *gcs.Filter, *gcs.Filter) {
+	t.Helper()
+	filter, err := gcs.BuildGCSFilter(P, M, key, contents)
+	if err != nil {
+		t.Fatal(err)
+	}
 	serialized2, err := filter.Bytes()
 	if err != nil {
 		t.Fatalf("Filter Bytes() failed: %v", err)
 	}
-	filter2, err = gcs.FromBytes(filter.N(), P, M, serialized2)
+	filter2, err := gcs.FromBytes(filter.N(), P, M, serialized2)
 	if err != nil {
 		t.Fatalf("Filter copy failed: %s", err.Error())
 	}
@@ -181,15 +181,34 @@ func TestGCSFilterCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Filter NBytes() failed: %v", err)
 	}
-	filter3, err = gcs.FromNBytes(filter.P(), M, serialized3)
+	filter3, err := gcs.FromNBytes(filter.P(), M, serialized3)
 	if err != nil {
 		t.Fatalf("Filter copy failed: %s", err.Error())
+	}
+	return filter, filter2, filter3
+}
+
+func TestGCSFilterCopy(t *testing.T) {
+	original, raw, counted := testFilters(t)
+	want, err := original.NBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, copied := range []*gcs.Filter{raw, counted} {
+		got, err := copied.NBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(want, got) {
+			t.Fatal("counted encoding changed on round trip")
+		}
 	}
 }
 
 // TestGCSFilterMetadata checks that the filter metadata is built and copied
 // correctly.
 func TestGCSFilterMetadata(t *testing.T) {
+	filter, filter2, filter3 := testFilters(t)
 	if filter.P() != P {
 		t.Fatal("P not correctly stored in filter metadata")
 	}
@@ -226,18 +245,12 @@ func TestGCSFilterMetadata(t *testing.T) {
 	if !bytes.Equal(serialized, serialized3) {
 		t.Fatal("Bytes don't match between copied filters")
 	}
-	serialized4, err := filter3.Bytes()
-	if err != nil {
-		t.Fatalf("Filter Bytes() failed: %v", err)
-	}
-	if !bytes.Equal(serialized, serialized4) {
-		t.Fatal("Bytes don't match between copied filters")
-	}
 }
 
 // TestGCSFilterMatch checks that both the built and copied filters match
 // correctly, logging any false positives without failing on them.
 func TestGCSFilterMatch(t *testing.T) {
+	filter, filter2, _ := testFilters(t)
 	match, err := filter.Match(key, []byte("Nate"))
 	if err != nil {
 		t.Fatalf("Filter match failed: %s", err.Error())
@@ -303,6 +316,7 @@ type AnyMatcher func(key [gcs.KeySize]byte, data [][]byte) (bool, error)
 // properly match a list correctly when using built or copied filters, logging
 // any false positives without failing on them.
 func TestGCSFilterMatchAnySuite(t *testing.T) {
+	filter, filter2, _ := testFilters(t)
 	funcs := []struct {
 		name     string
 		matchAny func(*gcs.Filter) AnyMatcher
