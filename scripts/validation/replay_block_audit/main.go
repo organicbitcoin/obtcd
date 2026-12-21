@@ -117,13 +117,15 @@ type auditCheckpoint struct {
 	LiveUTXOs          []checkpointUTXO `json:"live_utxos"`
 }
 
+// A zero output index, zero value, empty script and false coinbase flag
+// are valid. Keep them distinct from missing or null fields on restore.
 type checkpointUTXO struct {
-	Hash        string `json:"hash"`
-	Index       uint32 `json:"index"`
-	Value       int64  `json:"value"`
-	PkScript    string `json:"pk_script"`
-	BlockHeight int32  `json:"block_height"`
-	IsCoinbase  bool   `json:"is_coinbase"`
+	Hash        string  `json:"hash"`
+	Index       *uint32 `json:"index"`
+	Value       *int64  `json:"value"`
+	PkScript    *string `json:"pk_script"`
+	BlockHeight int32   `json:"block_height"`
+	IsCoinbase  *bool   `json:"is_coinbase"`
 }
 
 type replayAuditor struct {
@@ -830,7 +832,7 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 	if err := accumulator.Deserialize(accumulatorBytes); err != nil {
 		return nil, -1, fmt.Errorf("restore checkpoint accumulator: %w", err)
 	}
-	liveUTXOs, err := restoreCheckpointUTXOs(cp.LiveUTXOs)
+	liveUTXOs, err := restoreCheckpointUTXOs(cp.LiveUTXOs, cp.CompletedHeight)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -851,42 +853,48 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 func checkpointUTXOs(utxos map[wire.OutPoint]*trackedUTXO) []checkpointUTXO {
 	out := make([]checkpointUTXO, 0, len(utxos))
 	for _, utxo := range utxos {
+		script := hex.EncodeToString(utxo.PkScript)
 		out = append(out, checkpointUTXO{
 			Hash:        utxo.OutPoint.Hash.String(),
-			Index:       utxo.OutPoint.Index,
-			Value:       utxo.Value,
-			PkScript:    hex.EncodeToString(utxo.PkScript),
+			Index:       &utxo.OutPoint.Index,
+			Value:       &utxo.Value,
+			PkScript:    &script,
 			BlockHeight: utxo.BlockHeight,
-			IsCoinbase:  utxo.IsCoinbase,
+			IsCoinbase:  &utxo.IsCoinbase,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Hash != out[j].Hash {
 			return out[i].Hash < out[j].Hash
 		}
-		return out[i].Index < out[j].Index
+		return *out[i].Index < *out[j].Index
 	})
 	return out
 }
 
-func restoreCheckpointUTXOs(entries []checkpointUTXO) (map[wire.OutPoint]*trackedUTXO, error) {
+func restoreCheckpointUTXOs(entries []checkpointUTXO, completed int32) (map[wire.OutPoint]*trackedUTXO, error) {
 	out := make(map[wire.OutPoint]*trackedUTXO, len(entries))
-	for _, entry := range entries {
-		hash, err := chainhash.NewHashFromStr(entry.Hash)
-		if err != nil {
-			return nil, fmt.Errorf("decode checkpoint outpoint hash: %w", err)
+	for i, entry := range entries {
+		if entry.Index == nil || entry.Value == nil || entry.PkScript == nil || entry.IsCoinbase == nil {
+			return nil, fmt.Errorf("incomplete checkpoint UTXO %d", i)
 		}
-		pkScript, err := hex.DecodeString(entry.PkScript)
-		if err != nil {
-			return nil, fmt.Errorf("decode checkpoint pkscript: %w", err)
+		if *entry.Value < 0 || *entry.Value > btcutil.MaxSatoshi || entry.BlockHeight <= 0 || entry.BlockHeight > completed {
+			return nil, fmt.Errorf("invalid value or height for checkpoint UTXO %d", i)
 		}
-		op := wire.OutPoint{Hash: *hash, Index: entry.Index}
+		hash, err := parseFullHash(entry.Hash)
+		if err != nil {
+			return nil, fmt.Errorf("decode checkpoint UTXO %d hash: %w", i, err)
+		}
+		script, err := hex.DecodeString(*entry.PkScript)
+		if err != nil || txscript.IsUnspendable(script) {
+			return nil, fmt.Errorf("invalid script for live checkpoint UTXO %d", i)
+		}
+		op := wire.OutPoint{Hash: *hash, Index: *entry.Index}
+		if _, ok := out[op]; ok {
+			return nil, fmt.Errorf("duplicate checkpoint outpoint %s", op)
+		}
 		out[op] = &trackedUTXO{
-			OutPoint:    op,
-			Value:       entry.Value,
-			PkScript:    pkScript,
-			BlockHeight: entry.BlockHeight,
-			IsCoinbase:  entry.IsCoinbase,
+			OutPoint: op, Value: *entry.Value, PkScript: script, BlockHeight: entry.BlockHeight, IsCoinbase: *entry.IsCoinbase,
 		}
 	}
 	return out, nil
