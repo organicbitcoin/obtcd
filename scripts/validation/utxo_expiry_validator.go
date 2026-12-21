@@ -180,12 +180,18 @@ func validateConfig(config *Config) error {
 		return fmt.Errorf("invalid network: %s", config.Network)
 	}
 
+	if (config.StartSet && config.StartHeight < 0) || (config.EndSet && config.EndHeight < 0) {
+		return errors.New("heights must be non-negative")
+	}
+	if config.StartSet && config.EndSet && config.EndHeight < config.StartHeight {
+		return errors.New("end height precedes start height")
+	}
 	if config.MaxResults <= 0 {
 		return fmt.Errorf("max results must be positive")
 	}
 
-	if config.StressIterations <= 0 {
-		return fmt.Errorf("stress iterations must be positive")
+	if config.StressIterations <= 0 || config.StressIterations > math.MaxInt32 {
+		return fmt.Errorf("stress iterations must be in [1,%d]", math.MaxInt32)
 	}
 
 	return nil
@@ -511,22 +517,14 @@ func benchmarkRange(ctx *testContext, window int32, runs int, maxResults int) (t
 }
 
 func benchmarkWindow(ctx *testContext, window int32, offset int32) (int32, int32) {
-	start := ctx.tipHeight - window - offset
-	if start < 0 {
-		start = 0
-	}
-	end := start + window
-	return start, end
+	start := int32(max(0, int64(ctx.tipHeight)-int64(window)-int64(offset)))
+	return start, start + window
 }
 
 func stressRange(ctx *testContext, i int32) (int32, int32) {
 	window := int32(25 + (i % 25))
-	start := ctx.tipHeight - window - (i * 3)
-	if start < 0 {
-		start = 0
-	}
-	end := start + window
-	return start, end
+	start := int32(max(0, int64(ctx.tipHeight)-int64(window)-int64(i)*3))
+	return start, start + window
 }
 
 func resolveRange(ctx *testContext) (int32, int32) {
@@ -534,11 +532,11 @@ func resolveRange(ctx *testContext) (int32, int32) {
 		return ctx.config.StartHeight, ctx.config.EndHeight
 	}
 	if ctx.config.StartSet && !ctx.config.EndSet {
-		end := ctx.config.StartHeight + 1000
-		if end > ctx.tipHeight {
-			end = ctx.tipHeight
-		}
-		return ctx.config.StartHeight, end
+		// Expiry queries can start above the chain tip. In that case
+		// keep a single inclusive future height, never an inverted range.
+		start := ctx.config.StartHeight
+		end := min(int64(start)+1000, int64(max(start, ctx.tipHeight)))
+		return start, int32(end)
 	}
 	if !ctx.config.StartSet && ctx.config.EndSet {
 		start := ctx.config.EndHeight - 1000
