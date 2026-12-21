@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -62,19 +63,26 @@ func newHTTPClient(cfg *config) (*http.Client, error) {
 	return &client, nil
 }
 
+func (cfg *config) rpcURL() string {
+	scheme := "https"
+	if cfg.NoTLS {
+		scheme = "http"
+	}
+	// Serialize the authority separately so the IPv6 zone separator is
+	// escaped without changing an explicit RPC path.
+	host, path := splitRPCEndpoint(cfg.RPCServer)
+	endpoint := url.URL{Scheme: scheme, Host: host}
+	return endpoint.String() + path
+}
+
 // sendPostRequest sends the marshalled JSON-RPC command using HTTP-POST mode
 // to the server described in the passed config struct.  It also attempts to
 // unmarshal the response as a JSON-RPC response and returns either the result
 // field or the error field depending on whether or not there is an error.
 func sendPostRequest(marshalledJSON []byte, cfg *config) ([]byte, error) {
 	// Generate a request to the configured RPC server.
-	protocol := "http"
-	if !cfg.NoTLS {
-		protocol = "https"
-	}
-	url := protocol + "://" + cfg.RPCServer
 	bodyReader := bytes.NewReader(marshalledJSON)
-	httpRequest, err := http.NewRequest("POST", url, bodyReader)
+	httpRequest, err := http.NewRequest("POST", cfg.rpcURL(), bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -124,6 +132,15 @@ func sendPostRequest(marshalledJSON []byte, cfg *config) ([]byte, error) {
 
 	if resp.Error != nil {
 		return nil, resp.Error
+	}
+	// A successful command must have its own result. An explicit JSON
+	// null is a valid result for commands such as invalidateblock.
+	if resp.Result == nil {
+		return nil, fmt.Errorf("invalid RPC response: missing result")
+	}
+	// encoding/json decodes a number in an interface as float64.
+	if resp.ID == nil || *resp.ID != float64(rpcRequestID) {
+		return nil, fmt.Errorf("invalid RPC response id")
 	}
 	return resp.Result, nil
 }

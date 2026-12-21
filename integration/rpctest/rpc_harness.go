@@ -6,6 +6,7 @@
 package rpctest
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -162,6 +163,12 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	if err != nil {
 		return nil, err
 	}
+	registered := false
+	defer func() {
+		if !registered {
+			_ = os.RemoveAll(nodeTestData)
+		}
+	}()
 
 	certFile := filepath.Join(nodeTestData, "rpc.cert")
 	keyFile := filepath.Join(nodeTestData, "rpc.key")
@@ -196,9 +203,13 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	nodeNum := numTestInstances
 	numTestInstances++
 
-	if handlers == nil {
-		handlers = &rpcclient.NotificationHandlers{}
+	// A caller may use the same handlers for several nodes. Attach the
+	// wallet only to this harness's copy of the callback table.
+	var callbacks rpcclient.NotificationHandlers
+	if handlers != nil {
+		callbacks = *handlers
 	}
+	handlers = &callbacks
 
 	// If a handler for the OnFilteredBlock{Connected,Disconnected} callback
 	// callback has already been set, then create a wrapper callback which
@@ -238,6 +249,7 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	// Track this newly created test instance within the package level
 	// global map of all active test instances.
 	testInstances[h.testNodeDir] = h
+	registered = true
 
 	return h, nil
 }
@@ -245,13 +257,31 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 // SetUp initializes the rpc test state. Initialization includes: starting up a
 // simnet node, creating a websockets client and connecting to the started
 // node, and finally: optionally generating and submitting a testchain with a
-// configurable number of mature coinbase outputs coinbase outputs.
+// configurable number of mature coinbase outputs. Failed initialization
+// releases the harness and its temporary directory. Calling TearDown again
+// is safe.
 //
 // NOTE: This method and TearDown should always be called from the same
 // goroutine as they are not concurrent safe.
-func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) error {
-	// Start the btcd node itself. This spawns a new process which will be
-	// managed
+func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err error) {
+	harnessStateMtx.RLock()
+	active := testInstances[h.testNodeDir] == h
+	harnessStateMtx.RUnlock()
+	if !active {
+		return fmt.Errorf("harness already torn down")
+	}
+	if h.node.cmd.Process != nil {
+		return fmt.Errorf("harness node already started")
+	}
+	defer func() {
+		if err != nil {
+			if cleanupErr := h.TearDown(); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}
+	}()
+
+	// Start the btcd node itself.
 	if err := h.node.start(); err != nil {
 		return fmt.Errorf("error starting node: %w", err)
 	}
@@ -293,6 +323,9 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) error {
 //
 // This function MUST be called with the harness state mutex held (for writes).
 func (h *Harness) tearDown() error {
+	if testInstances[h.testNodeDir] != h {
+		return nil
+	}
 	if h.Client != nil {
 		h.Client.Shutdown()
 		h.Client.WaitForShutdown()
@@ -303,6 +336,7 @@ func (h *Harness) tearDown() error {
 		h.BatchClient.WaitForShutdown()
 	}
 
+	h.wallet.Stop()
 	if err := h.node.shutdown(); err != nil {
 		return err
 	}
@@ -328,45 +362,36 @@ func (h *Harness) TearDown() error {
 	return h.tearDown()
 }
 
-// connectRPCClient attempts to establish an RPC connection to the created btcd
-// process belonging to this Harness instance. If the initial connection
-// attempt fails, this function will retry h.maxConnRetries times, backing off
-// the time between subsequent attempts. If after h.maxConnRetries attempts,
-// we're not able to establish a connection, this function returns with an
-// error.
+// connectRPCClient retries the WebSocket dial while the node starts. The
+// HTTP client is lazy, so constructing it cannot tell us the node is ready.
 func (h *Harness) connectRPCClient() error {
+	if h.MaxConnRetries <= 0 {
+		return fmt.Errorf("MaxConnRetries must be positive")
+	}
 	var client, batchClient *rpcclient.Client
 	var err error
 
-	rpcConf := h.node.config.rpcConnConfig()
-	batchConf := h.node.config.rpcConnConfig()
+	rpcConf := h.RPCConfig()
+	batchConf := h.RPCConfig()
 	batchConf.HTTPPostMode = true
 	for i := 0; i < h.MaxConnRetries; i++ {
-		fail := false
-		timeout := time.Duration(i) * h.ConnectionRetryTimeout
-		if client == nil {
-			client, err = rpcclient.New(&rpcConf, h.handlers)
-			if err != nil {
-				time.Sleep(timeout)
-				fail = true
-			}
+		if i > 0 {
+			time.Sleep(time.Duration(i) * h.ConnectionRetryTimeout)
 		}
-		if batchClient == nil {
-			batchClient, err = rpcclient.NewBatch(&batchConf)
-			if err != nil {
-				time.Sleep(timeout)
-				fail = true
-			}
-		}
-		if !fail {
+		client, err = rpcclient.New(&rpcConf, h.handlers)
+		if err == nil {
 			break
 		}
 	}
-
-	if client == nil || batchClient == nil {
-		return fmt.Errorf("connection timeout, tried %d times with "+
-			"timeout %v, last err: %w", h.MaxConnRetries,
-			h.ConnectionRetryTimeout, err)
+	if err != nil {
+		return fmt.Errorf("RPC connection failed after %d attempts: %w",
+			h.MaxConnRetries, err)
+	}
+	batchClient, err = rpcclient.NewBatch(&batchConf)
+	if err != nil {
+		client.Shutdown()
+		client.WaitForShutdown()
+		return fmt.Errorf("create batch client: %w", err)
 	}
 
 	h.Client = client
@@ -443,7 +468,9 @@ func (h *Harness) UnlockOutputs(inputs []*wire.TxIn) {
 // potential RPC clients created within tests to connect to a given test
 // harness instance.
 func (h *Harness) RPCConfig() rpcclient.ConnConfig {
-	return h.node.config.rpcConnConfig()
+	cfg := h.node.config.rpcConnConfig()
+	cfg.Params = h.ActiveNet.Name
+	return cfg
 }
 
 // P2PAddress returns the harness' P2P listening address. This allows potential
