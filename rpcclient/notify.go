@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -62,6 +63,76 @@ func newNotificationState() *notificationState {
 		notifyReceived: make(map[string]struct{}),
 		notifySpent:    make(map[btcjson.OutPoint]struct{}),
 	}
+}
+
+// subscriptionChange snapshots only the fields needed to restore subscriptions.
+// SendCmd callers may reuse their inputs before the server replies. Apply the
+// change only on a successful reply, with the notification state lock held.
+func subscriptionChange(cmd any) func(*notificationState) {
+	switch v := cmd.(type) {
+	case *btcjson.LoadTxFilterCmd:
+		reload := v.Reload
+		addrs := slices.Clone(v.Addresses)
+		points := slices.Clone(v.OutPoints)
+		return func(s *notificationState) {
+			if reload || s.filterAddresses == nil {
+				s.filterAddresses = make(map[string]struct{})
+				s.filterOutPoints = make(map[btcjson.OutPoint]struct{})
+			}
+			for _, addr := range addrs {
+				s.filterAddresses[addr] = struct{}{}
+			}
+			for _, op := range points {
+				s.filterOutPoints[op] = struct{}{}
+			}
+		}
+
+	case *btcjson.NotifyBlocksCmd:
+		return func(s *notificationState) { s.notifyBlocks = true }
+	case *btcjson.StopNotifyBlocksCmd:
+		return func(s *notificationState) { s.notifyBlocks = false }
+
+	case *btcjson.NotifyNewTransactionsCmd:
+		verbose := v.Verbose != nil && *v.Verbose
+		return func(s *notificationState) {
+			s.notifyNewTx, s.notifyNewTxVerbose = true, verbose
+		}
+	case *btcjson.StopNotifyNewTransactionsCmd:
+		return func(s *notificationState) {
+			s.notifyNewTx, s.notifyNewTxVerbose = false, false
+		}
+
+	case *btcjson.NotifySpentCmd:
+		points := slices.Clone(v.OutPoints)
+		return func(s *notificationState) {
+			for _, op := range points {
+				s.notifySpent[op] = struct{}{}
+			}
+		}
+	case *btcjson.StopNotifySpentCmd:
+		points := slices.Clone(v.OutPoints)
+		return func(s *notificationState) {
+			for _, op := range points {
+				delete(s.notifySpent, op)
+			}
+		}
+
+	case *btcjson.NotifyReceivedCmd:
+		addrs := slices.Clone(v.Addresses)
+		return func(s *notificationState) {
+			for _, addr := range addrs {
+				s.notifyReceived[addr] = struct{}{}
+			}
+		}
+	case *btcjson.StopNotifyReceivedCmd:
+		addrs := slices.Clone(v.Addresses)
+		return func(s *notificationState) {
+			for _, addr := range addrs {
+				delete(s.notifyReceived, addr)
+			}
+		}
+	}
+	return nil
 }
 
 // newNilFutureResult returns a new future result channel that already has the

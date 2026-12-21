@@ -536,3 +536,60 @@ func TestWebsocketResponseIDs(t *testing.T) {
 	require.NoError(t, peer.WriteJSON(map[string]interface{}{"id": req.ID}))
 	require.ErrorContains(t, awaitRPC(t, missing).err, "missing websocket RPC result")
 }
+
+func TestReconnectUsesSentParameters(t *testing.T) {
+	client, accept := wsClient(t, true, &NotificationHandlers{})
+	peer := accept()
+	call := func(method string, cmd any, reuse func()) btcjson.Request {
+		t.Helper()
+		f := client.SendCmd(cmd)
+		req := peer.read(method)
+		// The caller can reuse the command as soon as SendCmd returns.
+		reuse()
+		peer.reply(req, "null")
+		require.NoError(t, awaitRPC(t, f).err)
+		return req
+	}
+
+	op := btcjson.OutPoint{Hash: strings.Repeat("a", 64), Index: 3}
+	addresses := []string{"original"}
+	points := []btcjson.OutPoint{op}
+	filter := btcjson.NewLoadTxFilterCmd(true, addresses, points)
+	sentFilter := call("loadtxfilter", filter, func() {
+		addresses[0] = "changed"
+		points[0].Index++
+		filter.Reload = false
+	})
+	verbose := true
+	sentVerbose := call("notifynewtransactions", btcjson.NewNotifyNewTransactionsCmd(&verbose),
+		func() { verbose = false })
+	points[0] = op
+	sentSpent := call("notifyspent", btcjson.NewNotifySpentCmd(points),
+		func() { points[0].Index++ })
+	addresses[0] = "original"
+	sentReceived := call("notifyreceived", btcjson.NewNotifyReceivedCmd(addresses),
+		func() { addresses[0] = "changed" })
+
+	// Interrupt each registration in turn. Every new connection must
+	// restore the complete original snapshot before replaying the read,
+	// including the registrations acknowledged on the previous socket.
+	pending := client.GetBlockCountAsync()
+	read := peer.read("getblockcount")
+	sent := []btcjson.Request{sentFilter, sentVerbose, sentSpent, sentReceived}
+	for stop := 0; stop <= len(sent); stop++ {
+		require.NoError(t, peer.Close())
+		peer = accept()
+		for i, original := range sent {
+			restored := peer.read(original.Method)
+			require.Equal(t, original.Params, restored.Params, original.Method)
+			if i == stop {
+				break
+			}
+			peer.reply(restored, "null")
+		}
+	}
+	replayed := peer.read(read.Method)
+	require.Equal(t, read.ID, replayed.ID)
+	peer.reply(replayed, "145")
+	require.NoError(t, awaitRPC(t, pending).err)
+}

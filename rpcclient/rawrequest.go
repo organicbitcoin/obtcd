@@ -64,7 +64,6 @@ func (c *Client) rawRequestAsync(method string, params []json.RawMessage, batch 
 	jReq := &jsonRequest{
 		id:             id,
 		method:         method,
-		cmd:            nil,
 		marshalledJSON: marshalledJSON,
 		responseChan:   responseChan,
 	}

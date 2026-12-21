@@ -104,7 +104,7 @@ const (
 type jsonRequest struct {
 	id             uint64
 	method         string
-	cmd            interface{}
+	onAck          func(*notificationState)
 	marshalledJSON []byte
 	responseChan   chan *Response
 	requestedHash  string
@@ -245,66 +245,6 @@ func (c *Client) removeRequest(id uint64) *jsonRequest {
 func (c *Client) removeAllRequests() {
 	c.requestMap = make(map[uint64]*list.Element)
 	c.requestList.Init()
-}
-
-// trackRegisteredNtfns examines the passed command to see if it is one of
-// the notification commands and updates the notification state that is used
-// to automatically re-establish registered notifications on reconnects.
-func (c *Client) trackRegisteredNtfns(cmd interface{}) {
-	if c.config.DisableAutoReconnect {
-		return
-	}
-
-	c.ntfnStateLock.Lock()
-	defer c.ntfnStateLock.Unlock()
-
-	switch bcmd := cmd.(type) {
-	case *btcjson.LoadTxFilterCmd:
-		if bcmd.Reload || c.ntfnState.filterAddresses == nil {
-			c.ntfnState.filterAddresses = make(map[string]struct{})
-			c.ntfnState.filterOutPoints = make(map[btcjson.OutPoint]struct{})
-		}
-		for _, addr := range bcmd.Addresses {
-			c.ntfnState.filterAddresses[addr] = struct{}{}
-		}
-		for _, op := range bcmd.OutPoints {
-			c.ntfnState.filterOutPoints[op] = struct{}{}
-		}
-
-	case *btcjson.NotifyBlocksCmd:
-		c.ntfnState.notifyBlocks = true
-
-	case *btcjson.StopNotifyBlocksCmd:
-		c.ntfnState.notifyBlocks = false
-
-	case *btcjson.NotifyNewTransactionsCmd:
-		c.ntfnState.notifyNewTx = true
-		c.ntfnState.notifyNewTxVerbose = bcmd.Verbose != nil && *bcmd.Verbose
-
-	case *btcjson.StopNotifyNewTransactionsCmd:
-		c.ntfnState.notifyNewTx = false
-		c.ntfnState.notifyNewTxVerbose = false
-
-	case *btcjson.NotifySpentCmd:
-		for _, op := range bcmd.OutPoints {
-			c.ntfnState.notifySpent[op] = struct{}{}
-		}
-
-	case *btcjson.StopNotifySpentCmd:
-		for _, op := range bcmd.OutPoints {
-			delete(c.ntfnState.notifySpent, op)
-		}
-
-	case *btcjson.NotifyReceivedCmd:
-		for _, addr := range bcmd.Addresses {
-			c.ntfnState.notifyReceived[addr] = struct{}{}
-		}
-
-	case *btcjson.StopNotifyReceivedCmd:
-		for _, addr := range bcmd.Addresses {
-			delete(c.ntfnState.notifyReceived, addr)
-		}
-	}
 }
 
 // FutureGetBulkResult is the legacy untyped bulk response API.
@@ -456,8 +396,10 @@ func (c *Client) handleMessage(msg []byte) {
 	if err == nil && result == nil {
 		err = errors.New("missing websocket RPC result")
 	}
-	if err == nil && !request.restore {
-		c.trackRegisteredNtfns(request.cmd)
+	if err == nil && request.onAck != nil {
+		c.ntfnStateLock.Lock()
+		request.onAck(c.ntfnState)
+		c.ntfnStateLock.Unlock()
 	}
 	request.deliver(&Response{result: result, err: err})
 }
@@ -696,6 +638,9 @@ func (c *Client) sendCmd(cmd interface{}, batch bool) chan *Response {
 	if err != nil {
 		return newFutureError(err)
 	}
+	if !c.config.HTTPPostMode && !c.config.DisableAutoReconnect {
+		req.onAck = subscriptionChange(cmd)
+	}
 	c.sendRequest(req, batch)
 	return req.responseChan
 }
@@ -717,7 +662,6 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 	req := &jsonRequest{
 		id:             id,
 		method:         method,
-		cmd:            cmd,
 		marshalledJSON: marshalledJSON,
 		responseChan:   make(chan *Response, 1),
 	}
