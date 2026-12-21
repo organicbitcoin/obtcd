@@ -834,19 +834,7 @@ type FutureAddMultisigAddressResult struct {
 // multisignature address that requires the specified number of signatures for
 // the provided addresses.
 func (r FutureAddMultisigAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // AddMultisigAddressAsync returns an instance of a type that can be used to get
@@ -1074,19 +1062,7 @@ type FutureGetNewAddressResult struct {
 // Receive waits for the Response promised by the future and returns a new
 // address.
 func (r FutureGetNewAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // GetNewAddressAsync returns an instance of a type that can be used to get the
@@ -1140,19 +1116,7 @@ type FutureGetRawChangeAddressResult struct {
 // address for receiving change that will be associated with the provided
 // account.  Note that this is only for raw transactions and NOT for normal use.
 func (r FutureGetRawChangeAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // GetRawChangeAddressAsync returns an instance of a type that can be used to
@@ -1207,19 +1171,7 @@ type FutureAddWitnessAddressResult struct {
 // Receive waits for the Response promised by the future and returns the new
 // address.
 func (r FutureAddWitnessAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // AddWitnessAddressAsync returns an instance of a type that can be used to get
@@ -1252,19 +1204,7 @@ type FutureGetAccountAddressResult struct {
 // Receive waits for the Response promised by the future and returns the current
 // Bitcoin address for receiving payments to the specified account.
 func (r FutureGetAccountAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // GetAccountAddressAsync returns an instance of a type that can be used to get
@@ -1362,26 +1302,17 @@ type FutureGetAddressesByAccountResult struct {
 // Receive waits for the Response promised by the future and returns the list of
 // addresses associated with the passed account.
 func (r FutureGetAddressesByAccountResult) Receive() ([]btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
+	encoded, err := receiveJSON[[]string](r.responseChannel)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmashal result as an array of string.
-	var addrStrings []string
-	err = json.Unmarshal(res, &addrStrings)
-	if err != nil {
-		return nil, err
-	}
-
-	addresses := make([]btcutil.Address, len(addrStrings))
-	for i, addrString := range addrStrings {
-		addresses[i], err = btcutil.DecodeAddress(addrString, r.network)
+	addresses := make([]btcutil.Address, len(encoded))
+	for i, s := range encoded {
+		addresses[i], err = decodeWalletAddress(s, r.network)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("account address %d: %w", i, err)
 		}
 	}
-
 	return addresses, nil
 }
 

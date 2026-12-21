@@ -9,6 +9,7 @@ import (
 	"reflect"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 )
 
 // checkAddress includes typed nil pointers carried in the Address
@@ -51,4 +52,25 @@ func addressStrings(addresses []btcutil.Address, format func(btcutil.Address) st
 		out[i] = format(addr)
 	}
 	return out, nil
+}
+
+// DecodeAddress recognizes Bech32 prefixes of other registered networks
+// too. A wallet must return an address usable on the client's own chain.
+func decodeWalletAddress(encoded string, network *chaincfg.Params) (btcutil.Address, error) {
+	addr, err := btcutil.DecodeAddress(encoded, network)
+	if err != nil {
+		return nil, err
+	}
+	if !addr.IsForNet(network) {
+		return nil, fmt.Errorf("wallet address is not for %s", network.Name)
+	}
+	return addr, nil
+}
+
+func receiveAddress(future chan *Response, network *chaincfg.Params) (btcutil.Address, error) {
+	encoded, err := receiveJSON[string](future)
+	if err != nil {
+		return nil, err
+	}
+	return decodeWalletAddress(encoded, network)
 }
