@@ -1,4 +1,5 @@
 // Copyright (c) 2014-2017 The btcsuite developers
+// Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
@@ -27,6 +28,10 @@ func (r FutureRawResult) Receive() (json.RawMessage, error) {
 //
 // See RawRequest for the blocking version and more details.
 func (c *Client) RawRequestAsync(method string, params []json.RawMessage) FutureRawResult {
+	return c.rawRequestAsync(method, params, c.batch)
+}
+
+func (c *Client) rawRequestAsync(method string, params []json.RawMessage, batch bool) FutureRawResult {
 	// Method may not be empty.
 	if method == "" {
 		return newFutureError(errors.New("no method"))
@@ -44,7 +49,7 @@ func (c *Client) RawRequestAsync(method string, params []json.RawMessage) Future
 	// than custom commands.
 	id := c.NextID()
 	rawRequest := &btcjson.Request{
-		Jsonrpc: btcjson.RpcVersion1,
+		Jsonrpc: rpcVersion(batch),
 		ID:      id,
 		Method:  method,
 		Params:  params,
@@ -63,7 +68,7 @@ func (c *Client) RawRequestAsync(method string, params []json.RawMessage) Future
 		marshalledJSON: marshalledJSON,
 		responseChan:   responseChan,
 	}
-	c.sendRequest(jReq)
+	c.sendRequest(jReq, batch)
 
 	return responseChan
 }
