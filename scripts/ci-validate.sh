@@ -172,15 +172,6 @@ job_unit_race() {
 }
 
 job_obtc_tests() {
-    local script_files=(
-        scripts/devnet-up.sh
-        scripts/phase6/run_testnet_node.sh
-        scripts/phase6/collect_validation_snapshot.sh
-        scripts/phase6/seed_preflight.sh
-        scripts/phase6/gen_testnet_conf.sh
-        scripts/validation/testnet_smoke.sh
-    )
-
     run_cmd "Running OBTC network tests" go test ./chaincfg ./wire -v -run "OBTC" || return 1
 
     run_cmd "Running OBTC fork height tests" go test ./chaincfg -v -run "Fork" || return 1
@@ -226,19 +217,7 @@ func main() {
 EOF
     go run "${validate_file}" || return 1
 
-    run_cmd "Listing scripts directory" ls -la scripts/ || return 1
-
-    run_cmd "Normalizing script execute bits" chmod +x "${script_files[@]}" || return 1
-
-    run_cmd "Checking shell syntax" bash -n "${script_files[@]}" || return 1
-
-    print_status "Checking help outputs"
-    ./scripts/devnet-up.sh help >/dev/null || return 1
-    ./scripts/phase6/run_testnet_node.sh --help >/dev/null || return 1
-    ./scripts/phase6/collect_validation_snapshot.sh --help >/dev/null || return 1
-    ./scripts/phase6/seed_preflight.sh --help >/dev/null || return 1
-    ./scripts/phase6/gen_testnet_conf.sh --help >/dev/null || return 1
-    ./scripts/validation/testnet_smoke.sh --help >/dev/null || return 1
+    run_cmd "Checking script entrypoints" bash scripts/check_script_entrypoints.sh || return 1
 }
 
 job_rpctest() {

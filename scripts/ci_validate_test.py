@@ -23,6 +23,7 @@ SCRIPT_PATHS = (
     "validation/quick_validate.sh",
     "validation/demo.sh",
     "validation/devnet_replay_audit.sh",
+    "validation/devnet_sim_smoke.sh",
     "validation/run_tool.sh",
 )
 TOOL = """#!/usr/bin/env bash
@@ -58,7 +59,7 @@ class RunnerTests(unittest.TestCase):
             self.install(self.bin / name, TOOL)
         for name in SCRIPT_PATHS:
             self.install(self.scripts / name, "#!/usr/bin/env bash\nexit 0\n")
-        for name in ("ci-validate.sh", "for_each_go_module.sh"):
+        for name in ("ci-validate.sh", "for_each_go_module.sh", "check_script_entrypoints.sh"):
             shutil.copy(ROOT / "scripts" / name, self.scripts)
         for module in (".", "btcec", "btcutil", "btcutil/psbt", "chaincfg/chainhash",
                        "scripts/validation", "v2transport"):
@@ -142,6 +143,34 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("docker buildx build ", calls)
         self.assertNotIn("make ", calls)
         self.assertNotIn("go run", calls)
+
+
+    def test_syntax_is_checked_beyond_the_first_script(self):
+        for name in ("validation/devnet_replay_audit.sh", "validation/run_tool.sh",
+                     "phase6/collect_validation_snapshot.sh"):
+            with self.subTest(script=name):
+                path = self.scripts / name
+                original = path.read_bytes()
+                path.write_bytes(b"if then\n")
+                run = self.invoke()
+                path.write_bytes(original)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(name, run.stdout)
+                self.assertIn("  - OBTC smoke", run.stdout)
+
+    def test_script_modes_are_not_rewritten(self):
+        path = self.scripts / "validation/testnet_smoke.sh"
+        path.chmod(0o600)
+        run = self.invoke()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("  - OBTC smoke", run.stdout)
+        self.assertFalse(os.access(path, os.X_OK))
+
+    def test_help_checks_are_required(self):
+        self.install(self.scripts / "validation/demo.sh", "#!/bin/bash\nexit 1\n")
+        run = self.invoke()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("  - OBTC smoke", run.stdout)
 
 
 if __name__ == "__main__":
