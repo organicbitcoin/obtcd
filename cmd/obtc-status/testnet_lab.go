@@ -815,6 +815,7 @@ func (s *testnetLabServer) collectNode(ctx context.Context, node labNode) labNod
 	user := resolveSecret(node.RPCUser, node.RPCUserEnv)
 	pass := resolveSecret(node.RPCPass, node.RPCPassEnv)
 	caller := newRawJSONRPCCaller(node.RPCServer, user, pass, s.timeout, node.UseTLS)
+	defer caller.httpClient.CloseIdleConnections()
 	collector := &statusCollector{rpc: caller, rpcServer: node.RPCServer}
 	status, err := collector.Snapshot(ctx)
 	if err != nil {
@@ -827,6 +828,7 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	user := resolveSecret(wallet.RPCUser, wallet.RPCUserEnv)
 	pass := resolveSecret(wallet.RPCPass, wallet.RPCPassEnv)
 	caller := newRawJSONRPCCaller(wallet.RPCServer, user, pass, s.timeout, false)
+	defer caller.httpClient.CloseIdleConnections()
 	snapshot := labWalletSnapshot{Wallet: wallet}
 
 	var info map[string]interface{}
@@ -896,6 +898,7 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 
 func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node labNode, startRaw, endRaw, limitRaw string) (*labExpiryIndexDetail, error) {
 	caller := s.labNodeCaller(node)
+	defer caller.httpClient.CloseIdleConnections()
 	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -1023,6 +1026,7 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 
 func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, count int) (*labReapDetail, error) {
 	caller := s.labNodeCaller(node)
+	defer caller.httpClient.CloseIdleConnections()
 	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
 	if err != nil {
 		return nil, err
@@ -1074,6 +1078,7 @@ func labBlockRawTxs(block btcjson.GetBlockVerboseTxResult) []btcjson.TxRawResult
 
 func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node labNode) (*labCommitmentDetail, error) {
 	caller := s.labNodeCaller(node)
+	defer caller.httpClient.CloseIdleConnections()
 	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
 	if err != nil {
 		return nil, err

@@ -66,6 +66,7 @@ func runStatus(args []string, out, errOut io.Writer, serve func(string, http.Han
 			return 1
 		}
 
+		defer rpcCaller.httpClient.CloseIdleConnections()
 		server := &statusServer{
 			collector: &statusCollector{
 				rpc:       rpcCaller,

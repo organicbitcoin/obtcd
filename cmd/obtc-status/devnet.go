@@ -94,6 +94,7 @@ func (s *rpcNodeSnapshotSource) Snapshot(ctx context.Context, node devnetNode) (
 	if err != nil {
 		return nil, err
 	}
+	defer caller.httpClient.CloseIdleConnections()
 
 	collector := &statusCollector{
 		rpc:       caller,
@@ -208,6 +209,7 @@ func (f *rpcDevnetBlockFetcher) FetchBlock(ctx context.Context, node devnetNode,
 	if err != nil {
 		return nil, err
 	}
+	defer caller.httpClient.CloseIdleConnections()
 
 	blockHash, err := resolveBlockHash(ctx, caller, height, hash)
 	if err != nil {
@@ -229,6 +231,7 @@ func (f *rpcDevnetBlockFetcher) FetchRecentBlocks(ctx context.Context, node devn
 	if err != nil {
 		return nil, err
 	}
+	defer caller.httpClient.CloseIdleConnections()
 
 	if limit < 1 {
 		limit = 1
