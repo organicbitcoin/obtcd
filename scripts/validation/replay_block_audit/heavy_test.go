@@ -69,3 +69,39 @@ func TestHeavyBlockSampleOnceAndOnlyInRange(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointREAPStatistics(t *testing.T) {
+	id := testNet.GenesisHash.String()
+	sample := heavyReapBlock{Height: 201, Inputs: 200, TxID: id}
+	for name, edit := range map[string]func(*auditSummary){
+		"exceeds blocks": func(s *auditSummary) { s.ReapBlocks = 4 },
+		"no inputs":      func(s *auditSummary) { s.MaxReapInputs = 0 },
+		"only coinbase":  func(s *auditSummary) { s.MaxBlockTxs = 1 },
+		"more samples than blocks": func(s *auditSummary) {
+			s.ReapBlocks = 1
+			s.HeavyReapBlocks = append(s.HeavyReapBlocks, heavyReapBlock{202, 200, id})
+		},
+		"duplicate height": func(s *auditSummary) { s.HeavyReapBlocks = append(s.HeavyReapBlocks, sample) },
+		"earlier height":   func(s *auditSummary) { s.HeavyReapBlocks = append(s.HeavyReapBlocks, heavyReapBlock{200, 200, id}) },
+		"before range":     func(s *auditSummary) { s.HeavyReapBlocks[0].Height = 199 },
+		"future":           func(s *auditSummary) { s.HeavyReapBlocks[0].Height = 203 },
+		"zero":             func(s *auditSummary) { s.HeavyReapBlocks[0].Inputs = 0 },
+		"exceeds max":      func(s *auditSummary) { s.HeavyReapBlocks[0].Inputs++ },
+		"malformed ID":     func(s *auditSummary) { s.HeavyReapBlocks[0].TxID = "01" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp := auditCheckpoint{StartHeight: 200, EndHeight: 205, TipHeight: 206, CompletedHeight: 202}
+			cp.Report.Summary = auditSummary{
+				StartHeight: 200, EndHeight: 205, TipHeight: 206, AuditedBlocks: 3,
+				ReapBlocks: 2, MaxReapInputs: 200, MaxBlockTxs: 3, HeavyReapBlocks: []heavyReapBlock{sample},
+			}
+			if err := cp.validateSummary(); err != nil {
+				t.Fatalf("valid sample: %v", err)
+			}
+			edit(&cp.Report.Summary)
+			if err := cp.validateSummary(); err == nil {
+				t.Errorf("accepted %+v", cp.Report.Summary)
+			}
+		})
+	}
+}

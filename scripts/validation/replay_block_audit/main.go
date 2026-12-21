@@ -829,9 +829,21 @@ func (cp *auditCheckpoint) validateSummary() error {
 		s.AuditedBlocks != count {
 		return errors.New("checkpoint report does not match the saved block range")
 	}
-	if s.ReapBlocks < 0 || s.MaxReapInputs < 0 || s.MaxBlockTxs < 0 ||
-		(s.ReapBlocks == 0 && (s.MaxReapInputs != 0 || len(s.HeavyReapBlocks) > 0)) {
+	if s.ReapBlocks < 0 || s.ReapBlocks > count || s.MaxReapInputs < 0 || s.MaxBlockTxs < 0 ||
+		(count == 0 && s.MaxBlockTxs != 0) || int64(len(s.HeavyReapBlocks)) > s.ReapBlocks ||
+		(s.ReapBlocks == 0 && s.MaxReapInputs != 0) ||
+		(s.ReapBlocks > 0 && (s.MaxReapInputs == 0 || s.MaxBlockTxs < 2)) {
 		return errors.New("invalid checkpoint block statistics")
+	}
+	for i, row := range s.HeavyReapBlocks {
+		if row.Height < cp.StartHeight || row.Height > cp.CompletedHeight ||
+			(i > 0 && row.Height <= s.HeavyReapBlocks[i-1].Height) ||
+			row.Inputs <= 0 || row.Inputs > s.MaxReapInputs {
+			return fmt.Errorf("invalid checkpoint heavy REAP block %d", i)
+		}
+		if _, err := parseFullHash(row.TxID); err != nil {
+			return fmt.Errorf("checkpoint heavy REAP block %d transaction: %w", i, err)
+		}
 	}
 	// Subtraction after ordering avoids overflow on inconsistent totals.
 	if s.ConsensusIssueCount < 0 || s.ConsensusIssueCount > s.IssueCount ||
