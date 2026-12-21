@@ -203,9 +203,13 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	nodeNum := numTestInstances
 	numTestInstances++
 
-	if handlers == nil {
-		handlers = &rpcclient.NotificationHandlers{}
+	// A caller may use the same handlers for several nodes. Attach the
+	// wallet only to this harness's copy of the callback table.
+	var callbacks rpcclient.NotificationHandlers
+	if handlers != nil {
+		callbacks = *handlers
 	}
+	handlers = &callbacks
 
 	// If a handler for the OnFilteredBlock{Connected,Disconnected} callback
 	// callback has already been set, then create a wrapper callback which
@@ -347,6 +351,7 @@ func (h *Harness) tearDown() error {
 		h.BatchClient.WaitForShutdown()
 	}
 
+	h.wallet.Stop()
 	if err := h.node.shutdown(); err != nil {
 		return err
 	}
@@ -381,8 +386,8 @@ func (h *Harness) connectRPCClient() error {
 	var client, batchClient *rpcclient.Client
 	var err error
 
-	rpcConf := h.node.config.rpcConnConfig()
-	batchConf := h.node.config.rpcConnConfig()
+	rpcConf := h.RPCConfig()
+	batchConf := h.RPCConfig()
 	batchConf.HTTPPostMode = true
 	for i := 0; i < h.MaxConnRetries; i++ {
 		if i > 0 {
@@ -478,7 +483,9 @@ func (h *Harness) UnlockOutputs(inputs []*wire.TxIn) {
 // potential RPC clients created within tests to connect to a given test
 // harness instance.
 func (h *Harness) RPCConfig() rpcclient.ConnConfig {
-	return h.node.config.rpcConnConfig()
+	cfg := h.node.config.rpcConnConfig()
+	cfg.Params = h.ActiveNet.Name
+	return cfg
 }
 
 // P2PAddress returns the harness' P2P listening address. This allows potential

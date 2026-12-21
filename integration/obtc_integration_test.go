@@ -39,6 +39,7 @@ func TestOBTCREAPEndToEnd(t *testing.T) {
 		require.NoError(t, r.TearDown())
 	})
 
+	require.Equal(t, chaincfg.ObtcRegTestParams.Name, r.RPCConfig().Params)
 	height, err := r.Client.GetBlockCount()
 	require.NoError(t, err)
 	require.EqualValues(t, 144, height)

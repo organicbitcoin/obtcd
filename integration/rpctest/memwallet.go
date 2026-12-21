@@ -129,6 +129,9 @@ type memWallet struct {
 	chainUpdates      []*chainUpdate
 	chainUpdateSignal chan struct{}
 	chainMtx          sync.Mutex
+	chainStarted      bool
+	chainStopped      bool
+	chainWG           sync.WaitGroup
 
 	net *chaincfg.Params
 
@@ -149,7 +152,7 @@ func newMemWallet(net *chaincfg.Params, harnessID uint32) (*memWallet, error) {
 
 	hdRoot, err := hdkeychain.NewMaster(harnessHDSeed[:], net)
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 
 	// The first child key from the hd root is reserved as the coinbase
@@ -181,14 +184,51 @@ func newMemWallet(net *chaincfg.Params, harnessID uint32) (*memWallet, error) {
 		hdRoot:            hdRoot,
 		addrs:             addrs,
 		utxos:             make(map[wire.OutPoint]*utxo),
-		chainUpdateSignal: make(chan struct{}),
+		chainUpdateSignal: make(chan struct{}, 1),
 		reorgJournal:      make(map[int32]*undoEntry),
 	}, nil
 }
 
 // Start launches all goroutines required for the wallet to function properly.
 func (m *memWallet) Start() {
+	m.chainMtx.Lock()
+	defer m.chainMtx.Unlock()
+	if m.chainStarted || m.chainStopped {
+		return
+	}
+	m.chainStarted = true
+	m.chainWG.Add(1)
 	go m.chainSyncer()
+}
+
+// Stop prevents new callbacks from queuing work and waits for the syncer
+// to drain accepted updates. A harness can be torn down before SetUp.
+func (m *memWallet) Stop() {
+	m.chainMtx.Lock()
+	if !m.chainStopped {
+		m.chainStopped = true
+		close(m.chainUpdateSignal)
+		if !m.chainStarted {
+			m.chainUpdates = nil
+		}
+	}
+	m.chainMtx.Unlock()
+	m.chainWG.Wait()
+}
+
+// queueUpdate only needs to wake the syncer once per pending batch. The
+// RPC reader must not wait on the wallet lock while a wallet RPC is in flight.
+func (m *memWallet) queueUpdate(update *chainUpdate) {
+	m.chainMtx.Lock()
+	defer m.chainMtx.Unlock()
+	if m.chainStopped {
+		return
+	}
+	m.chainUpdates = append(m.chainUpdates, update)
+	select {
+	case m.chainUpdateSignal <- struct{}{}:
+	default:
+	}
 }
 
 // SyncedHeight returns the height the wallet is known to be synced to.
@@ -210,19 +250,9 @@ func (m *memWallet) SetRPCClient(rpcClient *rpcclient.Client) {
 // connected to the main chain. It queues the update for the chain syncer,
 // calling the private version in sequential order.
 func (m *memWallet) IngestBlock(height int32, header *wire.BlockHeader, filteredTxns []*btcutil.Tx) {
-	// Append this new chain update to the end of the queue of new chain
-	// updates.
-	m.chainMtx.Lock()
-	m.chainUpdates = append(m.chainUpdates, &chainUpdate{height,
-		filteredTxns, true})
-	m.chainMtx.Unlock()
-
-	// Launch a goroutine to signal the chainSyncer that a new update is
-	// available. We do this in a new goroutine in order to avoid blocking
-	// the main loop of the rpc client.
-	go func() {
-		m.chainUpdateSignal <- struct{}{}
-	}()
+	m.queueUpdate(&chainUpdate{
+		blockHeight: height, filteredTxns: filteredTxns, isConnect: true,
+	})
 }
 
 // ingestBlock updates the wallet's internal utxo state based on the outputs
@@ -254,24 +284,22 @@ func (m *memWallet) ingestBlock(update *chainUpdate) {
 //
 // NOTE: This MUST be run as a goroutine.
 func (m *memWallet) chainSyncer() {
-	var update *chainUpdate
-
+	defer m.chainWG.Done()
 	for range m.chainUpdateSignal {
-		// A new update is available, so pop the new chain update from
-		// the front of the update queue.
 		m.chainMtx.Lock()
-		update = m.chainUpdates[0]
-		m.chainUpdates[0] = nil // Set to nil to prevent GC leak.
-		m.chainUpdates = m.chainUpdates[1:]
+		updates := m.chainUpdates
+		m.chainUpdates = nil
 		m.chainMtx.Unlock()
 
-		m.Lock()
-		if update.isConnect {
-			m.ingestBlock(update)
-		} else {
-			m.unwindBlock(update)
+		for _, update := range updates {
+			m.Lock()
+			if update.isConnect {
+				m.ingestBlock(update)
+			} else {
+				m.unwindBlock(update)
+			}
+			m.Unlock()
 		}
-		m.Unlock()
 	}
 }
 
@@ -331,33 +359,28 @@ func (m *memWallet) evalInputs(inputs []*wire.TxIn, undo *undoEntry) {
 // disconnected from the main chain. It queues the update for the chain syncer,
 // calling the private version in sequential order.
 func (m *memWallet) UnwindBlock(height int32, header *wire.BlockHeader) {
-	// Append this new chain update to the end of the queue of new chain
-	// updates.
-	m.chainMtx.Lock()
-	m.chainUpdates = append(m.chainUpdates, &chainUpdate{height,
-		nil, false})
-	m.chainMtx.Unlock()
-
-	// Launch a goroutine to signal the chainSyncer that a new update is
-	// available. We do this in a new goroutine in order to avoid blocking
-	// the main loop of the rpc client.
-	go func() {
-		m.chainUpdateSignal <- struct{}{}
-	}()
+	m.queueUpdate(&chainUpdate{blockHeight: height})
 }
 
 // unwindBlock undoes the effect that a particular block had on the wallet's
 // internal utxo state.
 func (m *memWallet) unwindBlock(update *chainUpdate) {
 	undo := m.reorgJournal[update.blockHeight]
+	// Only the current tip can be undone. Ignore duplicate disconnects
+	// and notifications for blocks outside the wallet's journal.
+	if undo == nil || update.blockHeight != m.currentHeight {
+		return
+	}
 
+	// Restore spent outputs first. A parent output spent by a child in
+	// this same block appears in both sets and must end up absent.
+	maps.Copy(m.utxos, undo.utxosDestroyed)
 	for _, utxo := range undo.utxosCreated {
 		delete(m.utxos, utxo)
 	}
 
-	maps.Copy(m.utxos, undo.utxosDestroyed)
-
 	delete(m.reorgJournal, update.blockHeight)
+	m.currentHeight--
 }
 
 // newAddress returns a new address from the wallet's hd key chain.  It also
