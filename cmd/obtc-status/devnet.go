@@ -5,7 +5,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -305,7 +304,7 @@ func resolveBlockHash(ctx context.Context, caller rpcCaller, height, hash string
 	return checkedBlockHash(blockHash)
 }
 
-func fetchPrettyBlockJSON(ctx context.Context, caller *jsonRPCCaller, blockHash string, mode devnetBlockViewMode) (string, error) {
+func fetchPrettyBlockJSON(ctx context.Context, caller rpcCaller, blockHash string, mode devnetBlockViewMode) (string, error) {
 	switch normalizeDevnetBlockViewMode(mode) {
 	case devnetBlockViewModeRPC:
 		var block interface{}
@@ -320,11 +319,12 @@ func fetchPrettyBlockJSON(ctx context.Context, caller *jsonRPCCaller, blockHash 
 		return string(payload), nil
 
 	case devnetBlockViewModeRaw:
-		var rawHex string
-		if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
+		block, err := fetchRawBlock(ctx, caller, blockHash)
+		if err != nil {
 			return "", err
 		}
-		return renderRawBlockPrettyJSON(rawHex)
+		payload, err := json.MarshalIndent(makeRawBlockJSON(block), "", "  ")
+		return string(payload), err
 
 	default:
 		return "", fmt.Errorf("unsupported block view mode %q", mode)
@@ -388,25 +388,6 @@ type rawScriptPayloadJSON struct {
 	Hex       string `json:"hex"`
 	Text      string `json:"text,omitempty"`
 	ScriptASM string `json:"script_asm,omitempty"`
-}
-
-func renderRawBlockPrettyJSON(rawHex string) (string, error) {
-	rawBytes, err := hex.DecodeString(strings.TrimSpace(rawHex))
-	if err != nil {
-		return "", fmt.Errorf("decode raw block hex: %w", err)
-	}
-
-	var msgBlock wire.MsgBlock
-	if err := msgBlock.Deserialize(bytes.NewReader(rawBytes)); err != nil {
-		return "", fmt.Errorf("deserialize raw block: %w", err)
-	}
-
-	blockJSON := makeRawBlockJSON(&msgBlock)
-	payload, err := json.MarshalIndent(blockJSON, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(payload), nil
 }
 
 func makeRawBlockJSON(block *wire.MsgBlock) rawBlockJSON {
