@@ -1026,14 +1026,21 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 	a.auditExpiryCommitment(block.Transactions[0], height, blockHashStr, preStateRoot)
 
 	expectedReapInputs := a.expectedReapInputs(height)
+	reapActive := a.expiryParams != nil && height >= a.expiryParams.EnableAtHeight
 	reapCount := 0
 	for i, tx := range block.Transactions {
-		txHashStr := tx.TxHash().String()
-		isReap := reap.IsLikelyREAPTx(tx)
-		if i > 0 && isReap {
+		isReap := reapActive && i > 0 && reap.IsLikelyREAPTx(tx)
+		if isReap {
+			txHashStr := tx.TxHash().String()
 			reapCount++
+			if reapCount == 2 && height >= a.expiryParams.ReapConsensusAtHeight {
+				a.addIssue("consensus", height, blockHashStr, txHashStr,
+					"multiple_reap_txs", "block contains more than one REAP transaction")
+			}
 			if countInReport {
-				a.report.Summary.ReapBlocks++
+				if reapCount == 1 {
+					a.report.Summary.ReapBlocks++
+				}
 				if len(tx.TxIn) > a.report.Summary.MaxReapInputs {
 					a.report.Summary.MaxReapInputs = len(tx.TxIn)
 				}
@@ -1046,12 +1053,7 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 				}
 			}
 		}
-		if reapCount > 1 {
-			a.addIssue("consensus", height, blockHashStr, txHashStr,
-				"multiple_reap_txs", "block contains more than one REAP transaction")
-		}
-
-		a.auditTransaction(tx, height, blockHashStr)
+		a.auditTransaction(tx, height, blockHashStr, isReap)
 		if isReap {
 			a.auditReapTx(tx, height, blockHashStr, expectedReapInputs)
 		}
@@ -1091,12 +1093,11 @@ func (a *replayAuditor) auditExpiryCommitment(coinbase *wire.MsgTx, height int32
 	}
 }
 
-func (a *replayAuditor) auditTransaction(tx *wire.MsgTx, height int32, blockHash string) {
+func (a *replayAuditor) auditTransaction(tx *wire.MsgTx, height int32, blockHash string, isReap bool) {
 	if blockchain.IsCoinBaseTx(tx) {
 		return
 	}
 
-	isReap := reap.IsLikelyREAPTx(tx)
 	for _, txIn := range tx.TxIn {
 		utxo, ok := a.liveUTXOs[txIn.PreviousOutPoint]
 		if !ok {
