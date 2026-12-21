@@ -532,6 +532,14 @@ func (c *Client) GetBlockChainInfo() (*btcjson.GetBlockChainInfoResult, error) {
 	return c.GetBlockChainInfoAsync().Receive()
 }
 
+// An empty filter still includes its element count (00).
+func decodeFilter(s string) ([]byte, error) {
+	if s == "" {
+		return nil, fmt.Errorf("missing serialized filter")
+	}
+	return hex.DecodeString(s)
+}
+
 // FutureGetBlockFilterResult is a future promise to deliver the result of a
 // GetBlockFilterAsync RPC invocation (or an applicable error).
 type FutureGetBlockFilterResult chan *Response
@@ -539,18 +547,17 @@ type FutureGetBlockFilterResult chan *Response
 // Receive waits for the Response promised by the future and returns block filter
 // result provided by the server.
 func (r FutureGetBlockFilterResult) Receive() (*btcjson.GetBlockFilterResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.GetBlockFilterResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var blockFilter btcjson.GetBlockFilterResult
-	err = json.Unmarshal(res, &blockFilter)
-	if err != nil {
+	if _, err := decodeChainHash(result.Header); err != nil {
 		return nil, err
 	}
-
-	return &blockFilter, nil
+	if _, err := decodeFilter(result.Filter); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // GetBlockFilterAsync returns an instance of a type that can be used to get the
@@ -1187,30 +1194,16 @@ type FutureGetCFilterResult chan *Response
 // Receive waits for the Response promised by the future and returns the raw
 // filter requested from the server given its block hash.
 func (r FutureGetCFilterResult) Receive() (*wire.MsgCFilter, error) {
-	res, err := ReceiveFuture(r)
+	encoded, err := receiveJSON[string](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var filterHex string
-	err = json.Unmarshal(res, &filterHex)
+	data, err := decodeFilter(encoded)
 	if err != nil {
 		return nil, err
 	}
-
-	// Decode the serialized cf hex to raw bytes.
-	serializedFilter, err := hex.DecodeString(filterHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Assign the filter bytes to the correct field of the wire message.
-	// We aren't going to set the block hash or extended flag, since we
-	// don't actually get that back in the RPC response.
-	var msgCFilter wire.MsgCFilter
-	msgCFilter.Data = serializedFilter
-	return &msgCFilter, nil
+	// Only the filter bytes are returned by this RPC.
+	return &wire.MsgCFilter{Data: data}, nil
 }
 
 // GetCFilterAsync returns an instance of a type that can be used to get the
@@ -1220,12 +1213,10 @@ func (r FutureGetCFilterResult) Receive() (*wire.MsgCFilter, error) {
 // See GetCFilter for the blocking version and more details.
 func (c *Client) GetCFilterAsync(blockHash *chainhash.Hash,
 	filterType wire.FilterType) FutureGetCFilterResult {
-	hash := ""
-	if blockHash != nil {
-		hash = blockHash.String()
+	if blockHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing block hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetCFilterCmd(hash, filterType)
+	cmd := btcjson.NewGetCFilterCmd(blockHash.String(), filterType)
 	return c.SendCmd(cmd)
 }
 
@@ -1242,28 +1233,11 @@ type FutureGetCFilterHeaderResult chan *Response
 // Receive waits for the Response promised by the future and returns the raw
 // filter header requested from the server given its block hash.
 func (r FutureGetCFilterHeaderResult) Receive() (*wire.MsgCFHeaders, error) {
-	res, err := ReceiveFuture(r)
+	header, err := receiveHash(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var headerHex string
-	err = json.Unmarshal(res, &headerHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Assign the decoded header into a hash
-	headerHash, err := chainhash.NewHashFromStr(headerHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Assign the hash to a headers message and return it.
-	msgCFHeaders := wire.MsgCFHeaders{PrevFilterHeader: *headerHash}
-	return &msgCFHeaders, nil
-
+	return &wire.MsgCFHeaders{PrevFilterHeader: *header}, nil
 }
 
 // GetCFilterHeaderAsync returns an instance of a type that can be used to get
@@ -1273,12 +1247,10 @@ func (r FutureGetCFilterHeaderResult) Receive() (*wire.MsgCFHeaders, error) {
 // See GetCFilterHeader for the blocking version and more details.
 func (c *Client) GetCFilterHeaderAsync(blockHash *chainhash.Hash,
 	filterType wire.FilterType) FutureGetCFilterHeaderResult {
-	hash := ""
-	if blockHash != nil {
-		hash = blockHash.String()
+	if blockHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing block hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetCFilterHeaderCmd(hash, filterType)
+	cmd := btcjson.NewGetCFilterHeaderCmd(blockHash.String(), filterType)
 	return c.SendCmd(cmd)
 }
 
