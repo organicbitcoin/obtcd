@@ -29,9 +29,10 @@ func TestOptInSelectionSeparatesGlobalPrefixFromPolicy(t *testing.T) {
 			one := addTestOutput(a, 0, 1, 1)
 			two := addTestOutput(a, 1, 2, 1)
 			three := addTestOutput(a, 2, 3, 1)
-			if tc.skip == 1 {
+			switch tc.skip {
+			case 1:
 				one, two = two, three
-			} else if tc.skip == 2 {
+			case 2:
 				two = three
 			}
 			tx := markerTx(t, 200, one, two)
