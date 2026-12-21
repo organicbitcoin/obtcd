@@ -251,19 +251,7 @@ type FutureGetNetworkInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns data about
 // the current network.
 func (r FutureGetNetworkInfoResult) Receive() (*btcjson.GetNetworkInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of getpeerinfo result objects.
-	var networkInfo btcjson.GetNetworkInfoResult
-	err = json.Unmarshal(res, &networkInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return &networkInfo, nil
+	return receiveJSON[*btcjson.GetNetworkInfoResult](r)
 }
 
 // GetNetworkInfoAsync returns an instance of a type that can be used to get the

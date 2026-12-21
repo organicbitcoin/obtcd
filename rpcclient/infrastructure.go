@@ -1220,6 +1220,9 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	switch err := err.(type) {
 	// Parse the btcd version and cache it.
 	case nil:
+		if info.Version <= 0 {
+			return nil, errors.New("invalid getinfo version")
+		}
 		log.Debugf("Detected btcd version: %v", info.Version)
 		version := parseBtcdVersion(info.Version)
 		c.backendVersion = version
@@ -1229,12 +1232,11 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	// we actually ran into an error.
 	case *btcjson.RPCError:
 		if err.Code != btcjson.ErrRPCMethodNotFound.Code {
-			return nil, fmt.Errorf("unable to detect btcd version: "+
-				"%v", err)
+			return nil, fmt.Errorf("unable to detect btcd version: %w", err)
 		}
 
 	default:
-		return nil, fmt.Errorf("unable to detect btcd version: %v", err)
+		return nil, fmt.Errorf("unable to detect btcd version: %w", err)
 	}
 
 	// Since the GetInfo method was not found, we assume the client is
@@ -1244,10 +1246,13 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 		btcjson.NewGetNetworkInfoCmd(), false,
 	)).Receive()
 	if err != nil {
-		return nil, fmt.Errorf("unable to detect bitcoind version: %v",
-			err)
+		return nil, fmt.Errorf("unable to detect bitcoind version: %w", err)
 	}
 
+	// A partial reply must not select a feature set until reconnect.
+	if strings.TrimSpace(networkInfo.SubVersion) == "" {
+		return nil, errors.New("missing subversion in getnetworkinfo reply")
+	}
 	// Parse the bitcoind version and cache it.
 	log.Debugf("Detected bitcoind version: %v", networkInfo.SubVersion)
 	version := parseBitcoindVersion(networkInfo.SubVersion)

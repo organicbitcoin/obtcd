@@ -1,8 +1,12 @@
 package rpcclient
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/stretchr/testify/require"
 )
 
@@ -164,4 +168,61 @@ func TestBitcoindNumericVersionBoundaries(t *testing.T) {
 	} {
 		require.Equal(t, want, parseBitcoindVersion(version), version)
 	}
+}
+
+func TestBackendProbeRecovery(t *testing.T) {
+	for _, bad := range []string{"null", "{}", `{"version":null}`, `{"version":-1}`} {
+		client := scriptedRPC(t, rpcStep{"getinfo", "[]", bad}, rpcStep{"getinfo", "[]", `{"version":240100}`})
+		version, err := client.BackendVersion()
+		require.Error(t, err, bad)
+		require.Nil(t, version)
+
+		// One successful probe should serve every concurrent reader.
+		results := make(chan error, 20)
+		for i := 0; i < cap(results); i++ {
+			go func() {
+				got, err := client.BackendVersion()
+				if err == nil && got != BtcdPost2401 {
+					err = fmt.Errorf("unexpected version %v", got)
+				}
+				results <- err
+			}()
+		}
+		for i := 0; i < cap(results); i++ {
+			require.NoError(t, awaitRPC(t, results))
+		}
+	}
+}
+
+func TestBackendProbeErrors(t *testing.T) {
+	client := newPostClient(t, false, func(*http.Request) (*http.Response, error) {
+		return postResponse(`{"id":1,"error":{"code":-28,"message":"starting"}}`), nil
+	})
+	_, err := client.BackendVersion()
+	var rpcErr *btcjson.RPCError
+	require.ErrorAs(t, err, &rpcErr)
+	require.EqualValues(t, -28, rpcErr.Code)
+	client.Shutdown()
+	_, err = client.BackendVersion()
+	require.ErrorIs(t, err, ErrClientShutdown)
+}
+
+func TestBackendIncompleteCoreProbe(t *testing.T) {
+	client := newPostClient(t, false, func(req *http.Request) (*http.Response, error) {
+		var call btcjson.Request
+		if err := json.NewDecoder(req.Body).Decode(&call); err != nil {
+			return nil, err
+		}
+		switch call.Method {
+		case "getinfo":
+			return postResponse(`{"error":{"code":-32601,"message":"method not found"}}`), nil
+		case "getnetworkinfo":
+			return postResponse(fmt.Sprintf(`{"id":%v,"result":{}}`, call.ID)), nil
+		default:
+			return nil, fmt.Errorf("unexpected method %s", call.Method)
+		}
+	})
+	version, err := client.BackendVersion()
+	require.Error(t, err)
+	require.Nil(t, version)
 }

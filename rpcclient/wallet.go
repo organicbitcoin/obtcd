@@ -2578,19 +2578,7 @@ type FutureGetInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the info
 // provided by the server.
 func (r FutureGetInfoResult) Receive() (*btcjson.InfoWalletResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a getinfo result object.
-	var infoRes btcjson.InfoWalletResult
-	err = json.Unmarshal(res, &infoRes)
-	if err != nil {
-		return nil, err
-	}
-
-	return &infoRes, nil
+	return receiveJSON[*btcjson.InfoWalletResult](r, "version")
 }
 
 // GetInfoAsync returns an instance of a type that can be used to get the result
