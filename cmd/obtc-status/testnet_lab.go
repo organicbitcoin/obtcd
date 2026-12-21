@@ -318,7 +318,7 @@ func (s *testnetLabServer) handleLabExpiryIndexHTML(w http.ResponseWriter, r *ht
 		http.NotFound(w, r)
 		return
 	}
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -375,7 +375,7 @@ func (s *testnetLabServer) handleLabExpiryIndexHTML(w http.ResponseWriter, r *ht
 }
 
 func (s *testnetLabServer) handleLabExpiryIndexJSON(w http.ResponseWriter, r *http.Request) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -406,7 +406,7 @@ func (s *testnetLabServer) handleLabReapHTML(w http.ResponseWriter, r *http.Requ
 		http.NotFound(w, r)
 		return
 	}
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -459,7 +459,7 @@ func (s *testnetLabServer) handleLabReapHTML(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *testnetLabServer) handleLabReapJSON(w http.ResponseWriter, r *http.Request) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -494,7 +494,7 @@ func (s *testnetLabServer) handleLabCommitmentHTML(w http.ResponseWriter, r *htt
 		http.NotFound(w, r)
 		return
 	}
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -536,7 +536,7 @@ func (s *testnetLabServer) handleLabCommitmentHTML(w http.ResponseWriter, r *htt
 }
 
 func (s *testnetLabServer) handleLabCommitmentJSON(w http.ResponseWriter, r *http.Request) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -558,7 +558,7 @@ func (s *testnetLabServer) handleLabCommitmentJSON(w http.ResponseWriter, r *htt
 }
 
 func (s *testnetLabServer) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if _, _, err := readLabManifest(s.manifestPath); err != nil {
+	if _, _, err := s.currentManifest(); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -701,7 +701,7 @@ func (s *testnetLabServer) snapshotWithTimeout(ctx context.Context) (*testnetLab
 }
 
 func (s *testnetLabServer) collectSnapshot(ctx context.Context) (*testnetLabSnapshot, error) {
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +796,7 @@ func (s *testnetLabServer) collectWallets(ctx context.Context, wallets []labWall
 }
 
 func (s *testnetLabServer) collectLogSummaries() ([]labLogSummary, error) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		return nil, err
 	}
@@ -1180,6 +1180,26 @@ func findLabNode(nodes []labNode, name string) (labNode, error) {
 		}
 	}
 	return labNode{}, fmt.Errorf("node %q not found", name)
+}
+
+// Each dashboard request reads a fresh manifest so operators can
+// correct the file without restarting the server.
+func (s *testnetLabServer) currentManifest() (*labManifest, []string, error) {
+	manifest, warnings, err := readLabManifest(s.manifestPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if name := s.cfg.NetworkName; name != "" && manifest.Network != name {
+		return nil, nil, fmt.Errorf("lab manifest network %q differs from configured network %q", manifest.Network, name)
+	}
+	names := make(map[string]bool)
+	for _, node := range manifest.Nodes {
+		if node.Name == "" || strings.TrimSpace(node.Name) != node.Name || names[node.Name] {
+			return nil, nil, fmt.Errorf("invalid or duplicate lab node name %q", node.Name)
+		}
+		names[node.Name] = true
+	}
+	return manifest, warnings, nil
 }
 
 func readLabManifest(path string) (*labManifest, []string, error) {
