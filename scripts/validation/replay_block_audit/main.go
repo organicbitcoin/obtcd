@@ -109,7 +109,7 @@ type auditCheckpoint struct {
 	StartHeight        int32            `json:"start_height"`
 	EndHeight          int32            `json:"end_height"`
 	TipHeight          int32            `json:"tip_height"`
-	CheckReapSelection bool             `json:"check_reap_selection"`
+	CheckReapSelection *bool            `json:"check_reap_selection"`
 	CompletedHeight    int32            `json:"completed_height"`
 	PrevHash           string           `json:"prev_hash,omitempty"`
 	Accumulator        string           `json:"accumulator"`
@@ -672,7 +672,7 @@ func saveCheckpoint(cfg *config, a *replayAuditor, completedHeight, tipHeight in
 		StartHeight:        cfg.StartHeight,
 		EndHeight:          cfg.EndHeight,
 		TipHeight:          tipHeight,
-		CheckReapSelection: cfg.CheckReapSelection,
+		CheckReapSelection: &cfg.CheckReapSelection,
 		CompletedHeight:    completedHeight,
 		PrevHash:           prevHash,
 		Accumulator:        hex.EncodeToString(accumulator),
@@ -693,6 +693,47 @@ func saveCheckpoint(cfg *config, a *replayAuditor, completedHeight, tipHeight in
 	return nil
 }
 
+func parseFullHash(s string) (*chainhash.Hash, error) {
+	hash, err := chainhash.NewHashFromStr(s)
+	if err != nil || hash.String() != s {
+		return nil, errors.New("expected a full lowercase hash")
+	}
+	return hash, nil
+}
+
+func (cp *auditCheckpoint) validateHeader(cfg *config, net *chaincfg.Params) (*chainhash.Hash, error) {
+	if cp.Version != 1 {
+		return nil, fmt.Errorf("unsupported checkpoint version %d", cp.Version)
+	}
+	if cp.Network != net.Name || cp.Report.Summary.Network != net.Name {
+		return nil, fmt.Errorf("checkpoint or report network does not match %q", net.Name)
+	}
+	if cp.StartHeight != cfg.StartHeight {
+		return nil, fmt.Errorf("checkpoint start height %d does not match %d", cp.StartHeight, cfg.StartHeight)
+	}
+	if cp.CheckReapSelection == nil || *cp.CheckReapSelection != cfg.CheckReapSelection {
+		return nil, errors.New("checkpoint check-reap-selection is missing or differs from the request")
+	}
+	// Intermediate checkpoints can precede the requested report range
+	// while the earlier UTXO state is being reconstructed.
+	if cp.StartHeight < 0 || cp.StartHeight > cp.EndHeight || cp.EndHeight > cp.TipHeight ||
+		cp.CompletedHeight < 0 || cp.CompletedHeight > cp.EndHeight || cp.CompletedHeight > cfg.EndHeight {
+		return nil, fmt.Errorf("invalid checkpoint range %d..%d, completed=%d, tip=%d, requested end=%d",
+			cp.StartHeight, cp.EndHeight, cp.CompletedHeight, cp.TipHeight, cfg.EndHeight)
+	}
+	if cp.LiveUTXOs == nil {
+		return nil, errors.New("checkpoint missing live UTXOs")
+	}
+	hash, err := parseFullHash(cp.PrevHash)
+	if err != nil {
+		return nil, fmt.Errorf("decode checkpoint previous hash: %w", err)
+	}
+	if cp.CompletedHeight == 0 && *hash != *net.GenesisHash {
+		return nil, errors.New("checkpoint genesis hash differs from selected network")
+	}
+	return hash, nil
+}
+
 func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replayAuditor, int32, error) {
 	path := filepath.Clean(cfg.CheckpointFile)
 	payload, err := os.ReadFile(path)
@@ -702,26 +743,15 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 	if err != nil {
 		return nil, -1, fmt.Errorf("read checkpoint: %w", err)
 	}
-	var cp auditCheckpoint
+	// Zero is a valid height. Preseed negative values so missing or null
+	// fields cannot be mistaken for an explicit genesis boundary.
+	cp := auditCheckpoint{StartHeight: -1, EndHeight: -1, TipHeight: -1, CompletedHeight: -1}
 	if err := json.Unmarshal(payload, &cp); err != nil {
 		return nil, -1, fmt.Errorf("decode checkpoint: %w", err)
 	}
-	if cp.Version != 1 {
-		return nil, -1, fmt.Errorf("unsupported checkpoint version %d", cp.Version)
-	}
-	if cp.Network != net.Name {
-		return nil, -1, fmt.Errorf("checkpoint network %q does not match %q", cp.Network, net.Name)
-	}
-	if cp.StartHeight != cfg.StartHeight {
-		return nil, -1, fmt.Errorf("checkpoint start height %d does not match %d", cp.StartHeight, cfg.StartHeight)
-	}
-	if cp.CheckReapSelection != cfg.CheckReapSelection {
-		return nil, -1, fmt.Errorf("checkpoint check-reap-selection=%v does not match %v",
-			cp.CheckReapSelection, cfg.CheckReapSelection)
-	}
-	if cp.CompletedHeight > cfg.EndHeight {
-		return nil, -1, fmt.Errorf("checkpoint completed height %d exceeds requested end %d",
-			cp.CompletedHeight, cfg.EndHeight)
+	prevHash, err := cp.validateHeader(cfg, net)
+	if err != nil {
+		return nil, -1, err
 	}
 
 	accumulatorBytes, err := hex.DecodeString(cp.Accumulator)
@@ -735,14 +765,6 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 	liveUTXOs, err := restoreCheckpointUTXOs(cp.LiveUTXOs)
 	if err != nil {
 		return nil, -1, err
-	}
-	var prevHash *chainhash.Hash
-	if cp.PrevHash != "" {
-		hash, err := chainhash.NewHashFromStr(cp.PrevHash)
-		if err != nil {
-			return nil, -1, fmt.Errorf("decode checkpoint prev hash: %w", err)
-		}
-		prevHash = hash
 	}
 	cp.Report.Summary.EndHeight = cfg.EndHeight
 	cp.Report.Summary.TipHeight = tipHeight
