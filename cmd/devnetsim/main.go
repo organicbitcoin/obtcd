@@ -327,12 +327,14 @@ func (s *simulator) syncChain() error {
 	return s.syncWallet(s.wallet)
 }
 
-func (s *simulator) mempoolCount() (int, error) {
-	hashes, err := s.client.GetRawMempool()
+// Summary output only needs the count. Wallet snapshots still read
+// individual transaction IDs to apply unconfirmed changes.
+func (s *simulator) mempoolCount() (int64, error) {
+	info, err := s.client.GetMempoolInfo()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("get mempool info: %w", err)
 	}
-	return len(hashes), nil
+	return info.Size, nil
 }
 
 func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
