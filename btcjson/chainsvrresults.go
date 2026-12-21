@@ -5,14 +5,13 @@
 package btcjson
 
 import (
-	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -832,9 +831,9 @@ type EstimateSmartFeeResult struct {
 var _ json.Unmarshaler = &FundRawTransactionResult{}
 
 type rawFundRawTransactionResult struct {
-	Transaction    string  `json:"hex"`
-	Fee            float64 `json:"fee"`
-	ChangePosition int     `json:"changepos"`
+	Transaction    string   `json:"hex"`
+	Fee            *float64 `json:"fee"`
+	ChangePosition *int     `json:"changepos"`
 }
 
 // FundRawTransactionResult is the result of the fundrawtransaction JSON-RPC call
@@ -856,23 +855,24 @@ func (f *FundRawTransactionResult) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	var msgTx wire.MsgTx
-	witnessErr := msgTx.Deserialize(bytes.NewReader(txBytes))
-	if witnessErr != nil {
-		legacyErr := msgTx.DeserializeNoWitness(bytes.NewReader(txBytes))
-		if legacyErr != nil {
-			return legacyErr
-		}
-	}
-
-	fee, err := btcutil.NewAmount(rawRes.Fee)
+	tx, err := rpcwire.DecodeDraft(txBytes)
 	if err != nil {
 		return err
 	}
-
-	f.Transaction = &msgTx
-	f.Fee = fee
-	f.ChangePosition = rawRes.ChangePosition
+	if rawRes.ChangePosition == nil || *rawRes.ChangePosition < -1 ||
+		*rawRes.ChangePosition >= len(tx.TxOut) {
+		return fmt.Errorf("missing or invalid change position")
+	}
+	if rawRes.Fee == nil || *rawRes.Fee < 0 || *rawRes.Fee*btcutil.SatoshiPerBitcoin >= 1<<63 {
+		return fmt.Errorf("missing or out-of-range funding fee")
+	}
+	fee, err := btcutil.NewAmount(*rawRes.Fee)
+	if err != nil {
+		return err
+	}
+	*f = FundRawTransactionResult{
+		Transaction: tx, Fee: fee, ChangePosition: *rawRes.ChangePosition,
+	}
 	return nil
 }
 
