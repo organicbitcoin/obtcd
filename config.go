@@ -505,7 +505,9 @@ func loadConfig() (*config, []string, error) {
 	preParser := newConfigParser(&preCfg, &serviceOpts, flags.HelpFlag|flags.PassDoubleDash)
 	positional, err := preParser.Parse()
 	if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-		fmt.Fprintln(os.Stdout, err)
+		if _, writeErr := fmt.Fprintln(os.Stdout, err); writeErr != nil {
+			return nil, nil, fmt.Errorf("write command help: %w", writeErr)
+		}
 		return nil, nil, err
 	}
 
@@ -707,7 +709,7 @@ func loadConfig() (*config, []string, error) {
 
 	// If mainnet is active, then we won't allow the stall handler to be
 	// disabled.
-	if selectedNet.Params.Net == wire.MainNet && cfg.DisableStallHandler {
+	if selectedNet.Net == wire.MainNet && cfg.DisableStallHandler {
 		str := "%s: stall handler cannot be disabled on mainnet"
 		err := fmt.Errorf(str, funcName)
 		fmt.Fprintln(os.Stderr, err)

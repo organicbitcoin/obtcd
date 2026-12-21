@@ -251,12 +251,25 @@ func TestNodeConfigLogPath(t *testing.T) {
 }
 
 func TestNodeConfigHelp(t *testing.T) {
-	previousArgs, previousLog := os.Args, logRotator
-	defer func() { os.Args, logRotator = previousArgs, previousLog }()
+	previousArgs, previousLog, previousStdout := os.Args, logRotator, os.Stdout
+	defer func() { os.Args, logRotator, os.Stdout = previousArgs, previousLog, previousStdout }()
 	logRotator = nil
 	for _, flag := range []string{"-h", "--help"} {
 		os.Args = []string{"obtcd", flag}
-		require.NoError(t, btcdMain(nil))
+		output, err := os.CreateTemp(t.TempDir(), "help")
+		require.NoError(t, err)
+		os.Stdout = output
+		err = btcdMain(nil)
+		require.NoError(t, output.Close())
+		require.NoError(t, err)
+		require.Nil(t, logRotator)
+		data, err := os.ReadFile(output.Name())
+		require.NoError(t, err)
+		require.Contains(t, string(data), "--obtcregtest")
+		require.Contains(t, strings.Join(strings.Fields(string(data)), " "), "1024 and 65535")
+
+		// Closed stdout must not produce a successful help exit.
+		require.ErrorIs(t, btcdMain(nil), os.ErrClosed)
 		require.Nil(t, logRotator)
 	}
 }
