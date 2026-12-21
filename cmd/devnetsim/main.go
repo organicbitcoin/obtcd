@@ -791,7 +791,7 @@ func runMiningAddr(args []string) error {
 		return err
 	}
 
-	km, err := loadKeyManager(cfg.stateFile, net, cfg.seedTag)
+	km, err := openKeyManager(cfg.stateFile, net, cfg.seedTag)
 	if err != nil {
 		return err
 	}
@@ -818,7 +818,7 @@ func runNewAddr(args []string) error {
 		return err
 	}
 
-	km, err := loadKeyManager(cfg.stateFile, net, cfg.seedTag)
+	km, err := openKeyManager(cfg.stateFile, net, cfg.seedTag)
 	if err != nil {
 		return err
 	}

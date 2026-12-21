@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/rand"
 	"sort"
 
@@ -110,7 +111,12 @@ type keyManager struct {
 	scripts   map[string]uint32
 }
 
-func loadKeyManager(statePath string, net *chaincfg.Params, seedTag string) (*keyManager, error) {
+// openKeyManager loads the address cursor without reconstructing the
+// wallet's history. Address-only commands need at most two entries.
+func openKeyManager(statePath string, net *chaincfg.Params, seedTag string) (*keyManager, error) {
+	if net == nil {
+		return nil, fmt.Errorf("missing wallet network")
+	}
 	seed := deriveSeed(seedTag)
 	root, err := hdkeychain.NewMaster(seed[:], net)
 	if err != nil {
@@ -130,6 +136,16 @@ func loadKeyManager(statePath string, net *chaincfg.Params, seedTag string) (*ke
 		scripts:   make(map[string]uint32),
 	}
 
+	return km, nil
+}
+
+// loadKeyManager also indexes all previously allocated scripts so
+// a wallet scan can recognize old outputs.
+func loadKeyManager(statePath string, net *chaincfg.Params, seedTag string) (*keyManager, error) {
+	km, err := openKeyManager(statePath, net, seedTag)
+	if err != nil {
+		return nil, err
+	}
 	for i := uint32(0); i < km.nextIndex; i++ {
 		if _, err := km.ensureAddress(i); err != nil {
 			return nil, err
@@ -174,6 +190,9 @@ func (km *keyManager) miningAddress() (btcutil.Address, error) {
 }
 
 func (km *keyManager) newAddress() (btcutil.Address, uint32, error) {
+	if km.nextIndex == math.MaxUint32 {
+		return nil, 0, fmt.Errorf("wallet address index exhausted")
+	}
 	index := km.nextIndex
 	addr, err := km.ensureAddress(index)
 	if err != nil {
@@ -188,6 +207,9 @@ func (km *keyManager) newAddresses(count int) ([]btcutil.Address, error) {
 		return nil, nil
 	}
 
+	if uint64(count) > uint64(math.MaxUint32-km.nextIndex) {
+		return nil, fmt.Errorf("wallet address index exhausted")
+	}
 	addrs := make([]btcutil.Address, 0, count)
 	for i := 0; i < count; i++ {
 		addr, _, err := km.newAddress()

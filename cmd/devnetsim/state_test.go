@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -122,4 +123,43 @@ func TestStateExistingSymlink(t *testing.T) {
 	got, err := loadKeyManager(name, km.net, "primary")
 	require.NoError(t, err)
 	require.Equal(t, km.nextIndex, got.nextIndex)
+}
+
+func TestAddressOnlyCommandsSkipHistory(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.json")
+	// The counter boundary must not be used to size or populate a cache
+	// when all we want is a single address.
+	raw := []byte(`{"next_index":4294967295}`)
+	require.NoError(t, os.WriteFile(file, raw, 0o600))
+	args := []string{"--statefile=" + file, "--network=obtcregtest"}
+	require.NoError(t, runMiningAddr(args))
+	require.ErrorContains(t, runNewAddr(args), "index exhausted")
+	after, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.Equal(t, raw, after)
+
+	km, err := openKeyManager(file, &chaincfg.ObtcRegTestParams, "primary")
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(km.addrs), 1)
+	km.nextIndex = math.MaxUint32 - 1
+	_, err = km.newAddresses(2)
+	require.ErrorContains(t, err, "index exhausted")
+	require.Equal(t, uint32(math.MaxUint32-1), km.nextIndex)
+	_, err = openKeyManager(file, nil, "primary")
+	require.ErrorContains(t, err, "network")
+}
+
+func TestAddressOnlyCommandsPersistIndex(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "state.json")
+	args := []string{"--statefile=" + file, "--network=obtc-regtest", "--seed-tag=sample"}
+	require.NoError(t, runMiningAddr(args))
+	require.NoFileExists(t, file)
+	require.NoError(t, runNewAddr(args))
+	require.NoError(t, runNewAddr(args))
+	km, err := loadKeyManager(file, &chaincfg.ObtcRegTestParams, "sample")
+	require.NoError(t, err)
+	require.EqualValues(t, 3, km.nextIndex)
+	require.Len(t, km.addrs, 3)
+	require.Len(t, km.scripts, 3)
+	require.NotEqual(t, km.addrs[1], km.addrs[2])
 }
