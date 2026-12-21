@@ -10,11 +10,33 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 )
+
+// RPC results contain full-width identifiers. The general-purpose hash
+// parser also accepts abbreviated user input, including the empty string.
+func decodeChainHash(value string) (*chainhash.Hash, error) {
+	if len(value) != chainhash.MaxHashStringSize {
+		return nil, fmt.Errorf("invalid RPC hash length %d", len(value))
+	}
+	return chainhash.NewHashFromStr(value)
+}
+
+func receiveBlockHash(future chan *Response) (*chainhash.Hash, error) {
+	res, err := ReceiveFuture(future)
+	if err != nil {
+		return nil, err
+	}
+	var value string
+	if err := json.Unmarshal(res, &value); err != nil {
+		return nil, err
+	}
+	return decodeChainHash(value)
+}
 
 // FutureGetBestBlockHashResult is a future promise to deliver the result of a
 // GetBestBlockAsync RPC invocation (or an applicable error).
@@ -23,18 +45,7 @@ type FutureGetBestBlockHashResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash of
 // the best block in the longest block chain.
 func (r FutureGetBestBlockHashResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var txHashStr string
-	err = json.Unmarshal(res, &txHashStr)
-	if err != nil {
-		return nil, err
-	}
-	return chainhash.NewHashFromStr(txHashStr)
+	return receiveBlockHash(r)
 }
 
 // GetBestBlockHashAsync returns an instance of a type that can be used to get
@@ -128,11 +139,29 @@ func (r FutureGetBlockResult) Receive() (*wire.MsgBlock, error) {
 
 	// Deserialize the block and return it.
 	var msgBlock wire.MsgBlock
-	err = msgBlock.Deserialize(bytes.NewReader(serializedBlock))
+	reader := bytes.NewReader(serializedBlock)
+	err = msgBlock.Deserialize(reader)
 	if err != nil {
 		return nil, err
 	}
+	if reader.Len() != 0 {
+		return nil, fmt.Errorf("getblock returned %d trailing bytes", reader.Len())
+	}
+	if r.hash != "" && msgBlock.BlockHash().String() != r.hash {
+		return nil, fmt.Errorf("getblock returned a different block than %s", r.hash)
+	}
 	return &msgBlock, nil
+}
+
+func checkBlockResultHash(value, requested string) error {
+	hash, err := decodeChainHash(value)
+	if err != nil {
+		return err
+	}
+	if requested != "" && hash.String() != requested {
+		return fmt.Errorf("getblock returned a different block than %s", requested)
+	}
+	return nil
 }
 
 // GetBlockAsync returns an instance of a type that can be used to get the
@@ -182,6 +211,9 @@ func (r FutureGetBlockVerboseResult) Receive() (*btcjson.GetBlockVerboseResult, 
 	var blockResult btcjson.GetBlockVerboseResult
 	err = json.Unmarshal(res, &blockResult)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkBlockResultHash(blockResult.Hash, r.hash); err != nil {
 		return nil, err
 	}
 	return &blockResult, nil
@@ -237,6 +269,9 @@ func (r FutureGetBlockVerboseTxResult) Receive() (*btcjson.GetBlockVerboseTxResu
 	if err != nil {
 		return nil, err
 	}
+	if err := checkBlockResultHash(blockResult.Hash, r.hash); err != nil {
+		return nil, err
+	}
 
 	return &blockResult, nil
 }
@@ -285,13 +320,16 @@ func (r FutureGetBlockCountResult) Receive() (int64, error) {
 		return 0, err
 	}
 
-	// Unmarshal the result as an int64.
-	var count int64
+	// A null count must not look like the valid genesis height.
+	var count *int64
 	err = json.Unmarshal(res, &count)
 	if err != nil {
 		return 0, err
 	}
-	return count, nil
+	if count == nil || *count < 0 {
+		return 0, fmt.Errorf("getblockcount returned a missing or negative height")
+	}
+	return *count, nil
 }
 
 // GetBlockCountAsync returns an instance of a type that can be used to get the
@@ -555,18 +593,7 @@ type FutureGetBlockHashResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash of
 // the block in the best block chain at the given height.
 func (r FutureGetBlockHashResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal the result as a string-encoded sha.
-	var txHashStr string
-	err = json.Unmarshal(res, &txHashStr)
-	if err != nil {
-		return nil, err
-	}
-	return chainhash.NewHashFromStr(txHashStr)
+	return receiveBlockHash(r)
 }
 
 // GetBlockHashAsync returns an instance of a type that can be used to get the
@@ -604,19 +631,22 @@ func (r FutureGetBlockHeaderResult) Receive() (*wire.BlockHeader, error) {
 		return nil, err
 	}
 
-	serializedBH, err := hex.DecodeString(bhHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Deserialize the blockheader and return it.
 	var bh wire.BlockHeader
-	err = bh.Deserialize(bytes.NewReader(serializedBH))
-	if err != nil {
+	if err := decodeBlockHeader(bhHex, &bh); err != nil {
 		return nil, err
 	}
+	return &bh, nil
+}
 
-	return &bh, err
+func decodeBlockHeader(value string, header *wire.BlockHeader) error {
+	if len(value) != hex.EncodedLen(wire.MaxBlockHeaderPayload) {
+		return fmt.Errorf("invalid RPC block header hex length %d", len(value))
+	}
+	serialized, err := hex.DecodeString(value)
+	if err != nil {
+		return err
+	}
+	return header.Deserialize(bytes.NewReader(serialized))
 }
 
 // GetBlockHeaderAsync returns an instance of a type that can be used to get the
@@ -658,6 +688,9 @@ func (r FutureGetBlockHeaderVerboseResult) Receive() (*btcjson.GetBlockHeaderVer
 	var bh btcjson.GetBlockHeaderVerboseResult
 	err = json.Unmarshal(res, &bh)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := decodeChainHash(bh.Hash); err != nil {
 		return nil, err
 	}
 
@@ -783,12 +816,14 @@ func (r FutureGetRawMempoolResult) Receive() ([]*chainhash.Hash, error) {
 		return nil, err
 	}
 
-	// Create a slice of ShaHash arrays from the string slice.
+	if txHashStrs == nil {
+		return nil, fmt.Errorf("getrawmempool returned null")
+	}
 	txHashes := make([]*chainhash.Hash, 0, len(txHashStrs))
-	for _, hashStr := range txHashStrs {
-		txHash, err := chainhash.NewHashFromStr(hashStr)
+	for i, hashStr := range txHashStrs {
+		txHash, err := decodeChainHash(hashStr)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("getrawmempool entry %d: %w", i, err)
 		}
 		txHashes = append(txHashes, txHash)
 	}
@@ -833,6 +868,14 @@ func (r FutureGetRawMempoolVerboseResult) Receive() (map[string]btcjson.GetRawMe
 	err = json.Unmarshal(res, &mempoolItems)
 	if err != nil {
 		return nil, err
+	}
+	if mempoolItems == nil {
+		return nil, fmt.Errorf("getrawmempool returned null")
+	}
+	for id := range mempoolItems {
+		if _, err := decodeChainHash(id); err != nil {
+			return nil, fmt.Errorf("getrawmempool entry: %w", err)
+		}
 	}
 	return mempoolItems, nil
 }
