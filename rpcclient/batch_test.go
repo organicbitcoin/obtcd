@@ -361,3 +361,30 @@ func TestBatchExplicitZeroID(t *testing.T) {
 		require.Equal(t, "7", string(replies[0].result))
 	}
 }
+
+func TestBulkReplyIDs(t *testing.T) {
+	future := FutureGetBulkResult(snapshotResult(`[
+		{"id":18446744073709551615,"result":7},
+		{"id":0,"result":null},
+		{"id":9,"error":{"code":-8,"message":"invalid"}}
+	]`))
+	got, err := future.Receive()
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, float64(7), got[^uint64(0)].Result)
+	require.Nil(t, got[0].Result)
+	require.EqualValues(t, -8, got[9].Error.Code)
+	empty, err := FutureGetBulkResult(snapshotResult(`[]`)).Receive()
+	require.NoError(t, err)
+	require.NotNil(t, empty)
+	require.Empty(t, empty)
+	for _, raw := range []string{
+		`null`, `{}`, `[null]`, `[{"result":1}]`, `[{"id":null,"result":1}]`,
+		`[{"id":"1","result":1}]`, `[{"id":0}]`, `[{"id":1,"result":1e500}]`,
+		`[{"id":1,"result":true},{"id":1,"error":{"code":-1,"message":"failed"}}]`,
+	} {
+		got, err := FutureGetBulkResult(snapshotResult(raw)).Receive()
+		require.Error(t, err, raw)
+		require.Nil(t, got)
+	}
+}

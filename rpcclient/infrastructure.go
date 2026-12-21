@@ -307,33 +307,40 @@ func (c *Client) trackRegisteredNtfns(cmd interface{}) {
 	}
 }
 
-// FutureGetBulkResult waits for the responses promised by the future
-// and returns them in a channel
+// FutureGetBulkResult is the legacy untyped bulk response API.
 type FutureGetBulkResult chan *Response
 
-// Receive waits for the response promised by the future and returns an map
-// of results by request id
+// Receive returns a map keyed by request ID. This API has no caller-provided
+// ID set, so a missing or ambiguous key invalidates the entire map.
 func (r FutureGetBulkResult) Receive() (BulkResult, error) {
-	m := make(BulkResult)
-	res, err := ReceiveFuture(r)
+	replies, err := receiveJSON[[]rpcReply](r)
 	if err != nil {
 		return nil, err
 	}
-	var arr []IndividualBulkResult
-	err = json.Unmarshal(res, &arr)
-	if err != nil {
-		return nil, err
+	results := make(BulkResult, len(replies))
+	for i, reply := range replies {
+		if reply.ID == nil {
+			return nil, fmt.Errorf("missing bulk response id at index %d", i)
+		}
+		id := *reply.ID
+		if _, ok := results[id]; ok {
+			return nil, fmt.Errorf("duplicate bulk response id %d", id)
+		}
+		entry := IndividualBulkResult{Id: id, Error: reply.Error}
+		if reply.Result != nil {
+			// Keep the legacy interface{} representation for callers.
+			if err := json.Unmarshal(reply.Result, &entry.Result); err != nil {
+				return nil, fmt.Errorf("bulk result for id %d: %w", id, err)
+			}
+		} else if reply.Error == nil {
+			return nil, fmt.Errorf("empty bulk response for id %d", id)
+		}
+		results[id] = entry
 	}
-
-	for _, results := range arr {
-		m[results.Id] = results
-	}
-
-	return m, nil
+	return results, nil
 }
 
-// IndividualBulkResult represents one result
-// from a bulk json rpc api
+// IndividualBulkResult represents one result from the bulk RPC API.
 type IndividualBulkResult struct {
 	Result interface{}       `json:"result"`
 	Error  *btcjson.RPCError `json:"error"`
