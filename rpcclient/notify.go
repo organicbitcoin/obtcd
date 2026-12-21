@@ -17,6 +17,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -282,7 +283,7 @@ func (c *Client) handleNotification(ntfn *rawNotification) {
 		}
 
 		blockHeight, blockHeader, err :=
-			parseFilteredBlockDisconnectedParams(ntfn.Params)
+			parseFilteredBlockHeader(ntfn.Params)
 		if err != nil {
 			log.Warnf("Received invalid filtered block "+
 				"disconnected notification: %v", err)
@@ -523,7 +524,7 @@ func parseChainNtfnParams(params []json.RawMessage) (*chainhash.Hash,
 	}
 
 	// Create hash from block hash string.
-	blockHash, err := chainhash.NewHashFromStr(blockHashStr)
+	blockHash, err := decodeChainHash(blockHashStr)
 	if err != nil {
 		return nil, 0, time.Time{}, err
 	}
@@ -546,26 +547,10 @@ func parseFilteredBlockConnectedParams(params []json.RawMessage) (int32,
 		return 0, nil, nil, wrongNumParams(len(params))
 	}
 
-	// Unmarshal first parameter as an integer.
-	var blockHeight int32
-	err := unmarshalRequiredParam(params[0], &blockHeight)
+	blockHeight, blockHeader, err := parseFilteredBlockHeader(params)
 	if err != nil {
 		return 0, nil, nil, err
 	}
-
-	// Unmarshal second parameter as a slice of bytes.
-	blockHeaderBytes, err := parseHexParam(params[1])
-	if err != nil {
-		return 0, nil, nil, err
-	}
-
-	// Deserialize block header from slice of bytes.
-	var blockHeader wire.BlockHeader
-	err = blockHeader.Deserialize(bytes.NewReader(blockHeaderBytes))
-	if err != nil {
-		return 0, nil, nil, err
-	}
-
 	// Unmarshal third parameter as a slice of hex-encoded strings.
 	var hexTransactions []string
 	err = json.Unmarshal(params[2], &hexTransactions)
@@ -581,47 +566,35 @@ func parseFilteredBlockConnectedParams(params []json.RawMessage) (int32,
 			return 0, nil, nil, err
 		}
 
-		transactions[i], err = btcutil.NewTxFromBytes(transaction)
+		tx, err := rpcwire.DecodeTx(transaction)
 		if err != nil {
 			return 0, nil, nil, err
 		}
+		transactions[i] = btcutil.NewTx(tx)
 	}
 
-	return blockHeight, &blockHeader, transactions, nil
+	return blockHeight, blockHeader, transactions, nil
 }
 
-// parseFilteredBlockDisconnectedParams parses out the parameters included in a
-// filteredblockdisconnected notification.
-//
-// NOTE: This is a btcd extension ported from github.com/decred/dcrrpcclient
-// and requires a websocket connection.
-func parseFilteredBlockDisconnectedParams(params []json.RawMessage) (int32,
-	*wire.BlockHeader, error) {
+// Both filtered block notifications start with a height and an exact
+// length serialized header. A connection also carries matching transactions.
+func parseFilteredBlockHeader(params []json.RawMessage) (int32, *wire.BlockHeader, error) {
 	if len(params) < 2 {
 		return 0, nil, wrongNumParams(len(params))
 	}
-
-	// Unmarshal first parameter as an integer.
-	var blockHeight int32
-	err := unmarshalRequiredParam(params[0], &blockHeight)
-	if err != nil {
+	var height int32
+	if err := unmarshalRequiredParam(params[0], &height); err != nil {
 		return 0, nil, err
 	}
-
-	// Unmarshal second parameter as a slice of bytes.
-	blockHeaderBytes, err := parseHexParam(params[1])
-	if err != nil {
+	var value string
+	if err := unmarshalRequiredParam(params[1], &value); err != nil {
 		return 0, nil, err
 	}
-
-	// Deserialize block header from slice of bytes.
-	var blockHeader wire.BlockHeader
-	err = blockHeader.Deserialize(bytes.NewReader(blockHeaderBytes))
-	if err != nil {
+	var header wire.BlockHeader
+	if err := decodeBlockHeader(value, &header); err != nil {
 		return 0, nil, err
 	}
-
-	return blockHeight, &blockHeader, nil
+	return height, &header, nil
 }
 
 func parseHexParam(param json.RawMessage) ([]byte, error) {
@@ -675,8 +648,7 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 	if err != nil {
 		return nil, nil, err
 	}
-	var msgTx wire.MsgTx
-	err = msgTx.Deserialize(bytes.NewReader(serializedTx))
+	msgTx, err := rpcwire.DecodeTx(serializedTx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -684,7 +656,7 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 	// TODO: Change recvtx and redeemingtx callback signatures to use
 	// nicer types for details about the block (block hash as a
 	// chainhash.Hash, block time as a time.Time, etc.).
-	return btcutil.NewTx(&msgTx), block, nil
+	return btcutil.NewTx(msgTx), block, nil
 }
 
 // parseTxAcceptedNtfnParams parses out the transaction hash and total amount
@@ -717,7 +689,7 @@ func parseTxAcceptedNtfnParams(params []json.RawMessage) (*chainhash.Hash,
 	}
 
 	// Decode string encoding of transaction sha.
-	txHash, err := chainhash.NewHashFromStr(txHashStr)
+	txHash, err := decodeChainHash(txHashStr)
 	if err != nil {
 		return nil, 0, err
 	}
