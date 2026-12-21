@@ -284,10 +284,18 @@ func validateExpiryPage(result *btcjson.ListExpiringResult, start, end int32, li
 		}
 	}
 	candidates := make([]blockchain.ReapPrefixCandidate, len(rows))
+	seen := make(map[wire.OutPoint]struct{}, len(rows))
 	for i, r := range rows {
 		op, err := parseResultOutPoint(r.TxID, r.Vout)
 		if err != nil {
 			return nil, fmt.Errorf("listexpiring row %d: %w", i+1, err)
+		}
+		if _, ok := seen[op]; ok {
+			return nil, fmt.Errorf("duplicate expiry row for %s", op)
+		}
+		seen[op] = struct{}{}
+		if r.AmountSat < 0 || r.AmountSat > btcutil.MaxSatoshi {
+			return nil, fmt.Errorf("invalid expiry amount for %s", op)
 		}
 		if r.ExpiryHeight < uint64(start) || r.ExpiryHeight > uint64(end) || r.CreateHeight > uint64(tip.height) ||
 			ep.CalculateExpiryKey(int32(r.CreateHeight)) != r.ExpiryHeight || r.BlocksToExpiry != int64(r.ExpiryHeight)-tip.height {

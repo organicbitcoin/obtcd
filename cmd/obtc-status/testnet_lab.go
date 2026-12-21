@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/mining/reap"
 )
 
@@ -931,6 +932,10 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		return nil, err
 	}
 
+	if stats.Disabled || stats.TipHeight != status.Chain.Blocks {
+		return nil, fmt.Errorf("expiry index is disabled or not at the chain tip")
+	}
+
 	defaultStart := status.Chain.Blocks
 	defaultEnd := defaultStart
 	if stats.NetworkParams != nil && stats.NetworkParams.WindowBlocks > 0 {
@@ -961,14 +966,31 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		return nil, err
 	}
 
-	rows := make([]*labExpiryIndexRow, 0, len(result.ExpiringUTXOs))
+	params, err := diagnosticsNetworkParams(s.cfg)
+	if err != nil {
+		return nil, err
+	}
+	tip, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
+	}
+	if tip.height != int64(status.Chain.Blocks) || tip.hash != status.Chain.BestBlockHash {
+		return nil, fmt.Errorf("chain tip changed while loading expiry rows")
+	}
+	ep := chaincfg.GetExpiryParams(params)
+	if ep == nil {
+		return nil, fmt.Errorf("expiry params unavailable for %s", params.Name)
+	}
+	candidates, err := validateExpiryPage(&result, startHeight, endHeight, limit, tip, ep)
+	if err != nil {
+		return nil, err
+	}
+
+	rows := make([]*labExpiryIndexRow, 0, len(candidates))
 	for idx, utxo := range result.ExpiringUTXOs {
-		outpoint := fmt.Sprintf("%s:%d", utxo.TxID, utxo.Vout)
-		selectorHash := utxo.TxID
-		if op, err := parseResultOutPoint(utxo.TxID, utxo.Vout); err == nil {
-			outpoint = formatOutPoint(op)
-			selectorHash = hex.EncodeToString(op.Hash[:])
-		}
+		op := candidates[idx].OutPoint
+		outpoint := formatOutPoint(op)
+		selectorHash := hex.EncodeToString(op.Hash[:])
 		rows = append(rows, &labExpiryIndexRow{
 			ScanRank:        idx + 1,
 			OutPoint:        outpoint,
@@ -998,10 +1020,6 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		return a.Vout < b.Vout
 	})
 
-	params, err := diagnosticsNetworkParams(s.cfg)
-	if err != nil {
-		return nil, err
-	}
 	reapParams := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
 	nextHeight := int64(status.Chain.Blocks) + 1
 	picked := 0
