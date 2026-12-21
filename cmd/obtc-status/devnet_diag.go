@@ -313,39 +313,59 @@ func validateExpiryPage(result *btcjson.ListExpiringResult, start, end int32, li
 	return candidates, nil
 }
 
-// Rank all visible rows and preview only the displayed inputs eligible in
-// the next block. Earlier pages may contain higher priority inputs.
-func (report *devnetExpiryIndexData) preview(ctx context.Context, candidates []blockchain.ReapPrefixCandidate, p reap.REAPParams, activationHeight int32) error {
-	byOutPoint := make(map[wire.OutPoint]*devnetExpiryIndexRow, len(candidates))
+// Both dashboards preview the visible page using the miner's ordering
+// and input limits. Earlier pages may contain higher priority inputs.
+// The order slice maps strict positions back to the original scan rows.
+type expiryPreview struct {
+	order    []int
+	eligible int
+	picked   int
+}
+
+func previewExpiryPage(ctx context.Context, candidates []blockchain.ReapPrefixCandidate,
+	p reap.REAPParams, tip, activationHeight int32) (expiryPreview, error) {
+
+	var result expiryPreview
+	byOutPoint := make(map[wire.OutPoint]int, len(candidates))
 	for i, c := range candidates {
-		byOutPoint[c.OutPoint] = report.ScanRows[i]
+		byOutPoint[c.OutPoint] = i
 	}
 	slices.SortFunc(candidates, blockchain.CompareReapCandidates)
+	result.order = make([]int, len(candidates))
 	for i, c := range candidates {
-		row := byOutPoint[c.OutPoint]
-		row.StrictRank = i + 1
-		report.StrictRows = append(report.StrictRows, row)
+		result.order[i] = byOutPoint[c.OutPoint]
 	}
-	next := int64(report.TipHeight) + 1
+	next := int64(tip) + 1
 	if next > math.MaxInt32 || next < int64(activationHeight) {
-		return nil
+		return result, nil
 	}
 	p.DebugEnabled = false
-	eligible := 0
 	for _, c := range candidates {
 		if c.ExpiryKey > uint64(next) {
 			break
 		}
-		eligible++
+		result.eligible++
 	}
-	plan, err := reap.SelectPrefixCandidates(ctx, int32(next), candidates[:eligible], p)
+	plan, err := reap.SelectPrefixCandidates(ctx, int32(next), candidates[:result.eligible], p)
+	if err != nil {
+		return expiryPreview{}, err
+	}
+	result.picked = len(plan.Inputs)
+	return result, nil
+}
+
+func (report *devnetExpiryIndexData) preview(ctx context.Context, candidates []blockchain.ReapPrefixCandidate, p reap.REAPParams, activationHeight int32) error {
+	preview, err := previewExpiryPage(ctx, candidates, p, report.TipHeight, activationHeight)
 	if err != nil {
 		return err
 	}
-	for _, op := range plan.Inputs {
-		byOutPoint[op].Picked = true
+	for i, scan := range preview.order {
+		row := report.ScanRows[scan]
+		row.StrictRank = i + 1
+		row.Picked = i < preview.picked
+		report.StrictRows = append(report.StrictRows, row)
 	}
-	report.PreviewPicked = len(plan.Inputs)
+	report.PreviewPicked = preview.picked
 	return nil
 }
 

@@ -166,6 +166,7 @@ type labExpiryIndexDetail struct {
 	NextCursor             string                         `json:"next_cursor,omitempty"`
 	PreviewPicked          int                            `json:"preview_picked"`
 	PreviewMaxInputs       int                            `json:"preview_max_inputs"`
+	PreviewDustMaxInputs   int                            `json:"preview_dust_max_inputs"`
 	PreviewWeightBudget    int64                          `json:"preview_weight_budget"`
 	ScanOrderDescription   string                         `json:"scan_order_description"`
 	StrictOrderDescription string                         `json:"strict_order_description"`
@@ -1004,36 +1005,18 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		})
 	}
 
-	strictRows := append([]*labExpiryIndexRow(nil), rows...)
-	sort.Slice(strictRows, func(i, j int) bool {
-		a := strictRows[i]
-		b := strictRows[j]
-		if a.ExpiryHeight != b.ExpiryHeight {
-			return a.ExpiryHeight < b.ExpiryHeight
-		}
-		if a.AmountSat != b.AmountSat {
-			return a.AmountSat < b.AmountSat
-		}
-		if a.SelectorHashHex != b.SelectorHashHex {
-			return a.SelectorHashHex < b.SelectorHashHex
-		}
-		return a.Vout < b.Vout
-	})
-
 	reapParams := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
-	nextHeight := int64(status.Chain.Blocks) + 1
-	picked := 0
-	for idx, row := range strictRows {
-		row.StrictRank = idx + 1
-		row.EligibleNow = int64(row.ExpiryHeight) <= nextHeight
-		if !row.EligibleNow {
-			continue
-		}
-		nextWeight := reap.EstimateBlueprintWeight(picked + 1)
-		if picked < reapParams.MaxInputs && (reapParams.WeightBudget <= 0 || nextWeight <= reapParams.WeightBudget) {
-			row.Picked = true
-			picked++
-		}
+	preview, err := previewExpiryPage(ctx, candidates, reapParams, status.Chain.Blocks, ep.EnableAtHeight)
+	if err != nil {
+		return nil, err
+	}
+	strictRows := make([]*labExpiryIndexRow, len(rows))
+	for i, scan := range preview.order {
+		row := rows[scan]
+		row.StrictRank = i + 1
+		row.EligibleNow = i < preview.eligible
+		row.Picked = i < preview.picked
+		strictRows[i] = row
 	}
 
 	detail := &labExpiryIndexDetail{
@@ -1046,8 +1029,9 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		Limit:                  limit,
 		Returned:               len(rows),
 		TotalResults:           result.TotalResults,
-		PreviewPicked:          picked,
+		PreviewPicked:          preview.picked,
 		PreviewMaxInputs:       reapParams.MaxInputs,
+		PreviewDustMaxInputs:   reapParams.DustMaxInputs,
 		PreviewWeightBudget:    reapParams.WeightBudget,
 		ScanOrderDescription:   "expiry_height -> canonical txid string -> vout",
 		StrictOrderDescription: "expiry_height -> amount_sat -> raw hash bytes -> vout",
@@ -1749,7 +1733,7 @@ var testnetLabExpiryIndexTemplate = template.Must(template.New("testnet-lab-expi
   <h2>REAP Strict Preview</h2>
   <table>
     <tr><th>Next Block</th><td>{{.ReapPlan.Height}}</td><th>Plan Picked</th><td>{{.ReapPlan.Picked}}</td></tr>
-    <tr><th>Preview Picked</th><td>{{.PreviewPicked}}</td><th>Max Inputs</th><td>{{.PreviewMaxInputs}}</td></tr>
+    <tr><th>Preview Picked</th><td>{{.PreviewPicked}}</td><th>Normal / Dust Input Limits</th><td>{{.PreviewMaxInputs}} / {{.PreviewDustMaxInputs}}</td></tr>
     <tr><th>Weight Budget</th><td>{{.PreviewWeightBudget}}</td><th>Strict Order</th><td>{{.StrictOrderDescription}}</td></tr>
   </table>
 

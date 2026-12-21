@@ -89,3 +89,58 @@ func TestLabRejectsInconsistentExpiryReplies(t *testing.T) {
 		})
 	}
 }
+
+func TestLabPreviewUsesEligiblePrefixAndBothLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		dust, normal, picked int
+	}{
+		{"empty", 0, 0, 0}, {"dust cap", 401, 1, 400}, {"normal cap", 4, 201, 204},
+		{"mixed under both caps", 399, 199, 598},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := labExpiryPage(tc.dust, tc.normal)
+			s, node := labDetailFixture(t, 144, func(method string, _ int, _ []json.RawMessage, v any) any {
+				if method == "listexpiring" {
+					return page
+				}
+				return v
+			})
+			d, err := s.loadLabExpiryIndexDetail(context.Background(), node, "", "", "5000")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.PreviewMaxInputs != 200 || d.PreviewDustMaxInputs != 400 || d.PreviewPicked != tc.picked || d.Returned != page.TotalResults || len(d.StrictRows) != len(d.Rows) {
+				t.Fatalf("picked %d of %d, want %d", d.PreviewPicked, d.Returned, tc.picked)
+			}
+			for i, row := range d.StrictRows {
+				if d.Rows[row.ScanRank-1] != row || row.StrictRank != i+1 || !row.EligibleNow ||
+					row.Picked != (i < tc.picked) || int(row.Vout) != (i+tc.normal)%len(d.Rows) {
+					t.Fatalf("unexpected rank or selection at %d: %+v", i, row)
+				}
+			}
+		})
+	}
+}
+
+func TestLabPreviewIncludesFutureRowsWithoutPicking(t *testing.T) {
+	page := labExpiryPage(2, 0)
+	row := &page.ExpiringUTXOs[1]
+	row.ExpiryHeight++
+	row.CreateHeight++
+	row.BlocksToExpiry++
+	height := int32(row.ExpiryHeight)
+	after := row.TxID + ":1"
+	page.NextHeight, page.NextOutpoint = &height, &after
+	s, node := labDetailFixture(t, 144, func(method string, _ int, _ []json.RawMessage, v any) any {
+		if method == "listexpiring" {
+			return page
+		}
+		return v
+	})
+	d, err := s.loadLabExpiryIndexDetail(context.Background(), node, "", "", "2")
+	if err != nil || len(d.Rows) != 2 || d.PreviewPicked != 1 || d.Rows[1].EligibleNow || d.Rows[1].Picked ||
+		!strings.Contains(d.NextCursor, after) {
+		t.Errorf("future row or cursor lost: %+v %v", d, err)
+	}
+}
