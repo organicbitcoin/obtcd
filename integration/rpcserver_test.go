@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"runtime/debug"
 	"testing"
 	"time"
 
@@ -186,7 +185,7 @@ func testGetNetworkHashPS(r *rpctest.Harness, t *testing.T) {
 	expectedNetworkHashPS := calculateHashesPerSecBetweenBlockHeights(r, t, 28, 148)
 
 	if networkHashPS != expectedNetworkHashPS {
-		t.Fatalf("Network hashes per second should be %f but received: %f", expectedNetworkHashPS, networkHashPS)
+		t.Fatalf("Network hashes per second should be %g but received %g", expectedNetworkHashPS, networkHashPS)
 	}
 }
 
@@ -222,7 +221,7 @@ func testGetNetworkHashPS2(r *rpctest.Harness, t *testing.T) {
 		expectedNetworkHashPS := calculateHashesPerSecBetweenBlockHeights(r, t, expectedStartHeight, expectedEndHeight)
 
 		if networkHashPS != expectedNetworkHashPS {
-			t.Fatalf("Network hashes per second should be %f but received: %f", expectedNetworkHashPS, networkHashPS)
+			t.Fatalf("Network hashes per second should be %g but received %g", expectedNetworkHashPS, networkHashPS)
 		}
 	}
 }
@@ -284,7 +283,7 @@ func testGetNetworkHashPS3(r *rpctest.Harness, t *testing.T) {
 		expectedNetworkHashPS := calculateHashesPerSecBetweenBlockHeights(r, t, expectedStartHeight, expectedEndHeight)
 
 		if networkHashPS != expectedNetworkHashPS {
-			t.Fatalf("Network hashes per second should be %f but received: %f", expectedNetworkHashPS, networkHashPS)
+			t.Fatalf("Network hashes per second should be %g but received %g", expectedNetworkHashPS, networkHashPS)
 		}
 	}
 }
@@ -299,43 +298,10 @@ var rpcTestCases = []rpctest.HarnessTestCase{
 	testGetNetworkHashPS3,
 }
 
-var primaryHarness *rpctest.Harness
-
 func TestMain(m *testing.M) {
-	var err error
-
-	// In order to properly test scenarios on as if we were on mainnet,
-	// ensure that non-standard transactions aren't accepted into the
-	// mempool or relayed.
-	btcdCfg := []string{"--rejectnonstd"}
-	primaryHarness, err = rpctest.New(
-		&chaincfg.SimNetParams, nil, btcdCfg, "",
-	)
-	if err != nil {
-		fmt.Println("unable to create primary harness: ", err)
-		os.Exit(1)
-	}
-
-	// Initialize the primary mining node with a chain of length 125,
-	// providing 25 mature coinbases to allow spending from for testing
-	// purposes.
-	if err := primaryHarness.SetUp(true, 25); err != nil {
-		fmt.Println("unable to setup test chain: ", err)
-
-		// Even though the harness was not fully setup, it still needs
-		// to be torn down to ensure all resources such as temp
-		// directories are cleaned up.  The error is intentionally
-		// ignored since this is already an error path and nothing else
-		// could be done about it anyways.
-		_ = primaryHarness.TearDown()
-		os.Exit(1)
-	}
-
 	exitCode := m.Run()
 
-	// Clean up any active harnesses that are still currently running.This
-	// includes removing all temporary directories, and shutting down any
-	// created processes.
+	// Stop any harnesses left behind after the integration tests.
 	if err := rpctest.TearDownAll(); err != nil {
 		fmt.Println("unable to tear down all harnesses: ", err)
 		os.Exit(1)
@@ -345,23 +311,23 @@ func TestMain(m *testing.M) {
 }
 
 func TestRpcServer(t *testing.T) {
-	var currentTestNum int
-	defer func() {
-		// If one of the integration tests caused a panic within the main
-		// goroutine, then tear down all the harnesses in order to avoid
-		// any leaked btcd processes.
-		if r := recover(); r != nil {
-			fmt.Println("recovering from test panic: ", r)
-			if err := rpctest.TearDownAll(); err != nil {
-				fmt.Println("unable to tear down all harnesses: ", err)
-			}
-			t.Fatalf("test #%v panicked: %s", currentTestNum, debug.Stack())
+	// The cases below generate 23 blocks and then query fixed height
+	// ranges ending at 148. Begin each invocation with a fresh tip at
+	// 125, including when go test repeats the suite in one process.
+	cfg := []string{"--rejectnonstd"}
+	h, err := rpctest.New(&chaincfg.SimNetParams, nil, cfg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := h.TearDown(); err != nil {
+			t.Errorf("tear down RPC test node: %v", err)
 		}
-	}()
-
+	})
+	if err := h.SetUp(true, 25); err != nil {
+		t.Fatal(err)
+	}
 	for _, testCase := range rpcTestCases {
-		testCase(primaryHarness, t)
-
-		currentTestNum++
+		testCase(h, t)
 	}
 }
