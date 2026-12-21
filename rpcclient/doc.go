@@ -93,10 +93,15 @@ additional RPCs must be issued an a completely decoupled manner.
 By default, when running in websockets mode, this client will automatically
 keep trying to reconnect to the RPC server should the connection be lost.  There
 is a back-off in between each connection attempt until it reaches one try per
-minute.  Once a connection is re-established, all previously registered
-notifications are automatically re-registered and any in-flight commands are
-re-issued.  This means from the caller's perspective, the request simply takes
-longer to complete.
+minute. Once a connection is re-established the client restores successful
+notification registrations and reissues outstanding commands. The client
+reloads addresses and outpoints explicitly passed to LoadTxFilter. It cannot
+recover changes learned only by the server or notifications missed offline.
+An interrupted rescan returns ErrClientDisconnect because it cannot be
+resumed. A lost reply does not imply the server skipped the original command.
+Applications should account for possible re-execution on replay. Each
+connection attempt, including the proxy and WebSocket handshakes, has a
+one-minute timeout.
 
 The caller may invoke the Shutdown method on the client to force the client
 to cease reconnect attempts and return ErrClientShutdown for all outstanding
@@ -137,9 +142,8 @@ There are 3 categories of errors that will be returned throughout this package:
 The first category of errors are typically one of ErrInvalidAuth,
 ErrInvalidEndpoint, ErrClientDisconnect, or ErrClientShutdown.
 
-NOTE: The ErrClientDisconnect will not be returned unless the
-DisableAutoReconnect flag is set since the client automatically handles
-reconnect by default as previously described.
+ErrClientDisconnect is returned for interrupted rescans and for pending
+commands on a lost connection with DisableAutoReconnect enabled.
 
 The second category of errors typically indicates a programmer error and as such
 the type can vary, but usually will be best handled by simply showing/logging
