@@ -408,7 +408,7 @@ func (c *Client) handleMessage(msg []byte) {
 	if err != nil {
 		err = fmt.Errorf("invalid websocket RPC response for id %d: %w", id, err)
 	} else {
-		result, err = in.rawResponse.result()
+		result, err = in.result()
 		if err == nil && result == nil {
 			err = errors.New("missing websocket RPC result")
 		}
@@ -1133,7 +1133,9 @@ func (config *ConnConfig) networkParams() (*chaincfg.Params, error) {
 // New creates a new RPC client based on the provided connection configuration
 // details.  The notification handlers parameter may be nil if you are not
 // interested in receiving notifications and will be ignored if the
-// configuration is set to run in HTTP POST mode.
+// configuration is set to run in HTTP POST mode. New copies the handler
+// functions at construction, including when DisableConnectOnNew is set.
+// Callers still own synchronization of state captured by their functions.
 func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error) {
 	if config == nil {
 		return nil, errors.New("missing connection configuration")
@@ -1169,6 +1171,10 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 			return nil, err
 		}
 	} else {
+		if ntfnHandlers != nil {
+			handlers := *ntfnHandlers
+			ntfnHandlers = &handlers
+		}
 		if !config.DisableConnectOnNew {
 			wsConn, err = dial(config)
 			if err != nil {

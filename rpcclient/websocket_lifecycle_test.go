@@ -640,3 +640,40 @@ func TestWebsocketMalformedReply(t *testing.T) {
 	next.reply(next.read("getblockcount"), "146")
 	require.Equal(t, "146", string(awaitRPC(t, f).result))
 }
+
+func TestClientHandlerOwnership(t *testing.T) {
+	cfg, accept := wsServer(t)
+	cfg.DisableConnectOnNew = true
+	events := make(chan string, 8)
+	var handlers NotificationHandlers
+	newClient := func(name string) *Client {
+		t.Helper()
+		handlers.OnClientConnected = func() { events <- name + " connected" }
+		handlers.OnUnknownNotification = func(method string, _ []json.RawMessage) {
+			events <- name + " " + method
+		}
+		client, err := New(cfg, &handlers)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			client.Shutdown()
+			client.WaitForShutdown()
+		})
+		return client
+	}
+
+	// Reuse a single registration struct while building two clients,
+	// then connect them only after the second struct assignment.
+	first, second := newClient("first"), newClient("second")
+	check := func(client *Client, name string) {
+		t.Helper()
+		require.NoError(t, client.Connect(1))
+		peer := accept()
+		require.Equal(t, name+" connected", awaitRPC(t, events))
+		require.NoError(t, peer.WriteJSON(map[string]any{
+			"id": nil, "method": "event", "params": []any{},
+		}))
+		require.Equal(t, name+" event", awaitRPC(t, events))
+	}
+	check(first, "first")
+	check(second, "second")
+}
