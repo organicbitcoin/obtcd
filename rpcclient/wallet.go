@@ -198,19 +198,31 @@ type FutureListUnspentResult chan *Response
 // or ListUnspentMinMaxAddressesAsync, the range may be limited by the
 // parameters of the RPC invocation.
 func (r FutureListUnspentResult) Receive() ([]btcjson.ListUnspentResult, error) {
-	res, err := ReceiveFuture(r)
+	// Shadow fields whose zero values are valid so that a missing index
+	// cannot turn a different output into output zero.
+	type unspent struct {
+		btcjson.ListUnspentResult
+		Index *uint32  `json:"vout"`
+		Value *float64 `json:"amount"`
+	}
+	inputs, err := receiveJSON[[]unspent](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as an array of listunspent results.
-	var unspent []btcjson.ListUnspentResult
-	err = json.Unmarshal(res, &unspent)
-	if err != nil {
-		return nil, err
+	rows := make([]btcjson.ListUnspentResult, len(inputs))
+	for i := range inputs {
+		v := &inputs[i]
+		if v.Index == nil || v.Value == nil {
+			return nil, fmt.Errorf("incomplete unspent output %d", i)
+		}
+		if _, err := decodeChainHash(v.TxID); err != nil {
+			return nil, fmt.Errorf("unspent output %d: %w", i, err)
+		}
+		rows[i] = v.ListUnspentResult
+		rows[i].Vout = *v.Index
+		rows[i].Amount = *v.Value
 	}
-
-	return unspent, nil
+	return rows, nil
 }
 
 // ListUnspentAsync returns an instance of a type that can be used to get
@@ -249,11 +261,10 @@ func (c *Client) ListUnspentMinMaxAsync(minConf, maxConf int) FutureListUnspentR
 //
 // See ListUnspentMinMaxAddresses for the blocking version and more details.
 func (c *Client) ListUnspentMinMaxAddressesAsync(minConf, maxConf int, addrs []btcutil.Address) FutureListUnspentResult {
-	addrStrs := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		addrStrs = append(addrStrs, a.EncodeAddress())
+	addrStrs, err := addressStrings(addrs, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
-
 	cmd := btcjson.NewListUnspentCmd(&minConf, &maxConf, &addrStrs)
 	return c.SendCmd(cmd)
 }

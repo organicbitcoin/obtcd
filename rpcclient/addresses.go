@@ -40,3 +40,15 @@ func outputAmounts(amounts map[btcutil.Address]btcutil.Amount,
 	}
 	return outputs, nil
 }
+
+// addressStrings preserves input order and encodes an empty list as [].
+func addressStrings(addresses []btcutil.Address, format func(btcutil.Address) string) ([]string, error) {
+	out := make([]string, len(addresses))
+	for i, addr := range addresses {
+		if err := checkAddress(addr); err != nil {
+			return nil, fmt.Errorf("address %d: %w", i, err)
+		}
+		out[i] = format(addr)
+	}
+	return out, nil
+}
