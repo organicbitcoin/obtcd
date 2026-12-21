@@ -762,6 +762,20 @@ func (c *Client) GetMempoolInfo() (*btcjson.GetMempoolInfoResult, error) {
 	return c.GetMempoolInfoAsync().Receive()
 }
 
+// Older backends provide serialized size, newer ones may provide only
+// virtual size. Either distinguishes a real entry from a null map value.
+func validateMempoolEntry(size, vsize int32, weight, height int64, depends []string) error {
+	if size < 0 || vsize < 0 || (size == 0 && vsize == 0) || weight < 0 || height < 0 {
+		return fmt.Errorf("invalid mempool entry size, weight or height")
+	}
+	for i, parent := range depends {
+		if _, err := decodeChainHash(parent); err != nil {
+			return fmt.Errorf("mempool dependency %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // FutureGetMempoolEntryResult is a future promise to deliver the result of a
 // GetMempoolEntryAsync RPC invocation (or an applicable error).
 type FutureGetMempoolEntryResult chan *Response
@@ -770,19 +784,19 @@ type FutureGetMempoolEntryResult chan *Response
 // structure with information about the transaction in the memory pool given
 // its hash.
 func (r FutureGetMempoolEntryResult) Receive() (*btcjson.GetMempoolEntryResult, error) {
-	res, err := ReceiveFuture(r)
+	entry, err := receiveJSON[*btcjson.GetMempoolEntryResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal the result as an array of strings.
-	var mempoolEntryResult btcjson.GetMempoolEntryResult
-	err = json.Unmarshal(res, &mempoolEntryResult)
-	if err != nil {
+	if err := validateMempoolEntry(entry.Size, entry.VSize, entry.Weight, entry.Height, entry.Depends); err != nil {
 		return nil, err
 	}
-
-	return &mempoolEntryResult, nil
+	if entry.WTxId != "" {
+		if _, err := decodeChainHash(entry.WTxId); err != nil {
+			return nil, fmt.Errorf("mempool entry wtxid: %w", err)
+		}
+	}
+	return entry, nil
 }
 
 // GetMempoolEntryAsync returns an instance of a type that can be used to get the
@@ -837,27 +851,19 @@ type FutureGetRawMempoolVerboseResult chan *Response
 // transaction hashes to an associated data structure with information about the
 // transaction for all transactions in the memory pool.
 func (r FutureGetRawMempoolVerboseResult) Receive() (map[string]btcjson.GetRawMempoolVerboseResult, error) {
-	res, err := ReceiveFuture(r)
+	items, err := receiveJSON[map[string]btcjson.GetRawMempoolVerboseResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal the result as a map of strings (tx shas) to their detailed
-	// results.
-	var mempoolItems map[string]btcjson.GetRawMempoolVerboseResult
-	err = json.Unmarshal(res, &mempoolItems)
-	if err != nil {
-		return nil, err
-	}
-	if mempoolItems == nil {
-		return nil, fmt.Errorf("getrawmempool returned null")
-	}
-	for id := range mempoolItems {
+	for id, entry := range items {
 		if _, err := decodeChainHash(id); err != nil {
 			return nil, fmt.Errorf("getrawmempool entry: %w", err)
 		}
+		if err := validateMempoolEntry(entry.Size, entry.Vsize, int64(entry.Weight), entry.Height, entry.Depends); err != nil {
+			return nil, fmt.Errorf("getrawmempool entry %s: %w", id, err)
+		}
 	}
-	return mempoolItems, nil
+	return items, nil
 }
 
 // GetRawMempoolVerboseAsync returns an instance of a type that can be used to

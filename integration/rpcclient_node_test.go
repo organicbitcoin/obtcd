@@ -215,6 +215,7 @@ func TestOBTCMempoolCounters(t *testing.T) {
 	check := func(size int64) {
 		t.Helper()
 		ids := h.BatchClient.GetRawMempoolAsync()
+		verbose := h.BatchClient.GetRawMempoolVerboseAsync()
 		stats := h.BatchClient.GetMempoolInfoAsync()
 		require.NoError(t, h.BatchClient.Send())
 		info, err := stats.Receive()
@@ -223,11 +224,18 @@ func TestOBTCMempoolCounters(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, size, info.Size)
 		require.EqualValues(t, len(hashes), info.Size)
+		entries, err := verbose.Receive()
+		require.NoError(t, err)
+		require.Len(t, entries, len(hashes))
 		var total int64
 		for _, id := range hashes {
 			tx, err := h.Client.GetRawTransaction(id)
 			require.NoError(t, err)
 			require.Equal(t, id, tx.Hash())
+			entry, ok := entries[id.String()]
+			require.True(t, ok)
+			require.EqualValues(t, tx.MsgTx().SerializeSize(), entry.Size)
+			require.Positive(t, entry.Vsize)
 			total += int64(tx.MsgTx().SerializeSize())
 		}
 		require.Equal(t, total, info.Bytes)

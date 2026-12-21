@@ -60,7 +60,7 @@ func TestChainSnapshotIdentities(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, pool)
 	pool, err = FutureGetRawMempoolVerboseResult(snapshotResult(
-		fmt.Sprintf(`{%q:{"height":42}}`, hash))).Receive()
+		fmt.Sprintf(`{%q:{"height":42,"vsize":120}}`, hash))).Receive()
 	require.NoError(t, err)
 	require.EqualValues(t, 42, pool[hash.String()].Height)
 	output, err := FutureGetTxOutResult(snapshotResult("null")).Receive()
