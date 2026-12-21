@@ -574,10 +574,7 @@ func writeCachedBlock(cfg *config, net *chaincfg.Params, height int32, hash *cha
 		return fmt.Errorf("create block cache dir: %w", err)
 	}
 	path := cachedBlockPath(cfg, net, height, hash)
-	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("invalid cache destination %q", path)
-	}
-	err := validationfile.Publish(path, func(w io.Writer) error {
+	err := validationfile.WriteCache(path, func(w io.Writer) error {
 		out := bufio.NewWriter(w)
 		if err := block.Serialize(out); err != nil {
 			return err

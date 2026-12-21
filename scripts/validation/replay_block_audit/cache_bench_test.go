@@ -38,3 +38,14 @@ func BenchmarkOfflineCacheWalk(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkCacheBlockWrite(b *testing.B) {
+	net := &chaincfg.ObtcRegTestParams
+	cfg := &config{BlockCacheDir: b.TempDir()}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := writeCachedBlock(cfg, net, 0, net.GenesisHash, net.GenesisBlock); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

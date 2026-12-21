@@ -28,7 +28,7 @@ func TestPublishReplacesAfterSuccess(t *testing.T) {
 		}
 	}
 	failure := errors.New("incomplete")
-	err := Publish(path, func(w io.Writer) error {
+	err := WriteCache(path, func(w io.Writer) error {
 		if _, err := io.WriteString(w, "partial"); err != nil {
 			return err
 		}

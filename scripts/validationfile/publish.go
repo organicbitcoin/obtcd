@@ -18,19 +18,24 @@ import (
 
 // WriteJSON formats a complete JSON document before replacing the old one.
 func WriteJSON(path string, value any) error {
-	return Publish(path, func(w io.Writer) error {
+	return publish(path, false, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		return enc.Encode(value)
 	})
 }
 
-// Publish gives each writer a private file in the destination directory.
-// Existing symlinks to regular files keep referring to the new contents.
-// Dangling links and special files are not valid output destinations.
-func Publish(path string, write func(io.Writer) error) error {
+// WriteCache publishes a replaceable block without following links or
+// forcing a disk sync per block. Cache reads must validate their inputs.
+func WriteCache(path string, write func(io.Writer) error) error {
+	return publish(path, true, write)
+}
+
+// Use private files in the destination directory. Only explicit report
+// and checkpoint paths may follow a symlink to a regular file.
+func publish(path string, cache bool, write func(io.Writer) error) error {
 	info, err := os.Lstat(path)
-	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+	if !cache && err == nil && info.Mode()&os.ModeSymlink != 0 {
 		path, err = filepath.EvalSymlinks(path)
 		if err != nil {
 			return err
@@ -52,7 +57,7 @@ func Publish(path string, write func(io.Writer) error) error {
 	}
 	defer os.Remove(f.Name())
 	err = write(f)
-	if err == nil {
+	if err == nil && !cache {
 		err = f.Sync()
 	}
 	if err := errors.Join(err, f.Close()); err != nil {
