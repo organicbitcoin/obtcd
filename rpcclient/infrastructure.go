@@ -366,6 +366,11 @@ type rawResponse struct {
 	Error  *btcjson.RPCError `json:"error"`
 }
 
+type rpcReply struct {
+	ID *uint64 `json:"id"`
+	rawResponse
+}
+
 // Response is the raw bytes of a JSON-RPC result, or the error if the response
 // error object was non-null.
 type Response struct {
@@ -519,10 +524,7 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		return nil, fmt.Errorf("error reading json reply: %w", err)
 	}
 
-	var resp struct {
-		ID *uint64 `json:"id"`
-		rawResponse
-	}
+	var resp rpcReply
 	ok := httpResponse.StatusCode >= 200 && httpResponse.StatusCode < 300
 	if jReq.isBatch {
 		body := bytes.TrimSpace(respBytes)
@@ -1399,33 +1401,65 @@ func (c *Client) Send() error {
 	return err
 }
 
+// Keep a member's type error separate from errors in the whole envelope.
+// Otherwise a bad ID or error object discards every correctly paired reply.
+type batchItem struct {
+	rpcReply
+	decodeErr error
+}
+
+func (item *batchItem) UnmarshalJSON(raw []byte) error {
+	item.decodeErr = json.Unmarshal(raw, &item.rpcReply)
+	if item.decodeErr != nil {
+		// Unmarshal can allocate a zero-valued ID even for a rejected
+		// number. Recover only IDs that decode independently.
+		var identity struct {
+			ID *uint64 `json:"id"`
+		}
+		item.ID = nil
+		if json.Unmarshal(raw, &identity) == nil {
+			item.ID = identity.ID
+		}
+	}
+	return nil
+}
+
 // decodeBatch preserves unambiguous results when other IDs are missing,
 // duplicated or unexpected. Keep the original JSON for typed futures, since
 // decoding via interface{} would round integers outside float64 precision.
 func decodeBatch(raw []byte, results map[uint64]*Response) error {
-	var replies []struct {
-		ID uint64 `json:"id"`
-		rawResponse
-	}
+	var replies []batchItem
 	if err := json.Unmarshal(raw, &replies); err != nil {
 		return err
 	}
 
 	var batchErr error
-	for _, reply := range replies {
-		previous, known := results[reply.ID]
+	for i, reply := range replies {
+		if reply.ID == nil {
+			if reply.decodeErr != nil {
+				batchErr = fmt.Errorf("invalid batch response at index %d: %w", i, reply.decodeErr)
+			} else {
+				batchErr = fmt.Errorf("missing batch response id at index %d", i)
+			}
+			continue
+		}
+		id := *reply.ID
+		previous, known := results[id]
 		switch {
 		case !known:
-			batchErr = fmt.Errorf("unexpected batch response id %d", reply.ID)
+			batchErr = fmt.Errorf("unexpected batch response id %d", id)
 		case previous != nil:
-			batchErr = fmt.Errorf("duplicate batch response id %d", reply.ID)
-			results[reply.ID] = &Response{err: batchErr}
+			batchErr = fmt.Errorf("duplicate batch response id %d", id)
+			results[id] = &Response{err: batchErr}
+		case reply.decodeErr != nil:
+			batchErr = fmt.Errorf("invalid batch response for id %d: %w", id, reply.decodeErr)
+			results[id] = &Response{err: batchErr}
 		case reply.Result == nil && reply.Error == nil:
-			batchErr = fmt.Errorf("empty batch response for id %d", reply.ID)
-			results[reply.ID] = &Response{err: batchErr}
+			batchErr = fmt.Errorf("empty batch response for id %d", id)
+			results[id] = &Response{err: batchErr}
 		default:
 			result, err := reply.result()
-			results[reply.ID] = &Response{result: result, err: err}
+			results[id] = &Response{result: result, err: err}
 		}
 	}
 	for id, result := range results {

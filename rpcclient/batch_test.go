@@ -67,6 +67,11 @@ func TestBatchIncompleteReplies(t *testing.T) {
 		{"duplicate second", `[{"id":1,"result":1},{"id":2,"result":2},{"id":2,"result":3}]`, true},
 		{"unknown second", `[{"id":1,"result":1},{"id":999,"result":2}]`, true},
 		{"empty second", `[{"id":1,"result":1},{"id":2}]`, true},
+		{"missing id", `[{"id":1,"result":1},{"result":3}]`, true},
+		{"unusable member", `[false,{"id":1,"result":1}]`, true},
+		{"malformed id", `[{"id":1,"result":1},{"id":"2","result":3}]`, true},
+		{"invalid error field", `[{"id":2,"error":"invalid"},{"id":1,"result":1}]`, true},
+		{"malformed duplicate", `[{"id":1,"result":1},{"id":2,"result":9},{"id":2,"error":"invalid"}]`, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := newPostClient(t, true, func(*http.Request) (*http.Response, error) {
@@ -342,4 +347,17 @@ func TestBatchHTTPStructuredErrors(t *testing.T) {
 	_, err = hash.Receive()
 	require.ErrorAs(t, err, &rpcErr)
 	require.EqualValues(t, -8, rpcErr.Code)
+}
+
+// A malformed ID must not be interpreted as the zero value and make an
+// otherwise unambiguous numeric ID 0 look duplicated.
+func TestBatchExplicitZeroID(t *testing.T) {
+	for _, invalid := range []string{`null`, `"0"`, `0.5`, `-1`, `18446744073709551616`} {
+		replies := map[uint64]*Response{0: nil}
+		body := fmt.Sprintf(`[{"id":%s,"result":5},{"id":0,"result":7}]`, invalid)
+		require.Error(t, decodeBatch([]byte(body), replies))
+		require.NotNil(t, replies[0])
+		require.NoError(t, replies[0].err)
+		require.Equal(t, "7", string(replies[0].result))
+	}
 }
