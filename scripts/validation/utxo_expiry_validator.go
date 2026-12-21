@@ -22,6 +22,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/scripts/validationfile"
 )
 
 type Config struct {
@@ -841,11 +842,7 @@ func buildReport(ctx *testContext, results []ValidationResult) ValidationReport 
 }
 
 func writeReport(path string, report ValidationReport) error {
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0644)
+	return validationfile.WriteJSON(path, report)
 }
 
 func successRate(passed int, total int) float64 {

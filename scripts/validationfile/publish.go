@@ -1,0 +1,62 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+// Package validationfile publishes reports, checkpoints and block files
+// for the validation commands. It lives in the node module so both go run
+// from the repository root and builds in scripts/validation can use it.
+package validationfile
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+// WriteJSON formats a complete JSON document before replacing the old one.
+func WriteJSON(path string, value any) error {
+	return Publish(path, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(value)
+	})
+}
+
+// Publish gives each writer a private file in the destination directory.
+// Existing symlinks to regular files keep referring to the new contents.
+// Dangling links and special files are not valid output destinations.
+func Publish(path string, write func(io.Writer) error) error {
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+		info, err = os.Stat(path)
+	}
+	switch {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return err
+	case err == nil && !info.Mode().IsRegular():
+		return fmt.Errorf("output %q must be a regular file", path)
+	case err == nil && info.Mode().Perm()&0222 == 0:
+		return fmt.Errorf("output %q is read-only", path)
+	}
+
+	f, err := os.CreateTemp(filepath.Dir(path), ".obtc-validation-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = write(f)
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
