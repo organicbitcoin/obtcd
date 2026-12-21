@@ -754,6 +754,11 @@ func (w *wallet) applyBroadcast(tx *wire.MsgTx) {
 		}
 
 		op := wire.OutPoint{Hash: txHash, Index: uint32(i)}
+		// getrawmempool does not promise parent-before-child order.
+		// A previously visited child may have spent this output.
+		if _, spent := w.pendingSpends[op]; spent {
+			continue
+		}
 		w.pending[op] = &walletUTXO{
 			OutPoint:       op,
 			PkScript:       txOut.PkScript,

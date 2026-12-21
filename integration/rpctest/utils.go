@@ -1,11 +1,14 @@
 // Copyright (c) 2016 The btcsuite developers
+// Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
 package rpctest
 
 import (
-	"reflect"
+	"context"
+	"fmt"
+	"maps"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -27,110 +30,170 @@ const (
 	Mempools
 )
 
-// JoinNodes is a synchronization tool used to block until all passed nodes are
-// fully synced with respect to an attribute. This function will block for a
-// period of time, finally returning once all nodes are synced according to the
-// passed JoinType. This function be used to to ensure all active test
-// harnesses are at a consistent state before proceeding to an assertion or
-// check within rpc tests.
+const nodeSyncTimeout = time.Minute
+
+// waitForRPC bounds the wait without a receiver goroutine or shutting down a
+// shared client. The original buffered future can still accept a late reply.
+// Forward the response to a ready future so the typed decoder remains in use.
+func waitForRPC[T ~chan *rpcclient.Response](ctx context.Context, future T) T {
+	select {
+	case <-ctx.Done():
+		return rpcclient.NewFutureError(ctx.Err())
+	case response := <-future:
+		if response == nil {
+			return rpcclient.NewFutureError(rpcclient.ErrClientShutdown)
+		}
+		ready := make(T, 1)
+		ready <- response
+		return ready
+	}
+}
+
+// waitForSync makes one immediate observation, then leaves time between
+// attempts even if a node answers every request immediately.
+func waitForSync(ctx context.Context, check func() (bool, error)) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ok, err := check()
+		if err != nil || ok {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// JoinNodes waits up to a minute for all nodes to agree on their best block
+// or mempool. Use JoinNodesContext for a different deadline.
 func JoinNodes(nodes []*Harness, joinType JoinType) error {
-	switch joinType {
-	case Blocks:
-		return syncBlocks(nodes)
-	case Mempools:
-		return syncMempools(nodes)
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), nodeSyncTimeout)
+	defer cancel()
+	return JoinNodesContext(ctx, nodes, joinType)
 }
 
-// syncMempools blocks until all nodes have identical mempools.
-func syncMempools(nodes []*Harness) error {
-	poolsMatch := false
-
-retry:
-	for !poolsMatch {
-		firstPool, err := nodes[0].Client.GetRawMempool()
-		if err != nil {
-			return err
+// JoinNodesContext waits for every node to agree in the same polling pass.
+// The block hash and height must both match. Mempool order is unspecified.
+func JoinNodesContext(ctx context.Context, nodes []*Harness, joinType JoinType) error {
+	if len(nodes) == 0 {
+		return fmt.Errorf("no nodes to join")
+	}
+	if joinType != Blocks && joinType != Mempools {
+		return fmt.Errorf("unknown join type %d", joinType)
+	}
+	for i, h := range nodes {
+		if h == nil || h.Client == nil {
+			return fmt.Errorf("node %d has no RPC client", i)
 		}
+	}
 
-		// If all nodes have an identical mempool with respect to the
-		// first node, then we're done. Otherwise, drop back to the top
-		// of the loop and retry after a short wait period.
-		for _, node := range nodes[1:] {
-			nodePool, err := node.Client.GetRawMempool()
+	return waitForSync(ctx, func() (bool, error) {
+		return nodesMatch(ctx, nodes, joinType)
+	})
+}
+
+func nodesMatch(ctx context.Context, nodes []*Harness, joinType JoinType) (bool, error) {
+	var firstHash chainhash.Hash
+	var firstHeight int32
+	var firstPool map[chainhash.Hash]int
+	for i, h := range nodes {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		switch joinType {
+		case Blocks:
+			hash, height, err := waitForRPC(ctx, h.Client.GetBestBlockAsync()).Receive()
 			if err != nil {
-				return err
+				return false, fmt.Errorf("get best block from node %d: %w", i, err)
 			}
-
-			if !reflect.DeepEqual(firstPool, nodePool) {
-				time.Sleep(time.Millisecond * 100)
-				continue retry
+			if i == 0 {
+				firstHash, firstHeight = *hash, height
+			} else if *hash != firstHash || height != firstHeight {
+				return false, nil
 			}
-		}
-
-		poolsMatch = true
-	}
-
-	return nil
-}
-
-// syncBlocks blocks until all nodes report the same best chain.
-func syncBlocks(nodes []*Harness) error {
-	blocksMatch := false
-
-retry:
-	for !blocksMatch {
-		var prevHash *chainhash.Hash
-		var prevHeight int32
-		for _, node := range nodes {
-			blockHash, blockHeight, err := node.Client.GetBestBlock()
+		case Mempools:
+			ids, err := waitForRPC(ctx, h.Client.GetRawMempoolAsync()).Receive()
 			if err != nil {
-				return err
+				return false, fmt.Errorf("get mempool from node %d: %w", i, err)
 			}
-			if prevHash != nil && (*blockHash != *prevHash ||
-				blockHeight != prevHeight) {
-
-				time.Sleep(time.Millisecond * 100)
-				continue retry
+			pool := make(map[chainhash.Hash]int, len(ids))
+			for _, id := range ids {
+				pool[*id]++
 			}
-			prevHash, prevHeight = blockHash, blockHeight
+			if i == 0 {
+				firstPool = pool
+			} else if !maps.Equal(firstPool, pool) {
+				return false, nil
+			}
 		}
-
-		blocksMatch = true
 	}
-
-	return nil
+	return true, nil
 }
 
-// ConnectNode establishes a new peer-to-peer connection between the "from"
-// harness and the "to" harness.  The connection made is flagged as persistent,
-// therefore in the case of disconnects, "from" will attempt to reestablish a
-// connection to the "to" harness.
+// ConnectNode adds a persistent connection from one node to another and waits
+// up to a minute for the requested peer to appear.
 func ConnectNode(from *Harness, to *Harness) error {
-	peerInfo, err := from.Client.GetPeerInfo()
-	if err != nil {
-		return err
-	}
-	numPeers := len(peerInfo)
+	ctx, cancel := context.WithTimeout(context.Background(), nodeSyncTimeout)
+	defer cancel()
+	return ConnectNodeContext(ctx, from, to)
+}
 
-	targetAddr := to.node.config.listen
-	if err := from.Client.AddNode(targetAddr, rpcclient.ANAdd); err != nil {
+// ConnectNodeContext waits for the specified peer. Cancelling the wait does
+// not remove the persistent peer added by a successful addnode request.
+func ConnectNodeContext(ctx context.Context, from, to *Harness) error {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if from == nil || from.Client == nil || to == nil || to.node == nil ||
+		to.node.config == nil || to.P2PAddress() == "" {
+		return fmt.Errorf("missing source client or target address")
+	}
+	target := to.P2PAddress()
+	add := from.Client.AddNodeAsync(target, rpcclient.ANAdd)
+	if err := waitForRPC(ctx, add).Receive(); err != nil {
+		return fmt.Errorf("add peer %s: %w", target, err)
 	}
 
-	// Block until a new connection has been established.
-	peerInfo, err = from.Client.GetPeerInfo()
-	if err != nil {
-		return err
-	}
-	for len(peerInfo) <= numPeers {
-		peerInfo, err = from.Client.GetPeerInfo()
+	err := waitForSync(ctx, func() (bool, error) {
+		peers, err := waitForRPC(ctx, from.Client.GetPeerInfoAsync()).Receive()
 		if err != nil {
-			return err
+			return false, err
 		}
+		for _, peer := range peers {
+			if !peer.Inbound && peer.Addr == target {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		return fmt.Errorf("wait for peer %s: %w", target, err)
 	}
+	return nil
+}
 
+// waitForWallet waits for notifications up to the sampled chain height.
+func (h *Harness) waitForWallet(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, height, err := waitForRPC(ctx, h.Client.GetBestBlockAsync()).Receive()
+	if err != nil {
+		return err
+	}
+	err = waitForSync(ctx, func() (bool, error) {
+		if h.Client.Disconnected() {
+			return false, rpcclient.ErrClientShutdown
+		}
+		return h.wallet.SyncedHeight() >= height, nil
+	})
+	if err != nil {
+		return fmt.Errorf("wait for wallet at height %d (current %d): %w",
+			height, h.wallet.SyncedHeight(), err)
+	}
 	return nil
 }
 

@@ -1,0 +1,154 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package rpcclient
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+func snapshotResult(data string) chan *Response {
+	future := make(chan *Response, 1)
+	future <- &Response{result: json.RawMessage(data)}
+	return future
+}
+
+func TestChainSnapshotIdentities(t *testing.T) {
+	hash := chaincfg.ObtcRegTestParams.GenesisHash
+	for _, encoded := range []string{"null", `""`, `"1"`, fmt.Sprintf("%q", hash.String()[1:]),
+		fmt.Sprintf("%q", strings.Repeat("x", 64)), fmt.Sprintf("%q", hash.String()+"0")} {
+		_, err := FutureGetBestBlockHashResult(snapshotResult(encoded)).Receive()
+		require.Error(t, err, encoded)
+		_, err = FutureGetBlockHashResult(snapshotResult(encoded)).Receive()
+		require.Error(t, err, encoded)
+		ids, err := FutureGetRawMempoolResult(snapshotResult(
+			fmt.Sprintf(`[%q,%s]`, hash.String(), encoded))).Receive()
+		require.Error(t, err, encoded)
+		require.Nil(t, ids)
+	}
+	for _, value := range []string{hash.String(), strings.ToUpper(hash.String()), strings.Repeat("0", 64)} {
+		want, err := chainhash.NewHashFromStr(value)
+		require.NoError(t, err)
+		got, err := FutureGetBestBlockHashResult(snapshotResult(fmt.Sprintf("%q", value))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	_, err := FutureGetRawMempoolResult(snapshotResult("null")).Receive()
+	require.Error(t, err)
+	ids, err := FutureGetRawMempoolResult(snapshotResult("[]")).Receive()
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	ids, err = FutureGetRawMempoolResult(snapshotResult(fmt.Sprintf(`[%q]`, hash))).Receive()
+	require.NoError(t, err)
+	require.Equal(t, []*chainhash.Hash{hash}, ids)
+	_, err = FutureGetRawMempoolVerboseResult(snapshotResult("null")).Receive()
+	require.Error(t, err)
+	_, err = FutureGetRawMempoolVerboseResult(snapshotResult(`{"1":{}}`)).Receive()
+	require.Error(t, err)
+	pool, err := FutureGetRawMempoolVerboseResult(snapshotResult(`{}`)).Receive()
+	require.NoError(t, err)
+	require.Empty(t, pool)
+	pool, err = FutureGetRawMempoolVerboseResult(snapshotResult(
+		fmt.Sprintf(`{%q:{"height":42}}`, hash))).Receive()
+	require.NoError(t, err)
+	require.EqualValues(t, 42, pool[hash.String()].Height)
+	output, err := FutureGetTxOutResult(snapshotResult("null")).Receive()
+	require.NoError(t, err)
+	require.Nil(t, output)
+}
+
+func TestChainSnapshotHeightAndNetwork(t *testing.T) {
+	hash := chaincfg.ObtcRegTestParams.GenesisHash
+	for _, data := range []string{"null", "{}", `{"height":0}`, `{"hash":"1","height":2}`,
+		fmt.Sprintf(`{"hash":%q}`, hash), fmt.Sprintf(`{"hash":%q,"height":null}`, hash),
+		fmt.Sprintf(`{"hash":%q,"height":-1}`, hash)} {
+		got, _, err := FutureGetBestBlockResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+	data := fmt.Sprintf(`{"hash":%q,"height":0,"unknown":true}`, hash)
+	got, height, err := FutureGetBestBlockResult(snapshotResult(data)).Receive()
+	require.NoError(t, err)
+	require.Equal(t, hash, got)
+	require.Zero(t, height)
+	for _, data := range []string{"null", "-1", "1.1"} {
+		_, err := FutureGetBlockCountResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		_, err = FutureGetCurrentNetResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+	}
+	count, err := FutureGetBlockCountResult(snapshotResult("0")).Receive()
+	require.NoError(t, err)
+	require.Zero(t, count)
+	_, err = FutureGetCurrentNetResult(snapshotResult("4294967296")).Receive()
+	require.Error(t, err)
+	network, err := FutureGetCurrentNetResult(snapshotResult("4294967295")).Receive()
+	require.NoError(t, err)
+	require.Equal(t, wire.BitcoinNet(0xffffffff), network)
+}
+
+func TestChainSnapshotBlocks(t *testing.T) {
+	genesis := chaincfg.ObtcRegTestParams.GenesisBlock
+	hash := genesis.BlockHash()
+	var buf bytes.Buffer
+	require.NoError(t, genesis.Header.Serialize(&buf))
+	header := hex.EncodeToString(buf.Bytes())
+	buf.Reset()
+	require.NoError(t, genesis.Serialize(&buf))
+	block := hex.EncodeToString(buf.Bytes())
+
+	for _, data := range []string{"", header[:len(header)-2], header + "00", "xx" + header[2:]} {
+		_, err := FutureGetBlockHeaderResult(snapshotResult(fmt.Sprintf("%q", data))).Receive()
+		require.Error(t, err)
+		items, err := FutureGetHeadersResult(snapshotResult(fmt.Sprintf(`[%q,%q]`, header, data))).Receive()
+		require.Error(t, err)
+		require.Nil(t, items)
+	}
+	single, err := FutureGetBlockHeaderResult(snapshotResult(fmt.Sprintf("%q", header))).Receive()
+	require.NoError(t, err)
+	require.Equal(t, genesis.Header, *single)
+	_, err = FutureGetHeadersResult(snapshotResult("null")).Receive()
+	require.Error(t, err)
+	headers, err := FutureGetHeadersResult(snapshotResult(fmt.Sprintf(`[%q]`, header))).Receive()
+	require.NoError(t, err)
+	require.Len(t, headers, 1)
+	require.Equal(t, hash, headers[0].BlockHash())
+	decode := func(data, requested string) (*wire.MsgBlock, error) {
+		return (FutureGetBlockResult{
+			hash: requested, Response: snapshotResult(fmt.Sprintf("%q", data)),
+		}).Receive()
+	}
+	got, err := decode(block, hash.String())
+	require.NoError(t, err)
+	require.Equal(t, hash, got.BlockHash())
+	for _, data := range []string{block + "00", block[:len(block)-2], "xx"} {
+		_, err := decode(data, hash.String())
+		require.Error(t, err)
+	}
+	other := (chainhash.Hash{1}).String()
+	_, err = decode(block, other)
+	require.Error(t, err)
+	for _, bad := range []string{"null", "{}", fmt.Sprintf(`{"hash":%q}`, other)} {
+		_, err := (FutureGetBlockVerboseResult{
+			hash: hash.String(), Response: snapshotResult(bad),
+		}).Receive()
+		require.Error(t, err)
+		_, err = (FutureGetBlockVerboseTxResult{
+			hash: hash.String(), Response: snapshotResult(bad),
+		}).Receive()
+		require.Error(t, err)
+	}
+	_, err = FutureGetBlockHeaderVerboseResult(snapshotResult("null")).Receive()
+	require.Error(t, err)
+}
