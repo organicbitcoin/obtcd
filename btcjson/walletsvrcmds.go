@@ -864,9 +864,13 @@ func (s *ScriptPubKey) UnmarshalJSON(data []byte) error {
 	case string:
 		s.Value = v
 	case map[string]interface{}:
-		s.Value = ScriptPubKeyAddress{Address: v["address"].(string)}
+		address, ok := v["address"].(string)
+		if !ok || address == "" {
+			return fmt.Errorf("scriptPubKey requires an address string")
+		}
+		s.Value = ScriptPubKeyAddress{Address: address}
 	default:
-		return fmt.Errorf("invalid scriptPubKey value: %v", unmarshalled)
+		return fmt.Errorf("invalid scriptPubKey type %T", unmarshalled)
 	}
 	return nil
 }
