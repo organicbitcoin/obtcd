@@ -108,6 +108,7 @@ type jsonRequest struct {
 	cmd            interface{}
 	marshalledJSON []byte
 	responseChan   chan *Response
+	isBatch        bool // HTTP envelope containing multiple RPCs
 }
 
 // Client represents a Bitcoin RPC client which allows easy access to the
@@ -151,16 +152,16 @@ type Client struct {
 	// disconnected indicated whether or not the server is disconnected.
 	disconnected bool
 
-	// whether or not to batch requests, false unless changed by Batch()
-	batch     bool
-	batchLock sync.Mutex
-	batchList *list.List
+	// Batch clients keep unsent commands in requestList. Each Send
+	// detaches the current list so later requests form a new batch.
+	batch bool
 
 	// retryCount holds the number of times the client has tried to
 	// reconnect to the RPC server.
 	retryCount int64
 
-	// Track command and their response channels by ID.
+	// requestLock protects outstanding commands. Only WebSocket replies
+	// need the shared lookup by ID. HTTP batches match replies locally.
 	requestLock sync.Mutex
 	requestMap  map[uint64]*list.Element
 	requestList *list.List
@@ -175,8 +176,13 @@ type Client struct {
 	sendPostChan    chan *jsonRequest
 	connEstablished chan struct{}
 	disconnect      chan struct{}
-	shutdown        chan struct{}
-	wg              sync.WaitGroup
+	ctx             context.Context
+	cancel          context.CancelFunc
+
+	// postMu serializes enqueueing with closure of sendPostChan. Shutdown
+	// cancels ctx first so a sender blocked on a full queue can exit.
+	postMu sync.Mutex
+	wg     sync.WaitGroup
 }
 
 // NextID returns the next id to be used when sending a JSON-RPC message.  This
@@ -201,26 +207,12 @@ func (c *Client) addRequest(jReq *jsonRequest) error {
 	c.requestLock.Lock()
 	defer c.requestLock.Unlock()
 
-	// A non-blocking read of the shutdown channel with the request lock
-	// held avoids adding the request to the client's internal data
-	// structures if the client is in the process of shutting down (and
-	// has not yet grabbed the request lock), or has finished shutdown
-	// already (responding to each outstanding request with
-	// ErrClientShutdown).
-	select {
-	case <-c.shutdown:
+	if c.ctx.Err() != nil {
 		return ErrClientShutdown
-	default:
 	}
 
+	element := c.requestList.PushBack(jReq)
 	if !c.batch {
-		element := c.requestList.PushBack(jReq)
-		c.requestMap[jReq.id] = element
-	} else {
-		c.batchLock.Lock()
-		element := c.batchList.PushBack(jReq)
-		c.batchLock.Unlock()
-
 		c.requestMap[jReq.id] = element
 	}
 	return nil
@@ -242,16 +234,7 @@ func (c *Client) removeRequest(id uint64) *jsonRequest {
 
 	delete(c.requestMap, id)
 
-	var request *jsonRequest
-	if c.batch {
-		c.batchLock.Lock()
-		request = c.batchList.Remove(element).(*jsonRequest)
-		c.batchLock.Unlock()
-	} else {
-		request = c.requestList.Remove(element).(*jsonRequest)
-	}
-
-	return request
+	return c.requestList.Remove(element).(*jsonRequest)
 }
 
 // removeAllRequests removes all the jsonRequests which contain the response
@@ -450,7 +433,7 @@ func (c *Client) handleMessage(msg []byte) {
 func (c *Client) shouldLogReadError(err error) bool {
 	// No logging when the connection is being forcibly disconnected.
 	select {
-	case <-c.shutdown:
+	case <-c.ctx.Done():
 		return false
 	default:
 	}
@@ -475,7 +458,7 @@ out:
 		// closed.  Use a non-blocking select here so we fall through
 		// otherwise.
 		select {
-		case <-c.shutdown:
+		case <-c.ctx.Done():
 			break out
 		default:
 		}
@@ -695,14 +678,14 @@ out:
 			// On disconnect, fallthrough to reestablish the
 			// connection.
 
-		case <-c.shutdown:
+		case <-c.ctx.Done():
 			break out
 		}
 
 	reconnect:
 		for {
 			select {
-			case <-c.shutdown:
+			case <-c.ctx.Done():
 				break out
 			default:
 			}
@@ -763,33 +746,21 @@ out:
 	log.Tracef("RPC client reconnect handler done for %s", c.config.Host)
 }
 
-// handleSendPostMessage handles performing the passed HTTP request, reading the
-// result, unmarshalling it, and delivering the unmarshalled result to the
-// provided response channel.
-func (c *Client) handleSendPostMessage(jReq *jsonRequest) {
-	var (
-		lastErr      error
-		backoff      time.Duration
-		httpResponse *http.Response
-	)
-
+// sendPost sends one HTTP request, retrying transport failures until the
+// client shuts down or the retry limit is reached.
+func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 	httpURL, err := c.config.httpURL()
 	if err != nil {
-		jReq.responseChan <- &Response{
-			err: fmt.Errorf("failed to parse address %v", err),
-		}
-		return
+		return nil, fmt.Errorf("failed to parse address %w", err)
 	}
 
-	tries := 10
+	const tries = 10
+	var httpResponse *http.Response
 	for i := 0; i < tries; i++ {
-		var httpReq *http.Request
-
-		bodyReader := bytes.NewReader(jReq.marshalledJSON)
-		httpReq, err = http.NewRequest("POST", httpURL, bodyReader)
+		body := bytes.NewReader(jReq.marshalledJSON)
+		httpReq, err := http.NewRequestWithContext(c.ctx, "POST", httpURL, body)
 		if err != nil {
-			jReq.responseChan <- &Response{result: nil, err: err}
-			return
+			return nil, err
 		}
 		httpReq.Close = true
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -797,151 +768,82 @@ func (c *Client) handleSendPostMessage(jReq *jsonRequest) {
 			httpReq.Header.Set(key, value)
 		}
 
-		// Configure basic access authorization.
 		user, pass, err := c.config.getAuth()
 		if err != nil {
-			jReq.responseChan <- &Response{result: nil, err: err}
-			return
+			return nil, err
 		}
 		httpReq.SetBasicAuth(user, pass)
 
 		httpResponse, err = c.httpClient.Do(httpReq)
-
-		// Quit the retry loop on success or if we can't retry anymore.
-		if err == nil || i == tries-1 {
+		if err == nil {
 			break
 		}
-
-		// Save the last error for the case where we backoff further,
-		// retry and get an invalid response but no error. If this
-		// happens the saved last error will be used to enrich the error
-		// message that we pass back to the caller.
-		lastErr = err
-
-		// Backoff sleep otherwise.
-		backoff = requestRetryInterval * time.Duration(i+1)
-		if backoff > time.Minute {
-			backoff = time.Minute
+		if i == tries-1 {
+			return nil, err
 		}
-		log.Debugf("Failed command [%s] with id %d attempt %d."+
-			" Retrying in %v... \n", jReq.method, jReq.id,
-			i, backoff)
 
+		backoff := requestRetryInterval * time.Duration(i+1)
+		log.Debugf("Failed command [%s] with id %d attempt %d. "+
+			"Retrying in %v...", jReq.method, jReq.id, i+1, backoff)
 		select {
 		case <-time.After(backoff):
-
-		case <-c.shutdown:
-			return
+		case <-c.ctx.Done():
+			return nil, ErrClientShutdown
 		}
 	}
-	if err != nil {
-		jReq.responseChan <- &Response{err: err}
-		return
-	}
 
-	// We still want to return an error if for any reason the response
-	// remains empty.
-	if httpResponse == nil {
-		jReq.responseChan <- &Response{
-			err: fmt.Errorf("invalid http POST response (nil), "+
-				"method: %s, id: %d, last error=%v",
-				jReq.method, jReq.id, lastErr),
-		}
-		return
-	}
-
-	// Read the raw bytes and close the response.
+	defer httpResponse.Body.Close()
 	respBytes, err := io.ReadAll(httpResponse.Body)
-	httpResponse.Body.Close()
 	if err != nil {
-		err = fmt.Errorf("error reading json reply: %v", err)
-		jReq.responseChan <- &Response{err: err}
-		return
+		return nil, fmt.Errorf("error reading json reply: %w", err)
 	}
 
-	// Try to unmarshal the response as a regular JSON-RPC response.
 	var resp rawResponse
-	var batchResponse json.RawMessage
-	if c.batch {
-		err = json.Unmarshal(respBytes, &batchResponse)
-	} else {
-		err = json.Unmarshal(respBytes, &resp)
+	if jReq.isBatch {
+		if json.Valid(respBytes) {
+			return respBytes, nil
+		}
+	} else if err := json.Unmarshal(respBytes, &resp); err == nil &&
+		(resp.Result != nil || resp.Error != nil) {
+		return resp.result()
 	}
-	if err != nil {
-		// When the response itself isn't a valid JSON-RPC response
-		// return an error which includes the HTTP status code and raw
-		// response bytes.
-		err = fmt.Errorf("status code: %d, response: %q",
-			httpResponse.StatusCode, string(respBytes))
-		jReq.responseChan <- &Response{err: err}
-		return
-	}
-	var res []byte
-	if c.batch {
-		// errors must be dealt with downstream since a whole request cannot
-		// "error out" other than through the status code error handled above
-		res, err = batchResponse, nil
-	} else {
-		res, err = resp.result()
-	}
-	jReq.responseChan <- &Response{result: res, err: err}
+	return nil, fmt.Errorf("status code: %d, response: %q",
+		httpResponse.StatusCode, string(respBytes))
 }
 
-// sendPostHandler handles all outgoing messages when the client is running
-// in HTTP POST mode.  It uses a buffered channel to serialize output messages
-// while allowing the sender to continue running asynchronously.  It must be run
-// as a goroutine.
+// sendPostHandler owns every request accepted by the queue. Closing the
+// queue lets it finish pending futures without starting any more HTTP calls.
 func (c *Client) sendPostHandler() {
-out:
-	for {
-		// Send any messages ready for send until the shutdown channel
-		// is closed.
-		select {
-		case jReq := <-c.sendPostChan:
-			c.handleSendPostMessage(jReq)
-
-		case <-c.shutdown:
-			break out
+	defer c.wg.Done()
+	for req := range c.sendPostChan {
+		if c.ctx.Err() != nil {
+			req.responseChan <- &Response{err: ErrClientShutdown}
+			continue
 		}
-	}
-
-	// Drain any wait channels before exiting so nothing is left waiting
-	// around to send.
-cleanup:
-	for {
-		select {
-		case jReq := <-c.sendPostChan:
-			jReq.responseChan <- &Response{
-				result: nil,
-				err:    ErrClientShutdown,
-			}
-
-		default:
-			break cleanup
+		result, err := c.sendPost(req)
+		if err != nil && c.ctx.Err() != nil {
+			err = ErrClientShutdown
 		}
+		req.responseChan <- &Response{result: result, err: err}
 	}
-	c.wg.Done()
 	log.Tracef("RPC client send handler done for %s", c.config.Host)
 }
 
-// sendPostRequest sends the passed HTTP request to the RPC server using the
-// HTTP client associated with the client.  It is backed by a buffered channel,
-// so it will not block until the send channel is full.
+// sendPostRequest either transfers ownership to the handler or completes
+// the request itself if shutdown prevents it from being queued.
 func (c *Client) sendPostRequest(jReq *jsonRequest) {
-	// Don't send the message if shutting down.
-	select {
-	case <-c.shutdown:
-		jReq.responseChan <- &Response{result: nil, err: ErrClientShutdown}
-	default:
-	}
+	c.postMu.Lock()
+	defer c.postMu.Unlock()
 
-	select {
-	case c.sendPostChan <- jReq:
-		log.Tracef("Sent command [%s] with id %d", jReq.method, jReq.id)
-
-	case <-c.shutdown:
-		return
+	if c.ctx.Err() == nil {
+		select {
+		case c.sendPostChan <- jReq:
+			log.Tracef("Sent command [%s] with id %d", jReq.method, jReq.id)
+			return
+		case <-c.ctx.Done():
+		}
 	}
+	jReq.responseChan <- &Response{err: ErrClientShutdown}
 }
 
 // newFutureError returns a new future result channel that already has the
@@ -971,24 +873,12 @@ func ReceiveFuture(f chan *Response) ([]byte, error) {
 // sendRequest sends the passed json request to the associated server using the
 // provided response channel for the reply.  It handles both websocket and HTTP
 // POST mode depending on the configuration of the client.
-func (c *Client) sendRequest(jReq *jsonRequest) {
-	// Choose which marshal and send function to use depending on whether
-	// the client running in HTTP POST mode or not.  When running in HTTP
-	// POST mode, the command is issued via an HTTP client.  Otherwise,
-	// the command is issued via the asynchronous websocket channels.
-	if c.config.HTTPPostMode {
-		if c.batch {
-			if err := c.addRequest(jReq); err != nil {
-				log.Warn(err)
-			}
-		} else {
-			c.sendPostRequest(jReq)
-		}
+func (c *Client) sendRequest(jReq *jsonRequest, batch bool) {
+	if c.config.HTTPPostMode && !batch {
+		c.sendPostRequest(jReq)
 		return
 	}
 
-	// Check whether the websocket connection has never been established,
-	// in which case the handler goroutines are not running.
 	select {
 	case <-c.connEstablished:
 	default:
@@ -996,16 +886,21 @@ func (c *Client) sendRequest(jReq *jsonRequest) {
 		return
 	}
 
-	// Add the request to the internal tracking map so the response from the
-	// remote server can be properly detected and routed to the response
-	// channel.  Then send the marshalled request via the websocket
-	// connection.
 	if err := c.addRequest(jReq); err != nil {
 		jReq.responseChan <- &Response{err: err}
 		return
 	}
-	log.Tracef("Sending command [%s] with id %d", jReq.method, jReq.id)
-	c.sendMessage(jReq.marshalledJSON)
+	if !batch {
+		log.Tracef("Sending command [%s] with id %d", jReq.method, jReq.id)
+		c.sendMessage(jReq.marshalledJSON)
+	}
+}
+
+func rpcVersion(batch bool) btcjson.RPCVersion {
+	if batch {
+		return btcjson.RpcVersion2
+	}
+	return btcjson.RpcVersion1
 }
 
 // SendCmd sends the passed command to the associated server and returns a
@@ -1013,10 +908,12 @@ func (c *Client) sendRequest(jReq *jsonRequest) {
 // future.  It handles both websocket and HTTP POST mode depending on the
 // configuration of the client.
 func (c *Client) SendCmd(cmd interface{}) chan *Response {
-	rpcVersion := btcjson.RpcVersion1
-	if c.batch {
-		rpcVersion = btcjson.RpcVersion2
-	}
+	return c.sendCmd(cmd, c.batch)
+}
+
+// Internal version probes must run immediately, even for a batch client.
+// Otherwise constructing or receiving a command can wait for its own Send.
+func (c *Client) sendCmd(cmd interface{}, batch bool) chan *Response {
 	// Get the method associated with the command.
 	method, err := btcjson.CmdMethod(cmd)
 	if err != nil {
@@ -1025,7 +922,7 @@ func (c *Client) SendCmd(cmd interface{}) chan *Response {
 
 	// Marshal the command.
 	id := c.NextID()
-	marshalledJSON, err := btcjson.MarshalCmd(rpcVersion, id, cmd)
+	marshalledJSON, err := btcjson.MarshalCmd(rpcVersion(batch), id, cmd)
 	if err != nil {
 		return newFutureError(err)
 	}
@@ -1040,7 +937,7 @@ func (c *Client) SendCmd(cmd interface{}) chan *Response {
 		responseChan:   responseChan,
 	}
 
-	c.sendRequest(jReq)
+	c.sendRequest(jReq, batch)
 
 	return responseChan
 }
@@ -1095,21 +992,21 @@ func (c *Client) doDisconnect() bool {
 	return true
 }
 
-// doShutdown closes the shutdown channel and logs the shutdown unless shutdown
-// is already in progress.  It will return false if the shutdown is not needed.
-//
-// This function is safe for concurrent access.
+// doShutdown cancels outstanding I/O once. The caller must hold requestLock.
 func (c *Client) doShutdown() bool {
 	// Ignore the shutdown request if the client is already in the process
 	// of shutting down or already shutdown.
-	select {
-	case <-c.shutdown:
+	if c.ctx.Err() != nil {
 		return false
-	default:
 	}
 
 	log.Tracef("Shutting down RPC client %s", c.config.Host)
-	close(c.shutdown)
+	c.cancel()
+	if c.config.HTTPPostMode {
+		c.postMu.Lock()
+		close(c.sendPostChan)
+		c.postMu.Unlock()
+	}
 	return true
 }
 
@@ -1356,11 +1253,10 @@ func newHTTPClient(config *ConnConfig) (*http.Client, error) {
 		Transport: &http.Transport{
 			Proxy:           proxyFunc,
 			TLSClientConfig: tlsConfig,
-			DialContext: func(_ context.Context, _,
-				_ string) (net.Conn, error) {
-
-				return net.Dial(
-					parsedDialAddr.Network(),
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(
+					ctx, parsedDialAddr.Network(),
 					parsedDialAddr.String(),
 				)
 			},
@@ -1504,20 +1400,19 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	}
 
 	client := &Client{
-		config:          config,
-		wsConn:          wsConn,
-		httpClient:      httpClient,
-		requestMap:      make(map[uint64]*list.Element),
-		requestList:     list.New(),
-		batch:           false,
-		batchList:       list.New(),
+		config:      config,
+		wsConn:      wsConn,
+		httpClient:  httpClient,
+		requestMap:  make(map[uint64]*list.Element),
+		requestList: list.New(),
+		batch:       false,
+
 		ntfnHandlers:    ntfnHandlers,
 		ntfnState:       newNotificationState(),
 		sendChan:        make(chan []byte, sendBufferSize),
 		sendPostChan:    make(chan *jsonRequest, sendPostBufferSize),
 		connEstablished: connEstablished,
 		disconnect:      make(chan struct{}),
-		shutdown:        make(chan struct{}),
 	}
 
 	// Default network is mainnet, no parameters are necessary but if mainnet
@@ -1541,6 +1436,8 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		return nil, fmt.Errorf("rpcclient.New: Unknown chain %s", config.Params)
 	}
 
+	client.ctx, client.cancel = context.WithCancel(context.Background())
+
 	if start {
 		log.Infof("Established connection to RPC server %s",
 			config.Host)
@@ -1555,10 +1452,9 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	return client, nil
 }
 
-// Batch is a factory that creates a client able to interact with the server using
-// JSON-RPC 2.0. The client is capable of accepting an arbitrary number of requests
-// and having the server process the all at the same time. It's compatible with both
-// btcd and bitcoind
+// NewBatch creates an HTTP POST client for JSON-RPC 2.0 batches. Queue
+// asynchronous calls, call Send, then receive each result. Internal backend
+// version probes are issued separately when a method needs them.
 func NewBatch(config *ConnConfig) (*Client, error) {
 	if !config.HTTPPostMode {
 		return nil, errors.New("http post mode is required to use batch client")
@@ -1568,8 +1464,7 @@ func NewBatch(config *ConnConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client.batch = true //copy the client with changed batch setting
-	client.start()
+	client.batch = true
 	return client, nil
 }
 
@@ -1643,7 +1538,9 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	// We'll start by calling GetInfo. This method doesn't exist for
 	// bitcoind nodes as of v0.16.0, so we'll assume the client is connected
 	// to a btcd backend if it does exist.
-	info, err := c.GetInfo()
+	info, err := FutureGetInfoResult(c.sendCmd(
+		btcjson.NewGetInfoCmd(), false,
+	)).Receive()
 
 	switch err := err.(type) {
 	// Parse the btcd version and cache it.
@@ -1668,7 +1565,9 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	// Since the GetInfo method was not found, we assume the client is
 	// connected to a bitcoind backend, which exposes its version through
 	// GetNetworkInfo.
-	networkInfo, err := c.GetNetworkInfo()
+	networkInfo, err := FutureGetNetworkInfoResult(c.sendCmd(
+		btcjson.NewGetNetworkInfoCmd(), false,
+	)).Receive()
 	if err != nil {
 		return nil, fmt.Errorf("unable to detect bitcoind version: %v",
 			err)
@@ -1682,92 +1581,94 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	return c.backendVersion, nil
 }
 
-func (c *Client) sendAsync() (FutureGetBulkResult, error) {
-	c.batchLock.Lock()
-	defer c.batchLock.Unlock()
+// Send submits the currently queued commands as one batch. Transport and
+// framing errors are returned here and delivered to affected futures. RPC
+// errors for individual commands are returned by their futures only.
+func (c *Client) Send() error {
+	c.requestLock.Lock()
+	if !c.batch || c.requestList.Len() == 0 {
+		c.requestLock.Unlock()
+		return ErrEmptyBatch
+	}
+	requests := c.requestList
+	c.requestList = list.New()
+	c.wg.Add(1)
+	c.requestLock.Unlock()
+	defer c.wg.Done()
 
-	// If batchList is empty, there's nothing to send.
-	if c.batchList.Len() == 0 {
-		return nil, ErrEmptyBatch
+	// Reserve an entry for each submitted ID before the POST. Replies
+	// may arrive in any order.
+	results := make(map[uint64]*Response, requests.Len())
+	body := []byte{'['}
+	for e := requests.Front(); e != nil; e = e.Next() {
+		req := e.Value.(*jsonRequest)
+		results[req.id] = nil
+		body = append(body, req.marshalledJSON...)
+		body = append(body, ',')
 	}
+	body[len(body)-1] = ']'
 
-	// convert the array of marshalled json requests to a single request we can send
-	responseChan := make(chan *Response, 1)
-	marshalledRequest := []byte("[")
-	for iter := c.batchList.Front(); iter != nil; iter = iter.Next() {
-		request := iter.Value.(*jsonRequest)
-		marshalledRequest = append(marshalledRequest, request.marshalledJSON...)
-		marshalledRequest = append(marshalledRequest, []byte(",")...)
-	}
-	if len(marshalledRequest) > 0 {
-		// removes the trailing comma to process the request individually
-		marshalledRequest = marshalledRequest[:len(marshalledRequest)-1]
-	}
-	marshalledRequest = append(marshalledRequest, []byte("]")...)
-	request := jsonRequest{
+	batch := &jsonRequest{
 		id:             c.NextID(),
-		method:         "",
-		cmd:            nil,
-		marshalledJSON: marshalledRequest,
-		responseChan:   responseChan,
+		marshalledJSON: body,
+		responseChan:   make(chan *Response, 1),
+		isBatch:        true,
 	}
-	c.sendPostRequest(&request)
-	return responseChan, nil
+	c.sendPostRequest(batch)
+	raw, err := ReceiveFuture(batch.responseChan)
+	if err == nil {
+		err = decodeBatch(raw, results)
+	}
+	for e := requests.Front(); e != nil; e = e.Next() {
+		req := e.Value.(*jsonRequest)
+		reply := results[req.id]
+		if reply == nil {
+			reply = &Response{err: err}
+		}
+		req.responseChan <- reply
+	}
+	return err
 }
 
-// Marshall's bulk requests and sends to the server
-// creates a response channel to receive the response
-func (c *Client) Send() error {
-	future, err := c.sendAsync()
-	if err != nil {
+// decodeBatch preserves unambiguous results when other IDs are missing,
+// duplicated or unexpected. Keep the original JSON for typed futures, since
+// decoding via interface{} would round integers outside float64 precision.
+func decodeBatch(raw []byte, results map[uint64]*Response) error {
+	var replies []struct {
+		ID uint64 `json:"id"`
+		rawResponse
+	}
+	if err := json.Unmarshal(raw, &replies); err != nil {
 		return err
 	}
 
-	batchResp, err := future.Receive()
-	if err != nil {
-		// Clear batchlist in case of an error.
-
-		c.batchLock.Lock()
-		c.batchList = list.New()
-		c.batchLock.Unlock()
-
-		return err
+	var batchErr error
+	for _, reply := range replies {
+		previous, known := results[reply.ID]
+		switch {
+		case !known:
+			batchErr = fmt.Errorf("unexpected batch response id %d", reply.ID)
+		case previous != nil:
+			batchErr = fmt.Errorf("duplicate batch response id %d", reply.ID)
+			results[reply.ID] = &Response{err: batchErr}
+		case reply.Result == nil && reply.Error == nil:
+			batchErr = fmt.Errorf("empty batch response for id %d", reply.ID)
+			results[reply.ID] = &Response{err: batchErr}
+		default:
+			result, err := reply.result()
+			results[reply.ID] = &Response{result: result, err: err}
+		}
 	}
-
-	// Iterate each response and send it to the corresponding request.
-	for id, resp := range batchResp {
-		// Perform a GC on batchList and requestMap before moving
-		// forward.
-		request := c.removeRequest(id)
-		if request == nil {
-			// Perhaps another goroutine has already processed this request.
-			continue
+	for id, result := range results {
+		if result == nil {
+			err := fmt.Errorf("missing batch response for id %d", id)
+			results[id] = &Response{err: err}
+			if batchErr == nil {
+				batchErr = err
+			}
 		}
-
-		// If there's an error, we log it and continue to the next
-		// request.
-		fullResult, err := json.Marshal(resp.Result)
-		if err != nil {
-			log.Errorf("Unable to marshal result: %v for req=%v",
-				err, request.id)
-
-			continue
-		}
-
-		// If there's a response error, we send it back the request.
-		var requestError error
-		if resp.Error != nil {
-			requestError = resp.Error
-		}
-
-		result := Response{
-			result: fullResult,
-			err:    requestError,
-		}
-		request.responseChan <- &result
 	}
-
-	return nil
+	return batchErr
 }
 
 // cutPrefix returns s without the provided leading prefix string
