@@ -107,18 +107,7 @@ type FutureListAddressTransactionsResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about all transactions associated with the provided addresses.
 func (r FutureListAddressTransactionsResult) Receive() ([]btcjson.ListTransactionsResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal the result as an array of listtransactions objects.
-	var transactions []btcjson.ListTransactionsResult
-	err = json.Unmarshal(res, &transactions)
-	if err != nil {
-		return nil, err
-	}
-	return transactions, nil
+	return FutureListTransactionsResult(r).Receive()
 }
 
 // ListAddressTransactionsAsync returns an instance of a type that can be used
@@ -130,9 +119,9 @@ func (r FutureListAddressTransactionsResult) Receive() ([]btcjson.ListTransactio
 // NOTE: This is a btcd extension.
 func (c *Client) ListAddressTransactionsAsync(addresses []btcutil.Address, account string) FutureListAddressTransactionsResult {
 	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.EncodeAddress())
+	addrs, err := addressStrings(addresses, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewListAddressTransactionsCmd(addrs, &account)
 	return c.SendCmd(cmd)

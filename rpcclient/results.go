@@ -58,3 +58,17 @@ func receiveItems[T any](future chan *Response) ([]*T, error) {
 	}
 	return items, nil
 }
+
+// receiveValues applies the same non-null check to APIs that return a
+// slice of values. Unmarshaling directly into []T turns null into a zero T.
+func receiveValues[T any](future chan *Response) ([]T, error) {
+	items, err := receiveItems[T](future)
+	if err != nil {
+		return nil, err
+	}
+	values := make([]T, len(items))
+	for i, item := range items {
+		values[i] = *item
+	}
+	return values, nil
+}

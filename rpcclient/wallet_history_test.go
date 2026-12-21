@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/stretchr/testify/require"
 )
@@ -93,4 +94,65 @@ func TestWalletHistoryIdentifiers(t *testing.T) {
 	empty, err := FutureListSinceBlockResult(snapshotResult(`{"transactions":[],"lastblock":` + id + `}`)).Receive()
 	require.NoError(t, err)
 	require.Empty(t, empty.Transactions)
+}
+
+func TestWalletReceiptFilters(t *testing.T) {
+	addr := rpcAddress(t)
+	key := replyJSON(t, addr.EncodeAddress())
+	id := replyJSON(t, chainhash.Hash{0x75}.String())
+	account := `[{"account":"","amount":0.5,"confirmations":1}]`
+	address := `[{"address":` + key + `,"amount":0.5,"confirmations":1,"txids":[` + id + `]}]`
+	client := scriptedRPC(t,
+		rpcStep{"listreceivedbyaccount", `[]`, account},
+		rpcStep{"listreceivedbyaccount", `[0]`, account},
+		rpcStep{"listreceivedbyaccount", `[6,false]`, `[]`},
+		rpcStep{"listreceivedbyaddress", `[]`, address},
+		rpcStep{"listreceivedbyaddress", `[0]`, address},
+		rpcStep{"listreceivedbyaddress", `[6,true]`, `[]`},
+		rpcStep{"listaddresstransactions", `[[` + key + `],"acct"]`, `[{"txid":` + id + `,"category":"receive"}]`},
+	)
+	accounts, err := client.ListReceivedByAccount()
+	require.NoError(t, err)
+	require.Equal(t, []btcjson.ListReceivedByAccountResult{{Amount: 0.5, Confirmations: 1}}, accounts)
+	filtered, err := client.ListReceivedByAccountMinConf(0)
+	require.NoError(t, err)
+	require.Equal(t, accounts, filtered)
+	filtered, err = client.ListReceivedByAccountIncludeEmpty(6, false)
+	require.NoError(t, err)
+	require.Equal(t, []btcjson.ListReceivedByAccountResult{}, filtered)
+	addrs, err := client.ListReceivedByAddress()
+	require.NoError(t, err)
+	require.Len(t, addrs, 1)
+	require.Equal(t, addr.EncodeAddress(), addrs[0].Address)
+	received, err := client.ListReceivedByAddressMinConf(0)
+	require.NoError(t, err)
+	require.Equal(t, addrs, received)
+	received, err = client.ListReceivedByAddressIncludeEmpty(6, true)
+	require.NoError(t, err)
+	require.Equal(t, []btcjson.ListReceivedByAddressResult{}, received)
+	rows, err := client.ListAddressTransactions([]btcutil.Address{addr}, "acct")
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, []string{rows[0].TxID}, addrs[0].TxIDs)
+}
+
+func TestWalletReceiptErrors(t *testing.T) {
+	client := scriptedRPC(t)
+	_, err := client.ListAddressTransactions([]btcutil.Address{nil}, "")
+	require.ErrorIs(t, err, ErrInvalidParam)
+	for _, raw := range []string{`null`, `[null]`, `[{},null]`} {
+		accounts, err := FutureListReceivedByAccountResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, accounts)
+		addresses, err := FutureListReceivedByAddressResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, addresses)
+		rows, err := FutureListAddressTransactionsResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, rows)
+	}
+	for _, raw := range []string{`[{}]`, `[{"address":"acct","txids":["12"]}]`} {
+		_, err := FutureListReceivedByAddressResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+	}
 }

@@ -1817,19 +1817,7 @@ type FutureListReceivedByAccountResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // balances by account.
 func (r FutureListReceivedByAccountResult) Receive() ([]btcjson.ListReceivedByAccountResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal as an array of listreceivedbyaccount result objects.
-	var received []btcjson.ListReceivedByAccountResult
-	err = json.Unmarshal(res, &received)
-	if err != nil {
-		return nil, err
-	}
-
-	return received, nil
+	return receiveValues[btcjson.ListReceivedByAccountResult](r)
 }
 
 // ListReceivedByAccountAsync returns an instance of a type that can be used to
@@ -1904,19 +1892,21 @@ type FutureListReceivedByAddressResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // balances by address.
 func (r FutureListReceivedByAddressResult) Receive() ([]btcjson.ListReceivedByAddressResult, error) {
-	res, err := ReceiveFuture(r)
+	rows, err := receiveJSON[[]btcjson.ListReceivedByAddressResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of listreceivedbyaddress result objects.
-	var received []btcjson.ListReceivedByAddressResult
-	err = json.Unmarshal(res, &received)
-	if err != nil {
-		return nil, err
+	for i := range rows {
+		if rows[i].Address == "" {
+			return nil, fmt.Errorf("missing received address %d", i)
+		}
+		for _, id := range rows[i].TxIDs {
+			if _, err := decodeChainHash(id); err != nil {
+				return nil, fmt.Errorf("received address %d: %w", i, err)
+			}
+		}
 	}
-
-	return received, nil
+	return rows, nil
 }
 
 // ListReceivedByAddressAsync returns an instance of a type that can be used to
