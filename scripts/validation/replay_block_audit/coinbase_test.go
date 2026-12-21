@@ -21,14 +21,16 @@ func TestCoinbasePositionAndCount(t *testing.T) {
 	}{
 		{"empty", nil, "missing_coinbase"},
 		{"ordinary first", []*wire.MsgTx{ordinary}, "first_tx_not_coinbase"},
-		{"extra", []*wire.MsgTx{coinbase, ordinary, coinbase}, "multiple_coinbase"},
+		{"extra", []*wire.MsgTx{coinbase, ordinary, coinbaseBlock(*testNet.GenesisHash, 2).Transactions[0]}, "multiple_coinbase"},
 		{"one first", []*wire.MsgTx{coinbase, ordinary}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := testAuditor()
 			b := emptyBlock(*testNet.GenesisHash)
 			b.Transactions = tc.txs
-			a.auditBlock(b, 1, true)
+			if err := a.auditBlock(b, 1, true); err != nil {
+				t.Fatal(err)
+			}
 			s := a.report.Summary
 			if s.AuditedBlocks != 1 || s.MaxBlockTxs != len(tc.txs) {
 				t.Errorf("inconsistent block statistics %+v", s)
@@ -74,7 +76,9 @@ func TestCommitmentDiagnosticsAtActivation(t *testing.T) {
 				// An unrelated data output may follow the commitment.
 				tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
 			}
-			a.auditBlock(b, h, true)
+			if err := a.auditBlock(b, h, true); err != nil {
+				t.Fatal(err)
+			}
 			if tc.want == "" {
 				if a.report.Summary.IssueCount != 0 {
 					t.Errorf("unexpected issues %+v", a.report.FirstIssues)

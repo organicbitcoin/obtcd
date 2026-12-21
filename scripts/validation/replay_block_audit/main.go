@@ -687,7 +687,9 @@ func runAudit(client *rpcclient.Client, cfg *config, net *chaincfg.Params, tipHe
 			return nil, fmt.Errorf("prev_hash_mismatch at height %d: got %s, expected %s",
 				height, block.Header.PrevBlock, auditor.prevHash)
 		}
-		auditor.auditBlock(block, height, height >= cfg.StartHeight)
+		if err := auditor.auditBlock(block, height, height >= cfg.StartHeight); err != nil {
+			return nil, err
+		}
 		save := shouldWriteCheckpoint(cfg, height)
 		if !cfg.Offline && (save || height == cfg.EndHeight) {
 			if err := verifyAnchor(client, cfg, net, height, hash); err != nil {
@@ -1004,7 +1006,7 @@ func restoreCheckpointUTXOs(entries []checkpointUTXO, completed int32) (map[wire
 	return out, nil
 }
 
-func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInReport bool) {
+func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInReport bool) error {
 	blockHash := block.BlockHash()
 	blockHashStr := blockHash.String()
 
@@ -1020,7 +1022,7 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 	if len(block.Transactions) == 0 {
 		a.addIssue("consensus", height, blockHashStr, "", "missing_coinbase",
 			"block has no transactions")
-		return
+		return nil
 	}
 	if !blockchain.IsCoinBaseTx(block.Transactions[0]) {
 		a.addIssue("consensus", height, blockHashStr, block.Transactions[0].TxHash().String(),
@@ -1071,8 +1073,11 @@ func (a *replayAuditor) auditBlock(block *wire.MsgBlock, height int32, countInRe
 		if isReap {
 			a.auditReapTx(tx, height, blockHashStr)
 		}
-		a.applyTransaction(tx, height)
+		if err := a.applyTransaction(tx, height); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func (a *replayAuditor) auditExpiryCommitment(coinbase *wire.MsgTx, height int32, blockHash string) {
@@ -1304,8 +1309,9 @@ func (a *replayAuditor) auditRefunds(tx *wire.MsgTx, height int32, blockHash, tx
 	}
 }
 
-func (a *replayAuditor) applyTransaction(tx *wire.MsgTx, height int32) {
-	if !blockchain.IsCoinBaseTx(tx) {
+func (a *replayAuditor) applyTransaction(tx *wire.MsgTx, height int32) error {
+	isCoinbase := blockchain.IsCoinBaseTx(tx)
+	if !isCoinbase {
 		for _, txIn := range tx.TxIn {
 			if utxo, ok := a.liveUTXOs[txIn.PreviousOutPoint]; ok {
 				delete(a.liveUTXOs, txIn.PreviousOutPoint)
@@ -1316,7 +1322,6 @@ func (a *replayAuditor) applyTransaction(tx *wire.MsgTx, height int32) {
 		}
 	}
 
-	isCoinbase := blockchain.IsCoinBaseTx(tx)
 	txHash := tx.TxHash()
 	for i, txOut := range tx.TxOut {
 		if txscript.IsUnspendable(txOut.PkScript) {
@@ -1331,6 +1336,11 @@ func (a *replayAuditor) applyTransaction(tx *wire.MsgTx, height int32) {
 			continue
 		}
 
+		// On expiry networks a replacement would leave the old entry
+		// in the accumulator and make the next checkpoint inconsistent.
+		if a.expiryParams != nil && a.liveUTXOs[op] != nil {
+			return fmt.Errorf("transaction at height %d replaces live output %s", height, op)
+		}
 		a.liveUTXOs[op] = &trackedUTXO{
 			OutPoint:    op,
 			Value:       txOut.Value,
@@ -1342,6 +1352,7 @@ func (a *replayAuditor) applyTransaction(tx *wire.MsgTx, height int32) {
 			a.accumulator.Add(encodeAccumulatorEntry(op, a.expiryParams.CalculateExpiryKey(height)))
 		}
 	}
+	return nil
 }
 
 func (a *replayAuditor) auditSelection(txs []*wire.MsgTx, height int32, blockHash string) {

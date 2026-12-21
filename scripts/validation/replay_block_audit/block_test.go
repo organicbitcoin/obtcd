@@ -56,7 +56,9 @@ func TestREAPShapeBeforeActivation(t *testing.T) {
 		op := addTestOutput(a, 0, 1, 1)
 		b := coinbaseBlock(*testNet.GenesisHash, h)
 		b.Transactions = append(b.Transactions, markerTx(t, h, op))
-		a.auditBlock(b, h, true)
+		if err := a.auditBlock(b, h, true); err != nil {
+			t.Fatal(err)
+		}
 		if a.report.Summary.ReapBlocks != 0 || a.report.Summary.IssueCount != 0 {
 			t.Errorf("legacy=%t: treated ordinary transaction as REAP: %+v", legacy, a.report)
 		}
@@ -74,7 +76,9 @@ func TestDuplicateREAPCountedOncePerBlock(t *testing.T) {
 			}
 			// A later ordinary transaction must not receive the issue.
 			b.Transactions = append(b.Transactions, wire.NewMsgTx(1))
-			a.auditBlock(b, height, counted)
+			if err := a.auditBlock(b, height, counted); err != nil {
+				t.Fatal(err)
+			}
 			wantDuplicate := 0
 			if height >= a.expiryParams.ReapConsensusAtHeight {
 				wantDuplicate = 1

@@ -24,7 +24,9 @@ func BenchmarkReplayOrdinaryBlock(b *testing.B) {
 			block.Transactions[0].TxOut = block.Transactions[0].TxOut[1:]
 			b.ReportAllocs()
 			for b.Loop() {
-				a.auditBlock(block, 200, true)
+				if err := a.auditBlock(block, 200, true); err != nil {
+					b.Fatal(err)
+				}
 			}
 			if a.report.Summary.IssueCount != 0 || len(a.liveUTXOs) != 10000 {
 				b.Fatal("ordinary replay changed the fixture")

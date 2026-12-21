@@ -74,3 +74,25 @@ func TestInvalidRPCTransactionNotPublished(t *testing.T) {
 		t.Fatalf("cache contents %v, %v", files, err)
 	}
 }
+
+func TestUnspentCollisionCannotPoisonResume(t *testing.T) {
+	cfg, cp, _ := checkpointAtOne(t)
+	prev, err := parseFullHash(cp.PrevHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Repeating the previous reward would replace a live output in
+	// the map but leave the prior entry in the expiry accumulator.
+	b := coinbaseBlock(*prev, 1)
+	b.Header.Nonce++
+	storeBlock(t, cfg, 2, b)
+	r, err := executeAudit(cfg)
+	if err == nil || r != nil || !strings.Contains(err.Error(), "live output") || !strings.Contains(err.Error(), "height 2") {
+		t.Errorf("overwrote a live outpoint: %+v, %v", r, err)
+	}
+	cfg.EndHeight = 1
+	r, err = executeAudit(cfg)
+	if err != nil || r.Summary.AuditedBlocks != 2 || r.Summary.IssueCount != 0 {
+		t.Fatalf("previous checkpoint no longer resumable: %+v, %v", r, err)
+	}
+}

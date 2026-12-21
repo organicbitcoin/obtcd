@@ -100,7 +100,9 @@ func TestOptionalSelectionUsesMiningTiers(t *testing.T) {
 			a.reapParams.DustMaxInputs = 3
 			b := withCommitment(a, 200)
 			b.Transactions = append(b.Transactions, tx)
-			a.auditBlock(b, 200, true)
+			if err := a.auditBlock(b, 200, true); err != nil {
+				t.Fatal(err)
+			}
 			if a.report.Summary.IssueCount != 0 {
 				t.Errorf("tiers %s enabled=%t: %+v", tiers, enabled, a.report.FirstIssues)
 			}
@@ -116,7 +118,9 @@ func TestOptionalSelectionSeparatesPolicyFromConsensus(t *testing.T) {
 		addTestOutput(a, 42, 3, 7)
 		b := withCommitment(a, 200)
 		b.Transactions = append(b.Transactions, tx)
-		a.auditBlock(b, 200, true)
+		if err := a.auditBlock(b, 200, true); err != nil {
+			t.Fatal(err)
+		}
 		if a.report.Summary.ConsensusIssueCount != 0 ||
 			(issueCount(a, "reap_selection_mismatch") == 1) != enabled {
 			t.Errorf("enabled=%t report=%+v", enabled, a.report)

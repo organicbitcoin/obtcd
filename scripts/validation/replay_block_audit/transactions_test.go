@@ -63,12 +63,16 @@ func TestReplayUTXOTransitions(t *testing.T) {
 			a.expiryParams = nil
 		}
 		initial := a.accumulator.Digest()
-		a.applyTransaction(testNet.GenesisBlock.Transactions[0], 0)
+		if err := a.applyTransaction(testNet.GenesisBlock.Transactions[0], 0); err != nil {
+			t.Fatal(err)
+		}
 		if len(a.liveUTXOs) != 0 || a.accumulator.Digest() != initial {
 			t.Fatal("genesis coinbase entered live state")
 		}
 		coinbase := coinbaseBlock(*testNet.GenesisHash, 1).Transactions[0]
-		a.applyTransaction(coinbase, 1)
+		if err := a.applyTransaction(coinbase, 1); err != nil {
+			t.Fatal(err)
+		}
 		op := wire.OutPoint{Hash: coinbase.TxHash()}
 		if row := a.liveUTXOs[op]; row == nil || !row.IsCoinbase || row.Value != 50 || row.BlockHeight != 1 ||
 			(a.accumulator.Digest() == initial) != legacy {
@@ -77,7 +81,9 @@ func TestReplayUTXOTransitions(t *testing.T) {
 		tx := spendFixture(op)
 		tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
 		tx.AddTxOut(wire.NewTxOut(0, nil))
-		a.applyTransaction(tx, 120)
+		if err := a.applyTransaction(tx, 120); err != nil {
+			t.Fatal(err)
+		}
 		hash := tx.TxHash()
 		first := wire.OutPoint{Hash: hash}
 		last := wire.OutPoint{Hash: hash, Index: 2}
@@ -94,7 +100,9 @@ func TestReplayUTXOTransitions(t *testing.T) {
 		spend.AddTxIn(wire.NewTxIn(&last, nil, nil))
 		spend.TxOut[0] = wire.NewTxOut(0, []byte{txscript.OP_RETURN})
 		a.auditTransaction(spend, 120, "block", false)
-		a.applyTransaction(spend, 120)
+		if err := a.applyTransaction(spend, 120); err != nil {
+			t.Fatal(err)
+		}
 		if len(a.liveUTXOs) != 0 || a.accumulator.Digest() != initial || a.report.Summary.IssueCount != 0 {
 			t.Fatalf("legacy=%t: live=%d issues=%+v", legacy, len(a.liveUTXOs), a.report.FirstIssues)
 		}
