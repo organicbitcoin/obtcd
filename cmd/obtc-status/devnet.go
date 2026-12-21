@@ -234,44 +234,43 @@ func (f *rpcDevnetBlockFetcher) FetchRecentBlocks(ctx context.Context, node devn
 	}
 	defer caller.httpClient.CloseIdleConnections()
 
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > 50 {
-		limit = 50
-	}
-
-	var chainInfo struct {
-		Blocks int64 `json:"blocks"`
-	}
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &chainInfo); err != nil {
+	params, err := diagnosticsNetworkParams(f.cfg)
+	if err != nil {
 		return nil, err
 	}
-
-	startHeight := chainInfo.Blocks - int64(limit) + 1
-	if startHeight < 0 {
-		startHeight = 0
+	tip, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
 	}
-
-	blocks := make([]devnetBlockListItem, 0, chainInfo.Blocks-startHeight+1)
-	for height := chainInfo.Blocks; height >= startHeight; height-- {
-		var blockHash string
-		if err := caller.Call(ctx, "getblockhash", []interface{}{height}, &blockHash); err != nil {
+	// Walk a single ancestry. Independent height lookups can combine
+	// blocks from different branches if the node reorganizes mid-page.
+	limit = max(1, min(50, limit))
+	count := min(int64(limit), tip.height+1)
+	blocks := make([]devnetBlockListItem, 0, count)
+	ref := blockRef{hash: tip.hash, height: tip.height}
+	for range count {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ref := blockRef{hash: blockHash, height: height}
-		payload, _, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
+		if ref.height == 0 && ref.hash != params.GenesisHash.String() {
+			return nil, fmt.Errorf("unexpected genesis for %s", params.Name)
+		}
+		payload, parent, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
 		if err != nil {
 			return nil, err
 		}
-
 		blocks = append(blocks, devnetBlockListItem{
-			Height:     height,
-			Hash:       blockHash,
-			PrettyJSON: payload,
+			Height: ref.height, Hash: ref.hash, PrettyJSON: payload,
 		})
+		ref = blockRef{hash: parent, height: ref.height - 1}
 	}
-
+	after, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
+	}
+	if after != tip {
+		return nil, fmt.Errorf("chain tip changed while loading recent blocks")
+	}
 	return blocks, nil
 }
 
