@@ -146,3 +146,22 @@ func TestVersionSupports(t *testing.T) {
 	require.False(BtcdPre2401.SupportGetTxSpendingPrevOut())
 	require.True(BtcdPost2401.SupportGetTxSpendingPrevOut())
 }
+
+func TestBitcoindNumericVersionBoundaries(t *testing.T) {
+	for version, want := range map[string]BitcoindVersion{
+		"/Satoshi:0.9.9/":           BitcoindPre19,
+		"/Satoshi:0.18.11/":         BitcoindPre19,
+		"0.19.1":                    BitcoindPre22,
+		"0.100.0":                   BitcoindPre22,
+		"9.1.0":                     BitcoindPre22,
+		"/Satoshi:22.0(comment)/":   BitcoindPre24,
+		"/Satoshi:24.0.1/":          BitcoindPre25,
+		"/Satoshi:100.0.0/":         BitcoindPost25,
+		"/Satoshi:25.0.0(example)/": BitcoindPost25,
+		"unknown":                   BitcoindPre19,
+		"0.invalid":                 BitcoindPre19,
+		"25.invalid":                BitcoindPre19,
+	} {
+		require.Equal(t, want, parseBitcoindVersion(version), version)
+	}
+}

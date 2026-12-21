@@ -1,6 +1,9 @@
 package rpcclient
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // BackendVersion defines an interface to handle the version of the backend
 // used by the client.
@@ -92,50 +95,31 @@ func (b BitcoindVersion) SupportGetTxSpendingPrevOut() bool {
 // BackendVersion interface.
 var _ BackendVersion = BitcoindVersion(0)
 
-const (
-	// bitcoind19Str is the string representation of bitcoind v0.19.0.
-	bitcoind19Str = "0.19.0"
-
-	// bitcoind22Str is the string representation of bitcoind v22.0.0.
-	bitcoind22Str = "22.0.0"
-
-	// bitcoind24Str is the string representation of bitcoind v24.0.0.
-	bitcoind24Str = "24.0.0"
-
-	// bitcoind25Str is the string representation of bitcoind v25.0.0.
-	bitcoind25Str = "25.0.0"
-
-	// bitcoindVersionPrefix specifies the prefix included in every bitcoind
-	// version exposed through GetNetworkInfo.
-	bitcoindVersionPrefix = "/Satoshi:"
-
-	// bitcoindVersionSuffix specifies the suffix included in every bitcoind
-	// version exposed through GetNetworkInfo.
-	bitcoindVersionSuffix = "/"
-)
-
-// parseBitcoindVersion parses the bitcoind version from its string
-// representation.
+// parseBitcoindVersion compares numeric release components. A lexical
+// comparison would advertise modern RPCs for 0.9 and miss them for 100.0.
+// Unrecognized versions use the oldest feature set.
 func parseBitcoindVersion(version string) BitcoindVersion {
-	// Trim the version of its prefix and suffix to determine the
-	// appropriate version number.
-	version = strings.TrimPrefix(
-		strings.TrimSuffix(version, bitcoindVersionSuffix),
-		bitcoindVersionPrefix,
-	)
-	switch {
-	case version < bitcoind19Str:
+	version = strings.TrimPrefix(strings.TrimSuffix(version, "/"), "/Satoshi:")
+	version, _, _ = strings.Cut(version, "(")
+	majorText, rest, _ := strings.Cut(version, ".")
+	minorText, _, _ := strings.Cut(rest, ".")
+	major, err := strconv.ParseUint(majorText, 10, 32)
+	if err != nil {
 		return BitcoindPre19
-
-	case version < bitcoind22Str:
+	}
+	minor, err := strconv.ParseUint(minorText, 10, 32)
+	if err != nil {
+		return BitcoindPre19
+	}
+	switch {
+	case major == 0 && minor < 19:
+		return BitcoindPre19
+	case major < 22:
 		return BitcoindPre22
-
-	case version < bitcoind24Str:
+	case major < 24:
 		return BitcoindPre24
-
-	case version < bitcoind25Str:
+	case major < 25:
 		return BitcoindPre25
-
 	default:
 		return BitcoindPost25
 	}
