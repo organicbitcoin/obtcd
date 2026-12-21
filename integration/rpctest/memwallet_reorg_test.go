@@ -1,0 +1,73 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package rpctest
+
+import (
+	"testing"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+// Spendability is evaluated for the next block. At height 241 the output
+// created at 98 will have expired for the next spend on OBTC regtest.
+func TestMemWalletUnwindExpiry(t *testing.T) {
+	w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+	w.currentHeight = 240
+	addTestUTXO(t, w, 0, 110_000, 1, 98)
+	addTestUTXO(t, w, 0, 120_000, 2, 99)
+	require.EqualValues(t, 230_000, w.ConfirmedBalance())
+	for i := 0; i < 2; i++ {
+		w.ingestBlock(&chainUpdate{blockHeight: 241, isConnect: true})
+		require.EqualValues(t, 120_000, w.ConfirmedBalance())
+		w.unwindBlock(&chainUpdate{blockHeight: 241})
+		require.EqualValues(t, 240, w.SyncedHeight())
+		require.EqualValues(t, 230_000, w.ConfirmedBalance())
+	}
+}
+
+// A wallet output created and spent inside the same block never existed
+// on the parent. Undo must restore only outputs that predate the block.
+func TestMemWalletUnwindParentChild(t *testing.T) {
+	w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+	w.currentHeight = 143
+	addTestUTXO(t, w, 0, 100_000, 1, 99)
+	original := wire.OutPoint{Hash: chainhash.Hash{1}}
+	spend := func(prev wire.OutPoint, value int64) *btcutil.Tx {
+		tx := wire.NewMsgTx(2)
+		tx.AddTxIn(wire.NewTxIn(&prev, nil, nil))
+		tx.AddTxOut(newTestOutput(t, w.coinbaseAddr, value))
+		return btcutil.NewTx(tx)
+	}
+	parent := spend(original, 90_000)
+	child := spend(wire.OutPoint{Hash: *parent.Hash()}, 80_000)
+	w.ingestBlock(&chainUpdate{blockHeight: 144, isConnect: true,
+		filteredTxns: []*btcutil.Tx{parent, child}})
+	require.EqualValues(t, 80_000, w.ConfirmedBalance())
+	require.Len(t, w.utxos, 1)
+	require.Contains(t, w.utxos, wire.OutPoint{Hash: *child.Hash()})
+
+	w.unwindBlock(&chainUpdate{blockHeight: 144})
+	require.EqualValues(t, 100_000, w.ConfirmedBalance())
+	require.Len(t, w.utxos, 1)
+	require.Contains(t, w.utxos, original)
+	require.Empty(t, w.reorgJournal)
+}
+
+func TestMemWalletUnwindUnknownHeight(t *testing.T) {
+	w := newTestMemWallet(t, &chaincfg.SimNetParams)
+	w.ingestBlock(&chainUpdate{blockHeight: 1, isConnect: true})
+	w.ingestBlock(&chainUpdate{blockHeight: 2, isConnect: true})
+	w.unwindBlock(&chainUpdate{blockHeight: 1})
+	require.EqualValues(t, 2, w.SyncedHeight())
+	require.Len(t, w.reorgJournal, 2)
+	w.unwindBlock(&chainUpdate{blockHeight: 2})
+	w.unwindBlock(&chainUpdate{blockHeight: 2})
+	require.EqualValues(t, 1, w.SyncedHeight())
+	require.Len(t, w.reorgJournal, 1)
+}
