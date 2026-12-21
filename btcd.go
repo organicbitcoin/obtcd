@@ -9,8 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
-	_ "net/http/pprof"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -85,16 +83,21 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	// Show version at startup.
 	btcdLog.Infof("Version %s", version())
 
-	// Enable http profiling server if requested.
+	// Profiling is optional. A busy port must not prevent node startup.
 	if cfg.Profile != "" {
-		go func() {
-			listenAddr := net.JoinHostPort("", cfg.Profile)
-			btcdLog.Infof("Profile server listening on %s", listenAddr)
-			profileRedirect := http.RedirectHandler("/debug/pprof",
-				http.StatusSeeOther)
-			http.Handle("/", profileRedirect)
-			btcdLog.Errorf("%v", http.ListenAndServe(listenAddr, nil))
-		}()
+		addr := net.JoinHostPort("", cfg.Profile)
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			btcdLog.Errorf("Unable to start profile server: %v", err)
+		} else {
+			stop := serveProfile(listener)
+			defer func() {
+				if err := stop(); err != nil {
+					btcdLog.Errorf("Closing profile server: %v", err)
+					result = errors.Join(result, fmt.Errorf("close profile server: %w", err))
+				}
+			}()
+		}
 	}
 
 	// Write cpu profile if requested.
