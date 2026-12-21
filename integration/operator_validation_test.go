@@ -82,3 +82,37 @@ func TestExpiryValidatorCLI(t *testing.T) {
 	require.EqualValues(t, 3, byName["pagination"]["next_total_results"])
 	require.EqualValues(t, 0, byName["edge_cases"]["future_results"])
 }
+
+func TestReplayAuditCLI(t *testing.T) {
+	tool := buildValidationTool(t, "audit", "replay_block_audit/main.go")
+	h, rpc := validationNode(t)
+	_, err := h.Client.Generate(2)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	cache := "-block-cache-dir=" + filepath.Join(dir, "blocks")
+	checkpoint := "-checkpoint=" + filepath.Join(dir, "pause.json")
+	opts := []string{cache, "-start=144", "-json", "-check-reap-selection"}
+
+	online := runCLI(t, tool, append(rpc, opts...)...)
+	var parsed struct {
+		Summary struct {
+			Blocks   int `json:"audited_blocks"`
+			Reap     int `json:"reap_blocks"`
+			Problems int `json:"issue_count"`
+			Top      int `json:"tip_height"`
+		} `json:"summary"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(online), &parsed))
+	require.Equal(t, 146, parsed.Summary.Top)
+	require.Equal(t, 3, parsed.Summary.Blocks)
+	require.Equal(t, 2, parsed.Summary.Reap)
+	require.Zero(t, parsed.Summary.Problems)
+	// Replay up to the last block before the first REAP spend, then
+	// restore into a new process with no RPC configuration.
+	offline := append(opts, "-offline")
+	runCLI(t, tool, append(offline, checkpoint, "-end=144")...)
+	resumed := runCLI(t, tool, append(offline, checkpoint, "-resume")...)
+	require.JSONEq(t, online, resumed)
+	fromScratch := runCLI(t, tool, offline...)
+	require.JSONEq(t, online, fromScratch)
+}
