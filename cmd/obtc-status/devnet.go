@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net"
@@ -995,8 +996,17 @@ func (s *devnetServer) fetchBlocksView(ctx context.Context, nodes []devnetNode, 
 
 func (s *devnetServer) loadManifest() (*devnetManifest, []string) {
 	manifest, err := readManifestFile(s.manifestPath)
+	if err == nil && manifest.Network != s.cfg.NetworkName {
+		err = fmt.Errorf("network %q differs from configured network %q", manifest.Network, s.cfg.NetworkName)
+	}
 	if err == nil {
 		return manifest, nil
+	}
+	// A missing file is expected while starting a new devnet. Never
+	// substitute a guessed layout for a broken or unrelated manifest.
+	if !errors.Is(err, os.ErrNotExist) {
+		return &devnetManifest{Network: s.cfg.NetworkName},
+			[]string{fmt.Sprintf("invalid devnet manifest: %v", err)}
 	}
 
 	warnings := []string{
@@ -1065,8 +1075,28 @@ func readManifestFile(path string) (*devnetManifest, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
 	}
-	if manifest.NodeCount == 0 || len(manifest.Nodes) == 0 {
-		return nil, fmt.Errorf("manifest contains no nodes")
+	if manifest.NodeCount != len(manifest.Nodes) || len(manifest.Nodes) == 0 {
+		return nil, fmt.Errorf("node_count must match a nonempty nodes list")
+	}
+	names := make(map[string]bool)
+	endpoints := make(map[string]bool)
+	for _, node := range manifest.Nodes {
+		if node.Name == "" || strings.TrimSpace(node.Name) != node.Name || names[node.Name] {
+			return nil, fmt.Errorf("invalid or duplicate node name %q", node.Name)
+		}
+		names[node.Name] = true
+		host, _, err := net.SplitHostPort(node.RPCServer)
+		if err != nil || host == "" {
+			return nil, fmt.Errorf("expected RPC host and port for %s", node.Name)
+		}
+		addr, err := normalizeAddress(node.RPCServer, "")
+		if err != nil {
+			return nil, fmt.Errorf("invalid RPC address for %s: %w", node.Name, err)
+		}
+		if endpoints[addr] {
+			return nil, fmt.Errorf("duplicate RPC address for %s", node.Name)
+		}
+		endpoints[addr] = true
 	}
 
 	return &manifest, nil
