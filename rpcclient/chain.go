@@ -886,18 +886,14 @@ type FutureEstimateFeeResult chan *Response
 // Receive waits for the Response promised by the future and returns the info
 // provided by the server.
 func (r FutureEstimateFeeResult) Receive() (float64, error) {
-	res, err := ReceiveFuture(r)
+	fee, err := receiveJSON[float64](r)
 	if err != nil {
 		return -1, err
 	}
-
-	// Unmarshal result as a getinfo result object.
-	var fee float64
-	err = json.Unmarshal(res, &fee)
-	if err != nil {
-		return -1, err
+	// Legacy backends use -1 to indicate insufficient observations.
+	if fee < 0 && fee != -1 {
+		return -1, fmt.Errorf("invalid estimated fee %g", fee)
 	}
-
 	return fee, nil
 }
 
@@ -911,7 +907,8 @@ func (c *Client) EstimateFeeAsync(numBlocks int64) FutureEstimateFeeResult {
 	return c.SendCmd(cmd)
 }
 
-// EstimateFee provides an estimated fee  in bitcoins per kilobyte.
+// EstimateFee returns the estimated fee per kilobyte. A legacy server
+// may return -1 without an RPC error when there are too few observations.
 func (c *Client) EstimateFee(numBlocks int64) (float64, error) {
 	return c.EstimateFeeAsync(numBlocks).Receive()
 }
@@ -923,17 +920,17 @@ type FutureEstimateSmartFeeResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // estimated fee.
 func (r FutureEstimateSmartFeeResult) Receive() (*btcjson.EstimateSmartFeeResult, error) {
-	res, err := ReceiveFuture(r)
+	estimate, err := receiveJSON[*btcjson.EstimateSmartFeeResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var verified btcjson.EstimateSmartFeeResult
-	err = json.Unmarshal(res, &verified)
-	if err != nil {
-		return nil, err
+	if estimate.FeeRate == nil && len(estimate.Errors) == 0 {
+		return nil, fmt.Errorf("estimated fee response lacks both feerate and errors")
 	}
-	return &verified, nil
+	if estimate.Blocks < 0 || (estimate.FeeRate != nil && *estimate.FeeRate < 0) {
+		return nil, fmt.Errorf("negative fee rate or block count")
+	}
+	return estimate, nil
 }
 
 // EstimateSmartFeeAsync returns an instance of a type that can be used to get the
