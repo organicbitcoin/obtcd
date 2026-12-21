@@ -103,3 +103,24 @@ func TestCheckpointRoundTripKeepsExplicitZeros(t *testing.T) {
 		t.Fatalf("round trip: %s vs %s (%v)", b, again, err)
 	}
 }
+
+func TestCheckpointLiveSetMatchesAccumulator(t *testing.T) {
+	cfg, valid, _ := checkpointAtOne(t)
+	for _, edit := range []string{"dropped row", "replaced ID", "different set"} {
+		t.Run(edit, func(t *testing.T) {
+			cp := valid
+			cp.LiveUTXOs = append([]checkpointUTXO{}, valid.LiveUTXOs...)
+			switch edit {
+			case "dropped row":
+				cp.LiveUTXOs = cp.LiveUTXOs[:0]
+			case "replaced ID":
+				cp.LiveUTXOs[0].Hash = testNet.GenesisHash.String()
+			case "different set":
+				_, empty := checkpointFixture(t)
+				cp.Accumulator = empty.Accumulator
+			}
+			putState(t, cfg, cp)
+			rejectState(t, cfg)
+		})
+	}
+}

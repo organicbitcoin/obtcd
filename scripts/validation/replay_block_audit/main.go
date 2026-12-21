@@ -836,12 +836,27 @@ func loadCheckpoint(cfg *config, net *chaincfg.Params, tipHeight int32) (*replay
 	if err != nil {
 		return nil, -1, err
 	}
+	// The saved accumulator and the live rows must describe the same
+	// set of outpoints and expiry heights. Rebuild once on resume, not
+	// once per block. The stored accumulator can include prior removals,
+	// so compare digests rather than its serialized representation.
+	expiryParams := chaincfg.GetExpiryParams(net)
+	check := expiryindex.NewMuHash()
+	if expiryParams != nil {
+		for op, row := range liveUTXOs {
+			key := expiryParams.CalculateExpiryKey(row.BlockHeight)
+			check.Add(encodeAccumulatorEntry(op, key))
+		}
+	}
+	if check.Digest() != accumulator.Digest() {
+		return nil, -1, errors.New("checkpoint live UTXOs disagree with the expiry accumulator")
+	}
 	cp.Report.Summary.EndHeight = cfg.EndHeight
 	cp.Report.Summary.TipHeight = tipHeight
 	return &replayAuditor{
 		cfg:          cfg,
 		net:          net,
-		expiryParams: chaincfg.GetExpiryParams(net),
+		expiryParams: expiryParams,
 		reapParams:   reap.DefaultREAPParamsForNet(net, reap.SortModeStrict),
 		liveUTXOs:    liveUTXOs,
 		accumulator:  accumulator,
