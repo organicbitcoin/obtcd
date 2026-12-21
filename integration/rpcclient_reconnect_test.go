@@ -92,3 +92,43 @@ func TestOBTCFilterAfterReconnect(t *testing.T) {
 		}
 	}
 }
+
+// The node returns only blocks with matches. Verify both an empty filter
+// and the ordered results after installing the coinbase address.
+func TestOBTCFilterRescan(t *testing.T) {
+	h := newOBTCRPCNode(t)
+	ids, err := h.Client.Generate(3)
+	require.NoError(t, err)
+	rangeIDs := []chainhash.Hash{*ids[0], *ids[1], *ids[2]}
+	cfg := h.RPCConfig()
+	client, err := rpcclient.New(&cfg, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(); client.WaitForShutdown() })
+	_, err = client.RescanBlocks(rangeIDs)
+	require.ErrorContains(t, err, "filter")
+	require.NoError(t, client.LoadTxFilter(true, nil, nil))
+	empty, err := client.RescanBlocks(rangeIDs)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+	block, err := h.Client.GetBlock(ids[0])
+	require.NoError(t, err)
+	_, addresses, _, err := txscript.ExtractPkScriptAddrs(
+		block.Transactions[0].TxOut[0].PkScript, h.ActiveNet)
+	require.NoError(t, err)
+	require.Len(t, addresses, 1)
+	require.NoError(t, client.LoadTxFilter(false, addresses, nil))
+	rows, err := client.RescanBlocks(rangeIDs)
+	require.NoError(t, err)
+	require.Len(t, rows, len(ids))
+	for i, row := range rows {
+		require.Equal(t, ids[i].String(), row.Hash)
+		require.Len(t, row.Transactions, 1)
+	}
+	partial, err := client.RescanBlocks([]chainhash.Hash{*ids[0], *ids[2]})
+	require.Error(t, err)
+	require.Nil(t, partial)
+	require.NoError(t, client.LoadTxFilter(true, nil, nil))
+	empty, err = client.RescanBlocks(rangeIDs)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}

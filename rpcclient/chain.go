@@ -14,6 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -1118,18 +1119,29 @@ type FutureRescanBlocksResult chan *Response
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
 func (r FutureRescanBlocksResult) Receive() ([]btcjson.RescannedBlock, error) {
-	res, err := ReceiveFuture(r)
+	blocks, err := receiveJSON[[]btcjson.RescannedBlock](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var rescanBlocksResult []btcjson.RescannedBlock
-	err = json.Unmarshal(res, &rescanBlocksResult)
-	if err != nil {
-		return nil, err
+	for i, block := range blocks {
+		if _, err := decodeChainHash(block.Hash); err != nil {
+			return nil, fmt.Errorf("rescanblocks entry %d: %w", i, err)
+		}
+		// A block without matches is omitted by the node.
+		if len(block.Transactions) == 0 {
+			return nil, fmt.Errorf("rescanblocks entry %d has no transactions", i)
+		}
+		for j, encoded := range block.Transactions {
+			raw, err := hex.DecodeString(encoded)
+			if err == nil {
+				_, err = rpcwire.DecodeTx(raw)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("rescanblocks entry %d transaction %d: %w", i, j, err)
+			}
+		}
 	}
-
-	return rescanBlocksResult, nil
+	return blocks, nil
 }
 
 // RescanBlocksAsync returns an instance of a type that can be used to get the
@@ -1141,6 +1153,9 @@ func (r FutureRescanBlocksResult) Receive() ([]btcjson.RescannedBlock, error) {
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
 func (c *Client) RescanBlocksAsync(blockHashes []chainhash.Hash) FutureRescanBlocksResult {
+	if c.config.HTTPPostMode {
+		return newFutureError(ErrWebsocketsRequired)
+	}
 	strBlockHashes := make([]string, len(blockHashes))
 	for i := range blockHashes {
 		strBlockHashes[i] = blockHashes[i].String()
@@ -1151,8 +1166,8 @@ func (c *Client) RescanBlocksAsync(blockHashes []chainhash.Hash) FutureRescanBlo
 }
 
 // RescanBlocks rescans the blocks identified by blockHashes, in order, using
-// the client's loaded transaction filter.  The blocks do not need to be on the
-// main chain, but they do need to be adjacent to each other.
+// the websocket client's loaded transaction filter. The blocks must be
+// adjacent and remain on the active chain throughout the scan.
 //
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
