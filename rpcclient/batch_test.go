@@ -278,3 +278,68 @@ func TestBatchVersionProbe(t *testing.T) {
 	require.NoError(t, awaitRPC(t, done))
 	require.ErrorIs(t, client.Send(), ErrEmptyBatch)
 }
+
+func TestBatchHTTPStatus(t *testing.T) {
+	for _, test := range []struct {
+		status   int
+		body     string
+		rpcError bool
+	}{
+		{503, `[{"id":1,"result":88}]`, false},
+		{502, `{"id":1,"result":88}`, false},
+		{400, `{"id":null,"error":{"code":-32700,"message":"parse error"}}`, true},
+		{200, `{"id":null,"error":{"code":-32600,"message":"invalid batch"}}`, true},
+	} {
+		t.Run(fmt.Sprint(test.status), func(t *testing.T) {
+			calls := 0
+			client := newPostClient(t, true, func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					reply := postResponse(test.body)
+					reply.StatusCode = test.status
+					return reply, nil
+				}
+				return postResponse(`[{"id":3,"result":91}]`), nil
+			})
+			first := client.GetBlockCountAsync()
+			sendErr := client.Send()
+			count, err := first.Receive()
+			require.Error(t, sendErr)
+			require.Error(t, err)
+			require.Zero(t, count)
+			if test.rpcError {
+				var rpcErr *btcjson.RPCError
+				require.ErrorAs(t, sendErr, &rpcErr)
+				require.ErrorIs(t, err, rpcErr)
+			} else {
+				require.ErrorContains(t, err, fmt.Sprintf("status code: %d", test.status))
+			}
+			next := client.GetBlockCountAsync()
+			require.NoError(t, client.Send())
+			height, err := next.Receive()
+			require.NoError(t, err)
+			require.EqualValues(t, 91, height)
+		})
+	}
+}
+
+func TestBatchHTTPStructuredErrors(t *testing.T) {
+	client := newPostClient(t, true, func(*http.Request) (*http.Response, error) {
+		resp := postResponse(`[
+			{"id":2,"error":{"code":-8,"message":"invalid height"}},
+			{"id":1,"error":{"code":-1,"message":"unavailable"}}
+		]`)
+		resp.StatusCode = http.StatusInternalServerError
+		return resp, nil
+	})
+	count := client.GetBlockCountAsync()
+	hash := client.GetBlockHashAsync(-1)
+	require.NoError(t, client.Send())
+	var rpcErr *btcjson.RPCError
+	_, err := count.Receive()
+	require.ErrorAs(t, err, &rpcErr)
+	require.EqualValues(t, -1, rpcErr.Code)
+	_, err = hash.Receive()
+	require.ErrorAs(t, err, &rpcErr)
+	require.EqualValues(t, -8, rpcErr.Code)
+}

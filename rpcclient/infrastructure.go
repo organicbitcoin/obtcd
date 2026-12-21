@@ -523,9 +523,18 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		ID *uint64 `json:"id"`
 		rawResponse
 	}
+	ok := httpResponse.StatusCode >= 200 && httpResponse.StatusCode < 300
 	if jReq.isBatch {
-		if json.Valid(respBytes) {
-			return respBytes, nil
+		body := bytes.TrimSpace(respBytes)
+		if len(body) > 0 && body[0] == '[' {
+			// A failed transport status cannot certify successful results.
+			// Preserve per-request RPC errors from error-only batches.
+			if ok || batchErrorsOnly(body) {
+				return body, nil
+			}
+		} else if json.Unmarshal(body, &resp) == nil && resp.ID == nil && resp.Error != nil {
+			// A single unattributed RPC error rejects the entire batch.
+			return nil, resp.Error
 		}
 	} else if err := json.Unmarshal(respBytes, &resp); err == nil {
 		if resp.ID != nil && *resp.ID != jReq.id {
@@ -536,7 +545,7 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		if resp.Error != nil {
 			return nil, resp.Error
 		}
-		if resp.Result != nil && httpResponse.StatusCode >= 200 && httpResponse.StatusCode < 300 {
+		if resp.Result != nil && ok {
 			if resp.ID == nil {
 				return nil, errors.New("missing RPC response id")
 			}
@@ -545,6 +554,19 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 	}
 	return nil, fmt.Errorf("status code: %d, response: %q",
 		httpResponse.StatusCode, string(respBytes))
+}
+
+func batchErrorsOnly(body []byte) bool {
+	var replies []rawResponse
+	if err := json.Unmarshal(body, &replies); err != nil || len(replies) == 0 {
+		return false
+	}
+	for _, reply := range replies {
+		if reply.Error == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // sendPostHandler owns every request accepted by the queue. Closing the
