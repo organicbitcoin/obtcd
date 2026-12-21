@@ -134,3 +134,30 @@ func lockStateFile(path string, wait time.Duration) (func(), error) {
 		time.Sleep(min(10*time.Millisecond, time.Until(deadline)))
 	}
 }
+
+// Remember the cursor before a command starts using addresses.
+type stateUpdate struct {
+	km      *keyManager
+	path    string
+	initial uint32
+}
+
+func (km *keyManager) trackState(path string) stateUpdate {
+	return stateUpdate{km: km, path: path, initial: km.nextIndex}
+}
+
+// Save every affected wallet while its lock is held, even when another
+// save fails. An operation that fails after publishing an address still
+// has to advance its cursor. Leave untouched files alone on failure.
+func saveUpdates(operationErr error, updates ...stateUpdate) error {
+	result := operationErr
+	for _, update := range updates {
+		if operationErr != nil && update.initial == update.km.nextIndex {
+			continue
+		}
+		if err := update.km.save(update.path); err != nil {
+			result = errors.Join(result, fmt.Errorf("save state %q: %w", update.path, err))
+		}
+	}
+	return result
+}

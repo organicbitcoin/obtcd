@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -243,4 +244,47 @@ func TestStateLockReleasedAfterSetupFailure(t *testing.T) {
 	release, err := lockStateFile(file, 0)
 	require.NoError(t, err)
 	release()
+}
+
+func TestStateSetupFailureDoesNotPublish(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source.json")
+	args := []string{"--statefile=" + path, "--recipient-statefile=" + dir}
+	require.Error(t, runPrepare(args))
+	require.NoFileExists(t, path)
+	legacy := []byte(`{"next_index":3}`)
+	require.NoError(t, os.WriteFile(path, legacy, 0o600))
+	require.Error(t, runPrepare(args))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, legacy, after)
+	require.ErrorIs(t, runPrepare([]string{"--statefile=" + path, "--recipient-statefile=" + path}), errStateLocked)
+	release, err := lockStateFile(path, 0)
+	require.NoError(t, err)
+	release()
+}
+
+func TestStateSaveAfterPartialFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "recipient.json")
+	source := newTestWallet(t).km
+	recipient := newTestWallet(t).km
+	updates := []stateUpdate{source.trackState(dir), recipient.trackState(path)}
+	operationErr := errors.New("operation failed")
+	require.ErrorIs(t, saveUpdates(operationErr, updates...), operationErr)
+	require.NoFileExists(t, path)
+	_, _, err := source.newAddress()
+	require.NoError(t, err)
+	_, _, err = recipient.newAddress()
+	require.NoError(t, err)
+	err = saveUpdates(operationErr, updates...)
+	require.ErrorIs(t, err, operationErr)
+	require.ErrorContains(t, err, "save state")
+	require.ErrorContains(t, err, dir)
+	// The recipient's cursor must advance even if the primary save fails.
+	state, err := readState(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, state.NextIndex)
+	require.ErrorContains(t, saveUpdates(nil, updates...), "save state")
+	require.NoError(t, saveUpdates(nil, updates[1]))
 }

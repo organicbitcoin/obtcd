@@ -45,7 +45,6 @@ type simulator struct {
 	client       *rpcclient.Client
 	mirrorClient *rpcclient.Client
 	net          *chaincfg.Params
-	stateFile    string
 	wallet       *wallet
 	ownsClient   bool
 	unlockState  func()
@@ -207,7 +206,6 @@ func newSimulatorWithClient(client *rpcclient.Client, stateFile, seedTag string,
 	return &simulator{
 		client:     client,
 		net:        net,
-		stateFile:  stateFile,
 		wallet:     newWallet(km),
 		ownsClient: ownsClient,
 	}, nil
@@ -226,10 +224,6 @@ func (s *simulator) close() {
 		s.unlockState()
 		s.unlockState = nil
 	}
-}
-
-func (s *simulator) saveState() error {
-	return s.wallet.km.save(s.stateFile)
 }
 
 var errWalletTipChanged = errors.New("chain tip changed during wallet sync")
@@ -926,33 +920,26 @@ func runPrepare(args []string) error {
 		return err
 	}
 	defer sim.close()
-	defer saveStateQuietly(sim)
+	updates := []stateUpdate{sim.wallet.km.trackState(cfg.stateFile)}
 
 	recipientWallet := sim.wallet
 	if recipientStateFile != "" {
-		net, err := resolveNetwork(cfg.network)
-		if err != nil {
-			return err
-		}
 		release, err := lockStateFile(recipientStateFile, 0)
 		if err != nil {
 			return err
 		}
 		defer release()
-		recipientKM, err := loadKeyManager(recipientStateFile, net, recipientSeedTag)
+		recipientKM, err := loadKeyManager(recipientStateFile, sim.net, recipientSeedTag)
 		if err != nil {
 			return err
 		}
 		recipientWallet = newWallet(recipientKM)
-		defer func() {
-			if err := recipientKM.save(recipientStateFile); err != nil {
-				fmt.Fprintf(os.Stderr, "devnetsim: save recipient state: %v\n", err)
-			}
-		}()
+		updates = append(updates, recipientKM.trackState(recipientStateFile))
 	}
 
-	if err := sim.prepareWalletUTXOs(targetUTXOs, btcutil.Amount(valueSat),
-		btcutil.Amount(feeRateSat), fanoutSize, recipientWallet); err != nil {
+	err = sim.prepareWalletUTXOs(targetUTXOs, btcutil.Amount(valueSat),
+		btcutil.Amount(feeRateSat), fanoutSize, recipientWallet)
+	if err := saveUpdates(err, updates...); err != nil {
 		return err
 	}
 
@@ -1010,7 +997,6 @@ func runSpam(args []string) error {
 		return err
 	}
 	defer sim.close()
-	defer saveStateQuietly(sim)
 
 	randomizer, err := newSpamRandomizer(
 		btcutil.Amount(valueSat), valueMinSat, valueMaxSat, randomInputs, randSeed,
@@ -1022,12 +1008,13 @@ func runSpam(args []string) error {
 		sim.wallet.setRandSeed(randomizer.seed)
 	}
 
+	update := sim.wallet.km.trackState(cfg.stateFile)
 	if prepareUTXOs > 0 {
 		if err := sim.prepareUTXOs(
 			prepareUTXOs, btcutil.Amount(prepareValue),
 			btcutil.Amount(feeRateSat), fanoutSize,
 		); err != nil {
-			return err
+			return saveUpdates(err, update)
 		}
 	}
 
@@ -1036,8 +1023,11 @@ func runSpam(args []string) error {
 		mode, time.Duration(paceMs)*time.Millisecond, randomizer,
 	)
 	if err != nil {
-		return fmt.Errorf("accepted=%d rejected=%d: %w",
+		err = fmt.Errorf("accepted=%d rejected=%d: %w",
 			stats.Accepted, stats.Rejected, err)
+	}
+	if err := saveUpdates(err, update); err != nil {
+		return err
 	}
 
 	mempoolCount, err := sim.mempoolCount()
@@ -1064,12 +1054,6 @@ func runSpam(args []string) error {
 	}
 	fmt.Printf("mempool_txs=%d\n", mempoolCount)
 	return nil
-}
-
-func saveStateQuietly(sim *simulator) {
-	if err := sim.saveState(); err != nil {
-		fmt.Fprintf(os.Stderr, "devnetsim: save state: %v\n", err)
-	}
 }
 
 func printUsage() {
