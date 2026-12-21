@@ -235,7 +235,7 @@ job_rpctest() {
 job_quality() {
     local unformatted
 
-    run_cmd "Running go vet ./..." go vet ./... || return 1
+    run_cmd "Vetting all Go modules" bash scripts/for_each_go_module.sh go vet -mod=readonly ./... || return 1
 
     print_status "Checking gofmt -s -l ."
     unformatted="$(gofmt -s -l .)" || return 1

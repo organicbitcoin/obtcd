@@ -34,7 +34,7 @@ if [[ "$name" == git ]]; then
     exit 0
 fi
 printf '%s %s\\n' "$name" "$*" >> "$CALLS"
-if [[ "$name $*" == "$FAIL_AT"* && -n "$FAIL_AT" ]]; then
+if [[ -n "$FAIL_AT" && ( "$name $*" == "$FAIL_AT"* || "$PWD" == "$FAIL_AT" ) ]]; then
     echo "fixture failure at $name" >&2
     exit 23
 fi
@@ -181,6 +181,13 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("fixture failure", run.stdout)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn("  - OBTC smoke", run.stdout)
+
+
+    def test_quality_reaches_nested_modules(self):
+        run = self.invoke(str(self.scripts / "validation"))
+        self.assertIn("fixture failure at go", run.stdout)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("  - Code quality", run.stdout)
 
 
 if __name__ == "__main__":

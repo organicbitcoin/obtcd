@@ -222,14 +222,15 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Go Vet
-        run: go vet ./...
+      - name: Go Vet (all modules)
+        run: bash scripts/for_each_go_module.sh go vet -mod=readonly ./...
 
       - name: Go Fmt Check
         run: |
-          if [ "$(gofmt -s -l . | wc -l)" -gt 0 ]; then
+          unformatted=$(gofmt -s -l .) || exit 1
+          if [ -n "$unformatted" ]; then
             echo "Code is not properly formatted. Run 'gofmt -s -w .'"
-            gofmt -s -l .
+            printf '%s\n' "$unformatted"
             exit 1
           fi
 
