@@ -340,7 +340,7 @@ func testConnectivity(ctx *testContext) (map[string]interface{}, error) {
 func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
 	stats, err := getExpiryStats(ctx.client)
 	if err != nil {
-		return nil, fmt.Errorf("expiry index not available: %v", err)
+		return nil, fmt.Errorf("expiry index not available: %w", err)
 	}
 	if stats.Disabled {
 		return nil, errors.New("expiry index is disabled")
@@ -380,7 +380,7 @@ func testBasicQuery(ctx *testContext) (map[string]interface{}, error) {
 
 	result, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("listexpiring query failed: %v", err)
+		return nil, fmt.Errorf("listexpiring query failed: %w", err)
 	}
 
 	details := map[string]interface{}{
@@ -432,7 +432,7 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 
 	result, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("pagination initial query failed: %v", err)
+		return nil, fmt.Errorf("pagination initial query failed: %w", err)
 	}
 
 	details := map[string]interface{}{
@@ -514,6 +514,7 @@ func testStress(ctx *testContext) (map[string]interface{}, error) {
 	maxResults := ctx.config.MaxResults
 
 	var totalDuration time.Duration
+	var firstErr error
 	failures := 0
 
 	for i := 0; i < iterations; i++ {
@@ -523,6 +524,9 @@ func testStress(ctx *testContext) (map[string]interface{}, error) {
 		dur := time.Since(start)
 		totalDuration += dur
 		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("iteration %d (%d..%d): %w", i+1, startHeight, endHeight, err)
+			}
 			failures++
 		}
 	}
@@ -535,7 +539,7 @@ func testStress(ctx *testContext) (map[string]interface{}, error) {
 	}
 
 	if failures > 0 {
-		return details, fmt.Errorf("stress test failed: %d/%d iterations", failures, iterations)
+		return details, fmt.Errorf("stress test failed: %d/%d iterations, first error at %w", failures, iterations, firstErr)
 	}
 
 	return details, nil
@@ -547,15 +551,15 @@ func testBenchmark(ctx *testContext) (map[string]interface{}, error) {
 
 	smallAvg, err := benchmarkRange(ctx, 10, runs, maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("small range benchmark failed: %v", err)
+		return nil, fmt.Errorf("small range benchmark failed: %w", err)
 	}
 	mediumAvg, err := benchmarkRange(ctx, 100, runs, maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("medium range benchmark failed: %v", err)
+		return nil, fmt.Errorf("medium range benchmark failed: %w", err)
 	}
 	largeAvg, err := benchmarkRange(ctx, 1000, runs, maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("large range benchmark failed: %v", err)
+		return nil, fmt.Errorf("large range benchmark failed: %w", err)
 	}
 
 	details := map[string]interface{}{
