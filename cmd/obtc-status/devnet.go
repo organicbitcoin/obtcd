@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -211,17 +212,17 @@ func (f *rpcDevnetBlockFetcher) FetchBlock(ctx context.Context, node devnetNode,
 	}
 	defer caller.httpClient.CloseIdleConnections()
 
-	blockHash, err := resolveBlockHash(ctx, caller, height, hash)
+	ref, err := resolveBlock(ctx, caller, height, hash)
 	if err != nil {
 		return nil, err
 	}
-	payload, err := fetchPrettyBlockJSON(ctx, caller, blockHash, mode)
+	payload, _, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
 	if err != nil {
 		return nil, err
 	}
 
 	return &devnetBlockResult{
-		BlockHash:  blockHash,
+		BlockHash:  ref.hash,
 		PrettyJSON: payload,
 	}, nil
 }
@@ -258,7 +259,8 @@ func (f *rpcDevnetBlockFetcher) FetchRecentBlocks(ctx context.Context, node devn
 		if err := caller.Call(ctx, "getblockhash", []interface{}{height}, &blockHash); err != nil {
 			return nil, err
 		}
-		payload, err := fetchPrettyBlockJSON(ctx, caller, blockHash, mode)
+		ref := blockRef{hash: blockHash, height: height}
+		payload, _, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -284,51 +286,81 @@ func checkedBlockHash(value string) (string, error) {
 	return hash.String(), nil
 }
 
-func resolveBlockHash(ctx context.Context, caller rpcCaller, height, hash string) (string, error) {
+type blockRef struct {
+	hash   string
+	height int64 // -1 when the user requested a hash or the current tip
+}
+
+func resolveBlock(ctx context.Context, caller rpcCaller, height, hash string) (blockRef, error) {
+	ref := blockRef{height: -1}
 	if hash = strings.TrimSpace(hash); hash != "" {
-		return checkedBlockHash(hash)
+		id, err := checkedBlockHash(hash)
+		ref.hash = id
+		return ref, err
 	}
 	method := "getbestblockhash"
 	var params []any
 	if height = strings.TrimSpace(height); height != "" {
 		h, err := strconv.ParseInt(height, 10, 32)
 		if err != nil || h < 0 {
-			return "", fmt.Errorf("invalid block height %q", height)
+			return ref, fmt.Errorf("invalid block height %q", height)
 		}
+		ref.height = h
 		method, params = "getblockhash", []any{h}
 	}
 	var blockHash string
 	if err := caller.Call(ctx, method, params, &blockHash); err != nil {
-		return "", err
+		return ref, err
 	}
-	return checkedBlockHash(blockHash)
+	id, err := checkedBlockHash(blockHash)
+	ref.hash = id
+	return ref, err
 }
 
-func fetchPrettyBlockJSON(ctx context.Context, caller rpcCaller, blockHash string, mode devnetBlockViewMode) (string, error) {
-	switch normalizeDevnetBlockViewMode(mode) {
-	case devnetBlockViewModeRPC:
-		var block interface{}
-		if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 2}, &block); err != nil {
-			return "", err
-		}
-
-		payload, err := json.MarshalIndent(block, "", "  ")
+// fetchPrettyBlockJSON returns the rendered body and its parent hash.
+// Decode only the metadata needed to match a verbose result to the query.
+// Preserve integer precision and any extra fields in the displayed JSON.
+func fetchPrettyBlockJSON(ctx context.Context, caller rpcCaller, ref blockRef, mode devnetBlockViewMode) (string, string, error) {
+	if normalizeDevnetBlockViewMode(mode) == devnetBlockViewModeRaw {
+		block, err := fetchRawBlock(ctx, caller, ref.hash)
 		if err != nil {
-			return "", err
-		}
-		return string(payload), nil
-
-	case devnetBlockViewModeRaw:
-		block, err := fetchRawBlock(ctx, caller, blockHash)
-		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		payload, err := json.MarshalIndent(makeRawBlockJSON(block), "", "  ")
-		return string(payload), err
-
-	default:
-		return "", fmt.Errorf("unsupported block view mode %q", mode)
+		return string(payload), block.Header.PrevBlock.String(), err
 	}
+
+	var raw json.RawMessage
+	if err := caller.Call(ctx, "getblock", []any{ref.hash, 2}, &raw); err != nil {
+		return "", "", err
+	}
+	var meta struct {
+		Hash         string `json:"hash"`
+		Height       *int32 `json:"height"`
+		PreviousHash string `json:"previousblockhash"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return "", "", fmt.Errorf("decode verbose block: %w", err)
+	}
+	if hash, err := checkedBlockHash(meta.Hash); err != nil || hash != ref.hash {
+		return "", "", fmt.Errorf("block does not match requested hash %s", ref.hash)
+	}
+	if meta.Height == nil || *meta.Height < 0 || (ref.height >= 0 && int64(*meta.Height) != ref.height) {
+		return "", "", fmt.Errorf("inconsistent block height for %s", ref.hash)
+	}
+	parent := meta.PreviousHash
+	if *meta.Height > 0 || parent != "" {
+		var err error
+		parent, err = checkedBlockHash(parent)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid parent of %s: %w", ref.hash, err)
+		}
+	}
+	var payload bytes.Buffer
+	if err := json.Indent(&payload, raw, "", "  "); err != nil {
+		return "", "", err
+	}
+	return payload.String(), parent, nil
 }
 
 type rawBlockJSON struct {

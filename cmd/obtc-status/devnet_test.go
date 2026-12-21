@@ -666,7 +666,8 @@ func TestRenderRawBlockPrettyJSON(t *testing.T) {
 	}
 
 	caller := &fakeRPCCaller{results: map[string]any{"getblock": diagnosticRaw(block)}}
-	jsonText, err := fetchPrettyBlockJSON(context.Background(), caller, block.BlockHash().String(), devnetBlockViewModeRaw)
+	ref := blockRef{hash: block.BlockHash().String(), height: 1}
+	jsonText, _, err := fetchPrettyBlockJSON(context.Background(), caller, ref, devnetBlockViewModeRaw)
 	if err != nil {
 		t.Fatalf("render raw block json: %v", err)
 	}

@@ -48,3 +48,45 @@ func TestRawBlockViewRefusesInconsistentPayloads(t *testing.T) {
 		t.Fatalf("valid raw block %+v, %v", result, err)
 	}
 }
+
+func TestVerboseBlockViewChecksIdentityAndPreservesNumbers(t *testing.T) {
+	src, node, f := diagnosticsFixture(t, 1)
+	view := rpcDevnetBlockFetcher{cfg: src.cfg}
+	id, prev := f.blocks[1].BlockHash().String(), f.blocks[0].BlockHash().String()
+	for _, tc := range []struct {
+		name  string
+		reply any
+		valid bool
+	}{
+		{"valid", map[string]any{"hash": id, "height": 1, "previousblockhash": prev, "sample": int64(9007199254740993)}, true},
+		{"wrong hash", map[string]any{"hash": prev, "height": 1, "previousblockhash": prev}, false},
+		{"missing hash", map[string]any{"height": 1, "previousblockhash": prev}, false},
+		{"wrong height", map[string]any{"hash": id, "height": 2, "previousblockhash": prev}, false},
+		{"negative height", map[string]any{"hash": id, "height": -1, "previousblockhash": prev}, false},
+		{"missing height", map[string]any{"hash": id, "previousblockhash": prev}, false},
+		{"missing previous", map[string]any{"hash": id, "height": 1}, false},
+		{"invalid previous", map[string]any{"hash": id, "height": 1, "previousblockhash": "00"}, false},
+		{"not object", "text", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.change(func() {
+				f.intercept = func(method string, _ int, v any) any {
+					if method == "getblock" {
+						return tc.reply
+					}
+					return v
+				}
+			})
+			result, err := view.FetchBlock(context.Background(), node, "1", "", " RPC ")
+			if !tc.valid {
+				if err == nil || result != nil {
+					t.Errorf("accepted inconsistent response %+v", result)
+				}
+				return
+			}
+			if err != nil || result.BlockHash != id || !strings.Contains(result.PrettyJSON, "9007199254740993") {
+				t.Fatalf("changed literal or identity %+v %v", result, err)
+			}
+		})
+	}
+}
