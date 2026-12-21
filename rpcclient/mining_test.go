@@ -252,3 +252,26 @@ func TestBlockTemplateInconsistentFields(t *testing.T) {
 		require.Nil(t, got)
 	}
 }
+
+func TestBlockTemplateNullDependsOnSentMode(t *testing.T) {
+	client := scriptedRPC(t,
+		rpcStep{"getblocktemplate", `[]`, `null`},
+		rpcStep{"getblocktemplate", `[{"mode":"template"}]`, `null`},
+		rpcStep{"getblocktemplate", `[{"mode":"proposal","data":"00"}]`, `null`},
+	)
+	implicit := client.GetBlockTemplateAsync(nil)
+	params := &btcjson.TemplateRequest{Mode: "template"}
+	explicit := client.GetBlockTemplateAsync(params)
+	params.Mode, params.Data = "proposal", "00"
+	proposal := client.GetBlockTemplateAsync(params)
+	params.Mode = "template"
+
+	accepted, err := proposal.Receive()
+	require.NoError(t, err)
+	require.NotNil(t, accepted)
+	for _, f := range []FutureGetBlockTemplateResponse{implicit, explicit} {
+		result, err := f.Receive()
+		require.Error(t, err)
+		require.Nil(t, result)
+	}
+}

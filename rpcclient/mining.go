@@ -402,14 +402,17 @@ type FutureGetBlockTemplateResponse chan *Response
 // Receive waits for the Response promised by the future and returns an error if
 // any occurred when retrieving the block template.
 func (r FutureGetBlockTemplateResponse) Receive() (*btcjson.GetBlockTemplateResult, error) {
-	res, err := ReceiveFuture(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	res = bytes.TrimSpace(res)
-	// Proposal mode shares this future with template mode. A null result
-	// accepts a proposal. A string is the node's rejection reason.
+	res := bytes.TrimSpace(reply.result)
+	// Only proposal mode uses null for success. A string is the node's
+	// rejection reason.
 	if bytes.Equal(res, []byte("null")) {
+		if !reply.proposal {
+			return nil, errors.New("missing block template")
+		}
 		return &btcjson.GetBlockTemplateResult{}, nil
 	}
 	if len(res) > 0 && res[0] == '"' {

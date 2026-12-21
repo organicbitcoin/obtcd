@@ -107,9 +107,9 @@ type jsonRequest struct {
 	onAck          func(*notificationState)
 	marshalledJSON []byte
 	responseChan   chan *Response
-	requestedHash  string
-	isBatch        bool // HTTP envelope containing multiple RPCs
-	restore        bool // connection-specific subscription restoration
+	replyContext
+	isBatch bool // HTTP envelope containing multiple RPCs
+	restore bool // connection-specific subscription restoration
 }
 
 // Client represents a Bitcoin RPC client which allows easy access to the
@@ -321,16 +321,21 @@ type rpcReply struct {
 // Response is the raw bytes of a JSON-RPC result, or the error if the response
 // error object was non-null.
 type Response struct {
-	result        []byte
-	err           error
-	requestedHash string
+	result []byte
+	err    error
+	replyContext
 }
 
-// Channel-backed futures cannot store the requested object ID themselves.
-// Deliver its snapshot with the response, independent of transport or
-// arrival order. Only typed consumers interpret this field.
+// Channel-backed futures cannot store request parameters themselves.
+// Keep the values needed for typed decoding independent of transport and
+// reply order. Raw requests continue to receive the original JSON.
+type replyContext struct {
+	requestedHash string
+	proposal      bool
+}
+
 func (r *jsonRequest) deliver(response *Response) {
-	response.requestedHash = r.requestedHash
+	response.replyContext = r.replyContext
 	r.responseChan <- response
 }
 
@@ -670,6 +675,8 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		req.requestedHash = query.Hash
 	case *btcjson.GetRawTransactionCmd:
 		req.requestedHash = query.Txid
+	case *btcjson.GetBlockTemplateCmd:
+		req.proposal = query.Request != nil && query.Request.Mode == "proposal"
 	}
 	return req, nil
 }
