@@ -219,9 +219,9 @@ type labCommitmentDetail struct {
 	ExpiryIndex          expiryIndexStatus      `json:"expiry_index"`
 	ExpiryCommitment     expiryCommitmentStatus `json:"expiry_commitment"`
 	ReapPlan             reapPlanStatus         `json:"reap_plan"`
-	NextHeight           int32                  `json:"next_height"`
-	ExpiryIndexLag       int32                  `json:"expiry_index_lag"`
-	CommitmentLag        int32                  `json:"commitment_lag"`
+	NextHeight           int64                  `json:"next_height"`
+	ExpiryIndexLag       int64                  `json:"expiry_index_lag"`
+	CommitmentLag        int64                  `json:"commitment_lag"`
 	CommitmentTipMatches bool                   `json:"commitment_tip_matches"`
 }
 
@@ -934,11 +934,8 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 	defaultStart := status.Chain.Blocks
 	defaultEnd := defaultStart
 	if stats.NetworkParams != nil && stats.NetworkParams.WindowBlocks > 0 {
-		window := stats.NetworkParams.WindowBlocks
-		if window > uint64(^uint32(0)>>1) {
-			window = uint64(^uint32(0) >> 1)
-		}
-		defaultEnd += int32(window)
+		remaining := uint64(math.MaxInt32 - defaultStart)
+		defaultEnd += int32(min(remaining, stats.NetworkParams.WindowBlocks))
 	}
 
 	startHeight, err := parseExpiryHeight(startRaw, defaultStart)
@@ -1112,15 +1109,15 @@ func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node lab
 		ExpiryIndex:      status.ExpiryIndex,
 		ExpiryCommitment: status.ExpiryCommitment,
 		ReapPlan:         status.ReapPlan,
-		NextHeight:       status.Chain.Blocks + 1,
+		NextHeight:       int64(status.Chain.Blocks) + 1,
 		CommitmentTipMatches: status.ExpiryCommitment.TipHash != "" &&
 			status.ExpiryCommitment.TipHash == status.Chain.BestBlockHash,
 	}
 	if status.ExpiryIndex.Available {
-		detail.ExpiryIndexLag = status.Chain.Blocks - status.ExpiryIndex.TipHeight
+		detail.ExpiryIndexLag = int64(status.Chain.Blocks) - int64(status.ExpiryIndex.TipHeight)
 	}
 	if status.ExpiryCommitment.Available {
-		detail.CommitmentLag = status.Chain.Blocks - status.ExpiryCommitment.TipHeight
+		detail.CommitmentLag = int64(status.Chain.Blocks) - int64(status.ExpiryCommitment.TipHeight)
 	}
 	return detail, nil
 }
