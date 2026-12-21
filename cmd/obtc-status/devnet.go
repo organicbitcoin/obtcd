@@ -863,9 +863,19 @@ func (s *devnetServer) collectSnapshot(ctx context.Context) *devnetDashboardSnap
 		minHeight int32
 	)
 
-	for idx, node := range manifest.Nodes {
+	tips := make(map[int32]string)
+	disagreement := false
+	for _, node := range manifest.Nodes {
 		nodeSnapshot := devnetNodeSnapshot{Node: node}
 		status, err := s.source.Snapshot(ctx, node)
+		if err == nil {
+			switch {
+			case status == nil || status.Chain.Blocks < 0 || status.Chain.BestBlockHash == "":
+				err = fmt.Errorf("missing or invalid chain tip")
+			case status.Chain.Name != manifest.Network:
+				err = fmt.Errorf("node reports chain %q, expected %q", status.Chain.Name, manifest.Network)
+			}
+		}
 		if err != nil {
 			nodeSnapshot.Error = err.Error()
 			snapshot.Warnings = append(snapshot.Warnings,
@@ -877,6 +887,10 @@ func (s *devnetServer) collectSnapshot(ctx context.Context) *devnetDashboardSnap
 			snapshot.Summary.TotalMempoolTxs += status.Mempool.Transactions
 
 			height := status.Chain.Blocks
+			if tip, exists := tips[height]; exists && tip != status.Chain.BestBlockHash {
+				disagreement = true
+			}
+			tips[height] = status.Chain.BestBlockHash
 			if snapshot.Summary.HealthyNodes == 1 || height > maxHeight {
 				maxHeight = height
 			}
@@ -885,17 +899,17 @@ func (s *devnetServer) collectSnapshot(ctx context.Context) *devnetDashboardSnap
 			}
 		}
 
-		if idx == 0 {
-			snapshot.Network = manifest.Network
-		}
 		snapshot.Nodes = append(snapshot.Nodes, nodeSnapshot)
 	}
 
+	if disagreement {
+		snapshot.Warnings = append(snapshot.Warnings, "nodes report different block hashes at the same height")
+	}
 	if snapshot.Summary.HealthyNodes > 0 {
 		snapshot.Summary.BestHeight = maxHeight
 		snapshot.Summary.HeightSpread = maxHeight - minHeight
 		snapshot.Summary.Synced = snapshot.Summary.HealthyNodes == snapshot.Summary.ConfiguredNodes &&
-			snapshot.Summary.HeightSpread == 0
+			snapshot.Summary.HeightSpread == 0 && !disagreement
 	}
 
 	sort.Strings(snapshot.Warnings)
