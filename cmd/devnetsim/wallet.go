@@ -7,11 +7,8 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math/rand"
-	"os"
-	"path/filepath"
 	"sort"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -50,10 +47,6 @@ func deriveSeed(seedTag string) [32]byte {
 	var derived [32]byte
 	copy(derived[:], h.Sum(nil))
 	return derived
-}
-
-type persistedState struct {
-	NextIndex uint32 `json:"next_index"`
 }
 
 type walletUTXO struct {
@@ -124,21 +117,9 @@ func loadKeyManager(statePath string, net *chaincfg.Params, seedTag string) (*ke
 		return nil, err
 	}
 
-	state := persistedState{NextIndex: 1}
-	data, err := os.ReadFile(statePath)
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(data, &state); err != nil {
-			return nil, fmt.Errorf("decode state file: %w", err)
-		}
-	case os.IsNotExist(err):
-		// Fresh state.
-	default:
-		return nil, fmt.Errorf("read state file: %w", err)
-	}
-
-	if state.NextIndex == 0 {
-		state.NextIndex = 1
+	state, err := readState(statePath)
+	if err != nil {
+		return nil, err
 	}
 
 	km := &keyManager{
@@ -156,21 +137,6 @@ func loadKeyManager(statePath string, net *chaincfg.Params, seedTag string) (*ke
 	}
 
 	return km, nil
-}
-
-func (km *keyManager) save(statePath string) error {
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
-		return err
-	}
-
-	payload, err := json.MarshalIndent(persistedState{
-		NextIndex: km.nextIndex,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-
-	return os.WriteFile(statePath, payload, 0o600)
 }
 
 func (km *keyManager) ensureAddress(index uint32) (btcutil.Address, error) {

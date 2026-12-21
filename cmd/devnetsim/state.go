@@ -1,0 +1,99 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+type persistedState struct {
+	NextIndex uint32 `json:"next_index"`
+}
+
+// Resolve a final symlink before replacing the file. A dangling link
+// must not be mistaken for an unused state path.
+func resolveStateFile(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("missing state file path")
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", err
+		}
+		info, err = os.Stat(path)
+		if err != nil {
+			return "", err
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("state file %q is not a regular file", path)
+	}
+	return path, nil
+}
+
+func readState(path string) (persistedState, error) {
+	path, err := resolveStateFile(path)
+	if err != nil {
+		return persistedState{}, fmt.Errorf("resolve state file: %w", err)
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return persistedState{NextIndex: 1}, nil
+	}
+	if err != nil {
+		return persistedState{}, fmt.Errorf("read state file: %w", err)
+	}
+	var saved struct {
+		NextIndex *uint32 `json:"next_index"`
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return persistedState{}, fmt.Errorf("decode state file: %w", err)
+	}
+	if saved.NextIndex == nil {
+		return persistedState{}, errors.New("missing next_index in state file")
+	}
+	// Legacy zero means fresh state. Index zero is the mining address.
+	return persistedState{NextIndex: max(*saved.NextIndex, 1)}, nil
+}
+
+// Publish a fully written file in a single rename. Existing readers see
+// either their old snapshot or the new one, never truncated JSON.
+func (km *keyManager) save(path string) error {
+	path, err := resolveStateFile(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".devnetsim-state-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	err = enc.Encode(persistedState{NextIndex: km.nextIndex})
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}

@@ -1,0 +1,125 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/stretchr/testify/require"
+)
+
+func TestStateMissingAndLegacy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "state.json")
+	load := func() *keyManager {
+		t.Helper()
+		km, err := loadKeyManager(path, &chaincfg.ObtcRegTestParams, "primary")
+		require.NoError(t, err)
+		return km
+	}
+	km := load()
+	require.EqualValues(t, 1, km.nextIndex)
+	require.NoDirExists(t, filepath.Dir(path))
+	require.NoError(t, km.save(path))
+	for _, tc := range []struct {
+		raw  string
+		want uint32
+	}{
+		{`{"next_index":0}`, 1},
+		{`{"next_index":1}`, 1},
+		{`{"next_index":4,"future":true}`, 4},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(tc.raw), 0o600))
+		restored := load()
+		require.Equal(t, tc.want, restored.nextIndex)
+		require.Len(t, restored.addrs, int(tc.want))
+		require.Len(t, restored.scripts, int(tc.want))
+	}
+}
+
+func TestStateInvalidPreservesOriginal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	for _, bad := range []string{`{}`, `null`, `{"next_index":null}`, `{"next_index":-1}`,
+		`{"next_index":4294967296}`, `{"next_index":"1"}`, `{"next_index":1.5}`, `{"next_index":`, ""} {
+		require.NoError(t, os.WriteFile(path, []byte(bad), 0o600))
+		km, err := loadKeyManager(path, &chaincfg.ObtcRegTestParams, "primary")
+		require.ErrorContains(t, err, "state", bad)
+		require.Nil(t, km)
+		got, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, bad, string(got))
+	}
+	_, err := loadKeyManager(dir, &chaincfg.ObtcRegTestParams, "primary")
+	require.Error(t, err)
+}
+
+func TestStatePublication(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "state.json")
+	old := []byte("{\"next_index\": 1}\n")
+	require.NoError(t, os.WriteFile(target, old, 0o644))
+	km, err := loadKeyManager(target, &chaincfg.ObtcRegTestParams, "primary")
+	require.NoError(t, err)
+	address, index, err := km.newAddress()
+	require.NoError(t, err)
+	// A reader holding the old file must see all of its original bytes.
+	if runtime.GOOS == "windows" {
+		// An open reader can prevent replacement on Windows.
+		require.NoError(t, km.save(target))
+	} else {
+		reader, err := os.Open(target)
+		require.NoError(t, err)
+		defer reader.Close()
+		require.NoError(t, km.save(target))
+		previous, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		require.Equal(t, old, previous)
+	}
+	current, err := os.ReadFile(target)
+	require.NoError(t, err)
+	var state persistedState
+	require.NoError(t, json.Unmarshal(current, &state))
+	require.EqualValues(t, 2, state.NextIndex)
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(target)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
+	restored, err := loadKeyManager(target, &chaincfg.ObtcRegTestParams, "primary")
+	require.NoError(t, err)
+	require.Equal(t, address, restored.addrs[index])
+	require.Error(t, km.save(dir))
+	require.Error(t, km.save(filepath.Join(target, "child")))
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+}
+
+func TestStateExistingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "state.json")
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Base(name), link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	km := newTestWallet(t).km
+	require.Error(t, km.save(link), "do not overwrite a dangling link")
+	require.NoError(t, km.save(name))
+	_, _, err := km.newAddress()
+	require.NoError(t, err)
+	require.NoError(t, km.save(link))
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink)
+	got, err := loadKeyManager(name, km.net, "primary")
+	require.NoError(t, err)
+	require.Equal(t, km.nextIndex, got.nextIndex)
+}
