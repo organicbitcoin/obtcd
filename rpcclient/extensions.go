@@ -294,44 +294,26 @@ type FutureExportWatchingWalletResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // exported wallet.
 func (r FutureExportWatchingWalletResult) Receive() ([]byte, []byte, error) {
-	res, err := ReceiveFuture(r)
+	type export struct {
+		Wallet       *string `json:"wallet"`
+		Transactions *string `json:"tx"`
+	}
+	result, err := receiveJSON[export](r)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// Unmarshal result as a JSON object.
-	var obj map[string]interface{}
-	err = json.Unmarshal(res, &obj)
+	if result.Wallet == nil || result.Transactions == nil {
+		return nil, nil, fmt.Errorf("exportwatchingwallet requires wallet and tx fields")
+	}
+	wallet, err := base64.StdEncoding.DecodeString(*result.Wallet)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("decode wallet: %w", err)
 	}
-
-	// Check for the wallet and tx string fields in the object.
-	base64Wallet, ok := obj["wallet"].(string)
-	if !ok {
-		return nil, nil, fmt.Errorf("unexpected response type for "+
-			"exportwatchingwallet 'wallet' field: %T\n",
-			obj["wallet"])
-	}
-	base64TxStore, ok := obj["tx"].(string)
-	if !ok {
-		return nil, nil, fmt.Errorf("unexpected response type for "+
-			"exportwatchingwallet 'tx' field: %T\n",
-			obj["tx"])
-	}
-
-	walletBytes, err := base64.StdEncoding.DecodeString(base64Wallet)
+	transactions, err := base64.StdEncoding.DecodeString(*result.Transactions)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("decode tx store: %w", err)
 	}
-
-	txStoreBytes, err := base64.StdEncoding.DecodeString(base64TxStore)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return walletBytes, txStoreBytes, nil
-
+	return wallet, transactions, nil
 }
 
 // ExportWatchingWalletAsync returns an instance of a type that can be used to

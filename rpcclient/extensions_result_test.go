@@ -64,3 +64,31 @@ func TestExtensionBlockLocators(t *testing.T) {
 	require.ErrorContains(t, err, "entry 0")
 	require.Nil(t, got)
 }
+
+// Use short synthetic byte strings to check the paired base64 fields.
+// Decoding the first field must not expose a partial result on failure.
+func TestWatchingWalletReply(t *testing.T) {
+	client := scriptedRPC(t,
+		rpcStep{"exportwatchingwallet", `["sample",true]`, `{"wallet":"AAEC","tx":"AwQ=","ignored":1}`},
+		rpcStep{"exportwatchingwallet", `["",true]`, `{"wallet":"","tx":""}`},
+	)
+	wallet, history, err := client.ExportWatchingWallet("sample")
+	require.NoError(t, err)
+	require.Equal(t, []byte{0, 1, 2}, wallet)
+	require.Equal(t, []byte{3, 4}, history)
+	wallet, history, err = client.ExportWatchingWallet("")
+	require.NoError(t, err)
+	require.Empty(t, wallet)
+	require.Empty(t, history)
+	for _, raw := range []string{
+		`null`, `{}`, `[1]`, `{"wallet":"AAEC"}`, `{"tx":"AwQ="}`,
+		`{"wallet":null,"tx":"AwQ="}`, `{"wallet":[0],"tx":"AwQ="}`,
+		`{"wallet":"AAEC","tx":null}`, `{"wallet":"AAEC","tx":[]}`,
+		`{"wallet":"AAEC!","tx":"AwQ="}`, `{"wallet":"AAEC","tx":"AwQ=!"}`,
+	} {
+		wallet, history, err := FutureExportWatchingWalletResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, wallet)
+		require.Nil(t, history)
+	}
+}
