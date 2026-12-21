@@ -373,7 +373,10 @@ func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
 	}
 
 	isGenerating, err := s.client.GetGenerate()
-	if err == nil && isGenerating {
+	if err != nil {
+		return nil, fmt.Errorf("check continuous miner: %w", err)
+	}
+	if isGenerating {
 		if err := s.client.SetGenerate(false, -1); err != nil {
 			return nil, fmt.Errorf("stop continuous miner: %w", err)
 		}
@@ -384,6 +387,9 @@ func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
 		return nil, err
 	}
 
+	if uint64(len(hashes)) != uint64(num) {
+		return nil, fmt.Errorf("generate returned %d block hashes, expected %d", len(hashes), num)
+	}
 	s.wallet.clearPending()
 	return hashes, nil
 }

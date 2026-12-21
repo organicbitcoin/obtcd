@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -90,4 +91,45 @@ func TestMempoolCountUsesAggregate(t *testing.T) {
 	require.ErrorContains(t, err, "size")
 	_, err = s.mempoolCount()
 	require.ErrorContains(t, err, "operation failed")
+}
+
+func TestMineBlocksSequence(t *testing.T) {
+	id := strings.Repeat("12", 32)
+	done := simulationRPC{"generate", `[1]`, `["` + id + `"]`}
+	busy := simulationRPC{"getgenerate", `[]`, `true`}
+	idle := simulationRPC{"getgenerate", `[]`, `false`}
+	stop := simulationRPC{"setgenerate", `[false,-1]`, `null`}
+	for _, tc := range []struct {
+		name    string
+		steps   []simulationRPC
+		failure string
+	}{
+		{"idle", []simulationRPC{idle, done}, ""},
+		{"stop", []simulationRPC{busy, stop, done}, ""},
+		{"status failed", []simulationRPC{{"getgenerate", `[]`, ""}}, "check continuous miner"},
+		{"stop failed", []simulationRPC{busy, {"setgenerate", `[false,-1]`, ""}}, "stop continuous miner"},
+		{"generate failed", []simulationRPC{idle, {"generate", `[1]`, ""}}, "operation failed"},
+		{"short reply", []simulationRPC{idle, {"generate", `[1]`, `[]`}}, "expected 1"},
+		{"extra reply", []simulationRPC{idle, {"generate", `[1]`, `["` + id + `","` + id + `"]`}}, "expected 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := scriptedSimulator(t, tc.steps...)
+			s.wallet.pendingSpends[wire.OutPoint{}] = struct{}{}
+			blocks, err := s.mineBlocks(0)
+			require.NoError(t, err)
+			require.Empty(t, blocks)
+			require.Len(t, s.wallet.pendingSpends, 1)
+			blocks, err = s.mineBlocks(1)
+			if tc.failure != "" {
+				require.ErrorContains(t, err, tc.failure)
+				require.Nil(t, blocks)
+				require.Len(t, s.wallet.pendingSpends, 1)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, blocks, 1)
+			require.Equal(t, id, blocks[0].String())
+			require.Empty(t, s.wallet.pendingSpends)
+		})
+	}
 }
