@@ -186,7 +186,7 @@ var helpDescsEnUS = map[string]string{
 	"getblockchaininforesult-size_on_disk":         "The estimated size of the block and undo files on disk",
 	"getblockchaininforesult-initialblockdownload": "Estimate of whether this node is in Initial Block Download mode",
 	"getblockchaininforesult-softforks":            "The status of the super-majority soft-forks",
-	"getblockchaininforesult-unifiedsoftforks":     "The status of the super-majority soft-forks used by bitcoind on or after v0.19.0",
+	"getblockchaininforesult-unifiedsoftforks":     "Activation status by deployment name, including buried and BIP9 rules",
 
 	// SoftForkDescription help.
 	"softforkdescription-reject":  "The current activation status of the softfork",
@@ -196,16 +196,16 @@ var helpDescsEnUS = map[string]string{
 
 	// SoftForks help.
 	"softforks-softforks":             "The status of the super-majority soft-forks",
-	"softforks-bip9_softforks":        "JSON object describing active BIP0009 deployments",
+	"softforks-bip9_softforks":        "JSON object describing defined BIP0009 deployments",
 	"softforks-bip9_softforks--key":   "bip9_softforks",
 	"softforks-bip9_softforks--value": "An object describing a particular BIP009 deployment",
 	"softforks-bip9_softforks--desc":  "The status of any defined BIP0009 soft-fork deployments",
 
 	// UnifiedSoftForks help.
-	"unifiedsoftforks-softforks":        "The status of the super-majority soft-forks used by bitcoind on or after v0.19.0",
+	"unifiedsoftforks-softforks":        "Activation status by deployment name, including buried and BIP9 rules",
 	"unifiedsoftforks-softforks--key":   "softforks",
-	"unifiedsoftforks-softforks--value": "An object describing an active softfork deployment used by bitcoind on or after v0.19.0",
-	"unifiedsoftforks-softforks--desc":  "JSON object describing an active softfork deployment used by bitcoind on or after v0.19.0",
+	"unifiedsoftforks-softforks--value": "A deployment with its type, active flag and available activation details",
+	"unifiedsoftforks-softforks--desc":  "Named soft-fork deployments and their current status",
 
 	// TxRawResult help.
 	"txrawresult-hex":           "Hex-encoded transaction",

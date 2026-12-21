@@ -7,12 +7,14 @@
 package integration
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -72,5 +74,101 @@ func TestOBTCNodeQueries(t *testing.T) {
 	versions, err := version.Receive()
 	require.NoError(t, err)
 	require.Contains(t, versions, "btcdjsonrpcapi")
+	require.ErrorIs(t, batch.Send(), rpcclient.ErrEmptyBatch)
+}
+
+// Read one stable tip through all three transports. In particular,
+// receiving chain info from a batch may require a separate version probe.
+func TestOBTCChainReadTransports(t *testing.T) {
+	h := newOBTCRPCNode(t)
+	cfg := h.RPCConfig()
+	cfg.HTTPPostMode = true
+	http, err := rpcclient.New(&cfg, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		http.Shutdown()
+		http.WaitForShutdown()
+	})
+	generated, err := h.Client.Generate(2)
+	require.NoError(t, err)
+	require.Len(t, generated, 2)
+	tip := generated[1]
+	filter, err := h.Client.GetCFilter(tip, wire.GCSFilterRegular)
+	require.NoError(t, err)
+	require.NotEmpty(t, filter.Data)
+	header, err := h.Client.GetCFilterHeader(tip, wire.GCSFilterRegular)
+	require.NoError(t, err)
+	raw, err := http.RawRequest("getblockchaininfo", nil)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	require.NotEmpty(t, fields["bip9_softforks"])
+	require.NotEmpty(t, fields["softforks"], "node dropped softforks during JSON encoding")
+	chain, err := h.Client.GetBlockChainInfo()
+	require.NoError(t, err)
+	require.Equal(t, h.ActiveNet.Name, chain.Chain)
+	require.Equal(t, tip.String(), chain.BestBlockHash)
+	require.EqualValues(t, 2, chain.Blocks)
+	require.NotNil(t, chain.SoftForks)
+	require.NotNil(t, chain.UnifiedSoftForks)
+	forks := chain.UnifiedSoftForks.SoftForks
+	require.Contains(t, forks, "bip34")
+	require.NotNil(t, forks["bip34"])
+	require.Equal(t, "buried", forks["bip34"].Type)
+	require.Equal(t, h.ActiveNet.BIP0034Height, forks["bip34"].Height)
+	require.Equal(t, chain.Blocks >= h.ActiveNet.BIP0034Height, forks["bip34"].Active)
+	require.NotEmpty(t, chain.SoftForks.Bip9SoftForks)
+	for name, deployment := range chain.SoftForks.Bip9SoftForks {
+		require.NotNil(t, forks[name], name)
+		require.Equal(t, "bip9", forks[name].Type)
+		require.Equal(t, deployment, forks[name].BIP9SoftForkDescription)
+		require.Equal(t, deployment.Status == "active", forks[name].Active)
+	}
+	tips, err := http.GetChainTips()
+	require.NoError(t, err)
+	require.Len(t, tips, 1)
+	require.Equal(t, chain.BestBlockHash, tips[0].Hash)
+	require.Equal(t, chain.Blocks, tips[0].Height)
+	require.Equal(t, "active", tips[0].Status)
+	difficulty, err := http.GetDifficulty()
+	require.NoError(t, err)
+	require.Equal(t, chain.Difficulty, difficulty)
+	mining, err := http.GetMiningInfo()
+	require.NoError(t, err)
+	require.EqualValues(t, chain.Blocks, mining.Blocks)
+	require.Equal(t, difficulty, mining.Difficulty)
+	enabled, err := http.GetGenerate()
+	require.NoError(t, err)
+	require.False(t, enabled)
+	speed, err := http.GetHashesPerSec()
+	require.NoError(t, err)
+	require.Zero(t, speed)
+	rate, err := http.GetNetworkHashPS()
+	require.NoError(t, err)
+	require.Equal(t, mining.NetworkHashPS, rate)
+	verified, err := http.VerifyChainBlocks(1, 2)
+	require.NoError(t, err)
+	require.True(t, verified)
+
+	batch := h.BatchClient
+	chainResult := batch.GetBlockChainInfoAsync()
+	filterResult := batch.GetCFilterAsync(tip, wire.GCSFilterRegular)
+	headerResult := batch.GetCFilterHeaderAsync(tip, wire.GCSFilterRegular)
+	byHeight := batch.GetBlockHashAsync(2)
+	require.NoError(t, batch.Send())
+	info, err := chainResult.Receive()
+	require.NoError(t, err)
+	require.Equal(t, chain.BestBlockHash, info.BestBlockHash)
+	require.Equal(t, chain.SoftForks, info.SoftForks)
+	require.Equal(t, chain.UnifiedSoftForks, info.UnifiedSoftForks)
+	batchFilter, err := filterResult.Receive()
+	require.NoError(t, err)
+	require.Equal(t, filter, batchFilter)
+	batchHeader, err := headerResult.Receive()
+	require.NoError(t, err)
+	require.Equal(t, header, batchHeader)
+	hash, err := byHeight.Receive()
+	require.NoError(t, err)
+	require.Equal(t, tip, hash)
 	require.ErrorIs(t, batch.Send(), rpcclient.ErrEmptyBatch)
 }

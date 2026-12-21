@@ -206,16 +206,30 @@ type SoftForks struct {
 	Bip9SoftForks map[string]*Bip9SoftForkDescription `json:"bip9_softforks"`
 }
 
-// UnifiedSoftForks describes a softforks in a general manner, irrespective of
+// UnifiedSoftFork describes a softfork in a general manner, irrespective of
 // its activation type. This was a format introduced by bitcoind v0.19.0
 type UnifiedSoftFork struct {
 	Type                    string                   `json:"type"`
-	BIP9SoftForkDescription *Bip9SoftForkDescription `json:"bip9"`
+	BIP9SoftForkDescription *Bip9SoftForkDescription `json:"bip9,omitempty"`
 	Height                  int32                    `json:"height"`
 	Active                  bool                     `json:"active"`
 }
 
-// UnifiedSoftForks describes the current softforks enabled the by the backend
+// MarshalJSON keeps height zero for rules enforced from genesis. A BIP9
+// status does not by itself tell us the actual activation height.
+func (s UnifiedSoftFork) MarshalJSON() ([]byte, error) {
+	type fork UnifiedSoftFork
+	var height *int32
+	if s.Type != "bip9" || s.Height != 0 {
+		height = &s.Height
+	}
+	return json.Marshal(struct {
+		fork
+		Height *int32 `json:"height,omitempty"`
+	}{fork(s), height})
+}
+
+// UnifiedSoftForks describes the current softforks enabled by the backend
 // in a unified manner, i.e, softforks with different activation types are
 // grouped together. This was a format introduced by bitcoind v0.19.0
 type UnifiedSoftForks struct {
@@ -239,6 +253,23 @@ type GetBlockChainInfoResult struct {
 	SizeOnDisk           int64   `json:"size_on_disk,omitempty"`
 	*SoftForks
 	*UnifiedSoftForks
+}
+
+// MarshalJSON selects one layout for the shared softforks key. Prefer
+// the unified map if present, retaining bip9_softforks for older clients.
+func (g GetBlockChainInfoResult) MarshalJSON() ([]byte, error) {
+	type info GetBlockChainInfoResult
+	var forks any
+	switch {
+	case g.UnifiedSoftForks != nil && g.UnifiedSoftForks.SoftForks != nil:
+		forks = g.UnifiedSoftForks.SoftForks
+	case g.SoftForks != nil && g.SoftForks.SoftForks != nil:
+		forks = g.SoftForks.SoftForks
+	}
+	return json.Marshal(struct {
+		info
+		Forks any `json:"softforks,omitempty"`
+	}{info(g), forks})
 }
 
 // UnmarshalJSON disambiguates the two embedded fields named softforks.
