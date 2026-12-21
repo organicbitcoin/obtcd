@@ -134,3 +134,35 @@ func TestExpiryCommitmentReplies(t *testing.T) {
 		require.Nil(t, got)
 	}
 }
+
+func TestExpiringPageIntegrity(t *testing.T) {
+	id := strings.Repeat("cd", 32)
+	row := fmt.Sprintf(`{"txid":%q,"vout":0,"expiry_height":0,"create_height":0,"blocks_to_expiry":0,"amount_sat":0}`, id)
+	page := fmt.Sprintf(`{"expiring_utxos":[%s],"start_height":0,"end_height":2,"total_results":1}`, row)
+	result, err := FutureListExpiringResult(snapshotResult(page)).Receive()
+	require.NoError(t, err)
+	require.Equal(t, []btcjson.ExpiringUTXOResult{{TxID: id}}, result.ExpiringUTXOs)
+	withCursor := func(suffix string) string { return page[:len(page)-1] + "," + suffix + "}" }
+	for _, data := range []string{"null", "{}", `{"expiring_utxos":null,"start_height":0,"end_height":0,"total_results":0}`,
+		strings.Replace(page, `"total_results":1`, `"total_results":0`, 1),
+		strings.Replace(page, `"start_height":0`, `"start_height":null`, 1),
+		strings.Replace(page, `"end_height":2`, `"end_height":-1`, 1),
+		strings.Replace(page, `"expiry_height":0`, `"expiry_height":3`, 1),
+		strings.Replace(page, `"create_height":0`, `"create_height":1`, 1),
+		strings.Replace(page, `"vout":0`, `"vout":null`, 1),
+		strings.Replace(page, `"blocks_to_expiry":0,`, "", 1),
+		strings.Replace(page, `"amount_sat":0`, `"amount_sat":-1`, 1),
+		strings.Replace(page, id, "0", 1),
+		strings.Replace(page, row, "null", 1),
+		withCursor(`"next_height":0`),
+		withCursor(`"next_outpoint":"tx:0"`),
+		withCursor(`"next_height":1,"next_outpoint":"bad"`),
+		withCursor(`"next_height":1,"next_outpoint":"bad:0"`),
+		withCursor(fmt.Sprintf(`"next_height":3,"next_outpoint":"%s:1"`, id)),
+		withCursor(fmt.Sprintf(`"next_height":1,"next_outpoint":"%s:4294967296"`, id)),
+	} {
+		got, err := FutureListExpiringResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+}

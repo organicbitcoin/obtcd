@@ -433,7 +433,7 @@ func TestFutureListExpiringResultReceive(t *testing.T) {
 
 	valid := &btcjson.ListExpiringResult{
 		ExpiringUTXOs: []btcjson.ExpiringUTXOResult{
-			{TxID: "abc", Vout: 0, ExpiryHeight: 100, AmountSat: 5000},
+			{TxID: (chainhash.Hash{0xab, 0xcd}).String(), Vout: 0, ExpiryHeight: 100, AmountSat: 5000},
 		},
 		StartHeight:  100,
 		EndHeight:    200,
