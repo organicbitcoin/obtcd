@@ -395,25 +395,35 @@ func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
 	return hashes, nil
 }
 
+// ensureSpendableBalance starts from the caller's synchronized wallet.
+// A node may mine successfully while paying a different wallet. Do not
+// generate indefinitely when no funds mature over a full maturity window.
 func (s *simulator) ensureSpendableBalance(required btcutil.Amount) error {
-	if err := s.syncChain(); err != nil {
-		return err
-	}
-
-	for s.wallet.spendableBalance() < required {
+	bestBalance, bestHeight := s.wallet.spendableBalance(), s.wallet.currentHeight
+	maturity := int32(s.net.CoinbaseMaturity)
+	for bestBalance < required {
+		before := s.wallet.currentHeight
 		blocks := uint32(25)
-		if s.wallet.currentHeight < int32(s.net.CoinbaseMaturity) {
-			blocks = uint32(s.net.CoinbaseMaturity) + 1
+		if before < maturity {
+			blocks = uint32(maturity) + 1
 		}
-
 		if _, err := s.mineBlocks(blocks); err != nil {
 			return fmt.Errorf("mine funding blocks: %w", err)
 		}
 		if err := s.syncChain(); err != nil {
 			return err
 		}
-	}
 
+		height := s.wallet.currentHeight
+		if height <= before {
+			return fmt.Errorf("funding did not advance chain height beyond %d", before)
+		}
+		if balance := s.wallet.spendableBalance(); balance > bestBalance {
+			bestBalance, bestHeight = balance, height
+		} else if height-bestHeight > maturity {
+			return fmt.Errorf("no increase in spendable balance in %d blocks, check the node mining address", height-bestHeight)
+		}
+	}
 	return nil
 }
 
@@ -492,13 +502,11 @@ func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.
 		return nil
 	}
 
+	before := s.wallet.currentHeight
 	if err := s.ensureSpendableBalance(required); err != nil {
 		return err
 	}
-	if err := s.syncChain(); err != nil {
-		return err
-	}
-	if recipient != s.wallet {
+	if recipient != s.wallet && s.wallet.currentHeight != before {
 		if err := s.syncWallet(recipient); err != nil {
 			return err
 		}

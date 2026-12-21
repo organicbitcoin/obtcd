@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -132,4 +133,31 @@ func TestMineBlocksSequence(t *testing.T) {
 			require.Empty(t, s.wallet.pendingSpends)
 		})
 	}
+}
+
+func emptySnapshot() []simulationRPC {
+	net := &chaincfg.ObtcRegTestParams
+	tip := simulationRPC{"getbestblock", `[]`, fmt.Sprintf(`{"hash":%q,"height":0}`, net.GenesisHash.String())}
+	return []simulationRPC{
+		{"getcurrentnet", `[]`, fmt.Sprintf("%d", net.Net)},
+		tip,
+		{"getrawmempool", `[false]`, `[]`},
+		tip,
+	}
+}
+
+func TestFundingStaleHeight(t *testing.T) {
+	blocks := int(chaincfg.ObtcRegTestParams.CoinbaseMaturity) + 1
+	ids := make([]string, blocks)
+	for i := range ids {
+		ids[i] = fmt.Sprintf(`"%064x"`, i+1)
+	}
+	steps := append(emptySnapshot(),
+		simulationRPC{"getgenerate", `[]`, `false`},
+		simulationRPC{"generate", fmt.Sprintf("[%d]", blocks), "[" + strings.Join(ids, ",") + "]"})
+	steps = append(steps, emptySnapshot()...)
+	s := scriptedSimulator(t, steps...)
+	require.ErrorContains(t, s.prepareUTXOs(1, 10000, 1, 1), "did not advance")
+	require.Zero(t, s.wallet.currentHeight)
+	require.EqualValues(t, 1, s.wallet.km.nextIndex)
 }
