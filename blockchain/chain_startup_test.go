@@ -159,6 +159,8 @@ func TestStartupBestRecordConsistency(t *testing.T) {
 		"wrong indexed hash", "wrong reverse height",
 		"trailing header data", "missing height bucket", "missing hash bucket",
 		"invalid active block", "wrong work", "unexplained work",
+		"missing state", "missing genesis", "missing parent", "missing tip",
+		"missing best hash", "missing best height",
 	} {
 		t.Run(fault, func(t *testing.T) {
 			chain, p, done := utxoCacheTestChain(t.Name())
@@ -180,6 +182,18 @@ func TestStartupBestRecordConsistency(t *testing.T) {
 				var h [4]byte
 				byteOrder.PutUint32(h[:], uint32(tip.Height()))
 				switch fault {
+				case "missing state":
+					return meta.Delete(chainStateKeyName)
+				case "missing genesis":
+					return headers.Delete(blockIndexKey(p.GenesisHash, 0))
+				case "missing parent":
+					return headers.Delete(blockIndexKey(blocks[2].Hash(), 3))
+				case "missing tip":
+					return headers.Delete(key)
+				case "missing best hash":
+					return heights.Delete(h[:])
+				case "missing best height":
+					return hashes.Delete(hash[:])
 				case "wrong height", "wrong work", "unexplained work":
 					state, err := deserializeBestChainState(meta.Get(chainStateKeyName))
 					if err != nil {
@@ -244,7 +258,9 @@ func TestStartupBestRecordConsistency(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.Error(t, err)
+			var dbErr database.Error
+			require.ErrorAs(t, err, &dbErr)
+			require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
 		})
 	}
 }

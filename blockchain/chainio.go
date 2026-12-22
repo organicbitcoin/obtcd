@@ -1266,10 +1266,16 @@ func (b *BlockChain) createChainState() error {
 // before startup publishes the tip or converts legacy block locations.
 func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
 	indexedHeight, err := dbFetchHeightByHash(dbTx, &hash)
+	if isNotInMainChainErr(err) {
+		return corruptBlockIndex("missing height for best block %s", hash)
+	}
 	if err != nil {
 		return fmt.Errorf("read best block height: %w", err)
 	}
 	indexedHash, err := dbFetchHashByHeight(dbTx, height)
+	if isNotInMainChainErr(err) {
+		return corruptBlockIndex("missing hash for best block at height %d", height)
+	}
 	if err != nil {
 		return fmt.Errorf("read best block hash: %w", err)
 	}
@@ -1292,6 +1298,9 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	err := b.db.View(func(dbTx database.Tx) error {
 		initialized = dbTx.Metadata().Get(chainStateKeyName) != nil
 		hasBlockIndex = dbTx.Metadata().Bucket(blockIndexBucketName) != nil
+		if !initialized && hasBlockIndex {
+			return corruptBlockIndex("missing best chain record for existing block index")
+		}
 		if initialized {
 			_, err := dbSpendJournalBucket(dbTx)
 			return err
@@ -1358,9 +1367,8 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 			if lastNode == nil {
 				blockHash := header.BlockHash()
 				if !blockHash.IsEqual(b.chainParams.GenesisHash) {
-					return AssertError(fmt.Sprintf("initChainState: Expected "+
-						"first entry in block index to be genesis block, "+
-						"found %s", blockHash))
+					return corruptBlockIndex("expected genesis %s as first header, found %s",
+						b.chainParams.GenesisHash, blockHash)
 				}
 			} else if header.PrevBlock == lastNode.hash {
 				// Since we iterate block headers in order of height, if the
@@ -1370,8 +1378,8 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 			} else {
 				parent = b.index.LookupNode(&header.PrevBlock)
 				if parent == nil {
-					return AssertError(fmt.Sprintf("initChainState: Could "+
-						"not find parent for block %s", header.BlockHash()))
+					return corruptBlockIndex("missing parent %s for indexed block %s",
+						header.PrevBlock, header.BlockHash())
 				}
 			}
 
@@ -1394,8 +1402,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 		// Set the best chain view to the stored best state.
 		tip := b.index.LookupNode(&state.hash)
 		if tip == nil {
-			return AssertError(fmt.Sprintf("initChainState: cannot find "+
-				"chain tip %s in block index", state.hash))
+			return corruptBlockIndex("missing chain tip %s in block index", state.hash)
 		}
 		if state.height != uint32(tip.height) || state.totalTxns < uint64(tip.height)+1 {
 			return corruptBlockIndex("best chain record disagrees with indexed tip %s", tip.hash)
