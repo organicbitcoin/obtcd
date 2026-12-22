@@ -267,6 +267,9 @@ job_build_matrix() {
     build_dir="${tmp_root}/build-matrix"
     mkdir -p "${build_dir}" || return 1
 
+    print_status "Checking disk errors and storage recovery on this host"
+    go test -v -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb || return 1
+
     for target in linux/amd64 windows/amd64 darwin/amd64 darwin/arm64; do
         os="${target%/*}"
         arch="${target#*/}"

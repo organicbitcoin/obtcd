@@ -130,6 +130,11 @@ files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
 in the plain run.
 
+The **Build Matrix** also exercises native disk space errors, prune
+recovery and metadata flush retries on Linux, Windows and macOS. The
+local workflow script runs these checks on the host and cross-compiles
+the node and CLI for all target platforms.
+
 The **Unit coverage** job reports per-module and total statement coverage
 in the Actions summary. It counts each source range once across test
 binaries in a module. The separate race, recovery and tagged runs do not

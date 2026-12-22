@@ -118,7 +118,15 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(calls.count(f"/{binary}-{target} "), 1, calls)
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
+        checks = "TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure"
+        self.assertIn(checks, calls)
+        self.assertIn(checks, workflow_text)
         self.assertNotIn("docker", calls)
+
+    def test_native_storage_checks_are_required(self):
+        run = self.invoke("go test -v -count=1 -timeout=5m -run")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("  - Build matrix", run.stdout)
 
     def test_group_failures_survive_later_success(self):
         for command, group in (
