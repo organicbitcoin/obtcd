@@ -2376,7 +2376,7 @@ func (s *server) BanPeer(sp *serverPeer) {
 // RelayInventory relays the passed inventory vector to all connected peers
 // that are not already known to have it.
 func (s *server) RelayInventory(invVect *wire.InvVect, data interface{}) {
-	if invVect == nil {
+	if invVect == nil || atomic.LoadInt32(&s.shutdown) != 0 {
 		return
 	}
 	select {
@@ -2389,6 +2389,10 @@ func (s *server) RelayInventory(invVect *wire.InvVect, data interface{}) {
 // except the excluded peers. The caller may reuse the exclusion slice, but
 // the shared message must remain immutable.
 func (s *server) BroadcastMessage(msg wire.Message, exclPeers ...*serverPeer) {
+	if atomic.LoadInt32(&s.shutdown) != 0 {
+		return
+	}
+
 	// XXX: Need to determine if this is an alert that has already been
 	// broadcast and refrain from broadcasting again.
 	bmsg := broadcastMsg{message: msg, excludePeers: slices.Clone(exclPeers)}
@@ -2443,7 +2447,7 @@ func (s *server) NetTotals() (uint64, uint64) {
 // updates allow us to dynamically refresh peer heights, ensuring sync peer
 // selection has access to the latest block heights for each peer.
 func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight int32, updateSource *peer.Peer) {
-	if latestBlkHash == nil {
+	if latestBlkHash == nil || atomic.LoadInt32(&s.shutdown) != 0 {
 		return
 	}
 	select {
