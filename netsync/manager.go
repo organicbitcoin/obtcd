@@ -742,24 +742,17 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		true, true, mempool.Tag(peer.ID()))
 
 	if err != nil {
-		// Do not request this transaction again until a new block
-		// has been processed.
-		limitAdd(sm.rejectedTxns, *txHash, struct{}{}, maxRejectedTxns)
-
-		// When the error is a rule error, it means the transaction was
-		// simply rejected as opposed to something actually going wrong,
-		// so log it as such.  Otherwise, something really did go wrong,
-		// so log it as an actual error.
-		if _, ok := err.(mempool.RuleError); ok {
-			log.Debugf("Rejected transaction %v from %s: %v",
-				txHash, peer, err)
-		} else {
+		var rule mempool.RuleError
+		if !errors.As(err, &rule) {
+			// A temporary local read failure leaves the transaction
+			// eligible for the next announcement, even at this tip.
 			log.Errorf("Failed to process transaction %v: %v",
 				txHash, err)
+			sm.recordStorageFailure(err)
+			return
 		}
-
-		// Convert the error into an appropriate reject message and
-		// send it.
+		limitAdd(sm.rejectedTxns, *txHash, struct{}{}, maxRejectedTxns)
+		log.Debugf("Rejected transaction %v from %s: %v", txHash, peer, err)
 		code, reason := mempool.ErrToRejectErr(err)
 		peer.PushRejectMsg(wire.CmdTx, code, reason, txHash, false)
 		return
@@ -1460,8 +1453,8 @@ func (sm *SyncManager) StorageFailed() <-chan struct{} {
 	return sm.storageFailed
 }
 
-// recordStorageFailure is called only from the block handler. A failed
-// local write must not be reported to the peer as a rejected block.
+// recordStorageFailure is called only from the block handler. Local
+// database errors are independent of block and transaction validity.
 func (sm *SyncManager) recordStorageFailure(err error) bool {
 	var dbErr database.Error
 	if !errors.Is(err, syscall.ENOSPC) &&
