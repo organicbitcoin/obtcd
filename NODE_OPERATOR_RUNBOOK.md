@@ -250,6 +250,20 @@ Earlier disconnects can already have committed.
 
 ### Interrupted index rebuild or delayed pruning
 
+On a stopped database, review both the config file and the command line
+before using index removal options. The node processes **all** selected
+options and exits. Earlier versions could exit after the first drop.
+
+- `--dropaddrindex` removes the address index.
+- `--droptxindex` removes the address index first, then the transaction index.
+- `--dropcfindex` removes the compact filter index independently.
+
+Each index can commit changes separately. After an interruption, repeat
+the same request to finish the remaining work. Remove these options before
+restarting the node. Recreating historical indexes requires the corresponding
+blocks, so check the available history before dropping indexes on a pruned
+node. Use `--reindex-expiry` in a separate startup.
+
 If startup reports `failed to clear expiry index for rebuild`, preserve
 the error and the stopped database. The node refuses to replay blocks
 over a partial index. Check free space, write access and storage health

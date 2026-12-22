@@ -147,32 +147,26 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		return nil
 	}
 
-	// Drop indexes and exit if requested.
-	//
-	// NOTE: The order is important here because dropping the tx index also
-	// drops the address index since it relies on it.
-	if cfg.DropAddrIndex {
-		if err := indexers.DropAddrIndex(db, interrupt); err != nil {
-			btcdLog.Errorf("%v", err)
-			return err
-		}
-
-		return nil
-	}
+	// Complete every requested drop before reporting success. DropTxIndex
+	// already removes the dependent address index first.
 	if cfg.DropTxIndex {
 		if err := indexers.DropTxIndex(db, interrupt); err != nil {
 			btcdLog.Errorf("%v", err)
 			return err
 		}
-
-		return nil
+	} else if cfg.DropAddrIndex {
+		if err := indexers.DropAddrIndex(db, interrupt); err != nil {
+			btcdLog.Errorf("%v", err)
+			return err
+		}
 	}
 	if cfg.DropCfIndex {
 		if err := indexers.DropCfIndex(db, interrupt); err != nil {
 			btcdLog.Errorf("%v", err)
 			return err
 		}
-
+	}
+	if cfg.DropAddrIndex || cfg.DropTxIndex || cfg.DropCfIndex {
 		return nil
 	}
 
