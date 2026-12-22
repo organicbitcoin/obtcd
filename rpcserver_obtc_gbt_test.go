@@ -51,6 +51,72 @@ func TestGBTClockBoundary(t *testing.T) {
 	require.ErrorContains(t, err, limit.String())
 }
 
+// A child spends three outputs from two parents. A miner must be able to
+// reconstruct the block from the returned transactions and dependency list.
+func TestGBTParentDependencies(t *testing.T) {
+	s, pool := newMempoolRPC(t, 3)
+	block, err := s.cfg.Chain.BlockByHeight(1)
+	require.NoError(t, err)
+	add := func(value int64, inputs ...wire.OutPoint) *btcutil.Tx {
+		t.Helper()
+		msg := wire.NewMsgTx(1)
+		for i := range inputs {
+			msg.AddTxIn(wire.NewTxIn(&inputs[i], nil, nil))
+		}
+		for i := 0; i < 2; i++ {
+			msg.AddTxOut(wire.NewTxOut(value, []byte{txscript.OP_TRUE}))
+		}
+		tx := btcutil.NewTx(msg)
+		accepted, err := pool.ProcessTransaction(tx, false, false, 0)
+		require.NoError(t, err)
+		require.Len(t, accepted, 1)
+		return tx
+	}
+	coinbase := *block.Transactions()[0].Hash()
+	left := add(350, wire.OutPoint{Hash: coinbase})
+	right := add(300, wire.OutPoint{Hash: coinbase, Index: 1})
+	child := add(400, wire.OutPoint{Hash: *left.Hash(), Index: 1},
+		wire.OutPoint{Hash: *right.Hash()}, wire.OutPoint{Hash: *left.Hash()})
+	require.Equal(t, []string{left.Hash().String(), right.Hash().String()},
+		pool.RawMempoolVerbose()[child.Hash().String()].Depends)
+
+	g := mining.NewBlkTmplGenerator(&mining.Policy{BlockMaxWeight: defaultBlockMaxWeight},
+		s.cfg.ChainParams, pool, s.cfg.Chain, s.cfg.TimeSource,
+		txscript.NewSigCache(100), txscript.NewHashCache(100))
+	g.SetExpiryCommitmentSource(s.cfg.ExpiryIndex)
+	g.SetREAPIndex(s.cfg.ExpiryIndex)
+	s.cfg.Generator = g
+	state := newGbtWorkState(s.cfg.TimeSource)
+	state.Lock()
+	defer state.Unlock()
+	require.NoError(t, state.updateBlockTemplate(s, true))
+	reply, err := state.blockTemplateResult(true, nil)
+	require.NoError(t, err)
+	require.Len(t, reply.Transactions, 3)
+	txs := reply.Transactions
+	require.ElementsMatch(t, []string{left.Hash().String(), right.Hash().String()},
+		[]string{txs[0].TxID, txs[1].TxID})
+	require.Equal(t, child.Hash().String(), txs[2].TxID)
+	require.Equal(t, []int64{}, txs[0].Depends)
+	require.Equal(t, []int64{}, txs[1].Depends)
+	require.Equal(t, []int64{1, 2}, txs[2].Depends)
+	require.EqualValues(t, 900, txs[0].Fee+txs[1].Fee+txs[2].Fee)
+	recreated := state.template.Block.Copy()
+	recreated.Transactions = recreated.Transactions[:1]
+	for _, entry := range txs {
+		raw, err := hex.DecodeString(entry.Data)
+		require.NoError(t, err)
+		tx, err := decodeRPCTransaction(raw)
+		require.NoError(t, err)
+		require.Equal(t, entry.TxID, tx.Hash().String())
+		require.Equal(t, entry.Hash, tx.MsgTx().WitnessHash().String())
+		require.Equal(t, entry.Weight, blockchain.GetTransactionWeight(tx))
+		recreated.AddTransaction(tx.MsgTx())
+	}
+	require.Nil(t, proposeExpiryBlock(t, s, recreated))
+	processExpiryBlock(t, s, recreated, true)
+}
+
 func templateScript(t *testing.T, reply *btcjson.GetBlockTemplateResult) []byte {
 	t.Helper()
 	raw, err := json.Marshal(reply)
