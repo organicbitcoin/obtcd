@@ -190,3 +190,50 @@ func TestInformationalCommands(t *testing.T) {
 		})
 	}
 }
+
+func TestExplicitConfigReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bad.conf")
+	require.NoError(t, os.WriteFile(path, []byte("unknown-option=yes\n"), 0600))
+	missing := filepath.Join(dir, "missing.conf")
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"directory", dir, "is a directory"},
+		{"missing", missing, missing},
+		{"parent file", filepath.Join(path, "child"), "child"},
+		{"unknown setting", path, "unknown-option"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+			code := run([]string{"-C", tc.path, "getblockcount"}, nil, &out, &diagnostics)
+			require.Equal(t, 1, code)
+			require.Empty(t, out.String())
+			require.Contains(t, diagnostics.String(), tc.want)
+			require.Equal(t, 1, strings.Count(diagnostics.String(), "Failed to load config"))
+			require.NoFileExists(t, missing)
+		})
+	}
+}
+
+func TestConfigPathAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BTCCTL_TEST_DIR", dir)
+	original := btcctlHomeDir
+	btcctlHomeDir = filepath.Join(dir, "cli")
+	t.Cleanup(func() { btcctlHomeDir = original })
+	path := filepath.Join(dir, "node.conf")
+	require.NoError(t, os.WriteFile(path, []byte("obtcregtest=1\nrpcserver=localhost\n"), 0600))
+	for _, name := range []string{"~/node.conf", "$BTCCTL_TEST_DIR/node.conf"} {
+		c, args, err := loadConfig([]string{"--configfile=" + name, "--rpcserver=[::1]", "getblockcount"},
+			io.Discard, io.Discard)
+		require.NoError(t, err)
+		require.Equal(t, path, c.ConfigFile)
+		require.Equal(t, "[::1]:29528", c.RPCServer)
+		require.Equal(t, []string{"getblockcount"}, args)
+	}
+	var out, diagnostics bytes.Buffer
+	require.Equal(t, 1, run([]string{"-C", path, "--bad-option"}, nil, &out, &diagnostics))
+	require.Empty(t, out.String())
+	require.Contains(t, diagnostics.String(), "bad-option")
+}

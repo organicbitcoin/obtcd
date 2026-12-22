@@ -286,7 +286,14 @@ func loadConfig(args []string, out, stderr io.Writer) (*config, []string, error)
 		return nil, nil, errCommandComplete
 	}
 
-	if _, err := os.Stat(preCfg.ConfigFile); os.IsNotExist(err) {
+	explicit := preParser.FindOptionByLongName("configfile").IsSet()
+	path := preCfg.ConfigFile
+	if explicit {
+		path = cleanAndExpandPath(path)
+	}
+	info, statErr := os.Stat(path)
+	switch {
+	case !explicit && os.IsNotExist(statErr):
 		// Use config file for RPC server to create default btcctl config
 		var serverConfigPath string
 		if preCfg.Wallet {
@@ -295,17 +302,22 @@ func loadConfig(args []string, out, stderr io.Writer) (*config, []string, error)
 			serverConfigPath = filepath.Join(btcdHomeDir, "btcd.conf")
 		}
 
-		err := createDefaultConfigFile(preCfg.ConfigFile, serverConfigPath)
+		err := createDefaultConfigFile(path, serverConfigPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error creating a default config file: %v\n", err)
 		}
+	case statErr != nil:
+		return nil, nil, statErr
+	case info.IsDir():
+		return nil, nil, fmt.Errorf("config file %s is a directory", path)
 	}
 
 	// Load additional config from file.
 	parser := flags.NewParser(&cfg, flags.Default&^flags.PrintErrors)
-	err = flags.NewIniParser(parser).ParseFile(preCfg.ConfigFile)
+	err = flags.NewIniParser(parser).ParseFile(path)
 	if err != nil {
-		if _, ok := err.(*os.PathError); !ok {
+		// Only the optional, initially absent default can be skipped.
+		if explicit || !os.IsNotExist(statErr) || !os.IsNotExist(err) {
 			return nil, nil, fmt.Errorf("error parsing config file: %w\n%s", err, usageMessage)
 		}
 	}
@@ -315,6 +327,7 @@ func loadConfig(args []string, out, stderr io.Writer) (*config, []string, error)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w\n%s", err, usageMessage)
 	}
+	cfg.ConfigFile = path
 
 	// default network is mainnet
 	network := &chaincfg.MainNetParams
