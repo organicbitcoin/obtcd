@@ -94,3 +94,75 @@ func TestPushAddrV2Sample(t *testing.T) {
 		})
 	}
 }
+
+func TestQueuedAddressOwnership(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		p := inventoryPeer()
+		src, _ := relayCandidates(2)
+		sent, err := p.PushAddrMsg(src)
+		require.NoError(t, err)
+		src[0].Port = 9999
+		src[0].IP[0] = 127
+		sent[1] = nil
+		msg := (<-p.outputQueue).msg.(*wire.MsgAddr)
+		require.Equal(t, uint16(1), msg.AddrList[0].Port)
+		require.Equal(t, byte(192), msg.AddrList[0].IP[0])
+		require.NotNil(t, msg.AddrList[1])
+	})
+	t.Run("v2", func(t *testing.T) {
+		p := inventoryPeer()
+		_, src := relayCandidates(2)
+		sent, err := p.PushAddrV2Msg(src)
+		require.NoError(t, err)
+		src[0].Port = 9999
+		src[0].Addr = nil
+		sent[1] = nil
+		msg := (<-p.outputQueue).msg.(*wire.MsgAddrV2)
+		require.Equal(t, uint16(1), msg.AddrList[0].Port)
+		require.NotNil(t, msg.AddrList[0].Addr)
+		require.NotNil(t, msg.AddrList[1])
+	})
+}
+
+func TestIncompleteRelayAddress(t *testing.T) {
+	p := inventoryPeer()
+	legacy, modern := relayCandidates(3)
+	legacy[1] = nil
+	_, err := p.PushAddrMsg(legacy)
+	require.Error(t, err)
+	modern[1].Addr = nil
+	_, err = p.PushAddrV2Msg(modern)
+	require.Error(t, err)
+	modern[1] = nil
+	_, err = p.PushAddrV2Msg(modern)
+	require.Error(t, err)
+	require.Empty(t, p.outputQueue)
+}
+
+func BenchmarkAddressRelay(b *testing.B) {
+	for _, size := range []int{1, 1000, 2500} {
+		src1, src2 := relayCandidates(size)
+		b.Run(fmt.Sprintf("legacy/%d", size), func(b *testing.B) {
+			p := inventoryPeer()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := p.PushAddrMsg(src1); err != nil {
+					b.Fatal(err)
+				}
+				<-p.outputQueue
+			}
+		})
+		b.Run(fmt.Sprintf("v2/%d", size), func(b *testing.B) {
+			p := inventoryPeer()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := p.PushAddrV2Msg(src2); err != nil {
+					b.Fatal(err)
+				}
+				<-p.outputQueue
+			}
+		})
+	}
+}

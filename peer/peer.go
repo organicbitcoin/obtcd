@@ -870,6 +870,18 @@ func sampleAddresses[T any](addresses []T, limit int) []T {
 	return sample[:limit:limit]
 }
 
+// queuedAddresses keeps the queued message independent of the selected
+// records returned to the caller. Allocate one contiguous set of values.
+func queuedAddresses[T any](selected []*T) []*T {
+	values := make([]T, len(selected))
+	queued := make([]*T, len(selected))
+	for i, addr := range selected {
+		values[i] = *addr
+		queued[i] = &values[i]
+	}
+	return queued
+}
+
 // PushAddrMsg sends an addr message to the connected peer using the provided
 // addresses.  This function is useful over manually sending the message via
 // QueueMessage since it automatically limits the addresses to the maximum
@@ -883,10 +895,25 @@ func (p *Peer) PushAddrMsg(addresses []*wire.NetAddress) ([]*wire.NetAddress, er
 		return nil, nil
 	}
 
-	msg := wire.NewMsgAddr()
-	msg.AddrList = sampleAddresses(addresses, wire.MaxAddrPerMsg)
-	p.QueueMessage(msg, nil)
-	return msg.AddrList, nil
+	for _, addr := range addresses {
+		if addr == nil {
+			return nil, errors.New("missing address in addr message")
+		}
+	}
+	selected := sampleAddresses(addresses, wire.MaxAddrPerMsg)
+	queued := queuedAddresses(selected)
+	// Legacy IPs are mutable slices. Store the bytes for a whole
+	// message together while keeping each slice's capacity private.
+	ips := make([]byte, 0, len(queued)*net.IPv6len)
+	for _, addr := range queued {
+		if addr.IP != nil {
+			start := len(ips)
+			ips = append(ips, addr.IP...)
+			addr.IP = ips[start:len(ips):len(ips)]
+		}
+	}
+	p.QueueMessage(&wire.MsgAddr{AddrList: queued}, nil)
+	return selected, nil
 }
 
 // PushAddrV2Msg is used to push an addrv2 message to the remote peer.
@@ -899,10 +926,14 @@ func (p *Peer) PushAddrV2Msg(addrs []*wire.NetAddressV2) (
 		return nil, nil
 	}
 
-	m := wire.NewMsgAddrV2()
-	m.AddrList = sampleAddresses(addrs, wire.MaxV2AddrPerMsg)
-	p.QueueMessage(m, nil)
-	return m.AddrList, nil
+	for _, addr := range addrs {
+		if addr == nil || addr.Addr == nil {
+			return nil, errors.New("missing address in addrv2 message")
+		}
+	}
+	selected := sampleAddresses(addrs, wire.MaxV2AddrPerMsg)
+	p.QueueMessage(&wire.MsgAddrV2{AddrList: queuedAddresses(selected)}, nil)
+	return selected, nil
 }
 
 // locatorRequest records the last validated request of one kind.
