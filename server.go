@@ -16,6 +16,7 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,12 +133,12 @@ type broadcastInventoryAdd relayMsg
 
 // broadcastInventoryDel is a type used to declare that the InvVect it contains
 // needs to be removed from the rebroadcast map
-type broadcastInventoryDel *wire.InvVect
+type broadcastInventoryDel wire.InvVect
 
 // relayMsg packages an inventory vector along with the newly discovered
 // inventory so the relay has access to that information.
 type relayMsg struct {
-	invVect *wire.InvVect
+	invVect wire.InvVect
 	data    interface{}
 }
 
@@ -148,7 +149,7 @@ type relayMsg struct {
 // updates, peer heights will be kept up to date, allowing for fresh data when
 // selecting sync peer candidacy.
 type updatePeerHeightsMsg struct {
-	newHash    *chainhash.Hash
+	newHash    chainhash.Hash
 	newHeight  int32
 	originPeer *peer.Peer
 }
@@ -1404,13 +1405,13 @@ func randomUint16Number(max uint16) uint16 {
 // AddRebroadcastInventory adds 'iv' to the list of inventories to be
 // rebroadcasted at random intervals until they show up in a block.
 func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data interface{}) {
-	// Ignore if shutting down.
-	if atomic.LoadInt32(&s.shutdown) != 0 {
+	// Ignore empty keys and requests during shutdown.
+	if iv == nil || atomic.LoadInt32(&s.shutdown) != 0 {
 		return
 	}
 
 	select {
-	case s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}:
+	case s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: *iv, data: data}:
 	case <-s.quit:
 	}
 }
@@ -1418,13 +1419,13 @@ func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data interface{}) {
 // RemoveRebroadcastInventory removes 'iv' from the list of items to be
 // rebroadcasted if present.
 func (s *server) RemoveRebroadcastInventory(iv *wire.InvVect) {
-	// Ignore if shutting down.
-	if atomic.LoadInt32(&s.shutdown) != 0 {
+	// Ignore empty keys and requests during shutdown.
+	if iv == nil || atomic.LoadInt32(&s.shutdown) != 0 {
 		return
 	}
 
 	select {
-	case s.modifyRebroadcastInv <- broadcastInventoryDel(iv):
+	case s.modifyRebroadcastInv <- broadcastInventoryDel(*iv):
 	case <-s.quit:
 	}
 }
@@ -1617,7 +1618,7 @@ func (s *server) handleUpdatePeerHeights(state *peerState, umsg updatePeerHeight
 		// If the peer has recently announced a block, and this block
 		// matches our newly accepted block, then update their block
 		// height.
-		if *latestBlkHash == *umsg.newHash {
+		if *latestBlkHash == umsg.newHash {
 			sp.UpdateLastBlockHeight(umsg.newHeight)
 			sp.UpdateLastAnnouncedBlock(nil)
 		}
@@ -1852,7 +1853,7 @@ func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 		// Queue the inventory to be relayed with the next batch.
 		// It will be ignored if the peer is already known to
 		// have the inventory.
-		sp.QueueInventory(msg.invVect)
+		sp.QueueInventory(&msg.invVect)
 	})
 }
 
@@ -2380,18 +2381,22 @@ func (s *server) BanPeer(sp *serverPeer) {
 // RelayInventory relays the passed inventory vector to all connected peers
 // that are not already known to have it.
 func (s *server) RelayInventory(invVect *wire.InvVect, data interface{}) {
+	if invVect == nil {
+		return
+	}
 	select {
-	case s.relayInv <- relayMsg{invVect: invVect, data: data}:
+	case s.relayInv <- relayMsg{invVect: *invVect, data: data}:
 	case <-s.quit:
 	}
 }
 
 // BroadcastMessage sends msg to all peers currently connected to the server
-// except those in the passed peers to exclude.
+// except the excluded peers. The caller may reuse the exclusion slice, but
+// the shared message must remain immutable.
 func (s *server) BroadcastMessage(msg wire.Message, exclPeers ...*serverPeer) {
 	// XXX: Need to determine if this is an alert that has already been
 	// broadcast and refrain from broadcasting again.
-	bmsg := broadcastMsg{message: msg, excludePeers: exclPeers}
+	bmsg := broadcastMsg{message: msg, excludePeers: slices.Clone(exclPeers)}
 	select {
 	case s.broadcast <- bmsg:
 	case <-s.quit:
@@ -2443,9 +2448,12 @@ func (s *server) NetTotals() (uint64, uint64) {
 // updates allow us to dynamically refresh peer heights, ensuring sync peer
 // selection has access to the latest block heights for each peer.
 func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight int32, updateSource *peer.Peer) {
+	if latestBlkHash == nil {
+		return
+	}
 	select {
 	case s.peerHeightsUpdate <- updatePeerHeightsMsg{
-		newHash:    latestBlkHash,
+		newHash:    *latestBlkHash,
 		newHeight:  latestHeight,
 		originPeer: updateSource,
 	}:
@@ -2468,20 +2476,19 @@ out:
 			switch msg := riv.(type) {
 			// Incoming InvVects are added to our map of RPC txs.
 			case broadcastInventoryAdd:
-				pendingInvs[*msg.invVect] = msg.data
+				pendingInvs[msg.invVect] = msg.data
 
 			// When an InvVect has been added to a block, we can
 			// now remove it, if it was present.
 			case broadcastInventoryDel:
-				delete(pendingInvs, *msg)
+				delete(pendingInvs, wire.InvVect(msg))
 			}
 
 		case <-timer.C:
 			// Any inventory we have has not made it into a block
 			// yet. We periodically resubmit them until they have.
 			for iv, data := range pendingInvs {
-				ivCopy := iv
-				s.RelayInventory(&ivCopy, data)
+				s.RelayInventory(&iv, data)
 			}
 
 			// Process at a random time up to 30mins (in seconds)
