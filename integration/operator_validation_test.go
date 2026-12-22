@@ -20,14 +20,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Build the single-file commands as documented for use from the node root.
+// Build a fresh executable per test so -count can reuse the process after
+// cleanup of the previous test directory.
 func buildValidationTool(t *testing.T, name, source string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
 	if runtime.GOOS == "windows" {
 		path += ".exe"
 	}
-	cmd := exec.Command("go", "build", "-mod=readonly", "-o", path, "./scripts/validation/"+source)
+	cmd := exec.Command("go", "build", "-mod=readonly", "-o", path, source)
 	cmd.Dir = repoRootFromIntegration(t)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(out))
@@ -47,7 +48,7 @@ func validationNode(t *testing.T) (*rpctest.Harness, []string) {
 }
 
 func TestExpiryValidatorCLI(t *testing.T) {
-	tool := buildValidationTool(t, "validator", "utxo_expiry_validator.go")
+	tool := buildValidationTool(t, "validator", "./scripts/validation/utxo_expiry_validator.go")
 	_, args := validationNode(t)
 	report := filepath.Join(t.TempDir(), "validation.json")
 	out := runCLI(t, tool, append(args, "-start=145", "-end=288", "-max=3", "-output="+report)...)
@@ -84,7 +85,7 @@ func TestExpiryValidatorCLI(t *testing.T) {
 }
 
 func TestReplayAuditCLI(t *testing.T) {
-	tool := buildValidationTool(t, "audit", "replay_block_audit/main.go")
+	tool := buildValidationTool(t, "audit", "./scripts/validation/replay_block_audit/main.go")
 	h, rpc := validationNode(t)
 	blocks, err := h.Client.Generate(2)
 	require.NoError(t, err)
@@ -207,4 +208,40 @@ func TestOperatorWrappers(t *testing.T) {
 	require.NoError(t, json.Unmarshal(offline, &result))
 	require.Equal(t, 2, result.Summary.Blocks)
 	require.Zero(t, result.Summary.Issues)
+}
+
+// A reachable regtest node with an enabled expiry index can satisfy every
+// smoke RPC. The public testnet check must still fail on the network name.
+func TestTestnetSmokeRejectsRegtestNode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell and paths")
+	}
+	for _, tool := range []string{"bash", "python3"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("smoke script requires %s", tool)
+		}
+	}
+	h, _ := validationNode(t)
+	rpc := h.RPCConfig()
+	dir := t.TempDir()
+	// Keep the command independent of any user configuration files.
+	wrapper := filepath.Join(dir, "isolated ctl")
+	require.NoError(t, os.WriteFile(wrapper, []byte(`#!/bin/sh
+exec "$TEST_OBTC_CTL" --configfile=empty.conf "$@"
+`), 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "empty.conf"), nil, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "rpc.cert"), rpc.Certificates, 0600))
+	script := filepath.Join(repoRootFromIntegration(t), "scripts", "validation", "testnet_smoke.sh")
+	cmd := exec.Command("bash", script, "--strict-expiryindex", "--btcctl", wrapper,
+		"--rpcserver="+rpc.Host, "--rpccert=rpc.cert", "--rpcuser="+rpc.User, "--rpcpass="+rpc.Pass)
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "TEST_OBTC_CTL="+buildValidationTool(t, "btcctl", "./cmd/btcctl"))
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err)
+	require.Equal(t, 1, cmd.ProcessState.ExitCode())
+	require.Contains(t, string(out), "[FAIL] getblockchaininfo")
+	for _, method := range []string{"getpeerinfo", "getchaintips", "getmempoolinfo", "getexpiryindexstats"} {
+		require.Contains(t, string(out), "[ OK ] "+method)
+	}
+	require.Contains(t, string(out), "SMOKE CHECK FAILED")
 }
