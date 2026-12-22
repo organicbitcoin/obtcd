@@ -64,6 +64,7 @@ type devnetOutputMeta struct {
 	TxID         string
 	Vout         uint32
 	IsCoinbase   bool
+	Spent        bool
 }
 
 type devnetReapHistoryData struct {
@@ -434,6 +435,9 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 		if !ok || meta.Amount != c.Amount || uint64(meta.CreateHeight) != r.CreateHeight {
 			return nil, fmt.Errorf("expiry row does not match source output %s", c.OutPoint)
 		}
+		if meta.Spent {
+			return nil, fmt.Errorf("expiry row refers to an already spent output %s", c.OutPoint)
+		}
 		report.ScanRows = append(report.ScanRows, &devnetExpiryIndexRow{
 			ScanRank: i + 1, OutPoint: c.OutPoint.String(), TxID: r.TxID, Vout: r.Vout,
 			Address: meta.Address, ScriptClass: meta.ScriptClass, AmountSat: r.AmountSat,
@@ -553,6 +557,17 @@ func buildChainState(ctx context.Context, caller rpcCaller, tip diagnosticTip, p
 		for txIndex, tx := range block.Txs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			// REAP history needs spent output details. Only unspent
+			// entries may appear on the current expiry page.
+			if txIndex != 0 {
+				for _, input := range tx.TxIn {
+					op := input.PreviousOutPoint
+					if meta, ok := state.Outputs[op]; ok {
+						meta.Spent = true
+						state.Outputs[op] = meta
+					}
+				}
 			}
 			id := tx.TxHash()
 			txID := id.String()

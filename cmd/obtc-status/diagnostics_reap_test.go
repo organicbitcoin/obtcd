@@ -88,6 +88,39 @@ func TestDiagnosticExpiryPreview(t *testing.T) {
 	}
 }
 
+func TestDiagnosticExpiryAfterSpendAndDetach(t *testing.T) {
+	src, node, f := expiryFixture(t, 1, 2000)
+	load := func() (*devnetExpiryIndexData, error) {
+		return src.LoadExpiryOrdering(context.Background(), node, 0, 180, 10)
+	}
+	page, err := load()
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Returned)
+	before, err := src.loadChainState(context.Background(), node, &chaincfg.ObtcRegTestParams)
+	require.NoError(t, err)
+	op := wire.OutPoint{Hash: before.Blocks[1].Txs[1].TxHash()}
+	spend := wire.NewMsgTx(1)
+	spend.AddTxIn(wire.NewTxIn(&op, nil, nil))
+	spend.AddTxOut(wire.NewTxOut(1900, []byte{txscript.OP_TRUE}))
+	f.change(func() {
+		// The RPC row still has the right origin, amount and age but
+		// should no longer be present in a live expiry index.
+		f.blocks = append(f.blocks, diagnosticChild(f.blocks[1], 2, spend))
+		f.page.ExpiringUTXOs[0].BlocksToExpiry--
+	})
+	page, err = load()
+	require.ErrorContains(t, err, "already spent")
+	require.Nil(t, page)
+	require.False(t, before.Outputs[op].Spent, "earlier snapshot must remain unchanged")
+	require.Equal(t, 3, f.count("getblock"))
+	f.change(func() { f.blocks[2] = diagnosticChild(f.blocks[1], 3) })
+	page, err = load()
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Returned)
+	require.Equal(t, op.String(), page.ScanRows[0].OutPoint)
+	require.Equal(t, 4, f.count("getblock"))
+}
+
 func TestDiagnosticExpiryBounds(t *testing.T) {
 	src, node, f := expiryFixture(t, 2, 1)
 	f.change(func() {
