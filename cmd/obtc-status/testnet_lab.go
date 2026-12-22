@@ -1253,8 +1253,44 @@ func readLabManifest(path string) (*labManifest, []string, error) {
 	return &manifest, warnings, nil
 }
 
+func labExpiryAlerts(name string, status *statusSnapshot, ep *chaincfg.ExpiryParams) []labAlert {
+	var alerts []labAlert
+	if status.Chain.Blocks >= ep.EnableAtHeight {
+		lag := int64(status.Chain.Blocks) - int64(status.ExpiryIndex.TipHeight)
+		switch {
+		case !status.ExpiryIndex.Available || status.ExpiryIndex.Disabled:
+			alerts = append(alerts, criticalAlert("expiryindex_unavailable", name, "expiryindex is unavailable or disabled after activation"))
+		case lag < 0:
+			alerts = append(alerts, warningAlert("expiryindex_ahead", name, fmt.Sprintf("expiryindex is ahead of the chain tip by %d blocks", -lag)))
+		case lag > 3:
+			alerts = append(alerts, criticalAlert("expiryindex_lag", name, fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
+		case lag > 1:
+			alerts = append(alerts, warningAlert("expiryindex_lag", name, fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
+		}
+	}
+	c := status.ExpiryCommitment
+	if status.Chain.Blocks >= ep.ExpiryCommitmentEnableAtHeight && (!c.Available || !c.Enabled || !c.Active) {
+		alerts = append(alerts, criticalAlert("expiry_commitment_inactive", name, "expiry commitment is unavailable or inactive after activation"))
+	}
+	return alerts
+}
+
 func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []labAlert {
 	var alerts []labAlert
+	network := snapshot.Network
+	if network == "" {
+		network = manifest.Network
+	}
+	if network == "" {
+		network = chaincfg.ObtcTestNetParams.Name
+	}
+	var ep *chaincfg.ExpiryParams
+	if params, err := diagnosticsNetworkParams(&config{NetworkName: network}); err == nil {
+		ep = chaincfg.GetExpiryParams(params)
+	}
+	if ep == nil {
+		alerts = append(alerts, criticalAlert("unknown_network", network, "expiry activation heights unavailable"))
+	}
 	warnNoBlock := int64(manifest.NoBlockWarningSeconds)
 	critNoBlock := int64(manifest.NoBlockCriticalSeconds)
 	if warnNoBlock <= 0 {
@@ -1281,24 +1317,8 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 			alerts = append(alerts, warningAlert("node_slow_blocks", name,
 				fmt.Sprintf("tip age %ds exceeds %ds", status.Chain.TipAgeSeconds, warnNoBlock)))
 		}
-		if status.Chain.Blocks >= 100 {
-			if !status.ExpiryIndex.Available || status.ExpiryIndex.Disabled {
-				alerts = append(alerts, criticalAlert("expiryindex_unavailable", name,
-					"expiryindex is unavailable or disabled after activation"))
-			} else {
-				lag := status.Chain.Blocks - status.ExpiryIndex.TipHeight
-				if lag > 3 {
-					alerts = append(alerts, criticalAlert("expiryindex_lag", name,
-						fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
-				} else if lag > 1 {
-					alerts = append(alerts, warningAlert("expiryindex_lag", name,
-						fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
-				}
-			}
-			if !status.ExpiryCommitment.Available || !status.ExpiryCommitment.Active {
-				alerts = append(alerts, criticalAlert("expiry_commitment_inactive", name,
-					"expiry commitment is unavailable or inactive after activation"))
-			}
+		if ep != nil {
+			alerts = append(alerts, labExpiryAlerts(name, status, ep)...)
 		}
 		if status.ReapPlan.Available && status.ReapPlan.Active && status.ReapPlan.Picked > 0 {
 			alerts = append(alerts, warningAlert("reap_candidates_pending", name,
