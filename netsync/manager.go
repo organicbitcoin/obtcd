@@ -998,13 +998,13 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	if first == sm.startHeader || sm.requestedBlocks[*hash].owner != nil {
 		return
 	}
-	have, err := sm.chain.HaveBlock(hash)
+	needed, err := sm.chain.NeedsBlock(hash)
 	if err != nil {
 		log.Warnf("Failed to check missing header block %s: %v", hash, err)
 		sm.retryHeaderLookup = true
 		return
 	}
-	if have {
+	if !needed {
 		return
 	}
 	sm.resetHeaderState()
@@ -1219,9 +1219,13 @@ func (sm *SyncManager) haveInventory(invVect *wire.InvVect) (bool, error) {
 	case wire.InvTypeWitnessBlock:
 		fallthrough
 	case wire.InvTypeBlock:
-		// Ask chain if the block is known to it in any form (main
-		// chain, side chain, or orphan).
-		return sm.chain.HaveBlock(&invVect.Hash)
+		// A stored candidate can still need a retry after a failed
+		// local write. An ordinary side branch needs no second copy.
+		needed, err := sm.chain.NeedsBlock(&invVect.Hash)
+		if err != nil {
+			return false, err
+		}
+		return !needed, nil
 
 	case wire.InvTypeWitnessTx:
 		fallthrough

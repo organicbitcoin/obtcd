@@ -21,8 +21,25 @@ import (
 // Chain construction, header linkage and all other DB operations are real.
 type headerReadDB struct {
 	database.DB
-	hash      chainhash.Hash
-	remaining int
+	hash           chainhash.Hash
+	remaining      int
+	failAfterStore *chainhash.Hash
+}
+
+func (db *headerReadDB) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		if db.failAfterStore != nil {
+			stored, err := tx.HasBlock(db.failAfterStore)
+			if err != nil {
+				return err
+			}
+			if stored {
+				db.failAfterStore = nil
+				return errors.New("temporary chain write failure")
+			}
+		}
+		return fn(tx)
+	})
 }
 
 type headerReadTx struct {
@@ -142,4 +159,31 @@ func TestHeaderLookupPeerChange(t *testing.T) {
 	requireHeaderRequest(t, requests, sm.chainParams.GenesisHash, blocks[2].Hash())
 	sendSyncHeaders(t, sm, other, blocks...)
 	requireBlockRequests(t, requests, blocks...)
+}
+
+// A successful body write followed by a failed chain update must not leave
+// the checkpoint queue waiting forever for a block it no longer requests.
+func TestHeaderSyncRetriesStoredCandidate(t *testing.T) {
+	sm, db, blocks := headerLookupManager(t)
+	p, r := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(p)
+	requireHeaderRequest(t, r, sm.chainParams.GenesisHash, blocks[2].Hash())
+	sendSyncHeaders(t, sm, p, blocks...)
+	requireBlockRequests(t, r, blocks...)
+	db.failAfterStore = blocks[0].Hash()
+	sm.handleBlockMsg(&blockMsg{peer: p, block: blocks[0]})
+	require.Nil(t, db.failAfterStore)
+	require.Zero(t, sm.chain.BestSnapshot().Height)
+	require.Equal(t, syncByInv, sm.phase)
+	req := nextRequest(t, r.blocks)
+	require.Equal(t, sm.chainParams.GenesisHash, req.BlockLocatorHashes[0])
+	announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[0].Hash()})
+	requireBlockRequests(t, r, blocks[0])
+	for _, block := range blocks {
+		sm.handleBlockMsg(&blockMsg{peer: p, block: block})
+	}
+	require.Equal(t, *blocks[2].Hash(), sm.chain.BestSnapshot().Hash)
+	require.Empty(t, sm.requestedBlocks)
+	require.Empty(t, sm.peerStates[p].requestedBlocks)
+	require.True(t, p.Connected())
 }
