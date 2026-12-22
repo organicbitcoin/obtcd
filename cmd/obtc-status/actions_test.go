@@ -109,6 +109,7 @@ func localActionRunners(t testing.TB) (*scriptActionRunner, *testnetLabServer) {
 	script := writeLabFixture(t, dir, "local fixture.sh", `
 case "$1" in
   show) printf '%s|%s|%s' "$DEVNET_NETWORK" "$DEVNET_NODE_COUNT" "$2" ;;
+  fetch-logs) printf 'fixture logs %s' "$2" ;;
   health-check) printf '%s|%s' "$OBTC_NETWORK" "$OBTC_LAB_MANIFEST" ;;
   large) printf '%*s' 1000000 start; printf 'last line\n' >&2 ;;
   *) printf 'diagnostic\n' >&2; exit 9 ;;

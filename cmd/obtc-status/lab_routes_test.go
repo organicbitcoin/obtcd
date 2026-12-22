@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -105,5 +106,70 @@ func TestLabWarningThresholdOutsideCriticalRange(t *testing.T) {
 		if strings.Contains(strings.Join(report.Warnings, " "), "no_block_warning_seconds") != tc.unreachable {
 			t.Errorf("thresholds %d/%d returned warnings %v", tc.warn, tc.critical, report.Warnings)
 		}
+	}
+}
+
+func dashboardAction(h http.Handler, method, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, "/action", strings.NewReader(body))
+	r.RemoteAddr = "[::1]:4000"
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestDashboardMalformedActionPreservesPreviousResult(t *testing.T) {
+	lab := labServerForManifest(t, `{"nodes":[]}`)
+	runner := &fakeDevnetActionRunner{}
+	dev := &devnetServer{runner: runner, cfg: &config{}}
+	for _, view := range []struct {
+		h     http.Handler
+		store *lastActionStore
+	}{
+		{lab.routes(), &lab.lastActionStore}, {dev.routes(), &dev.lastActionStore},
+	} {
+		view.store.setLastAction(&devnetActionResult{Action: "previous"})
+		for _, tc := range []struct {
+			method, body string
+			code         int
+		}{
+			{http.MethodGet, "", http.StatusMethodNotAllowed},
+			{http.MethodPost, "action=%", http.StatusBadRequest},
+		} {
+			w := dashboardAction(view.h, tc.method, tc.body)
+			if w.Code != tc.code || view.store.getLastAction().Action != "previous" || runner.lastAction != "" {
+				t.Errorf("method=%s body=%q got %d last=%+v", tc.method, tc.body, w.Code, view.store.getLastAction())
+			}
+		}
+	}
+}
+
+// Exercise form handling and result publication with a fixture script only.
+func TestLabActionResponses(t *testing.T) {
+	_, lab := localActionRunners(t)
+	h := lab.routes()
+	for _, tc := range []struct {
+		body, label, output, problem string
+		args                         []string
+	}{
+		{"action=refresh", "refresh", "snapshot refreshed", "", nil},
+		{"action=+health-check+", "health-check", "obtcregtest|local fixture.json", "", []string{"health-check"}},
+		{"action=fetch-logs", "fetch-logs", "fixture logs 200", "", []string{"fetch-logs", "200"}},
+		{"action=fetch-logs&lines=42", "fetch-logs", "fixture logs 42", "", []string{"fetch-logs", "42"}},
+		{"action=fetch-logs&lines=abc", "fetch-logs", "", "invalid log line count", nil},
+		{"action=unrecognized", "unrecognized", "", "unsupported lab action", nil},
+		{"action=capture-evidence", "capture-evidence", "diagnostic\n", "exit status 9", []string{"capture-evidence"}},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			w := dashboardAction(h, http.MethodPost, tc.body)
+			if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" {
+				t.Fatalf("redirect %d %v", w.Code, w.Header())
+			}
+			r := lab.getLastAction()
+			if r == nil || r.At.IsZero() || r.Action != tc.label || !slices.Equal(r.Args, tc.args) ||
+				r.Success != (tc.problem == "") || r.Output != tc.output || r.Error != tc.problem {
+				t.Errorf("unexpected last action %+v", r)
+			}
+		})
 	}
 }
