@@ -95,6 +95,10 @@ func invSummary(invList []*wire.InvVect) string {
 			return fmt.Sprintf("witness block %s", iv.Hash)
 		case wire.InvTypeBlock:
 			return fmt.Sprintf("block %s", iv.Hash)
+		case wire.InvTypeFilteredBlock:
+			return fmt.Sprintf("filtered block %s", iv.Hash)
+		case wire.InvTypeFilteredWitnessBlock:
+			return fmt.Sprintf("filtered witness block %s", iv.Hash)
 		case wire.InvTypeWitnessTx:
 			return fmt.Sprintf("witness tx %s", iv.Hash)
 		case wire.InvTypeTx:
@@ -159,6 +163,9 @@ func messageSummary(msg wire.Message) string {
 	case *wire.MsgAddr:
 		return fmt.Sprintf("%d addr", len(msg.AddrList))
 
+	case *wire.MsgAddrV2:
+		return fmt.Sprintf("%d addr", len(msg.AddrList))
+
 	case *wire.MsgPing:
 		// No summary - perhaps add nonce.
 
@@ -196,6 +203,13 @@ func messageSummary(msg wire.Message) string {
 	case *wire.MsgHeaders:
 		return fmt.Sprintf("num %d", len(msg.Headers))
 
+	case *wire.MsgGetCFilters:
+		return fmt.Sprintf("start_height=%d, stop_hash=%v",
+			msg.StartHeight, msg.StopHash)
+
+	case *wire.MsgCFilter:
+		return fmt.Sprintf("block_hash=%v, size=%d", msg.BlockHash, len(msg.Data))
+
 	case *wire.MsgGetCFHeaders:
 		return fmt.Sprintf("start_height=%d, stop_hash=%v",
 			msg.StartHeight, msg.StopHash)
@@ -203,6 +217,13 @@ func messageSummary(msg wire.Message) string {
 	case *wire.MsgCFHeaders:
 		return fmt.Sprintf("stop_hash=%v, num_filter_hashes=%d",
 			msg.StopHash, len(msg.FilterHashes))
+
+	case *wire.MsgGetCFCheckpt:
+		return fmt.Sprintf("stop_hash=%v", msg.StopHash)
+
+	case *wire.MsgCFCheckpt:
+		return fmt.Sprintf("stop_hash=%v, num_filter_headers=%d",
+			msg.StopHash, len(msg.FilterHeaders))
 
 	case *wire.MsgReject:
 		// Ensure the variable length strings don't contain any
