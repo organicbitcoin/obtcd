@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -96,5 +97,43 @@ func TestStatusCanonicalHashAndUnknownHeaders(t *testing.T) {
 	s, err := (&statusCollector{rpc: f}).Snapshot(context.Background())
 	if err != nil || s.Chain.HeaderLag != 0 || s.Chain.Headers != -1 || s.Chain.BestBlockHash != labTipID || s.Tips.ActiveHash != labTipID || s.ExpiryCommitment.TipHash != labTipID || len(s.Warnings) != 0 {
 		t.Errorf("inconsistent status %+v err=%v", s, err)
+	}
+}
+
+func TestExpiryIndexAvailabilityAndJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		stats           any
+		valid, disabled bool
+		height          int32
+	}{
+		{"disabled", map[string]bool{"disabled": true}, true, true, 0},
+		{"initializing", btcjson.ExpiryIndexStatsResult{TipHeight: -1}, true, false, -1},
+		{"missing height", map[string]any{"total_utxos": 0, "total_expiry_keys": 0}, false, false, 0},
+		{"negative keys", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalExpiryKeys: -1}, false, false, 0},
+		{"available", btcjson.ExpiryIndexStatsResult{TipHeight: 144}, true, false, 144},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := statusFixture(labTipID)
+			f.results["getexpiryindexstats"] = tc.stats
+			s, err := (&statusCollector{rpc: f}).Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := json.Marshal(s.ExpiryIndex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]any
+			if err := json.Unmarshal(b, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if fields["available"] != tc.valid || fields["disabled"] != tc.disabled || fields["tip_height"] != float64(tc.height) || fields["total_utxos"] != float64(0) || fields["total_expiry_keys"] != float64(0) {
+				t.Errorf("wrong field layout %s", b)
+			}
+			if !tc.valid && (len(s.Warnings) != 1 || s.ExpiryIndex.Error == "") {
+				t.Error("missing optional section warning")
+			}
+		})
 	}
 }

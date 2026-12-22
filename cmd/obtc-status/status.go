@@ -179,12 +179,9 @@ type tipStatus struct {
 }
 
 type expiryIndexStatus struct {
-	Available       bool   `json:"available"`
-	Disabled        bool   `json:"disabled"`
-	TipHeight       int32  `json:"tip_height"`
-	TotalUTXOs      int    `json:"total_utxos"`
-	TotalExpiryKeys int    `json:"total_expiry_keys"`
-	Error           string `json:"error,omitempty"`
+	Available bool `json:"available"`
+	btcjson.ExpiryIndexStatsResult
+	Error string `json:"error,omitempty"`
 }
 
 type expiryCommitmentStatus struct {
@@ -401,17 +398,21 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.
 }
 
 func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *statusSnapshot) {
-	var expiryStats btcjson.ExpiryIndexStatsResult
-	if err := c.rpc.Call(ctx, "getexpiryindexstats", nil, &expiryStats); err != nil {
+	// An index being initialized can have a tip of -1. Counters are
+	// always present for an enabled index, including when both are zero.
+	stats := btcjson.ExpiryIndexStatsResult{TipHeight: -2, TotalUTXOs: -1, TotalExpiryKeys: -1}
+	if err := c.rpc.Call(ctx, "getexpiryindexstats", nil, &stats); err != nil {
 		snapshot.ExpiryIndex.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpiryindexstats failed")
-	} else {
+	} else if stats.Disabled {
 		snapshot.ExpiryIndex.Available = true
-		snapshot.ExpiryIndex.Disabled = expiryStats.Disabled
-		snapshot.ExpiryIndex.TipHeight = expiryStats.TipHeight
-		snapshot.ExpiryIndex.TotalUTXOs = expiryStats.TotalUTXOs
-		snapshot.ExpiryIndex.TotalExpiryKeys = expiryStats.TotalExpiryKeys
-		if !expiryStats.Disabled && expiryStats.TipHeight != snapshot.Chain.Blocks {
+		snapshot.ExpiryIndex.Disabled = true
+	} else if stats.TipHeight < -1 || stats.TotalUTXOs < 0 || stats.TotalExpiryKeys < 0 {
+		snapshot.ExpiryIndex.Error = "missing or invalid expiry index counters"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
+	} else {
+		snapshot.ExpiryIndex = expiryIndexStatus{Available: true, ExpiryIndexStatsResult: stats}
+		if stats.TipHeight != snapshot.Chain.Blocks {
 			snapshot.Warnings = append(snapshot.Warnings, "expiry index height differs from chain tip")
 		}
 	}

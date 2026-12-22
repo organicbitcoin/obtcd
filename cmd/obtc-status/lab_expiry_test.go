@@ -144,3 +144,46 @@ func TestLabPreviewIncludesFutureRowsWithoutPicking(t *testing.T) {
 		t.Errorf("future row or cursor lost: %+v %v", d, err)
 	}
 }
+
+func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
+	for _, name := range []string{"single read", "incomplete", "negative keys", "negative UTXOs", "failed first read"} {
+		t.Run(name, func(t *testing.T) {
+			s, node := labDetailFixture(t, 144, func(method string, n int, _ []json.RawMessage, v any) any {
+				switch method {
+				case "getexpiryindexstats":
+					if n > 1 {
+						t.Error("reread index after the snapshot")
+						return v
+					}
+					stats := v.(btcjson.ExpiryIndexStatsResult)
+					switch name {
+					case "failed first read":
+						return nil
+					case "incomplete":
+						return map[string]any{"tip_height": 144}
+					case "negative keys":
+						stats.TotalExpiryKeys = -1
+					case "negative UTXOs":
+						stats.TotalUTXOs = -1
+					default:
+						stats.TotalUTXOs = 9
+					}
+					return stats
+				case "listexpiring":
+					return labExpiryPage(1, 0)
+				}
+				return v
+			})
+			d, err := s.loadLabExpiryIndexDetail(context.Background(), node, "", "", "")
+			if name != "single read" {
+				if err == nil || d != nil {
+					t.Errorf("accepted %s index stats", name)
+				}
+				return
+			}
+			if err != nil || d.Stats.TotalUTXOs != 9 || d.EndHeight != 288 {
+				t.Errorf("lost index metadata %+v, %v", d, err)
+			}
+		})
+	}
+}

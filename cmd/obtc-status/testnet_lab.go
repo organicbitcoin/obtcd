@@ -934,11 +934,10 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		return nil, err
 	}
 
-	var stats btcjson.ExpiryIndexStatsResult
-	if err := caller.Call(ctx, "getexpiryindexstats", nil, &stats); err != nil {
-		return nil, err
+	if !status.ExpiryIndex.Available {
+		return nil, fmt.Errorf("expiry index stats unavailable: %s", status.ExpiryIndex.Error)
 	}
-
+	stats := status.ExpiryIndex.ExpiryIndexStatsResult
 	if stats.Disabled || stats.TipHeight != status.Chain.Blocks {
 		return nil, fmt.Errorf("expiry index is disabled or not at the chain tip")
 	}

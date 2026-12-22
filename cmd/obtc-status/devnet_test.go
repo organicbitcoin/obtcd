@@ -711,7 +711,6 @@ func makeNodeSnapshot(rpcServer string, height int32, mempool int64) *statusSnap
 		},
 		ExpiryIndex: expiryIndexStatus{
 			Available: true,
-			Disabled:  false,
 		},
 		ExpiryCommitment: expiryCommitmentStatus{
 			Available: true,

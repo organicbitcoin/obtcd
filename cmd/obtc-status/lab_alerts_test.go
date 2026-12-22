@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg"
 )
 
@@ -17,7 +18,7 @@ func labAlertNode(name string, height int32, hash string) labNodeSnapshot {
 		Node: labNode{Name: name}, Healthy: true,
 		Snapshot: &statusSnapshot{
 			Chain:            chainStatus{Blocks: height, BestBlockHash: hash},
-			ExpiryIndex:      expiryIndexStatus{Available: true, TipHeight: height},
+			ExpiryIndex:      expiryIndexStatus{Available: true, ExpiryIndexStatsResult: btcjson.ExpiryIndexStatsResult{TipHeight: height}},
 			ExpiryCommitment: expiryCommitmentStatus{Available: true, Enabled: true, Active: true},
 		},
 	}
