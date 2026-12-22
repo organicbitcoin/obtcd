@@ -245,6 +245,7 @@ type server struct {
 	shutdownDone         chan struct{}
 	shutdownErr          error // The first Stop result, protected by lifecycleMu.
 	peerStopErr          error // Set by peerHandler before wg.Done, read after wg.Wait.
+	mappingStopErr       error // Set by upnpUpdateThread before wg.Done.
 	nat                  NAT
 	db                   database.DB
 	timeSource           blockchain.MedianTimeSource
@@ -2589,7 +2590,7 @@ func (s *server) Stop() error {
 	// taking the shutdown snapshot. Avoid holding a database transaction
 	// while serializing the estimator.
 	s.wg.Wait()
-	stopErr = errors.Join(stopErr, s.peerStopErr)
+	stopErr = errors.Join(stopErr, s.peerStopErr, s.mappingStopErr)
 	state := s.feeEstimator.Save()
 	err := s.db.Update(func(tx database.Tx) error {
 		return tx.Metadata().Put(mempool.EstimateFeeDatabaseKey, state)
@@ -2694,58 +2695,98 @@ func parseListeners(addrs []string) ([]net.Addr, error) {
 	return netAddrs, nil
 }
 
+// upnpUpdateThread maintains the existing 20-minute lease. A failed
+// address lookup or registration must not stop subsequent renewals.
 func (s *server) upnpUpdateThread() {
-	// Go off immediately to prevent code duplication, thereafter we renew
-	// lease every 15 minutes.
-	timer := time.NewTimer(0 * time.Second)
-	lport, _ := strconv.ParseInt(activeNetParams.DefaultPort, 10, 16)
-	first := true
-out:
-	for {
-		select {
-		case <-timer.C:
-			// TODO: pick external port  more cleverly
-			// TODO: know which ports we are listening to on an external net.
-			// TODO: if specific listen port doesn't work then ask for wildcard
-			// listen port?
-			// XXX this assumes timeout is in seconds.
-			listenPort, err := s.nat.AddPortMapping("tcp", int(lport), int(lport),
-				"btcd listen port", 20*60)
-			if err != nil {
-				srvrLog.Warnf("can't add UPnP port mapping: %v", err)
-			}
-			if first && err == nil {
-				// TODO: look this up periodically to see if upnp domain changed
-				// and so did ip.
-				externalip, err := s.nat.GetExternalAddress()
-				if err != nil {
-					srvrLog.Warnf("UPnP can't get external address: %v", err)
-					continue out
-				}
-				na := wire.NetAddressV2FromBytes(time.Now(), s.services,
-					externalip, uint16(listenPort))
-				err = s.addrManager.AddLocalAddress(na, addrmgr.UpnpPrio)
-				if err != nil {
-					// XXX DeletePortMapping?
-				}
-				srvrLog.Warnf("Successfully bound via UPnP to %s", addrmgr.NetAddressKey(na))
-				first = false
-			}
-			timer.Reset(time.Minute * 15)
-		case <-s.quit:
-			break out
+	defer s.wg.Done()
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	s.mappingStopErr = s.maintainPortMapping(ticker.C)
+}
+
+// maintainPortMapping acquires a lease immediately and renews it until
+// shutdown. Only remove mappings the gateway actually granted to this node.
+func (s *server) maintainPortMapping(renew <-chan time.Time) error {
+	port, err := strconv.ParseUint(s.chainParams.DefaultPort, 10, 16)
+	if err != nil || port == 0 {
+		return fmt.Errorf("invalid UPnP port %q", s.chainParams.DefaultPort)
+	}
+	internal := int(port)
+	var external, advertised int
+	var cleanupErr error
+	release := func() {
+		if external == 0 {
+			return
+		}
+		err := s.nat.DeletePortMapping("tcp", external, internal)
+		if err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf(
+				"remove UPnP mapping %d: %w", external, err))
 		}
 	}
 
-	timer.Stop()
+out:
+	for atomic.LoadInt32(&s.shutdown) == 0 {
+		select {
+		case <-s.quit:
+			break out
+		default:
+		}
 
-	if err := s.nat.DeletePortMapping("tcp", int(lport), int(lport)); err != nil {
-		srvrLog.Warnf("unable to remove UPnP port mapping: %v", err)
-	} else {
-		srvrLog.Debugf("successfully disestablished UPnP port mapping")
+		mapped, err := s.nat.AddPortMapping("tcp", internal, internal,
+			"btcd listen port", 20*60)
+		switch {
+		case err != nil:
+			srvrLog.Warnf("Can't add UPnP port mapping: %v", err)
+		case mapped <= 0 || mapped > math.MaxUint16:
+			srvrLog.Warnf("Invalid UPnP external port %d", mapped)
+		default:
+			if mapped != external {
+				release()
+				external = mapped
+			}
+			select {
+			case <-s.quit:
+				break out
+			default:
+			}
+			if atomic.LoadInt32(&s.shutdown) != 0 {
+				break out
+			}
+			if advertised != mapped && s.advertiseMappedAddress(uint16(mapped)) {
+				advertised = mapped
+			}
+		}
+
+		select {
+		case <-s.quit:
+			break out
+		case <-renew:
+		}
 	}
+	release()
+	return cleanupErr
+}
 
-	s.wg.Done()
+// advertiseMappedAddress reports success only after the address manager
+// has accepted a routable address.
+func (s *server) advertiseMappedAddress(port uint16) bool {
+	ip, err := s.nat.GetExternalAddress()
+	if err != nil {
+		srvrLog.Warnf("UPnP can't get external address: %v", err)
+		return false
+	}
+	if ip.To16() == nil {
+		srvrLog.Warn("Invalid UPnP external address")
+		return false
+	}
+	na := wire.NetAddressV2FromBytes(time.Now(), s.services, ip, port)
+	if err := s.addrManager.AddLocalAddress(na, addrmgr.UpnpPrio); err != nil {
+		srvrLog.Warnf("Skipping UPnP address: %v", err)
+		return false
+	}
+	srvrLog.Infof("Bound via UPnP to %s", addrmgr.NetAddressKey(na))
+	return true
 }
 
 // closeListeners attempts every close even when one listener fails.
