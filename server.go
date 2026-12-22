@@ -231,6 +231,7 @@ type server struct {
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
 	shutdownDone         chan struct{}
+	shutdownErr          error // The first Stop result, protected by lifecycleMu.
 	peerStopErr          error // Set by peerHandler before wg.Done, read after wg.Wait.
 	nat                  NAT
 	db                   database.DB
@@ -2515,14 +2516,13 @@ func (s *server) Start() {
 }
 
 // Stop gracefully shuts down the server by stopping and disconnecting all
-// peers and the main listener.
+// peers and the main listener. Repeated calls return the original result.
 func (s *server) Stop() error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 
 	if !atomic.CompareAndSwapInt32(&s.shutdown, 0, 1) {
-		srvrLog.Infof("Server is already in the process of shutting down")
-		return nil
+		return s.shutdownErr
 	}
 
 	defer close(s.shutdownDone)
@@ -2553,6 +2553,7 @@ func (s *server) Stop() error {
 	if err != nil {
 		stopErr = errors.Join(stopErr, fmt.Errorf("save fee estimator: %w", err))
 	}
+	s.shutdownErr = stopErr
 	return stopErr
 }
 

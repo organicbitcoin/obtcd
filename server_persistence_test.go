@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -68,4 +69,39 @@ func TestShutdownPeerPersistence(t *testing.T) {
 			require.Empty(t, temps)
 		})
 	}
+}
+
+// Once shutdown starts, every waiter should learn the result of the same
+// final database write. A subsequent call cannot make a failed save succeed.
+func TestShutdownFailureSharedByWaiters(t *testing.T) {
+	db := startupDB(t)
+	cfg.DisableListen = true
+	cfg.DisableRPC = true
+	failure := errors.New("estimator write failed")
+	fault := &estimateFaultDB{db, "put", failure}
+	s, err := newServer(nil, nil, nil, fault, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	s.Start()
+	const callers = 8
+	begin := make(chan struct{})
+	results := make(chan error, callers)
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-begin
+			results <- s.Stop()
+		}()
+	}
+	close(begin)
+	wg.Wait()
+	s.WaitForShutdown()
+	close(results)
+	for result := range results {
+		require.ErrorIs(t, result, failure)
+	}
+	fault.operation = ""
+	require.ErrorIs(t, s.Stop(), failure)
+	require.Empty(t, storedEstimate(t, db), "a repeated Stop retried the write")
 }
