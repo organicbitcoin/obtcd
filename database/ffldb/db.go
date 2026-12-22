@@ -179,6 +179,7 @@ type cursor struct {
 	dbIter      iterator.Iterator
 	pendingIter iterator.Iterator
 	currentIter iterator.Iterator
+	forwards    bool
 }
 
 // Enforce cursor implements the database.Cursor interface.
@@ -264,6 +265,7 @@ func (c *cursor) skipPendingUpdates(forwards bool) {
 // moved forwards and both iterators are valid, the iterator with the smaller
 // key is chosen and vice versa when the cursor is being moved backwards.
 func (c *cursor) chooseIterator(forwards bool) bool {
+	c.forwards = forwards
 	// Skip any keys at the current database iterator position that are
 	// being updated by the transaction.
 	c.skipPendingUpdates(forwards)
@@ -350,7 +352,11 @@ func (c *cursor) Next() bool {
 
 	// Move the current iterator to the next entry and choose the iterator
 	// that is both valid and has the smaller key.
-	c.currentIter.Next()
+	if c.forwards {
+		c.currentIter.Next()
+	} else {
+		turnIterators(c.currentIter, c.dbIter, c.pendingIter, true)
+	}
 	return c.chooseIterator(true)
 }
 
@@ -371,7 +377,11 @@ func (c *cursor) Prev() bool {
 
 	// Move the current iterator to the previous entry and choose the
 	// iterator that is both valid and has the larger key.
-	c.currentIter.Prev()
+	if c.forwards {
+		turnIterators(c.currentIter, c.dbIter, c.pendingIter, false)
+	} else {
+		c.currentIter.Prev()
+	}
 	return c.chooseIterator(false)
 }
 

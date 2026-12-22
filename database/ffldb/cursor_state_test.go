@@ -147,3 +147,32 @@ func TestCursorTurnsAcrossCacheFlush(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.View(check))
 }
+
+func TestCursorTurnsAcrossPendingChanges(t *testing.T) {
+	db := cursorStore(t)
+	name := []byte("coins")
+	seedCursorRows(t, db, name)
+	keys := []byte{1, 2, 3, 4, 7, 8, 9, 10, 11}
+	values := []byte{11, 22, 23, 14, 27, 8, 19, 10, 31}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b := tx.Metadata().Bucket(name)
+		for _, k := range []byte{2, 3, 7, 11} {
+			require.NoError(t, b.Put([]byte{k}, []byte{k + 20}))
+		}
+		require.NoError(t, b.Delete([]byte{5}))
+		c := b.Cursor()
+		checkCursorTurns(t, c, keys, values)
+		// Seek to a removed row, then turn around twice.
+		require.True(t, c.Seek([]byte{5}))
+		require.Equal(t, []byte{7}, c.Key())
+		require.True(t, c.Prev())
+		require.Equal(t, []byte{4}, c.Key())
+		require.True(t, c.Next())
+		require.Equal(t, []byte{7}, c.Key())
+		return nil
+	}))
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		checkCursorTurns(t, tx.Metadata().Bucket(name).Cursor(), keys, values)
+		return nil
+	}))
+}
