@@ -86,3 +86,84 @@ func TestEphemeralListenerAddress(t *testing.T) {
 	remote := wire.NetAddressV2FromBytes(time.Now(), 0, net.IPv4(8, 8, 8, 8), 8333)
 	require.Equal(t, "0.0.0.0:0", addrmgr.NetAddressKey(am.GetBestLocalAddress(remote)))
 }
+
+func TestBoundAddressValidation(t *testing.T) {
+	services := wire.SFNodeNetwork | wire.SFNodeWitness
+	for _, tc := range []struct {
+		bound     string
+		wantError bool
+		want      string
+	}{
+		{"8.8.8.8:0", true, "0.0.0.0:0"},
+		{"8.8.8.8:65536", true, "0.0.0.0:0"},
+		{"8.8.8.8", true, "0.0.0.0:0"},
+		{"8.8.8.8:20", false, "8.8.8.8:20"},
+		{"127.0.0.1:20", false, "0.0.0.0:0"},
+		{"[fe80::1%test]:20", false, "0.0.0.0:0"},
+	} {
+		t.Run(tc.bound, func(t *testing.T) {
+			am := addrmgr.New(t.TempDir(), func(string) ([]net.IP, error) {
+				t.Error("numeric listener triggered a DNS lookup")
+				return nil, errors.New("unexpected DNS lookup")
+			})
+			err := addLocalAddress(am, tc.bound, services)
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			remote := wire.NetAddressV2FromBytes(time.Now(), 0, net.IPv4(1, 1, 1, 1), 8333)
+			best := am.GetBestLocalAddress(remote)
+			require.Equal(t, tc.want, addrmgr.NetAddressKey(best))
+			if best.Port != 0 {
+				require.Equal(t, services, best.Services)
+			}
+		})
+	}
+}
+
+func TestWildcardListenerAddressFamilies(t *testing.T) {
+	services := wire.SFNodeNetwork | wire.SFNodeWitness
+	for _, tc := range []struct {
+		bound  string
+		remote string
+		want   string
+	}{
+		{"0.0.0.0:8333", "1.1.1.1", "8.8.4.4:8333"},
+		{"[::]:42", "2602:100:abcd::102", "[2001:470::1]:42"},
+		{"[::]:42", "1.1.1.1", "0.0.0.0:0"},
+		{"[::ffff:0.0.0.0]:8333", "1.1.1.1", "8.8.4.4:8333"},
+	} {
+		t.Run(tc.bound+"/"+tc.remote, func(t *testing.T) {
+			am := addrmgr.New(t.TempDir(), nil)
+			calls := 0
+			err := registerBoundAddress(am, tc.bound, services, func() ([]net.Addr, error) {
+				calls++
+				return []net.Addr{
+					&net.IPNet{IP: net.IPv4(8, 8, 4, 4), Mask: net.CIDRMask(24, 32)},
+					&net.IPAddr{IP: net.ParseIP("2001:470::1")},
+					&net.IPAddr{IP: net.IPv4(10, 0, 0, 1)},
+					&net.IPNet{IP: net.IP{1, 2, 3}},
+					&net.IPAddr{IP: net.IPv6loopback},
+					&net.UnixAddr{Name: "unused"},
+				}, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			remote := wire.NetAddressV2FromBytes(time.Now(), 0, net.ParseIP(tc.remote), 1000)
+			best := am.GetBestLocalAddress(remote)
+			require.Equal(t, tc.want, addrmgr.NetAddressKey(best))
+			if best.Port != 0 {
+				require.Equal(t, services, best.Services)
+			}
+		})
+	}
+}
+
+func TestListenerInterfacesUnavailable(t *testing.T) {
+	am := addrmgr.New(t.TempDir(), nil)
+	failure := errors.New("interfaces unavailable")
+	lookup := func() ([]net.Addr, error) { return nil, failure }
+	require.ErrorIs(t, registerBoundAddress(am, "[::]:8333", 0, lookup), failure)
+	require.NoError(t, registerBoundAddress(am, "127.0.0.1:8333", 0, lookup))
+}

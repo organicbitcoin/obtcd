@@ -16,6 +16,7 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"net/netip"
 	"runtime"
 	"slices"
 	"sort"
@@ -3464,48 +3465,54 @@ func advertisedPort(value string) (uint16, error) {
 // addLocalAddress adds an address that this node is listening on to the
 // address manager so that it may be relayed to peers.
 func addLocalAddress(addrMgr *addrmgr.AddrManager, addr string, services wire.ServiceFlag) error {
-	host, portStr, err := net.SplitHostPort(addr)
+	return registerBoundAddress(addrMgr, addr, services, net.InterfaceAddrs)
+}
+
+func registerBoundAddress(addrMgr *addrmgr.AddrManager, addr string, services wire.ServiceFlag,
+	interfaces func() ([]net.Addr, error)) error {
+
+	// A bound listener supplies a numeric endpoint, possibly with an
+	// IPv6 zone. It never needs a hostname lookup.
+	listener, err := netip.ParseAddrPort(addr)
 	if err != nil {
 		return err
 	}
-	port, err := strconv.ParseUint(portStr, 10, 16)
+	if listener.Port() == 0 {
+		return errors.New("bound listener has no assigned port")
+	}
+	host := listener.Addr().Unmap()
+	add := func(ip net.IP) {
+		na := wire.NetAddressV2FromBytes(time.Now(), services, ip, listener.Port())
+		// Loopback, private and link-local bindings are normal. They
+		// can accept connections without being advertised to peers.
+		if err := addrMgr.AddLocalAddress(na, addrmgr.BoundPrio); err != nil {
+			amgrLog.Debugf("Skipping interface address: %v", err)
+		}
+	}
+	if !host.IsUnspecified() {
+		add(host.AsSlice())
+		return nil
+	}
+
+	addrs, err := interfaces()
 	if err != nil {
 		return err
 	}
-
-	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-		// If bound to unspecified address, advertise all local interfaces
-		addrs, err := net.InterfaceAddrs()
-		if err != nil {
-			return err
+	for _, addr := range addrs {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		default:
+			continue
 		}
-
-		for _, addr := range addrs {
-			ifaceIP, _, err := net.ParseCIDR(addr.String())
-			if err != nil {
-				continue
-			}
-
-			// If bound to 0.0.0.0, do not add IPv6 interfaces and if bound to
-			// ::, do not add IPv4 interfaces.
-			if (ip.To4() == nil) != (ifaceIP.To4() == nil) {
-				continue
-			}
-
-			netAddr := wire.NetAddressV2FromBytes(
-				time.Now(), services, ifaceIP, uint16(port),
-			)
-			addrMgr.AddLocalAddress(netAddr, addrmgr.BoundPrio)
+		value, ok := netip.AddrFromSlice(ip)
+		if ok && value.Unmap().Is4() == host.Is4() {
+			add(value.Unmap().AsSlice())
 		}
-	} else {
-		netAddr, err := addrMgr.HostToNetAddress(host, uint16(port), services)
-		if err != nil {
-			return err
-		}
-
-		addrMgr.AddLocalAddress(netAddr, addrmgr.BoundPrio)
 	}
-
 	return nil
 }
 
