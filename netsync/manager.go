@@ -256,6 +256,7 @@ type SyncManager struct {
 	started        int32
 	shutdown       int32
 	chain          *blockchain.BlockChain
+	subscription   *blockchain.NotificationSubscription
 	txMemPool      *mempool.TxPool
 	chainParams    *chaincfg.Params
 	progressLogger *blockProgressLogger
@@ -1742,6 +1743,12 @@ func (sm *SyncManager) Stop() error {
 		}
 		sm.wg.Wait()
 
+		// Let the last block finish its notifications, then detach even
+		// if the chain will outlive this manager.
+		if sm.subscription != nil {
+			<-sm.subscription.Cancel()
+		}
+
 		// DonePeer can be left in the cancelled queue. Release the
 		// remaining peers and their work without initiating retries.
 		for _, state := range sm.peerStates {
@@ -1818,7 +1825,7 @@ func New(config *Config) (*SyncManager, error) {
 		log.Info("Checkpoints are disabled")
 	}
 
-	sm.chain.Subscribe(sm.handleBlockchainNotification)
+	sm.subscription = sm.chain.SubscribeWithCancel(sm.handleBlockchainNotification)
 
 	return &sm, nil
 }
