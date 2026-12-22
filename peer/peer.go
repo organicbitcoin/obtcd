@@ -2211,16 +2211,16 @@ func (p *Peer) localVersionMsg() (*wire.MsgVersion, error) {
 		Services: p.cfg.Services,
 	}
 
-	// Generate a unique nonce for this peer so self connections can be
-	// detected.  This is accomplished by adding it to a size-limited map of
-	// recently seen nonces.
+	// Only register nonces for messages we can send. Invalid user agent
+	// comments must not silently fall back to the default agent.
 	nonce := uint64(rand.Int63())
-	sentNonces.Add(nonce)
-
-	// Version message.
 	msg := wire.NewMsgVersion(ourNA, theirNA, nonce, blockNum)
-	msg.AddUserAgent(p.cfg.UserAgentName, p.cfg.UserAgentVersion,
+	err := msg.AddUserAgent(p.cfg.UserAgentName, p.cfg.UserAgentVersion,
 		p.cfg.UserAgentComments...)
+	if err != nil {
+		return nil, err
+	}
+	sentNonces.Add(nonce)
 
 	// Advertise local services.
 	msg.Services = p.cfg.Services
@@ -2582,6 +2582,7 @@ func newPeerBase(origCfg *Config, inbound bool) *Peer {
 	// Default to the max supported protocol version if not specified by the
 	// caller.
 	cfg := *origCfg // Copy to avoid mutating caller.
+	cfg.UserAgentComments = slices.Clone(origCfg.UserAgentComments)
 	if cfg.ProtocolVersion == 0 {
 		cfg.ProtocolVersion = MaxProtocolVersion
 	}
