@@ -22,21 +22,25 @@ type MsgGetCFHeaders struct {
 // BtcDecode decodes r using the bitcoin protocol encoding into the receiver.
 // This is part of the Message interface implementation.
 func (msg *MsgGetCFHeaders) BtcDecode(r io.Reader, pver uint32, _ MessageEncoding) error {
+	var next MsgGetCFHeaders
 	buf := binarySerializer.Borrow()
 	defer binarySerializer.Return(buf)
 
 	if _, err := io.ReadFull(r, buf[:1]); err != nil {
 		return err
 	}
-	msg.FilterType = FilterType(buf[0])
+	next.FilterType = FilterType(buf[0])
 
 	if _, err := io.ReadFull(r, buf[:4]); err != nil {
 		return err
 	}
-	msg.StartHeight = littleEndian.Uint32(buf[:4])
+	next.StartHeight = littleEndian.Uint32(buf[:4])
 
-	_, err := io.ReadFull(r, msg.StopHash[:])
-	return err
+	if _, err := io.ReadFull(r, next.StopHash[:]); err != nil {
+		return err
+	}
+	*msg = next
+	return nil
 }
 
 // BtcEncode encodes the receiver to w using the bitcoin protocol encoding.
@@ -72,7 +76,7 @@ func (msg *MsgGetCFHeaders) MaxPayloadLength(pver uint32) uint32 {
 	return 1 + 4 + chainhash.HashSize
 }
 
-// NewMsgGetCFHeaders returns a new bitcoin getcfheader message that conforms to
+// NewMsgGetCFHeaders returns a new bitcoin getcfheaders message that conforms to
 // the Message interface using the passed parameters and defaults for the
 // remaining fields.
 func NewMsgGetCFHeaders(filterType FilterType, startHeight uint32,

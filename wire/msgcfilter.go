@@ -37,6 +37,7 @@ type MsgCFilter struct {
 // BtcDecode decodes r using the bitcoin protocol encoding into the receiver.
 // This is part of the Message interface implementation.
 func (msg *MsgCFilter) BtcDecode(r io.Reader, pver uint32, _ MessageEncoding) error {
+	var next MsgCFilter
 	// Read filter type
 	buf := binarySerializer.Borrow()
 	defer binarySerializer.Return(buf)
@@ -44,18 +45,22 @@ func (msg *MsgCFilter) BtcDecode(r io.Reader, pver uint32, _ MessageEncoding) er
 	if _, err := io.ReadFull(r, buf[:1]); err != nil {
 		return err
 	}
-	msg.FilterType = FilterType(buf[0])
+	next.FilterType = FilterType(buf[0])
 
 	// Read the hash of the filter's block
-	if _, err := io.ReadFull(r, msg.BlockHash[:]); err != nil {
+	if _, err := io.ReadFull(r, next.BlockHash[:]); err != nil {
 		return err
 	}
 
 	// Read filter data
 	var err error
-	msg.Data, err = ReadVarBytesBuf(r, pver, buf, MaxCFilterDataSize,
+	next.Data, err = ReadVarBytesBuf(r, pver, buf, MaxCFilterDataSize,
 		"cfilter data")
-	return err
+	if err != nil {
+		return err
+	}
+	*msg = next
+	return nil
 }
 
 // BtcEncode encodes the receiver to w using the bitcoin protocol encoding.
