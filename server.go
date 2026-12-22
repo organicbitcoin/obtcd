@@ -2888,8 +2888,8 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		sigCache:             txscript.NewSigCache(cfg.SigCacheMaxSize),
 		hashCache:            txscript.NewHashCache(cfg.SigCacheMaxSize),
 		cfCheckptCaches:      make(map[wire.FilterType][]cfHeaderKV),
-		agentBlacklist:       agentBlacklist,
-		agentWhitelist:       agentWhitelist,
+		agentBlacklist:       slices.Clone(agentBlacklist),
+		agentWhitelist:       slices.Clone(agentWhitelist),
 	}
 
 	// Until construction completes, a failed index, peer, or RPC setup

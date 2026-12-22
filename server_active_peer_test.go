@@ -113,3 +113,36 @@ func TestActivePeerLifecycle(t *testing.T) {
 		})
 	}
 }
+
+func TestPeerAdmissionPolicySnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deny, allow string
+		want        bool
+	}{
+		{"allowed", "other", "lifecycle-test", true},
+		{"excluded", "lifecycle-test", "lifecycle-test", false},
+		{"unknown", "other", "another-agent", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := startupDB(t)
+			cfg.DisableListen, cfg.DisableRPC = true, true
+			deny, allow := []string{tc.deny}, []string{tc.allow}
+			s, err := newServer(nil, deny, allow, db, activeNetParams.Params, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+			deny[0], allow[0] = "changed-deny", "changed-allow"
+			require.Equal(t, []string{tc.deny}, s.agentBlacklist)
+			require.Equal(t, []string{tc.allow}, s.agentWhitelist)
+			s.Start()
+			c := openPeerPipe(t, s, false)
+			if tc.want {
+				require.Eventually(t, func() bool { return s.ConnectedCount() == 1 }, time.Second, time.Millisecond)
+				c.ping(t, 17)
+			} else {
+				c.waitClosed(t)
+				require.Zero(t, s.ConnectedCount())
+			}
+		})
+	}
+}
