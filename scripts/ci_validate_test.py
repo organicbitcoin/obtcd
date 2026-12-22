@@ -98,7 +98,12 @@ class RunnerTests(unittest.TestCase):
         calls = self.calls.read_text(encoding="utf-8")
         self.assertIn("make unit-cover", calls)
         self.assertIn("make unit-race", calls)
-        self.assertIn("go test -p 1 -tags=rpctest", calls)
+        rpc_test = next(line for line in calls.splitlines() if "-tags=rpctest" in line)
+        self.assertIn("go test -p 1 -tags=rpctest", rpc_test)
+        for package in ("./integration/...", "./cmd/devnetsim", "./cmd/obtc-status"):
+            self.assertIn(package, rpc_test.split())
+        workflow = self.root / ".github" / "workflows" / "main.yml"
+        self.assertIn("run: " + rpc_test, workflow.read_text(encoding="utf-8"))
         self.assertNotIn("docker", calls)
 
     def test_group_failures_survive_later_success(self):
@@ -107,6 +112,7 @@ class RunnerTests(unittest.TestCase):
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
+            ("go test -p 1 -tags=rpctest", "RPC integration (rpctest)"),
             ("go vet", "Code quality"),
             ("gofmt", "Code quality"),
         ):

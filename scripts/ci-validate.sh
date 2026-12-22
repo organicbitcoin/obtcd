@@ -229,7 +229,7 @@ EOF
 job_rpctest() {
     run_cmd "Building btcd for rpctest harness" go build -o btcd . || return 1
 
-    run_cmd "Running rpctest integration suite" go test -p 1 -tags=rpctest ./integration/... -count=1 -v || return 1
+    run_cmd "Running rpctest integration suite" go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -v || return 1
 }
 
 job_quality() {
