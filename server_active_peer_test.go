@@ -1,0 +1,115 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package main
+
+import (
+	"net"
+	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/peer"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+// activePeerPipe runs the server's actual inbound callback and negotiation.
+// The other endpoint exchanges ordinary wire messages over a private pipe.
+type activePeerPipe struct {
+	s      *server
+	socket *handoffConn
+	remote net.Conn
+}
+
+func (c *activePeerPipe) write(t *testing.T, msg wire.Message) {
+	t.Helper()
+	require.NoError(t, c.remote.SetWriteDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, wire.WriteMessage(c.remote, msg, peer.MaxProtocolVersion, c.s.chainParams.Net))
+}
+
+func (c *activePeerPipe) read(t *testing.T) wire.Message {
+	t.Helper()
+	require.NoError(t, c.remote.SetReadDeadline(time.Now().Add(5*time.Second)))
+	msg, _, err := wire.ReadMessage(c.remote, peer.MaxProtocolVersion, c.s.chainParams.Net)
+	require.NoError(t, err)
+	return msg
+}
+
+func openPeerPipe(t *testing.T, s *server, disableRelay bool) *activePeerPipe {
+	t.Helper()
+	local, remote := net.Pipe()
+	t.Cleanup(func() { _ = remote.Close(); _ = local.Close() })
+	c := &activePeerPipe{s: s, remote: remote, socket: &handoffConn{Conn: local, closed: make(chan struct{})}}
+	s.inboundPeerConnected(c.socket)
+	addr := wire.NewNetAddressIPPort(net.IPv4(127, 0, 0, 1), 18555, 0)
+	version := wire.NewMsgVersion(addr, addr, 123, 7)
+	version.Services = wire.SFNodeWitness
+	version.DisableRelayTx = disableRelay
+	require.NoError(t, version.AddUserAgent("lifecycle-test", "1"))
+	c.write(t, version)
+	require.IsType(t, &wire.MsgVersion{}, c.read(t))
+	require.IsType(t, &wire.MsgSendAddrV2{}, c.read(t))
+	require.IsType(t, &wire.MsgVerAck{}, c.read(t))
+	c.write(t, wire.NewMsgSendAddrV2())
+	c.write(t, wire.NewMsgVerAck())
+	return c
+}
+
+func (c *activePeerPipe) waitClosed(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.socket.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not close the socket")
+	}
+}
+
+func (c *activePeerPipe) ping(t *testing.T, seq uint64) {
+	t.Helper()
+	c.write(t, wire.NewMsgPing(seq))
+	require.Equal(t, wire.NewMsgPong(seq), c.read(t))
+}
+
+func TestActivePeerLifecycle(t *testing.T) {
+	for _, op := range []string{"remote", "by id", "by address", "stop"} {
+		t.Run(op, func(t *testing.T) {
+			s := newHandoffServer(t)
+			c := openPeerPipe(t, s, true)
+			cm := &rpcConnManager{server: s}
+			rpc := &rpcServer{cfg: rpcserverConfig{ConnMgr: cm, SyncMgr: &rpcSyncMgr{server: s, syncMgr: s.syncManager}}}
+			require.Eventually(t, func() bool { return cm.ConnectedCount() == 1 }, 3*time.Second, time.Millisecond)
+			c.write(t, wire.NewMsgFeeFilter(42))
+			c.ping(t, 7)
+			peers, err := handleGetPeerInfo(rpc, nil, nil)
+			require.NoError(t, err)
+			infos := peers.([]*btcjson.GetPeerInfoResult)
+			require.Len(t, infos, 1)
+			info := infos[0]
+			require.NotZero(t, info.ID)
+			require.Equal(t, "127.0.0.1:18555", info.Addr)
+			require.True(t, info.Inbound)
+			require.False(t, info.RelayTxes)
+			require.EqualValues(t, 42, info.FeeFilter)
+			require.EqualValues(t, 7, info.StartingHeight)
+			require.Contains(t, info.SubVer, "lifecycle-test:1/")
+			require.Positive(t, info.BytesSent)
+			require.Positive(t, info.BytesRecv)
+			require.True(t, cm.ConnectedPeers()[0].ToPeer().WantsAddrV2())
+			switch op {
+			case "remote":
+				require.NoError(t, c.remote.Close())
+			case "by id":
+				require.NoError(t, cm.DisconnectByID(info.ID))
+			case "by address":
+				require.NoError(t, cm.DisconnectByAddr(info.Addr))
+			case "stop":
+				require.NoError(t, s.Stop())
+				s.WaitForShutdown()
+			}
+			c.waitClosed(t)
+			require.Zero(t, cm.ConnectedCount())
+			require.Empty(t, cm.ConnectedPeers())
+		})
+	}
+}
