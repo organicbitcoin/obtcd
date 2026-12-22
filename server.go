@@ -74,9 +74,6 @@ var (
 	userAgentVersion = fmt.Sprintf("%d.%d.%d", appMajor, appMinor, appPatch)
 )
 
-// zeroHash is the zero value hash (all zeros).  It is defined as a convenience.
-var zeroHash chainhash.Hash
-
 // onionAddr implements the net.Addr interface and represents a tor address.
 type onionAddr struct {
 	addr string
@@ -594,15 +591,29 @@ func (sp *serverPeer) OnVerAck(_ *peer.Peer, _ *wire.MsgVerAck) {
 	}
 }
 
-// matchesTxFilters applies the peer's fee threshold before a bloom
-// match can update the filter. Announced and requested transaction
-// inventories use the same criteria. Explicit getdata requests do not.
-func (sp *serverPeer) matchesTxFilters(desc *mempool.TxDesc) bool {
-	minimum := atomic.LoadInt64(&sp.feeFilter)
-	if minimum > 0 && desc.FeePerKB < minimum {
+// txRelayFilters holds the fee minimum and the active bloom filter for
+// one inventory response. The filter itself still tracks matching outputs.
+type txRelayFilters struct {
+	minFee int64
+	filter *bloom.Filter
+}
+
+func (sp *serverPeer) txFilters() txRelayFilters {
+	f := txRelayFilters{minFee: atomic.LoadInt64(&sp.feeFilter)}
+	if sp.filter.IsLoaded() {
+		f.filter = sp.filter
+	}
+	return f
+}
+
+// Apply the fee threshold before a bloom match can update the filter.
+// Announced and requested transaction inventories use the same criteria.
+// Explicit getdata requests do not.
+func (f txRelayFilters) matches(desc *mempool.TxDesc) bool {
+	if f.minFee > 0 && desc.FeePerKB < f.minFee {
 		return false
 	}
-	return !sp.filter.IsLoaded() || sp.filter.MatchTxAndUpdate(desc.Tx)
+	return f.filter == nil || f.filter.MatchTxAndUpdate(desc.Tx)
 }
 
 // OnMemPool is invoked when a peer receives a mempool bitcoin message.
@@ -627,36 +638,52 @@ func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
 		return
 	}
 
-	// Generate inventory message with the available transactions in the
-	// transaction memory pool.  Limit it to the max allowed inventory
-	// per message.  The NewMsgInvSizeHint function automatically limits
-	// the passed hint to the maximum allowed, so it's safe to pass it
-	// without double checking it here.
-	txMemPool := sp.server.txMemPool
-	txDescs := txMemPool.TxDescs()
-	invMsg := wire.NewMsgInvSizeHint(uint(len(txDescs)))
-
-	for _, txDesc := range txDescs {
-		if !sp.matchesTxFilters(txDesc) {
-			continue
-		}
-		iv := wire.NewInvVect(wire.InvTypeTx, txDesc.Tx.Hash())
-		invMsg.AddInvVect(iv)
-		if len(invMsg.InvList) == wire.MaxInvPerMsg {
-			break
-		}
-	}
-
-	// Send the inventory message if there is anything to send.
+	invMsg := sp.mempoolInventory(sp.server.txMemPool.TxDescs())
 	if len(invMsg.InvList) > 0 {
 		sp.QueueMessage(invMsg, nil)
 	}
 }
 
-// OnTx is invoked when a peer receives a tx bitcoin message.  It blocks
-// until the bitcoin transaction has been fully processed.  Unlock the block
-// handler this does not serialize all transactions through a single thread
-// transactions don't rely on the previous one in a linear fashion like blocks.
+// inventoryWindow allocates the wire pointers and their values together
+// in two arrays. Both arrays live exactly as long as this response.
+func inventoryWindow(kind wire.InvType, count int) *wire.MsgInv {
+	items := make([]wire.InvVect, min(count, wire.MaxInvPerMsg))
+	inv := &wire.MsgInv{InvList: make([]*wire.InvVect, len(items))}
+	for i := range items {
+		items[i].Type = kind
+		inv.InvList[i] = &items[i]
+	}
+	return inv
+}
+
+// mempoolInventory owns the private slice returned by TxDescs. Compact
+// matches in place before allocating the response. A bloom match can update
+// the peer filter, so visit each entry only once and stop at the send limit.
+func (sp *serverPeer) mempoolInventory(txDescs []*mempool.TxDesc) *wire.MsgInv {
+	// Filter commands are processed serially with this request. A peer
+	// with no filters can use the snapshot directly.
+	matches := txDescs
+	filters := sp.txFilters()
+	if filters.minFee > 0 || filters.filter != nil {
+		matches = txDescs[:0]
+		for _, desc := range txDescs {
+			if !filters.matches(desc) {
+				continue
+			}
+			matches = append(matches, desc)
+			if len(matches) == wire.MaxInvPerMsg {
+				break
+			}
+		}
+	}
+	inv := inventoryWindow(wire.InvTypeTx, len(matches))
+	for i, iv := range inv.InvList {
+		iv.Hash = *matches[i].Tx.Hash()
+	}
+	return inv
+}
+
+// OnTx waits for the sync manager to finish processing a peer's transaction.
 func (sp *serverPeer) OnTx(_ *peer.Peer, msg *wire.MsgTx) {
 	if cfg.BlocksOnly {
 		peerLog.Tracef("Ignoring tx %v from %v - blocksonly enabled",
@@ -892,11 +919,15 @@ func (sp *serverPeer) OnGetBlocks(_ *peer.Peer, msg *wire.MsgGetBlocks) {
 		last := hashes[len(hashes)-1]
 		sp.continueHash = &last
 	}
-	inv := wire.NewMsgInvSizeHint(uint(len(hashes)))
-	for i := range hashes {
-		inv.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &hashes[i]))
+	sp.QueueMessage(blockInventory(hashes), nil)
+}
+
+func blockInventory(hashes []chainhash.Hash) *wire.MsgInv {
+	inv := inventoryWindow(wire.InvTypeBlock, len(hashes))
+	for i, iv := range inv.InvList {
+		iv.Hash = hashes[i]
 	}
-	sp.QueueMessage(inv, nil)
+	return inv
 }
 
 // OnGetHeaders is invoked when a peer receives a getheaders bitcoin
@@ -1528,10 +1559,7 @@ func (s *server) pushBlockMsg(sp *serverPeer, hash *chainhash.Hash,
 	// batch of inventory.
 	if sendInv {
 		best := sp.server.chain.BestSnapshot()
-		invMsg := wire.NewMsgInvSizeHint(1)
-		iv := wire.NewInvVect(wire.InvTypeBlock, &best.Hash)
-		invMsg.AddInvVect(iv)
-		sp.QueueMessage(invMsg, doneChan)
+		sp.QueueMessage(blockInventory([]chainhash.Hash{best.Hash}), doneChan)
 		sp.continueHash = nil
 	}
 	return nil
@@ -1840,7 +1868,7 @@ func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 				return
 			}
 
-			if !sp.matchesTxFilters(txD) {
+			if !sp.txFilters().matches(txD) {
 				return
 			}
 		}
