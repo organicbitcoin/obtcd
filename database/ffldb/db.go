@@ -665,6 +665,10 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 		str := "bucket already exists"
 		return nil, makeDbErr(database.ErrBucketExists, str, nil)
 	}
+	if b.tx.hasKey(bucketizedKey(b.id, key)) {
+		return nil, makeDbErr(database.ErrIncompatibleValue,
+			"bucket name is already in use by a value", nil)
+	}
 	if err := b.tx.snapshot.err(); err != nil {
 		return nil, err
 	}
@@ -932,7 +936,20 @@ func (b *bucket) Put(key, value []byte) error {
 		return makeDbErr(database.ErrKeyRequired, str, nil)
 	}
 
+	if err := b.checkValueKey(key); err != nil {
+		return err
+	}
 	return b.tx.putKey(bucketizedKey(b.id, key), value)
+}
+
+// checkValueKey keeps the separate bucket and value indexes in the
+// single namespace promised by database.Bucket.
+func (b *bucket) checkValueKey(key []byte) error {
+	if b.tx.hasKey(bucketIndexKey(b.id, key)) {
+		return makeDbErr(database.ErrIncompatibleValue,
+			"key is already in use by a bucket", nil)
+	}
+	return b.tx.snapshot.err()
 }
 
 // Get returns the value for the given key.  Returns nil if the key does not
@@ -980,9 +997,11 @@ func (b *bucket) Delete(key []byte) error {
 		return makeDbErr(database.ErrTxNotWritable, str, nil)
 	}
 
-	// Nothing to do if there is no key.
 	if len(key) == 0 {
-		return nil
+		return makeDbErr(database.ErrKeyRequired, "delete requires a key", nil)
+	}
+	if err := b.checkValueKey(key); err != nil {
+		return err
 	}
 
 	b.tx.deleteKey(bucketizedKey(b.id, key), true)
