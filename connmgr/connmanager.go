@@ -647,19 +647,39 @@ func (cm *ConnManager) Remove(id uint64) {
 // run as a goroutine.
 func (cm *ConnManager) listenHandler(listener net.Listener) {
 	log.Infof("Server listening on %s", listener.Addr())
+	var delay time.Duration
 	for atomic.LoadInt32(&cm.stop) == 0 {
 		conn, err := listener.Accept()
+		if conn == nil && err == nil {
+			err = errors.New("accept returned no connection")
+		}
 		if err != nil {
-			// Only log the error if not forcibly shutting down.
-			if atomic.LoadInt32(&cm.stop) == 0 {
-				log.Errorf("Can't accept connection: %v", err)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if atomic.LoadInt32(&cm.stop) != 0 || errors.Is(err, net.ErrClosed) {
+				break
+			}
+
+			// Back off on repeated errors (for example, exhausted file
+			// descriptors) without delaying shutdown or other listeners.
+			if delay == 0 {
+				delay = 5 * time.Millisecond
+			} else {
+				delay = min(2*delay, time.Second)
+			}
+			log.Errorf("Can't accept connection: %v (retry in %v)", err, delay)
+			select {
+			case <-time.After(delay):
+			case <-cm.quit:
 			}
 			continue
 		}
+		delay = 0
 		// A listener can complete an accept concurrently with Close.
 		// Do not hand a new socket to the caller during shutdown.
 		if atomic.LoadInt32(&cm.stop) != 0 {
-			conn.Close()
+			_ = conn.Close()
 			break
 		}
 		go cm.cfg.OnAccept(conn)
