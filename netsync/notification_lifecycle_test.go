@@ -10,6 +10,7 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/peer"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -117,5 +118,71 @@ func TestStopDuringExternalChainNotification(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("shutdown remained blocked")
 		}
+	}
+}
+
+type gatedHeightNotifier struct {
+	*headerNotifier
+	hash    *chainhash.Hash
+	height  int32
+	source  *peer.Peer
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (n *gatedHeightNotifier) UpdatePeerHeights(h *chainhash.Hash, height int32, source *peer.Peer) {
+	n.hash, n.height, n.source = h, height, source
+	close(n.entered)
+	<-n.release
+}
+
+func TestStopDuringHeightNotification(t *testing.T) {
+	params := currentSyncParams()
+	chain := createNetsyncTestChain(t, params)
+	remote, requests := observeSyncPeer(t, params, 0, syncServices)
+	n := &gatedHeightNotifier{
+		headerNotifier: &headerNotifier{&reorgNotifier{}},
+		entered:        make(chan struct{}), release: make(chan struct{}),
+	}
+	sm, err := New(&Config{Chain: chain, PeerNotifier: n, MaxPeers: 1})
+	require.NoError(t, err)
+	unblock := sync.OnceFunc(func() { close(n.release) })
+	t.Cleanup(func() { unblock(); require.NoError(t, sm.Stop()) })
+	sm.Start()
+	sm.NewPeer(remote)
+	block := syncBlocks(t, params, 1)[0]
+	inv := wire.NewMsgInv()
+	require.NoError(t, inv.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, block.Hash())))
+	sm.QueueInv(inv, remote)
+	require.Len(t, nextRequest(t, requests.data).InvList, 1)
+	done := make(chan struct{}, 1)
+	sm.QueueBlock(block, remote, done)
+	for _, ready := range []<-chan struct{}{n.entered, done} {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocked height update must not hold up the block acknowledgement")
+		}
+	}
+	require.Equal(t, int32(1), n.height)
+	require.Same(t, remote, n.source)
+	require.Equal(t, block.Hash(), n.hash)
+	if n.hash == &chain.BestSnapshot().Hash {
+		t.Error("notifier received the chain's shared best hash")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- sm.Stop() }()
+	<-sm.quit
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned during height notification: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not finish after height update")
 	}
 }

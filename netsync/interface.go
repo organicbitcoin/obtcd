@@ -16,7 +16,8 @@ import (
 
 // PeerNotifier exposes methods to notify peers of status changes to
 // transactions, blocks, etc. Currently server (in the main package) implements
-// this interface.
+// this interface. The manager waits for callbacks during shutdown.
+// Implementations must not wait on Stop from inside a callback.
 type PeerNotifier interface {
 	AnnounceNewTransactions(newTxs []*mempool.TxDesc)
 

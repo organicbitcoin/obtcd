@@ -917,8 +917,16 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	if blkHashUpdate != nil && heightUpdate != 0 {
 		peer.UpdateLastBlockHeight(heightUpdate)
 		if sm.peerNotifier != nil && (isOrphan || sm.current()) {
-			go sm.peerNotifier.UpdatePeerHeights(blkHashUpdate, heightUpdate,
-				peer)
+			// The handler remains registered while adding this worker.
+			// Give the notifier a private hash, not a pointer into the
+			// chain's published best state.
+			hash := *blkHashUpdate
+			notifier := sm.peerNotifier
+			sm.wg.Add(1)
+			go func() {
+				defer sm.wg.Done()
+				notifier.UpdatePeerHeights(&hash, heightUpdate, peer)
+			}()
 		}
 	}
 
