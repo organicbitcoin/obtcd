@@ -91,3 +91,21 @@ func TestDiagnosticWriteFailure(t *testing.T) {
 		t.Error("help ignored a write error")
 	}
 }
+
+func TestLargeReportFailsWhileStreaming(t *testing.T) {
+	// Force the failure in the middle of a report, before the final
+	// buffer flush. The complete file copy must already be published.
+	detail := strings.Repeat("x", 32768)
+	r := &auditReport{Summary: auditSummary{IssueCount: 1, AuditIssueCount: 1},
+		FirstIssues: []auditIssue{{Category: "audit", Kind: "example", Detail: detail}}}
+	for _, asJSON := range []bool{false, true} {
+		cfg := &config{JSON: asJSON, OutputFile: filepath.Join(t.TempDir(), "copy.json")}
+		if err := outputReport(cfg, r, failedOutput{}); !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("JSON=%t: %v", asJSON, err)
+		}
+		b, err := os.ReadFile(cfg.OutputFile)
+		if err != nil || !json.Valid(b) || !bytes.Contains(b, []byte(detail)) {
+			t.Errorf("incomplete file copy: %v", err)
+		}
+	}
+}

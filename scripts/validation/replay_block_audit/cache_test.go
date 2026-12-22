@@ -109,3 +109,31 @@ func TestCacheIndexIsRebuiltForEachRun(t *testing.T) {
 		t.Fatalf("reused old index after failure: %v", err)
 	}
 }
+
+func TestNoPartialIndexAfterDirectoryFailure(t *testing.T) {
+	cfg := cachedGenesis(t)
+	for _, asFile := range []bool{false, true} {
+		if _, err := indexOfflineCache(cfg, testNet); err != nil {
+			t.Fatal(err)
+		}
+		original := cfg.BlockCacheDir
+		cfg.BlockCacheDir = t.TempDir()
+		path := cacheNetworkDir(cfg, testNet)
+		if asFile {
+			if err := os.WriteFile(path, []byte("file, not a directory"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "notes.txt"), []byte("no blocks"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := indexOfflineCache(cfg, testNet); err == nil || cfg.cachedHashes != nil {
+			t.Errorf("asFile=%t: kept stale index %v after error %v", asFile, cfg.cachedHashes, err)
+		}
+		cfg.BlockCacheDir = original
+	}
+}

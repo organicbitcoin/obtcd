@@ -83,3 +83,21 @@ func TestIncreasedIssueLimitCannotFillHistoricalGaps(t *testing.T) {
 		t.Fatalf("later issues replaced earlier omitted issues: %+v %v", r, err)
 	}
 }
+
+func TestPreviousIssueRequiresCompleteBlockHash(t *testing.T) {
+	cfg := cachedGenesis(t)
+	b := emptyBlock(*testNet.GenesisHash)
+	storeBlock(t, cfg, 1, b)
+	storeBlock(t, cfg, 2, emptyBlock(b.BlockHash()))
+	cfg.CheckpointFile = filepath.Join(t.TempDir(), "state.json")
+	if _, err := executeAudit(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cp := readState(t, cfg.CheckpointFile)
+	if len(cp.Report.FirstIssues) != 2 || cp.Report.FirstIssues[0].Height >= cp.CompletedHeight {
+		t.Fatal("expected historical and current diagnostics")
+	}
+	cp.Report.FirstIssues[0].BlockHash = "00"
+	putState(t, cfg, cp)
+	rejectState(t, cfg)
+}
