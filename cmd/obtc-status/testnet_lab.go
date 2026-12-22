@@ -111,6 +111,9 @@ type labWalletSnapshot struct {
 	Wallet            labWallet `json:"wallet"`
 	Healthy           bool      `json:"healthy"`
 	Error             string    `json:"error,omitempty"`
+	BlocksAvailable   bool      `json:"blocks_available"`
+	BalanceAvailable  bool      `json:"balance_available"`
+	ExpiryAvailable   bool      `json:"expiry_available"`
 	Balance           float64   `json:"balance,omitempty"`
 	Blocks            int32     `json:"blocks,omitempty"`
 	ExpiryTipHeight   int32     `json:"expiry_tip_height,omitempty"`
@@ -864,7 +867,10 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	var blocks int32
 	if err := caller.Call(ctx, "getblockcount", nil, &blocks); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "getblockcount failed: "+err.Error())
+	} else if blocks < 0 {
+		snapshot.Warnings = append(snapshot.Warnings, "getblockcount returned a negative height")
 	} else {
+		snapshot.BlocksAvailable = true
 		snapshot.Blocks = blocks
 	}
 
@@ -872,11 +878,12 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	if err := caller.Call(ctx, "getbalance", nil, &balance); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "getbalance failed: "+err.Error())
 	} else {
+		snapshot.BalanceAvailable = true
 		snapshot.Balance = balance
 	}
 
 	var expiry struct {
-		TipHeight    int32  `json:"tip_height"`
+		TipHeight    *int32 `json:"tip_height"`
 		WindowBlocks uint64 `json:"window_blocks"`
 		Items        []struct {
 			Status               string `json:"status"`
@@ -888,8 +895,11 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	params := []interface{}{100}
 	if err := caller.Call(ctx, "obtc.getexpiry", params, &expiry); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry failed: "+err.Error())
+	} else if expiry.TipHeight == nil || *expiry.TipHeight < 0 || expiry.WindowBlocks == 0 {
+		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry returned an invalid tip or window")
 	} else {
-		snapshot.ExpiryTipHeight = expiry.TipHeight
+		snapshot.ExpiryAvailable = true
+		snapshot.ExpiryTipHeight = *expiry.TipHeight
 		snapshot.ExpiryWindow = expiry.WindowBlocks
 		snapshot.ExpiryItems = len(expiry.Items)
 		for _, item := range expiry.Items {
@@ -1361,7 +1371,7 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 			alerts = append(alerts, criticalAlert("wallet_unavailable", name, wallet.Error))
 			continue
 		}
-		if lag := snapshot.Summary.BestHeight - wallet.Blocks; lag > 0 {
+		if lag := int64(snapshot.Summary.BestHeight) - int64(wallet.Blocks); wallet.BlocksAvailable && lag > 0 {
 			alerts = append(alerts, warningAlert("wallet_sync_lag", name,
 				fmt.Sprintf("wallet processed height lags node tip by %d blocks", lag)))
 		}
@@ -1714,8 +1724,10 @@ var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doct
   <tr><th>Name</th><th>Behavior</th><th>Healthy</th><th>Blocks</th><th>Balance</th><th>Expiry Items</th><th>Expiring</th><th>Near Expiry</th><th>Too Late Renew</th><th>Expired</th><th>Error / Warnings</th></tr>
   {{range .}}
   <tr>
-    <td>{{.Wallet.Name}}</td><td>{{.Wallet.Behavior}}</td><td>{{.Healthy}}</td><td>{{.Blocks}}</td>
-    <td>{{printf "%.8f" .Balance}}</td><td>{{.ExpiryItems}}</td><td>{{.ExpiringItems}}</td><td>{{.NearExpiryItems}}</td><td>{{.TooLateRenewItems}}</td><td>{{.ExpiredItems}}</td>
+    <td>{{.Wallet.Name}}</td><td>{{.Wallet.Behavior}}</td><td>{{.Healthy}}</td><td>{{if .BlocksAvailable}}{{.Blocks}}{{else}}unavailable{{end}}</td>
+    <td>{{if .BalanceAvailable}}{{printf "%.8f" .Balance}}{{else}}unavailable{{end}}</td>
+    {{if .ExpiryAvailable}}<td>{{.ExpiryItems}}</td><td>{{.ExpiringItems}}</td><td>{{.NearExpiryItems}}</td><td>{{.TooLateRenewItems}}</td><td>{{.ExpiredItems}}</td>
+    {{else}}<td colspan="5">unavailable</td>{{end}}
     <td>{{.Error}}{{range .Warnings}}<div class="warning">{{.}}</div>{{end}}</td>
   </tr>
 {{end}}

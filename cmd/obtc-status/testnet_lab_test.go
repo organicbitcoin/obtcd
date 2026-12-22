@@ -71,9 +71,10 @@ func TestEvaluateLabAlertsDetectsWalletSyncLag(t *testing.T) {
 		Summary: labSummary{BestHeight: 120},
 		UserWallets: []labWalletSnapshot{
 			{
-				Wallet:  labWallet{Name: "w-passive"},
-				Healthy: true,
-				Blocks:  118,
+				Wallet:          labWallet{Name: "w-passive"},
+				Healthy:         true,
+				Blocks:          118,
+				BlocksAvailable: true,
 			},
 		},
 	}
