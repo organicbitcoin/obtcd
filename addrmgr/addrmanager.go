@@ -148,9 +148,9 @@ const (
 // updateAddress is a helper function to either update an address already known
 // to the address manager, or to add the address if not already known.
 func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
-	// Filter out non-routable addresses. Note that non-routable
-	// also includes invalid and local addresses.
-	if !IsRoutable(netAddr) {
+	// A source is part of every serialized address record. Reject
+	// missing sources before changing either the index or a bucket.
+	if srcAddr == nil || srcAddr.Addr == nil || !IsRoutable(netAddr) {
 		return
 	}
 
@@ -591,7 +591,11 @@ func (a *AddrManager) HostToNetAddress(host string, port uint16,
 
 // NetAddressKey returns a string key in the form of ip:port for IPv4 addresses
 // or [ip]:port for IPv6 addresses. It also handles onion v2 and v3 addresses.
+// An incomplete address has no lookup key and returns the empty string.
 func NetAddressKey(na *wire.NetAddressV2) string {
+	if na == nil || na.Addr == nil {
+		return ""
+	}
 	port := strconv.FormatUint(uint64(na.Port), 10)
 
 	return net.JoinHostPort(na.Addr.String(), port)
@@ -809,7 +813,7 @@ func (a *AddrManager) Good(addr *wire.NetAddressV2) {
 	a.addrNew[newBucket][rmkey] = rmka
 }
 
-// SetServices sets the services for the giiven address to the provided value.
+// SetServices replaces the service flags for a known address.
 func (a *AddrManager) SetServices(addr *wire.NetAddressV2, services wire.ServiceFlag) {
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
@@ -833,6 +837,9 @@ func (a *AddrManager) SetServices(addr *wire.NetAddressV2, services wire.Service
 // AddLocalAddress adds na to the list of known local addresses to advertise
 // with the given priority.
 func (a *AddrManager) AddLocalAddress(na *wire.NetAddressV2, priority AddressPriority) error {
+	if na == nil || na.Addr == nil {
+		return fmt.Errorf("missing local network address")
+	}
 	if !IsRoutable(na) {
 		return fmt.Errorf(
 			"address %s is not routable", na.Addr.String(),
@@ -996,6 +1003,9 @@ func getReachabilityFrom(localAddr, remoteAddr *wire.NetAddressV2) int {
 // GetBestLocalAddress returns the most appropriate local address to use
 // for the given remote address.
 func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.NetAddressV2 {
+	if remoteAddr == nil || remoteAddr.Addr == nil {
+		return unspecifiedLocalAddress(net.IPv4zero)
+	}
 	a.lamtx.Lock()
 	defer a.lamtx.Unlock()
 
@@ -1039,14 +1049,16 @@ func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.N
 				ip = net.IPv4zero
 			}
 		}
-		services := wire.SFNodeNetwork | wire.SFNodeWitness | wire.SFNodeBloom
-		bestAddress = wire.NetAddressV2FromBytes(
-			time.Now(), services, ip, 0,
-		)
+		return unspecifiedLocalAddress(ip)
 	}
 
 	result := *bestAddress
 	return &result
+}
+
+func unspecifiedLocalAddress(ip net.IP) *wire.NetAddressV2 {
+	services := wire.SFNodeNetwork | wire.SFNodeWitness | wire.SFNodeBloom
+	return wire.NetAddressV2FromBytes(time.Now(), services, ip, 0)
 }
 
 // New returns a new bitcoin address manager.
