@@ -165,6 +165,11 @@ func calculateRoughMapSize(hint int, bucketSize uintptr) int {
 // make the map allocate half as much total bytes (for returned entry count that's
 // greater than 0).
 func calculateMinEntries(totalBytes int, bucketSize int) int {
+	// No capacity hint is needed for the smallest map. This includes a
+	// zero budget and avoids converting log2(0) to an integer.
+	if totalBytes < 48+2*bucketSize {
+		return 0
+	}
 	// 48 is the number of bytes needed for the map header in a
 	// 64 bit system. Refer to hmap in runtime/map.go in the go
 	// standard library.

@@ -29,7 +29,8 @@ type mapSlice struct {
 	// maps are the underlying maps in the slice of maps.
 	maps []map[wire.OutPoint]*UtxoEntry
 
-	// maxEntries is the maximum amount of elements that the map is allocated for.
+	// maxEntries holds the capacity budget of each map. A zero limit
+	// identifies the last, growable map used until the next flush.
 	maxEntries []int
 
 	// maxTotalMemoryUsage is the maximum memory usage in bytes that the state
@@ -60,8 +61,8 @@ func (ms *mapSlice) size() int {
 	defer ms.mtx.Unlock()
 
 	var size int
-	for _, num := range ms.maxEntries {
-		size += calculateRoughMapSize(num, bucketSize)
+	for i, num := range ms.maxEntries {
+		size += calculateRoughMapSize(max(num, len(ms.maps[i])), bucketSize)
 	}
 
 	return size
@@ -119,7 +120,7 @@ func (ms *mapSlice) storeLocked(op wire.OutPoint, entry *UtxoEntry, totalEntryMe
 
 	for i, maxNum := range ms.maxEntries {
 		m := ms.maps[i]
-		if len(m) >= maxNum {
+		if maxNum > 0 && len(m) >= maxNum {
 			// Don't try to insert if the map already at max since
 			// that'll force the map to allocate double the memory it's
 			// currently taking up.
@@ -157,17 +158,18 @@ func (ms *mapSlice) delete(op wire.OutPoint) {
 // lock held.
 func (ms *mapSlice) makeNewMap(totalEntryMemory uint64) map[wire.OutPoint]*UtxoEntry {
 	// Get the size of the leftover memory.
-	memSize := ms.maxTotalMemoryUsage - totalEntryMemory
+	memSize := ms.maxTotalMemoryUsage - min(ms.maxTotalMemoryUsage, totalEntryMemory)
 	for _, maxNum := range ms.maxEntries {
-		memSize -= uint64(calculateRoughMapSize(maxNum, bucketSize))
+		memSize -= min(memSize, uint64(calculateRoughMapSize(maxNum, bucketSize)))
 	}
 
 	// Get a new map that's sized to house inside the leftover memory.
 	// -1 on the returned value will make the map allocate half as much total
 	// bytes.  This is done to make sure there's still room left for utxo
 	// entries to take up.
-	numMaxElements := calculateMinEntries(int(memSize), bucketSize+avgEntrySize)
-	numMaxElements -= 1
+	// We must still finish the current block when it exceeds the budget.
+	// Keep the excess in a single map that is discarded on flush.
+	numMaxElements := max(0, calculateMinEntries(int(memSize), bucketSize+avgEntrySize)-1)
 	ms.maxEntries = append(ms.maxEntries, numMaxElements)
 	ms.maps = append(ms.maps, make(map[wire.OutPoint]*UtxoEntry, numMaxElements))
 
@@ -240,8 +242,8 @@ type utxoCache struct {
 func newUtxoCache(db database.DB, maxTotalMemoryUsage uint64) *utxoCache {
 	// While the entry isn't included in the map size, add the average size to the
 	// bucket size so we get some leftover space for entries to take up.
-	numMaxElements := calculateMinEntries(int(maxTotalMemoryUsage), bucketSize+avgEntrySize)
-	numMaxElements -= 1
+	// Retain only the initial allocation on flush, even for a zero budget.
+	numMaxElements := max(bucketCnt, calculateMinEntries(int(maxTotalMemoryUsage), bucketSize+avgEntrySize)-1)
 
 	log.Infof("Pre-alloacting for %d MiB", maxTotalMemoryUsage/(1024*1024)+1)
 
