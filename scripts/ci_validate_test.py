@@ -56,7 +56,7 @@ class RunnerTests(unittest.TestCase):
         self.tmp.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("make", "git", "go", "gofmt", "docker"):
+        for name in ("make", "git", "go", "gofmt", "docker", "python3"):
             self.install(self.bin / name, TOOL)
         for name in SCRIPT_PATHS:
             self.install(self.scripts / name, "#!/usr/bin/env bash\nexit 0\n")
@@ -97,12 +97,16 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assertIn("All selected local workflow simulations passed", run.stdout)
         calls = self.calls.read_text(encoding="utf-8")
-        self.assertIn("make unit-cover", calls)
-        self.assertIn("make unit-race", calls)
-        self.assertIn("make check-chain-recovery", calls)
+        for target in ("unit-cover", "unit-race", "check-chain-recovery"):
+            self.assertIn(f"make {target} GOTEST=go test -json", calls)
+        for mode in ("cover", "race"):
+            self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
+        self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
+        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", calls)
         self.assertIn("make check-operator-tests", calls)
         rpc_test = next(line for line in calls.splitlines() if "-tags=rpctest" in line)
         self.assertIn("go test -p 1 -tags=rpctest", rpc_test)
+        self.assertIn("-json", rpc_test.split())
         for package in ("./integration/...", "./cmd/devnetsim", "./cmd/obtc-status"):
             self.assertIn(package, rpc_test.split())
         workflow = self.root / ".github" / "workflows" / "main.yml"
@@ -123,6 +127,10 @@ class RunnerTests(unittest.TestCase):
             ("make unit-cover", "Unit coverage"),
             ("make unit-race", "Unit race"),
             ("make check-chain-recovery", "Chain recovery"),
+            ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
+            ("python3 -u scripts/ci_go_test.py --check-modules race", "Unit race"),
+            ("python3 -u scripts/ci_go_test.py --require TestFullBlocks", "Chain recovery"),
+            ("python3 -u scripts/ci_go_test.py --check-tag", "RPC integration (rpctest)"),
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
