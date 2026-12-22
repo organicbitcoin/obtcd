@@ -367,6 +367,8 @@ func TestRescanNotificationManagerShutdown(t *testing.T) {
 			case "range", "no lookups":
 				if mode == "no lookups" {
 					cmd.Addresses = nil
+					s.ntfnMgr.Shutdown()
+					db.fail = after
 				}
 				result, err := handleRescan(client, cmd)
 				require.NoError(t, err)
@@ -425,6 +427,35 @@ func TestRescanFixedRangeInputs(t *testing.T) {
 	require.Equal(t, end, marker.Hash)
 	require.Empty(t, client.ntfnChan)
 	require.Empty(t, client.server.ntfnMgr.queueNotification)
+}
+
+// An empty watch set only needs the indexed header for the completion
+// marker. A pruned block body is irrelevant even for a historical endpoint.
+func TestRescanCompletionWithoutBlockBodies(t *testing.T) {
+	s, db := newRescanViewRPC(t, 3)
+	client, cmd := newRescanClientOnServer(t, s)
+	cmd.Addresses = nil
+	checkRescanPauses(t, client, 0, nil)
+	tip := s.cfg.Chain.BestSnapshot()
+	pruned := database.Error{ErrorCode: database.ErrBlockNotFound, Description: "pruned body"}
+	db.fail = pruned
+	for _, height := range []int32{3, 2} {
+		if height == 2 {
+			end := tip.Hash.String()
+			cmd.EndBlock = &end
+		}
+		hash, err := s.cfg.Chain.BlockHashByHeight(height)
+		require.NoError(t, err)
+		header, err := s.cfg.Chain.HeaderByHash(hash)
+		require.NoError(t, err)
+		_, err = handleRescan(client, cmd)
+		require.NoError(t, err)
+		require.Equal(t, btcjson.NewRescanFinishedNtfn(hash.String(), height, header.Timestamp.Unix()),
+			nextRescanNotification(t, client))
+		require.ErrorIs(t, db.fail, pruned)
+		require.Empty(t, client.ntfnChan)
+	}
+	require.Empty(t, s.ntfnMgr.queueNotification)
 }
 
 func TestRescanFixedRangeRemoved(t *testing.T) {

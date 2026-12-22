@@ -2875,14 +2875,15 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		}
 	}
 
-	var (
-		lastBlock     *btcutil.Block
-		lastBlockHash *chainhash.Hash
-	)
-	if len(lookups.addrs) != 0 || len(lookups.unspent) != 0 {
+	var lastBlockHash *chainhash.Hash
+	var lastHeight int32
+	var lastTime int64
+	hasLookups := len(lookups.addrs) != 0 || len(lookups.unspent) != 0
+	if hasLookups {
 		// With all the arguments parsed, we'll execute our chunked rescan
 		// which will notify the clients of any address deposits or output
 		// spends.
+		var lastBlock *btcutil.Block
 		lastBlock, lastBlockHash, err = scanBlockChunks(
 			wsc, addresses, &lookups, minBlock, maxBlock, minBlockHash,
 		)
@@ -2896,6 +2897,8 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		if lastBlock == nil {
 			return nil, nil
 		}
+		lastHeight = lastBlock.Height()
+		lastTime = lastBlock.MsgBlock().Header.Timestamp.Unix()
 	} else {
 		// No lookups are needed, but a bounded request must still
 		// honor the exclusive end in the completion notification.
@@ -2907,23 +2910,26 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		} else {
 			lastBlockHash = &chain.BestSnapshot().Hash
 		}
-		lastBlock, err = chain.BlockByHash(lastBlockHash)
-		if err != nil {
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCBlockNotFound,
-				Message: "Error getting block: " + err.Error(),
-			}
+		if !chain.MainChainHasBlock(minBlockHash) {
+			return nil, &ErrRescanReorg
 		}
 	}
 
 	if wsc.notificationsStopped() {
 		return nil, nil
 	}
-	// The exclusive end is never read by the loop. It can be
-	// replaced even if every block we fetched is still active.
-	if maxBlockHash != nil && (!chain.MainChainHasBlock(maxBlockHash) ||
-		!chain.MainChainHasBlock(lastBlockHash)) {
-		return nil, &ErrRescanReorg
+	// A scan without lookups only needs the indexed header, even on a
+	// pruned node. Check a bounded scan's exclusive end in the same chain
+	// view as its last included block. Open-ended scans with live watches
+	// already checked the tip while paused in scanBlockChunks.
+	if !hasLookups || maxBlockHash != nil {
+		info, err := chain.BlockInfoByHash(lastBlockHash)
+		if err != nil || info.Confirmations < 0 ||
+			(maxBlockHash != nil && (info.NextHash == nil || *info.NextHash != *maxBlockHash)) {
+			return nil, &ErrRescanReorg
+		}
+		lastHeight = info.Height
+		lastTime = info.Header.Timestamp.Unix()
 	}
 
 	// Notify websocket client of the finished rescan.  Due to how btcd
@@ -2933,10 +2939,7 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	// received before the rescan RPC returns.  Therefore, another method
 	// is needed to safely inform clients that all rescan notifications have
 	// been sent.
-	n := btcjson.NewRescanFinishedNtfn(
-		lastBlockHash.String(), lastBlock.Height(),
-		lastBlock.MsgBlock().Header.Timestamp.Unix(),
-	)
+	n := btcjson.NewRescanFinishedNtfn(lastBlockHash.String(), lastHeight, lastTime)
 	if mn, err := btcjson.MarshalCmd(btcjson.RpcVersion1, nil, n); err != nil {
 		rpcsLog.Errorf("Failed to marshal rescan finished "+
 			"notification: %v", err)
