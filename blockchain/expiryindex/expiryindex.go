@@ -974,11 +974,12 @@ func (idx *ExpiryIndex) GetAccumulatorSnapshot() (AccumulatorSnapshot, error) {
 		}
 		return nil
 	})
-	if err == nil {
-		idx.devLogf("ExpiryIndex snapshot tipHeight=%d tipHash=%s root=%x",
-			snapshot.TipHeight, snapshot.TipHash, snapshot.Root)
+	if err != nil {
+		return AccumulatorSnapshot{}, err
 	}
-	return snapshot, err
+	idx.devLogf("ExpiryIndex snapshot tipHeight=%d tipHash=%s root=%x",
+		snapshot.TipHeight, snapshot.TipHash, snapshot.Root)
+	return snapshot, nil
 }
 
 // GetAccumulatorDigest returns the current MuHash digest (Root at current tip).
@@ -1003,7 +1004,10 @@ func (idx *ExpiryIndex) ReapPrefixTipHeight() (int32, error) {
 		tipHeight, err = checkedTipHeight(dbTx)
 		return err
 	})
-	return tipHeight, err
+	if err != nil {
+		return -1, err
+	}
+	return tipHeight, nil
 }
 
 // ReapPrefixCandidates returns the canonical prefix of globally expired live
@@ -1025,11 +1029,12 @@ func (idx *ExpiryIndex) ReapPrefixCandidates(blockHeight int32,
 		results, err = reapPrefixCandidates(dbTx, blockHeight, limit)
 		return err
 	})
-	if err == nil {
-		idx.devLogf("ExpiryIndex REAP prefix height=%d limit=%d results=%d",
-			blockHeight, limit, len(results))
+	if err != nil {
+		return nil, err
 	}
-	return results, err
+	idx.devLogf("ExpiryIndex REAP prefix height=%d limit=%d results=%d",
+		blockHeight, limit, len(results))
+	return results, nil
 }
 
 // Read through the caller's transaction so a reorg can check the global
@@ -1084,7 +1089,10 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 			results = append(results, &row)
 			return nil
 		})
-	return results, hasMore, err
+	if err != nil {
+		return nil, false, err
+	}
+	return results, hasMore, nil
 }
 
 // scanExpiringUTXOs keeps both scan variants on the same exclusive cursor and
@@ -1236,7 +1244,10 @@ func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
 		return err
 	})
 
-	return &stats, err
+	if err != nil {
+		return nil, err
+	}
+	return &stats, nil
 }
 
 // AuditStats performs a full scan of the index and verifies that the persisted
@@ -1275,7 +1286,10 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 		audited, err = makeExpiryIndexStats(tipHeight, scanned)
 		return err
 	})
-	return &audited, err
+	if err != nil {
+		return nil, err
+	}
+	return &audited, nil
 }
 
 func makeExpiryIndexStats(tipHeight int32,
