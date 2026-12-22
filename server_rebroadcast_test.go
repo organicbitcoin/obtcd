@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,4 +28,69 @@ func TestRebroadcastDelay(t *testing.T) {
 			require.Equal(t, tc.want, rebroadcastDelay(bytes.NewReader(tc.input)))
 		})
 	}
+}
+
+// Drive the production event loop without sleeping for the five-minute
+// initial delay. A schedule callback marks the end of one whole round.
+func startRebroadcast(t *testing.T, s *server) func() []relayMsg {
+	t.Helper()
+	s.modifyRebroadcastInv = make(chan interface{})
+	s.relayInv = make(chan relayMsg, 8)
+	s.quit = make(chan struct{})
+	ticks := make(chan time.Time)
+	rescheduled := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.rebroadcast(ticks, func() { rescheduled <- struct{}{} })
+	}()
+	t.Cleanup(func() {
+		close(s.quit)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("rebroadcast worker did not stop")
+		}
+	})
+	return func() []relayMsg {
+		t.Helper()
+		select {
+		case ticks <- time.Now():
+		case <-time.After(5 * time.Second):
+			t.Fatal("rebroadcast did not start")
+		}
+		select {
+		case <-rescheduled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("rebroadcast did not finish")
+		}
+		var relays []relayMsg
+		for len(s.relayInv) > 0 {
+			relays = append(relays, <-s.relayInv)
+		}
+		return relays
+	}
+}
+
+func TestRebroadcastRounds(t *testing.T) {
+	s, low, high := inventoryServer(t)
+	round := startRebroadcast(t, s)
+	require.Empty(t, round())
+	first := wire.NewInvVect(wire.InvTypeTx, low.Tx.Hash())
+	second := wire.NewInvVect(wire.InvTypeTx, high.Tx.Hash())
+	s.AddRebroadcastInventory(first, nil)
+	s.AddRebroadcastInventory(first, low)
+	s.AddRebroadcastInventory(second, high)
+	require.Empty(t, s.relayInv)
+	both := []relayMsg{{invVect: *first, data: low}, {invVect: *second, data: high}}
+	require.ElementsMatch(t, both, round())
+	// No RPC service means confirmations do not modify this queue.
+	s.TransactionConfirmed(low.Tx)
+	require.ElementsMatch(t, both, round())
+	s.rpcServer = &rpcServer{}
+	s.TransactionConfirmed(low.Tx)
+	s.TransactionConfirmed(low.Tx)
+	require.Equal(t, both[1:], round())
+	s.RemoveRebroadcastInventory(second)
+	require.Empty(t, round())
 }

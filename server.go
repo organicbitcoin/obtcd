@@ -2441,11 +2441,18 @@ func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight i
 // sent out but have not yet made it into a block. We periodically rebroadcast
 // them in case our peers restarted or otherwise lost track of them.
 func (s *server) rebroadcastHandler() {
-	// Wait 5 min before first tx rebroadcast.
+	defer s.wg.Done()
 	timer := time.NewTimer(firstRebroadcastDelay)
-	pendingInvs := make(map[wire.InvVect]interface{})
+	defer timer.Stop()
+	s.rebroadcast(timer.C, func() {
+		timer.Reset(rebroadcastDelay(rand.Reader))
+	})
+}
 
-out:
+// Schedule each round after the previous round finishes. A slow relay
+// should not cause the next timer to fire during the current batch.
+func (s *server) rebroadcast(ticks <-chan time.Time, schedule func()) {
+	pendingInvs := make(map[wire.InvVect]interface{})
 	for {
 		select {
 		case riv := <-s.modifyRebroadcastInv:
@@ -2460,23 +2467,19 @@ out:
 				delete(pendingInvs, wire.InvVect(msg))
 			}
 
-		case <-timer.C:
+		case <-ticks:
 			// Any inventory we have has not made it into a block
 			// yet. We periodically resubmit them until they have.
 			for iv, data := range pendingInvs {
 				s.RelayInventory(&iv, data)
 			}
 
-			timer.Reset(rebroadcastDelay(rand.Reader))
+			schedule()
 
 		case <-s.quit:
-			break out
+			return
 		}
 	}
-
-	timer.Stop()
-
-	s.wg.Done()
 }
 
 // Start begins accepting connections from peers.
