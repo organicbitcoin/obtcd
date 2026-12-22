@@ -194,10 +194,10 @@ type BlockChain struct {
 	// activated.
 	unknownRulesWarned bool
 
-	// The notifications field stores a slice of callbacks to be executed on
-	// certain blockchain events.
+	// Published subscription lists are immutable for their current
+	// length. Removal builds a new list so delivery can run unlocked.
 	notificationsLock sync.RWMutex
-	notifications     []NotificationCallback
+	notifications     []*NotificationSubscription
 }
 
 // HaveBlock returns whether or not the chain instance has the block represented
