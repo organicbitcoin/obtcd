@@ -108,3 +108,65 @@ func TestAddressTimestampCutoff(t *testing.T) {
 		})
 	}
 }
+
+func TestGetAddrResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version uint32
+		simnet  bool
+	}{
+		{"legacy", wire.AddrV2Version - 1, false},
+		{"v2", wire.AddrV2Version, false},
+		{"simnet", wire.AddrV2Version, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newResponseServer(t, 0, false)
+			cfg.SimNet = tc.simnet
+			s.addrManager = addrmgr.New(t.TempDir(), nil)
+			available := make(map[string]bool)
+			for i := range 40 {
+				na := wire.NetAddressV2FromBytes(time.Now(), wire.SFNodeNetwork, net.IPv4(8, 8, 2, byte(i+1)), 18555)
+				available[addrmgr.NetAddressKey(na)] = true
+				s.addrManager.AddAddress(na, na)
+			}
+			require.Equal(t, len(available), s.addrManager.NumAddresses())
+			c := connectResponsePeerVersion(t, s, tc.version)
+			got := c.exchange(t, wire.NewMsgGetAddr())
+			if tc.simnet {
+				require.Empty(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			var addrs []*wire.NetAddressV2
+			if tc.version < wire.AddrV2Version {
+				for _, na := range got[0].(*wire.MsgAddr).AddrList {
+					addrs = append(addrs, wire.NetAddressV2FromBytes(na.Timestamp, na.Services, na.IP, na.Port))
+				}
+			} else {
+				addrs = got[0].(*wire.MsgAddrV2).AddrList
+			}
+			require.Len(t, addrs, len(s.addrManager.AddressCache()))
+			require.NotEmpty(t, addrs)
+			for _, na := range addrs {
+				key := addrmgr.NetAddressKey(na)
+				require.True(t, available[key], key)
+				require.True(t, c.local.addressKnown(na))
+				delete(available, key)
+			}
+			require.Empty(t, c.exchange(t, wire.NewMsgGetAddr()))
+			// Pushing the same entries again must not generate a
+			// second packet, independently of the getaddr limit.
+			c.local.pushAddrMsg(addrs)
+			require.Empty(t, c.exchange(t, wire.NewMsgFeeFilter(0)))
+		})
+	}
+}
+
+func TestOutboundGetAddrIgnored(t *testing.T) {
+	old := cfg
+	t.Cleanup(func() { cfg = old })
+	cfg = &config{}
+	sp := outboundGroupPeer(t, &server{}, "127.0.0.1:18555")
+	sp.OnGetAddr(sp.Peer, wire.NewMsgGetAddr())
+	require.False(t, sp.sentAddrs)
+}
