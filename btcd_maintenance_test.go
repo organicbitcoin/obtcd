@@ -143,25 +143,42 @@ func TestNodeMainReindexExpiry(t *testing.T) {
 		want = readExpiryForkState(t, fixture)
 		require.Positive(t, want.Stats.TotalUTXOs)
 	}()
+	checkStored := func() {
+		t.Helper()
+		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), blockDbNetwork())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		snapshot, err := idx.GetAccumulatorSnapshot()
+		require.NoError(t, err)
+		require.Equal(t, want.Snapshot, snapshot)
+		audit, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, want.Stats, *audit)
+		stats, err := idx.GetStats()
+		require.NoError(t, err)
+		require.Equal(t, audit, stats)
+		rows, err := idx.ReapPrefixCandidates(1000, 1000)
+		require.NoError(t, err)
+		require.Equal(t, want.Candidates, rows)
+	}
+	// A maintenance invocation may request a new pruning policy and
+	// expiry rebuild together. Reject an incompatible policy before
+	// dropping any state, including the already populated expiry index.
+	for _, option := range []struct{ enable, drop string }{
+		{"--txindex", "--droptxindex"},
+		{"--addrindex", "--dropaddrindex"},
+	} {
+		require.Equal(t, want.Snapshot, runMaintenanceNode(t, append(args, option.enable)))
+		bad := append(args, "--prune=1536", "--reindex-expiry")
+		require.ErrorContains(t, requireNodeStartupError(t, bad), option.drop)
+		checkStored()
+	}
 	for _, options := range [][]string{append(args, "--reindex-expiry"), args} {
 		got := runMaintenanceNode(t, options)
 		require.Equal(t, want.Snapshot, got)
-		func() {
-			db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), blockDbNetwork())
-			require.NoError(t, err)
-			defer func() { require.NoError(t, db.Close()) }()
-			idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
-			require.NoError(t, err)
-			audit, err := idx.AuditStats()
-			require.NoError(t, err)
-			require.Equal(t, want.Stats, *audit)
-			stats, err := idx.GetStats()
-			require.NoError(t, err)
-			require.Equal(t, audit, stats)
-			rows, err := idx.ReapPrefixCandidates(1000, 1000)
-			require.NoError(t, err)
-			require.Equal(t, want.Candidates, rows)
-		}()
+		checkStored()
 	}
 }
 
