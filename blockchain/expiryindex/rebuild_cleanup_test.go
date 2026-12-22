@@ -10,6 +10,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -193,6 +194,55 @@ func TestRebuildStorageCapacity(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, 1, stats.TipHeight)
 			require.Equal(t, 1, stats.TotalUTXOs)
+		})
+	}
+}
+
+type interruptedSnapshot struct {
+	*rebuildMockChain
+	stop chan struct{}
+}
+
+func (s interruptedSnapshot) ForEachUTXOAtTip(_ int32, visit func(wire.OutPoint, int32, int64) error) (chainhash.Hash, error) {
+	close(s.stop)
+	return chainhash.Hash{}, visit(makeOutPoint(2, 0), 1, 100)
+}
+
+func TestRebuildInterruptCause(t *testing.T) {
+	for _, mode := range []string{"clear", "snapshot", "cleanup-failed"} {
+		t.Run(mode, func(t *testing.T) {
+			db, idx := snapshotIndex(t)
+			mock := &rebuildMockChain{bestHeight: 1, blocks: map[int32]*btcutil.Block{1: createTestBlock(t, 1)}}
+			stop := make(chan struct{})
+			idx.SetInterrupt(stop)
+			faults := &rebuildCommitFaults{DB: db, fail: make(map[int]error)}
+			idx.db = faults
+			idx.chain = interruptedSnapshot{mock, stop}
+			if mode == "clear" {
+				faults.fail[2] = ErrRebuildInterrupted
+			}
+			if mode == "cleanup-failed" {
+				faults.fail[3] = syscall.ENOSPC
+			}
+			err := idx.Init()
+			require.ErrorIs(t, err, ErrRebuildInterrupted)
+			if mode == "cleanup-failed" {
+				require.ErrorIs(t, err, syscall.ENOSPC)
+				require.ErrorIs(t, err, errRebuildReset)
+				require.True(t, database.IsStorageUnavailable(err))
+			} else {
+				require.NotErrorIs(t, err, errRebuildReset)
+				require.NotErrorIs(t, err, errRebuildSnapshot)
+			}
+			require.False(t, idx.initialized)
+			require.Empty(t, mock.spendJournalRequests)
+			retry, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+			require.NoError(t, err)
+			retry.chain = mock
+			require.NoError(t, retry.Init())
+			_, height, err := retry.IndexTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, height)
 		})
 	}
 }

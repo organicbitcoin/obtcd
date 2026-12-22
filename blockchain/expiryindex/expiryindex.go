@@ -1547,6 +1547,16 @@ func scanResult(visitErr, sourceErr error) error {
 	return errors.Join(visitErr, sourceErr)
 }
 
+// A clean interruption is resumable. Preserve its original cause,
+// including any joined I/O failure, without labelling the interruption
+// itself as a failed reset or an inconsistent snapshot.
+func rebuildFailure(stage, cause error) error {
+	if errors.Is(cause, ErrRebuildInterrupted) {
+		return cause
+	}
+	return fmt.Errorf("%w: %w", stage, cause)
+}
+
 // fastRebuildFromUTXO rebuilds from an amount-aware UTXO snapshot.
 func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	if err := idx.requireChain(); err != nil {
@@ -1568,7 +1578,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	if pinned {
 		hash, err := idx.rebuildTip(chainTipHeight)
 		if err != nil {
-			return fmt.Errorf("%w: %w", errRebuildSnapshot, err)
+			return rebuildFailure(errRebuildSnapshot, err)
 		}
 		err = idx.db.View(func(tx database.Tx) error {
 			if !blockchain.HasChainState(tx) {
@@ -1577,7 +1587,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			return blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, hash)
 		})
 		if err != nil {
-			return fmt.Errorf("%w: %w", errRebuildSnapshot, err)
+			return rebuildFailure(errRebuildSnapshot, err)
 		}
 	}
 
@@ -1601,7 +1611,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// partially-populated index that looks valid.
 	err := clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errRebuildReset, err)
+		return rebuildFailure(errRebuildReset, err)
 	}
 	idx.curTipHeight = -1
 
@@ -1689,7 +1699,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		snapshotHash, populateErr = snapshot.ForEachUTXOAtTip(chainTipHeight, visit)
 		populateErr = scanResult(visitErr, populateErr)
 		if populateErr != nil {
-			populateErr = fmt.Errorf("%w: %w", errRebuildSnapshot, populateErr)
+			populateErr = rebuildFailure(errRebuildSnapshot, populateErr)
 		}
 	} else if amounts, ok := idx.chain.(amountAwareChainAccessor); ok {
 		populateErr = amounts.ForEachUTXOWithAmount(visit)
@@ -1721,7 +1731,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		tipHash, err = idx.rebuildTip(chainTipHeight)
 		if err != nil {
 			if pinned {
-				err = fmt.Errorf("%w: %w", errRebuildSnapshot, err)
+				err = rebuildFailure(errRebuildSnapshot, err)
 			}
 			return resetToEmpty("ExpiryIndex: cannot load rebuild tip", err)
 		}
@@ -1739,7 +1749,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		// reading the tip and publishing the accumulator.
 		if pinned && blockchain.HasChainState(dbTx) {
 			if err := blockchain.VerifyUTXOCheckpoint(dbTx, chainTipHeight, tipHash); err != nil {
-				return fmt.Errorf("%w: %w", errRebuildSnapshot, err)
+				return rebuildFailure(errRebuildSnapshot, err)
 			}
 		}
 		if err := dbPutAccumulatorState(dbTx, mh); err != nil {
