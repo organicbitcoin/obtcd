@@ -5,6 +5,7 @@ package netsync
 
 import (
 	"encoding/binary"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -268,4 +269,82 @@ func TestInventoryOrphanLookupRetry(t *testing.T) {
 	connectSyncBlock(t, sm, blocks[0])
 	require.Equal(t, db.hash, sm.chain.BestSnapshot().Hash)
 	require.Empty(t, sm.deferred)
+}
+
+func TestInventoryLookupFatal(t *testing.T) {
+	for _, mode := range []string{"initial", "retry", "transaction"} {
+		t.Run(mode, func(t *testing.T) {
+			sm, db := inventoryLookupManager(t)
+			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable index"}
+			item := wire.InvVect{Type: wire.InvTypeBlock, Hash: chainhash.Hash{12}}
+			if mode == "transaction" {
+				item.Type = wire.InvTypeWitnessTx
+				db.nextRead = cause
+			} else {
+				db.hash, db.remaining = item.Hash, 1
+				if mode == "retry" {
+					announceInventory(t, sm, p, item)
+					require.Equal(t, 1, sm.deferredCount)
+					db.remaining, db.failure = 1, cause
+					sm.handleStallSample()
+					require.ErrorIs(t, sm.stopErr, cause)
+					require.Empty(t, sm.deferred)
+					require.Empty(t, sm.requestedBlocks)
+					return
+				}
+				db.failure = cause
+			}
+			msg := wire.NewMsgInv()
+			require.NoError(t, msg.AddInvVect(&item))
+			sm.Start()
+			sm.QueueInv(msg, p)
+			select {
+			case <-sm.StorageFailed():
+			case <-time.After(5 * time.Second):
+				t.Fatal("inventory failure did not reach the owner")
+			}
+			require.ErrorIs(t, sm.Stop(), cause)
+			require.Empty(t, received.rejects)
+			require.Empty(t, received.data)
+			require.Empty(t, sm.deferred)
+		})
+	}
+}
+
+func TestInventoryTxLookupRecovery(t *testing.T) {
+	for _, event := range []string{"needed", "rejected", "withdrawn", "announced"} {
+		t.Run(event, func(t *testing.T) {
+			sm, db := inventoryLookupManager(t)
+			p, r := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			tx := reorgSpend(wire.OutPoint{Index: 1}, 40000)
+			item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+			db.nextRead = errors.New("temporary UTXO read failure")
+			announceInventory(t, sm, p, item)
+			require.NoError(t, db.nextRead)
+			require.Empty(t, sm.requestedTxns)
+			require.Equal(t, 1, sm.deferredCount)
+			item.Type = wire.InvTypeWitnessTx
+			switch event {
+			case "rejected":
+				sm.rejectedTxns[item.Hash] = struct{}{}
+			case "withdrawn":
+				missingInventory(t, sm, p, item)
+			case "announced":
+				announceInventory(t, sm, p, item)
+				require.Len(t, sm.requestedTxns, 1)
+			}
+			sm.handleStallSample()
+			if event == "needed" || event == "announced" {
+				require.Same(t, sm.peerStates[p], sm.requestedTxns[item.Hash].owner)
+				require.Equal(t, []*wire.InvVect{&item}, nextRequest(t, r.data).InvList)
+				missingInventory(t, sm, p, item)
+			}
+			require.Empty(t, sm.deferred)
+			require.Empty(t, sm.requestedTxns)
+			require.Empty(t, r.data)
+		})
+	}
 }

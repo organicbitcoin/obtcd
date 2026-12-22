@@ -24,6 +24,7 @@ type headerReadDB struct {
 	hash           chainhash.Hash
 	remaining      int
 	failure        error
+	nextRead       error
 	failAfterStore *chainhash.Hash
 }
 
@@ -49,6 +50,10 @@ type headerReadTx struct {
 }
 
 func (db *headerReadDB) View(fn func(database.Tx) error) error {
+	if err := db.nextRead; err != nil {
+		db.nextRead = nil
+		return err
+	}
 	return db.DB.View(func(tx database.Tx) error { return fn(&headerReadTx{tx, db}) })
 }
 
@@ -217,4 +222,28 @@ func TestHeaderSyncRetriesStoredCandidate(t *testing.T) {
 	require.Empty(t, sm.requestedBlocks)
 	require.Empty(t, sm.peerStates[p].requestedBlocks)
 	require.True(t, p.Connected())
+}
+
+func TestHeaderLookupMissingFatal(t *testing.T) {
+	sm, db, blocks := headerLookupManager(t)
+	p, r := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(p)
+	requireHeaderRequest(t, r, sm.chainParams.GenesisHash, blocks[2].Hash())
+	sendSyncHeaders(t, sm, p, blocks...)
+	requireBlockRequests(t, r, blocks...)
+	db.hash, db.remaining = *blocks[0].Hash(), 1
+	db.failure = database.Error{ErrorCode: database.ErrCorruption, Description: "missing header index"}
+	msg := wire.NewMsgNotFound()
+	require.NoError(t, msg.AddInvVect(wire.NewInvVect(wire.InvTypeWitnessBlock, &db.hash)))
+	sm.Start()
+	sm.QueueNotFound(msg, p)
+	select {
+	case <-sm.StorageFailed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing failure notification after block lookup")
+	}
+	require.ErrorIs(t, sm.Stop(), db.failure)
+	require.Empty(t, r.rejects)
+	require.Empty(t, r.blocks)
+	require.Empty(t, r.data)
 }
