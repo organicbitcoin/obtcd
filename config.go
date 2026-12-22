@@ -986,6 +986,18 @@ func loadConfig() (*config, []string, error) {
 		}
 	}
 
+	// Validate the full wire representation, including the default prefix,
+	// separators and byte length of any non-ASCII comments.
+	versionMsg := wire.MsgVersion{UserAgent: wire.DefaultUserAgent}
+	if err := versionMsg.AddUserAgent(userAgentName, userAgentVersion,
+		cfg.UserAgentComments...); err != nil {
+
+		err = fmt.Errorf("%s: invalid user agent: %w", funcName, err)
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, usageMessage)
+		return nil, nil, err
+	}
+
 	// --txindex and --droptxindex do not mix.
 	if cfg.TxIndex && cfg.DropTxIndex {
 		err := fmt.Errorf("%s: the --txindex and --droptxindex "+
