@@ -725,6 +725,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	// Finish this peer's own request even when skipping processing.
 	delete(state.requestedTxns, *txHash)
 	sm.requestedTxns.release(state, *txHash)
+	if sm.txMemPool == nil {
+		return
+	}
 	if _, exists = sm.rejectedTxns[*txHash]; exists {
 		log.Debugf("Ignoring previously rejected "+
 			"transaction %v from %s", txHash, peer)
@@ -760,7 +763,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		return
 	}
 
-	sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+	if sm.peerNotifier != nil {
+		sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+	}
 }
 
 // current returns true if we believe we are synced with our peers, false if we
@@ -911,7 +916,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// if we're syncing the chain from scratch.
 	if blkHashUpdate != nil && heightUpdate != 0 {
 		peer.UpdateLastBlockHeight(heightUpdate)
-		if isOrphan || sm.current() {
+		if sm.peerNotifier != nil && (isOrphan || sm.current()) {
 			go sm.peerNotifier.UpdatePeerHeights(blkHashUpdate, heightUpdate,
 				peer)
 		}
@@ -1213,6 +1218,11 @@ func (sm *SyncManager) haveInventory(invVect *wire.InvVect) (bool, error) {
 	case wire.InvTypeWitnessTx:
 		fallthrough
 	case wire.InvTypeTx:
+		// Without a local pool, skip transaction downloads just as we
+		// skip inventory types we do not process.
+		if sm.txMemPool == nil {
+			return true, nil
+		}
 		// Ask the transaction memory pool if the transaction is known
 		// to it in any form (main pool or orphan).
 		if sm.txMemPool.HaveTransaction(&invVect.Hash) {
@@ -1542,7 +1552,7 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 	case blockchain.NTBlockAccepted:
 		// Don't relay if we are not current. Other peers that are
 		// current should already know about it.
-		if !sm.current() {
+		if sm.peerNotifier == nil || !sm.current() {
 			return
 		}
 
@@ -1561,7 +1571,7 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// The pool is normally empty during initial sync. A disconnect
 		// or a local submission can populate it while catching up.
 		current := sm.current()
-		if !current && sm.txMemPool.IsEmpty() {
+		if !current && (sm.txMemPool == nil || sm.txMemPool.IsEmpty()) {
 			return
 		}
 
@@ -1585,6 +1595,9 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			}
 		}
 
+		if sm.txMemPool == nil && sm.peerNotifier == nil {
+			return
+		}
 		// Remove all of the transactions (except the coinbase) in the
 		// connected block from the transaction pool.  Secondly, remove any
 		// transactions which are now double spends as a result of these
@@ -1593,13 +1606,19 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// transaction are NOT removed recursively because they are still
 		// valid.
 		for _, tx := range block.Transactions()[1:] {
-			sm.txMemPool.RemoveTransaction(tx, false)
-			sm.txMemPool.RemoveDoubleSpends(tx)
-			sm.txMemPool.RemoveOrphan(tx)
-			sm.peerNotifier.TransactionConfirmed(tx)
-			acceptedTxs := sm.txMemPool.ProcessOrphans(tx)
-			if current {
-				sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+			if sm.txMemPool != nil {
+				sm.txMemPool.RemoveTransaction(tx, false)
+				sm.txMemPool.RemoveDoubleSpends(tx)
+				sm.txMemPool.RemoveOrphan(tx)
+			}
+			if sm.peerNotifier != nil {
+				sm.peerNotifier.TransactionConfirmed(tx)
+			}
+			if sm.txMemPool != nil {
+				acceptedTxs := sm.txMemPool.ProcessOrphans(tx)
+				if current && sm.peerNotifier != nil {
+					sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+				}
 			}
 		}
 
@@ -1611,16 +1630,15 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			break
 		}
 
-		// Reinsert all of the transactions (except the coinbase) into
-		// the transaction pool.
-		for _, tx := range block.Transactions()[1:] {
-			missing, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,
-				false, false)
-			if err != nil || len(missing) != 0 {
-				// Remove the transaction and all transactions
-				// that depend on it if it wasn't accepted into
-				// the transaction pool.
-				sm.txMemPool.RemoveTransaction(tx, true)
+		// Reinsert non-coinbase transactions. Roll back the fee
+		// estimator independently of whether a pool was configured.
+		if sm.txMemPool != nil {
+			for _, tx := range block.Transactions()[1:] {
+				missing, _, err := sm.txMemPool.MaybeAcceptTransaction(tx, false, false)
+				if err != nil || len(missing) != 0 {
+					// Also remove any remaining dependent transactions.
+					sm.txMemPool.RemoveTransaction(tx, true)
+				}
 			}
 		}
 

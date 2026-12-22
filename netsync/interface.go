@@ -29,10 +29,10 @@ type PeerNotifier interface {
 
 // Config is a configuration struct used to initialize a new SyncManager.
 type Config struct {
-	PeerNotifier PeerNotifier
+	PeerNotifier PeerNotifier           // Optional peer updates and announcements.
 	Chain        *blockchain.BlockChain // Required.
-	TxMemPool    *mempool.TxPool
-	ChainParams  *chaincfg.Params // Defaults to Chain.ChainParams().
+	TxMemPool    *mempool.TxPool        // Nil skips transaction downloads and pool updates.
+	ChainParams  *chaincfg.Params       // Defaults to Chain.ChainParams().
 
 	DisableCheckpoints bool
 	MaxPeers           int // 0 (unbuffered) through MaxPeerCount.
