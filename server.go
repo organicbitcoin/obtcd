@@ -218,10 +218,12 @@ type server struct {
 	bytesSent     uint64 // Total bytes sent by all peers since start.
 	started       int32
 	shutdown      int32
-	shutdownSched int32
+
+	// Serializes startup and worker registration with shutdown.
+	lifecycleMu   sync.Mutex
+	shutdownSched bool
 	startupTime   int64
 
-	lifecycleMu          sync.Mutex // Serializes Start and peer registration with the shutdown transition.
 	chainParams          *chaincfg.Params
 	addrManager          *addrmgr.AddrManager
 	connManager          *connmgr.ConnManager
@@ -2603,47 +2605,54 @@ func (s *server) WaitForShutdown() {
 	<-s.shutdownDone
 }
 
-// ScheduleShutdown schedules a server shutdown after the specified duration.
-// It also dynamically adjusts how often to warn the server is going down based
-// on remaining duration.
+// ScheduleShutdown schedules the first requested deadline. Stopping the
+// server cancels any remaining warnings and prevents new timers.
 func (s *server) ScheduleShutdown(duration time.Duration) {
-	// Don't schedule shutdown more than once.
-	if atomic.AddInt32(&s.shutdownSched, 1) != 1 {
+	deadline := time.Now().Add(duration)
+	s.lifecycleMu.Lock()
+	if s.shutdownSched || atomic.LoadInt32(&s.shutdown) != 0 {
+		s.lifecycleMu.Unlock()
 		return
 	}
+	s.shutdownSched = true
+	s.wg.Add(1)
+	s.lifecycleMu.Unlock()
+
 	srvrLog.Warnf("Server shutdown in %v", duration)
 	go func() {
-		remaining := duration
-		tickDuration := dynamicTickDuration(remaining)
-		done := time.NewTimer(remaining)
-		defer done.Stop()
-		ticker := time.NewTicker(tickDuration)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.quit:
-				return
-			case <-done.C:
-				if err := s.Stop(); err != nil {
-					srvrLog.Errorf("Scheduled shutdown: %v", err)
-				}
-				return
-			case <-ticker.C:
-				remaining = remaining - tickDuration
-				if remaining < time.Second {
-					continue
-				}
-
-				// Change tick duration dynamically based on remaining time.
-				newDuration := dynamicTickDuration(remaining)
-				if tickDuration != newDuration {
-					tickDuration = newDuration
-					ticker.Reset(tickDuration)
-				}
-				srvrLog.Warnf("Server shutdown in %v", remaining)
+		expired := s.waitForShutdownDeadline(deadline)
+		// Stop waits on the worker group, including the timer above.
+		s.wg.Done()
+		if expired {
+			if err := s.Stop(); err != nil {
+				srvrLog.Errorf("Scheduled shutdown: %v", err)
 			}
 		}
 	}()
+}
+
+// waitForShutdownDeadline reports whether the deadline expired before
+// cancellation. Recompute the time left after each wakeup so a delayed
+// warning cannot move the deadline or report missed intervals as time left.
+func (s *server) waitForShutdownDeadline(deadline time.Time) bool {
+	remaining := time.Until(deadline)
+	timer := time.NewTimer(min(remaining, dynamicTickDuration(remaining)))
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.quit:
+			return false
+		case <-timer.C:
+			remaining = time.Until(deadline)
+			if remaining <= 0 {
+				return true
+			}
+			timer.Reset(min(remaining, dynamicTickDuration(remaining)))
+			if remaining >= time.Second {
+				srvrLog.Warnf("Server shutdown in %v", remaining.Round(time.Second))
+			}
+		}
+	}
 }
 
 // parseListeners determines whether each listen address is IPv4 and IPv6 and
