@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"syscall"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -20,6 +21,64 @@ import (
 type partialRecord struct {
 	filer
 	at int
+}
+
+type diskFullFile struct{ filer }
+
+func (f diskFullFile) WriteAt(data []byte, offset int64) (int, error) {
+	n, err := f.filer.WriteAt(data[:1], offset)
+	if err != nil {
+		return n, err
+	}
+	return n, syscall.ENOSPC
+}
+
+func TestDiskFullRollback(t *testing.T) {
+	for _, mode := range []string{"write", "sync"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			f.db.cache.maxSize = 0
+			store := f.db.store
+			open := store.openWriteFileFunc
+			store.openWriteFileFunc = func(n uint32) (filer, error) {
+				file, err := open(n)
+				if err != nil || n != recoveryBlocks {
+					return file, err
+				}
+				if mode == "sync" {
+					return recoveryFileError{file, "sync", syscall.ENOSPC}, nil
+				}
+				return diskFullFile{file}, nil
+			}
+			msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+			msg.Header.Nonce = recoveryBlocks
+			extra := btcutil.NewBlock(msg)
+			write := func(tx database.Tx) error {
+				if err := tx.Metadata().Put([]byte("checkpoint"), []byte("after")); err != nil {
+					return err
+				}
+				return tx.StoreBlock(extra)
+			}
+			err := f.db.Update(write)
+			store.openWriteFileFunc = open
+			require.ErrorIs(t, err, syscall.ENOSPC)
+			require.NoFileExists(t, blockFilePath(f.path, recoveryBlocks))
+			f.checkCurrent(t, false)
+			f.reopen(t)
+			f.checkCurrent(t, false)
+			require.NoError(t, f.db.Update(write))
+			f.reopen(t)
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				require.Equal(t, []byte("after"), tx.Metadata().Get([]byte("checkpoint")))
+				raw, err := tx.FetchBlock(extra.Hash())
+				require.NoError(t, err)
+				want, err := extra.Bytes()
+				require.NoError(t, err)
+				require.Equal(t, want, raw)
+				return nil
+			}))
+		})
+	}
 }
 
 func (f *partialRecord) WriteAt(data []byte, offset int64) (int, error) {
