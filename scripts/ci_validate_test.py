@@ -4,6 +4,7 @@
 
 """Exercise the local CI runner in a throwaway checkout with stub tools."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -98,6 +99,8 @@ class RunnerTests(unittest.TestCase):
         calls = self.calls.read_text(encoding="utf-8")
         self.assertIn("make unit-cover", calls)
         self.assertIn("make unit-race", calls)
+        self.assertIn("make check-chain-recovery", calls)
+        self.assertIn("make check-operator-tests", calls)
         rpc_test = next(line for line in calls.splitlines() if "-tags=rpctest" in line)
         self.assertIn("go test -p 1 -tags=rpctest", rpc_test)
         for package in ("./integration/...", "./cmd/devnetsim", "./cmd/obtc-status"):
@@ -109,6 +112,8 @@ class RunnerTests(unittest.TestCase):
     def test_group_failures_survive_later_success(self):
         for command, group in (
             ("make unit-cover", "Unit coverage"),
+            ("make unit-race", "Unit race"),
+            ("make check-chain-recovery", "Chain recovery"),
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
@@ -181,7 +186,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_docs_and_runner_checks_are_required(self):
         for target in ("check-doc-links", "check-obtc-parameters", "check-obtc-parameters-tests",
-                       "check-go-modules", "check-ci-runner"):
+                       "check-go-modules", "check-ci-runner", "check-operator-tests"):
             with self.subTest(target=target):
                 run = self.invoke(f"make {target}")
                 self.assertIn("fixture failure", run.stdout)
@@ -194,6 +199,65 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("fixture failure at go", run.stdout)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("  - Code quality", run.stdout)
+
+
+class GoTestReport(unittest.TestCase):
+    def invoke(self, lines, *args):
+        with tempfile.TemporaryDirectory() as temp:
+            summary = Path(temp, "summary.md")
+            summary.write_text("existing output\n", encoding="utf-8")
+            result = subprocess.run(
+                ["python3", str(ROOT / "scripts" / "ci_go_test.py"), *args],
+                env=dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)),
+                input="".join(line + "\n" for line in lines), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+            )
+            text = summary.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("existing output\n"))
+            return result, text
+
+    @staticmethod
+    def event(action, name=None):
+        data = {"Action": action, "Package": "example"}
+        if name:
+            data["Test"] = name
+        return json.dumps(data)
+
+    def test_module_progress_and_package_without_tests(self):
+        lines = [
+            "Go module .", self.event("skip"), self.event("pass", "TestA/case"),
+            self.event("pass", "TestA"), "Go module nested",
+            json.dumps({"Action": "output", "Output": "diagnostic\n"}),
+            self.event("pass", "TestB"),
+        ]
+        run, summary = self.invoke(lines, "--require", "TestA", "--require", "TestB")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertIn("diagnostic", run.stdout)
+        self.assertIn("Go module nested", run.stdout)
+        self.assertIn("2 top-level", summary)
+        self.assertIn("1 subtest", summary)
+        self.assertIn("Skipped 0", summary)
+
+    def test_incomplete_or_failed_runs(self):
+        passed = self.event("pass", "TestA")
+        for reason, lines in (
+            ("no output", []),
+            ("no tests matched", [self.event("pass")]),
+            ("no tests in a module", ["Go module one", passed, "Go module two"]),
+            ("test skipped", [passed, self.event("skip", "TestB")]),
+            ("subtest skipped", [self.event("skip", "TestA/part"), passed]),
+            ("test failed", [self.event("fail", "TestB"), passed]),
+            ("package failed", [passed, self.event("fail")]),
+            ("build failed", [self.event("build-fail"), passed]),
+            ("incomplete json", [passed, '{"Action":']),
+        ):
+            with self.subTest(reason=reason):
+                run, _ = self.invoke(lines)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+
+        run, _ = self.invoke([passed], "--require", "TestB")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Missing required tests TestB", run.stdout)
 
 
 if __name__ == "__main__":

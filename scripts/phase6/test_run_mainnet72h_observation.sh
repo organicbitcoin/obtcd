@@ -102,6 +102,7 @@ jq -n \
     }' >"${RUN_DIR}/controller-state.json"
 
 PATH="${BIN_DIR}:${PATH}" \
+PRESIGNED_UPLOADS_FILE="" \
 RUN_ID="${RUN_ID}" \
 ARTIFACT_ROOT="${ARTIFACT_ROOT}" \
 BTCCTL_BIN="${BIN_DIR}/btcctl" \

@@ -102,6 +102,18 @@ check-go-modules:
 check-ci-runner:
 	python3 scripts/ci_validate_test.py
 
+#? check-chain-recovery: Exercise a full reorganization and a large expiry bucket
+check-chain-recovery:
+	OBTC_TEST_LARGE_REORG=1 OBTC_EXPIRY_PRESSURE_OUTPUTS=100000 \
+		$(GOTEST) -p 1 -count=1 -timeout=20m \
+		-run '^(TestFullBlocks|TestSingleExpiryKeyTheoreticalMaxPressure)$$' \
+		./blockchain ./blockchain/expiryindex
+
+#? check-operator-tests: Run offline operator fixtures with mock node commands
+check-operator-tests:
+	bash scripts/phase6/test_monitor_mainnet72h_sync.sh
+	bash scripts/phase6/test_run_mainnet72h_observation.sh
+
 #? check-doc-links: Check handbook links and section anchors without network access
 check-doc-links:
 	python3 scripts/check_doc_links.py
@@ -124,7 +136,7 @@ unit:
 #? unit-cover: Run unit coverage tests
 unit-cover:
 	@$(call print, "Running unit coverage tests.")
-	$(EACH_MODULE) $(GOTEST) $(COVER_FLAGS) ./...
+	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m $(COVER_FLAGS) ./...
 
 	# We need to remove the /v2 pathing from the module to have it work
 	# nicely with the CI tool we use to render live code coverage.
@@ -134,7 +146,7 @@ unit-cover:
 #? unit-race: Run unit race tests
 unit-race:
 	@$(call print, "Running unit race tests.")
-	$(EACH_MODULE) env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -test.timeout=20m ./...
+	$(EACH_MODULE) env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -count=1 -test.timeout=20m ./...
 
 # =========
 # UTILITIES
@@ -168,6 +180,8 @@ tidy-module:
 	check \
 	check-go-modules \
 	check-ci-runner \
+	check-chain-recovery \
+	check-operator-tests \
 	check-doc-links \
 	check-obtc-parameters \
 	check-obtc-parameters-tests \
