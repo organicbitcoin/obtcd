@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"runtime"
+	"sync"
 
 	"github.com/btcsuite/btcd/blockchain/internal/workmath"
 	"github.com/btcsuite/btcd/btcutil"
@@ -12,15 +13,14 @@ import (
 	"github.com/btcsuite/btcd/wire"
 )
 
-var (
-	// OpTrueScript is simply a public key script that contains the OP_TRUE
-	// opcode.  It is defined here to reduce garbage creation.
-	OpTrueScript = []byte{txscript.OP_TRUE}
+// LowFee is a single satoshi.
+const LowFee = btcutil.Amount(1)
 
-	// LowFee is a single satoshi and exists to make the test code more
-	// readable.
-	LowFee = btcutil.Amount(1)
-)
+// OpTrueScript returns a fresh script. Test cases deliberately modify
+// transaction outputs, so each output must own its bytes.
+func OpTrueScript() []byte {
+	return []byte{txscript.OP_TRUE}
+}
 
 // CreateSpendTx creates a transaction that spends from the provided spendable
 // output and includes an additional unique OP_RETURN output to ensure the
@@ -35,7 +35,7 @@ func CreateSpendTx(spend *SpendableOut, fee btcutil.Amount) *wire.MsgTx {
 		SignatureScript:  nil,
 	})
 	spendTx.AddTxOut(wire.NewTxOut(int64(spend.Amount-fee),
-		OpTrueScript))
+		OpTrueScript()))
 	opRetScript, err := UniqueOpReturnScript()
 	if err != nil {
 		panic(err)
@@ -66,7 +66,7 @@ func CreateCoinbaseTx(blockHeight int32, blockSubsidy int64) *wire.MsgTx {
 	})
 	tx.AddTxOut(&wire.TxOut{
 		Value:    blockSubsidy,
-		PkScript: OpTrueScript,
+		PkScript: OpTrueScript(),
 	})
 	return tx
 }
@@ -146,9 +146,20 @@ func SolveBlock(header *wire.BlockHeader) bool {
 	// solver accepts a block header and a nonce range to test. It is
 	// intended to be run as a goroutine.
 	targetDifficulty := workmath.CompactToBig(header.Bits)
-	quit := make(chan bool)
-	results := make(chan sbResult)
+	if targetDifficulty.Sign() <= 0 {
+		return false
+	}
+
+	// Every worker sends at most one result. Leave room for all of
+	// them, even if several finish before the winner closes quit.
+	numCores := uint32(runtime.NumCPU())
+	results := make(chan sbResult, numCores)
+	quit := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(int(numCores))
+	defer workers.Wait()
 	solver := func(hdr wire.BlockHeader, startNonce, stopNonce uint32) {
+		defer workers.Done()
 		// We need to modify the nonce field of the header, so make sure
 		// we work with a copy of the original header.
 		for i := startNonce; i >= startNonce && i <= stopNonce; i++ {
@@ -171,7 +182,7 @@ func SolveBlock(header *wire.BlockHeader) bool {
 
 	startNonce := uint32(1)
 	stopNonce := uint32(math.MaxUint32)
-	numCores := uint32(runtime.NumCPU())
+
 	noncesPerCore := (stopNonce - startNonce) / numCores
 	for i := uint32(0); i < numCores; i++ {
 		rangeStart := startNonce + (noncesPerCore * i)

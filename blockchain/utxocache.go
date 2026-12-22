@@ -641,8 +641,8 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 // utxo cache to be reconstructed, we always need to have the blocks since the utxo cache
 // flush last happened.
 //
-// Example: if the last flush hash was at height 100 and one of the deleted blocks was at
-// height 98, this function will return true.
+// With a checkpoint at height 100, pruning through height 98 needs no
+// flush. Pruning height 100 or above requires a new checkpoint.
 func (b *BlockChain) flushNeededAfterPrune(deletedBlockHashes []chainhash.Hash) (bool, error) {
 	node := b.index.LookupNode(&b.utxoCache.lastFlushHash)
 	if node == nil {

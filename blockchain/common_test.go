@@ -5,6 +5,7 @@
 package blockchain
 
 import (
+	"bytes"
 	"compress/bzip2"
 	"encoding/binary"
 	"fmt"
@@ -28,22 +29,9 @@ const (
 	// testDbType is the database backend type to use for the tests.
 	testDbType = "ffldb"
 
-	// testDbRoot is the root directory used to create all test databases.
-	testDbRoot = "testdbs"
-
 	// blockDataNet is the expected network in the test block data.
 	blockDataNet = wire.MainNet
 )
-
-// filesExists returns whether or not the named file or directory exists.
-func fileExists(name string) bool {
-	if _, err := os.Stat(name); err != nil {
-		if os.IsNotExist(err) {
-			return false
-		}
-	}
-	return true
-}
 
 // isSupportedDbType returns whether or not the passed database type is
 // currently supported.
@@ -58,62 +46,66 @@ func isSupportedDbType(dbType string) bool {
 	return false
 }
 
-// loadBlocks reads files containing bitcoin block data (gzipped but otherwise
-// in the format bitcoind writes) from disk and returns them as an array of
-// btcutil.Block.  This is largely borrowed from the test code in btcdb.
-func loadBlocks(filename string) (blocks []*btcutil.Block, err error) {
-	filename = filepath.Join("testdata/", filename)
-
-	var network = wire.MainNet
-	var dr io.Reader
-	var fi io.ReadCloser
-
-	fi, err = os.Open(filename)
+// loadBlocks reads the mainnet records in a raw or bzip2-compressed test
+// archive. Return a complete fixture or an error, never a partial chain.
+func loadBlocks(filename string) ([]*btcutil.Block, error) {
+	f, err := os.Open(filepath.Join("testdata", filename))
 	if err != nil {
-		return
+		return nil, err
 	}
-
+	defer f.Close()
+	var r io.Reader = f
 	if strings.HasSuffix(filename, ".bz2") {
-		dr = bzip2.NewReader(fi)
-	} else {
-		dr = fi
+		r = bzip2.NewReader(f)
 	}
-	defer fi.Close()
-
-	var block *btcutil.Block
-
-	err = nil
-	for height := int64(1); err == nil; height++ {
-		var rintbuf uint32
-		err = binary.Read(dr, binary.LittleEndian, &rintbuf)
-		if err == io.EOF {
-			// hit end of file at expected offset: no warning
-			height--
-			err = nil
-			break
+	var blocks []*btcutil.Block
+	for {
+		var header [8]byte
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			if err == io.EOF {
+				return blocks, nil
+			}
+			return nil, fmt.Errorf("read %s record %d header: %w", filename, len(blocks), err)
 		}
+		// Bitcoin block files may be preallocated. The historical test
+		// archive ends in zero padding. Verify the entire tail so a
+		// misplaced record or unexpected network cannot be hidden.
+		if len(blocks) > 0 && header == [8]byte{} {
+			buf := make([]byte, 32<<10)
+			for {
+				n, err := r.Read(buf)
+				if len(bytes.Trim(buf[:n], "\x00")) != 0 {
+					return nil, fmt.Errorf("nonzero data in %s padding", filename)
+				}
+				if err == io.EOF {
+					return blocks, nil
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		network := binary.LittleEndian.Uint32(header[:4])
+		if network != uint32(blockDataNet) {
+			return nil, fmt.Errorf("unexpected network %x in %s record %d", network, filename, len(blocks))
+		}
+		size := binary.LittleEndian.Uint32(header[4:])
+		if size == 0 || size > wire.MaxBlockPayload {
+			return nil, fmt.Errorf("invalid length %d in %s record %d", size, filename, len(blocks))
+		}
+		data := make([]byte, size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return nil, fmt.Errorf("read %s record %d: %w", filename, len(blocks), err)
+		}
+		block, err := btcutil.NewBlockFromBytes(data)
 		if err != nil {
-			break
+			return nil, fmt.Errorf("decode %s record %d: %w", filename, len(blocks), err)
 		}
-		if rintbuf != uint32(network) {
-			break
-		}
-		err = binary.Read(dr, binary.LittleEndian, &rintbuf)
-		blocklen := rintbuf
-
-		rbytes := make([]byte, blocklen)
-
-		// read block
-		dr.Read(rbytes)
-
-		block, err = btcutil.NewBlockFromBytes(rbytes)
-		if err != nil {
-			return
+		if block.MsgBlock().SerializeSize() != len(data) {
+			return nil, fmt.Errorf("unexpected data in %s record %d", filename, len(blocks))
 		}
 		blocks = append(blocks, block)
 	}
-
-	return
 }
 
 // chainSetup is used to create a new db and chain instance with the genesis
@@ -141,30 +133,22 @@ func chainSetup(dbName string, params *chaincfg.Params) (*BlockChain, func(), er
 			db.Close()
 		}
 	} else {
-		// Create the root directory for test databases.
-		if !fileExists(testDbRoot) {
-			if err := os.MkdirAll(testDbRoot, 0700); err != nil {
-				err := fmt.Errorf("unable to create test db "+
-					"root: %v", err)
-				return nil, nil, err
-			}
+		// A second test process may be running from this checkout.
+		// Own a unique directory and clean up only that directory.
+		root, err := os.MkdirTemp("", "obtcd-"+filepath.Base(dbName)+"-")
+		if err != nil {
+			return nil, nil, fmt.Errorf("create test directory: %w", err)
 		}
-
-		// Create a new database to store the accepted blocks into.
-		dbPath := filepath.Join(testDbRoot, dbName)
-		_ = os.RemoveAll(dbPath)
+		dbPath := filepath.Join(root, "blocks")
 		ndb, err := database.Create(testDbType, dbPath, blockDataNet)
 		if err != nil {
-			return nil, nil, fmt.Errorf("error creating db: %v", err)
+			os.RemoveAll(root)
+			return nil, nil, fmt.Errorf("create test database: %w", err)
 		}
 		db = ndb
-
-		// Setup a teardown function for cleaning up.  This function is
-		// returned to the caller to be invoked when it is done testing.
 		teardown = func() {
 			db.Close()
-			os.RemoveAll(dbPath)
-			os.RemoveAll(testDbRoot)
+			os.RemoveAll(root)
 		}
 	}
 

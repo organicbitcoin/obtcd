@@ -23,19 +23,20 @@ import (
 // rules.  This example intentionally attempts to insert a duplicate genesis
 // block to illustrate how an invalid block is handled.
 func ExampleBlockChain_ProcessBlock() {
-	// Create a new database to store the accepted blocks into.  Typically
-	// this would be opening an existing database and would not be deleting
-	// and creating a new database like this, but it is done here so this is
-	// a complete working example and does not leave temporary files laying
-	// around.
-	dbPath := filepath.Join(os.TempDir(), "exampleprocessblock")
-	_ = os.RemoveAll(dbPath)
+	// Use a private database so concurrent examples cannot disturb one
+	// another. A long-running node would open its existing database here.
+	dir, err := os.MkdirTemp("", "exampleprocessblock-")
+	if err != nil {
+		fmt.Printf("Failed to create temporary directory: %v\n", err)
+		return
+	}
+	defer os.RemoveAll(dir)
+	dbPath := filepath.Join(dir, "blocks")
 	db, err := database.Create("ffldb", dbPath, chaincfg.MainNetParams.Net)
 	if err != nil {
 		fmt.Printf("Failed to create database: %v\n", err)
 		return
 	}
-	defer os.RemoveAll(dbPath)
 	defer db.Close()
 
 	// Create a new BlockChain instance using the underlying database for

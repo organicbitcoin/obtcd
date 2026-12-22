@@ -633,7 +633,16 @@ func (g *testGenerator) assertTipBlockTxOutOpReturn(txIndex, txOutIndex uint32) 
 // contains additional information about the expected result, however that
 // information can be ignored when doing comparison tests between two
 // independent versions over the peer-to-peer network.
-func Generate(includeLargeReorg bool) (tests [][]TestInstance, err error) {
+func Generate(includeLargeReorg bool) ([][]TestInstance, error) {
+	if includeLargeReorg {
+		return generate(numLargeReorgBlocks)
+	}
+	return generate(0)
+}
+
+// generate takes a branch length so the reorganization scenario can be
+// exercised in unit tests without allocating over a gigabyte of blocks.
+func generate(reorgDepth uint16) (tests [][]TestInstance, err error) {
 	// In order to simplify the generation code which really should never
 	// fail unless the test code itself is broken, panics are used
 	// internally.  This deferred func ensures any panics don't escape the
@@ -1825,7 +1834,7 @@ func Generate(includeLargeReorg bool) (tests [][]TestInstance, err error) {
 		const zeroCoin = int64(0)
 		spendTx := b.Transactions[1]
 		for i := 0; i < numAdditionalOutputs; i++ {
-			spendTx.AddTxOut(wire.NewTxOut(zeroCoin, testhelper.OpTrueScript))
+			spendTx.AddTxOut(wire.NewTxOut(zeroCoin, testhelper.OpTrueScript()))
 		}
 
 		// Add transactions spending from the outputs added above that
@@ -1955,7 +1964,7 @@ func Generate(includeLargeReorg bool) (tests [][]TestInstance, err error) {
 	// Large block re-org test.
 	// ---------------------------------------------------------------------
 
-	if !includeLargeReorg {
+	if reorgDepth == 0 {
 		return tests, nil
 	}
 
@@ -1976,7 +1985,7 @@ func Generate(includeLargeReorg bool) (tests [][]TestInstance, err error) {
 	reorgSpend := *outs[spendableOutOffset]
 	reorgStartBlockName := g.tipName
 	chain1TipName := g.tipName
-	for i := int32(0); i < numLargeReorgBlocks; i++ {
+	for i := int32(0); i < int32(reorgDepth); i++ {
 		chain1TipName = fmt.Sprintf("br%d", i)
 		g.nextBlock(chain1TipName, &reorgSpend, func(b *wire.MsgBlock) {
 			bytesToMaxSize := maxBlockSize - b.SerializeSize() - 3
@@ -2006,7 +2015,7 @@ func Generate(includeLargeReorg bool) (tests [][]TestInstance, err error) {
 	g.setTip(reorgStartBlockName)
 	testInstances = nil
 	chain2TipName := g.tipName
-	for i := uint16(0); i < numLargeReorgBlocks; i++ {
+	for i := uint16(0); i < reorgDepth; i++ {
 		chain2TipName = fmt.Sprintf("bralt%d", i)
 		g.nextBlock(chain2TipName, nil)
 		testInstances = append(testInstances, acceptBlock(g.tipName,
