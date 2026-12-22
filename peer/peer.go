@@ -518,14 +518,30 @@ func (p *Peer) String() string {
 // This function is safe for concurrent access.
 func (p *Peer) UpdateLastBlockHeight(newHeight int32) {
 	p.statsMtx.Lock()
+	p.updateLastBlockHeight(newHeight)
+	p.statsMtx.Unlock()
+}
+
+// updateLastBlockHeight requires statsMtx for writing.
+func (p *Peer) updateLastBlockHeight(newHeight int32) {
 	if newHeight <= p.lastBlock {
-		p.statsMtx.Unlock()
 		return
 	}
 	log.Tracef("Updating last block height of peer %v from %v to %v",
 		p.Addr(), p.lastBlock, newHeight)
 	p.lastBlock = newHeight
-	p.statsMtx.Unlock()
+}
+
+// ConfirmAnnouncedBlock advances the peer height and clears the announcement
+// if it still matches hash. A later announcement for another block is left
+// untouched. This function is safe for concurrent access.
+func (p *Peer) ConfirmAnnouncedBlock(hash chainhash.Hash, height int32) {
+	p.statsMtx.Lock()
+	defer p.statsMtx.Unlock()
+	if p.hasAnnouncement && p.lastAnnouncedBlock == hash {
+		p.updateLastBlockHeight(height)
+		p.hasAnnouncement = false
+	}
 }
 
 // UpdateLastAnnouncedBlock records a copy of the last announced block hash.

@@ -42,3 +42,23 @@ func TestAnnouncedBlockOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestConfirmAnnouncedBlock(t *testing.T) {
+	p := &Peer{}
+	first, next := chainhash.Hash{5}, chainhash.Hash{7}
+	p.ConfirmAnnouncedBlock(chainhash.Hash{}, 10)
+	require.Zero(t, p.LastBlock())
+	p.UpdateLastAnnouncedBlock(&next)
+	p.ConfirmAnnouncedBlock(first, 9)
+	require.Zero(t, p.LastBlock())
+	require.Equal(t, &next, p.LastAnnouncedBlock())
+	p.ConfirmAnnouncedBlock(next, 11)
+	require.EqualValues(t, 11, p.LastBlock())
+	require.Nil(t, p.LastAnnouncedBlock())
+	p.ConfirmAnnouncedBlock(next, 12)
+	require.EqualValues(t, 11, p.LastBlock())
+	p.UpdateLastAnnouncedBlock(&first)
+	p.ConfirmAnnouncedBlock(first, 10)
+	require.EqualValues(t, 11, p.LastBlock())
+	require.Nil(t, p.LastAnnouncedBlock())
+}
