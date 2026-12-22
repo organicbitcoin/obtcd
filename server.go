@@ -171,6 +171,16 @@ func (ps *peerState) Count() int {
 		len(ps.persistentPeers)
 }
 
+// expireBans releases addresses even when the host never reconnects.
+// Admission also checks the exact deadline between maintenance ticks.
+func (ps *peerState) expireBans(now time.Time) {
+	for host, until := range ps.banned {
+		if !now.Before(until) {
+			delete(ps.banned, host)
+		}
+	}
+}
+
 // releaseOutboundGroup balances the increment in handleAddPeerMsg.
 // Remove idle groups so the map tracks active peers across reconnects.
 func (ps *peerState) releaseOutboundGroup(sp *serverPeer) {
@@ -2256,6 +2266,8 @@ func (s *server) peerHandler() {
 	}
 	// Register the handlers before shutdown can wait for them.
 	s.connManager.Start()
+	banCleanup := time.NewTicker(time.Minute)
+	defer banCleanup.Stop()
 
 out:
 	for {
@@ -2275,6 +2287,9 @@ out:
 		// Peer to ban.
 		case p := <-s.banPeers:
 			s.handleBanPeerMsg(state, p)
+
+		case now := <-banCleanup.C:
+			state.expireBans(now)
 
 		// New inventory to potentially be relayed to other peers.
 		case invMsg := <-s.relayInv:
