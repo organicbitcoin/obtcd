@@ -6,6 +6,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +16,18 @@ import (
 func newSmokeCommand(t *testing.T) (*wrapperFixture, string) {
 	t.Helper()
 	f := newWrapperFixture(t)
+	// Resolve the interpreter before isolating PATH. The macOS launcher
+	// writes an xcrun cache into the wrapper's otherwise empty TMPDIR.
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("JSON smoke checks require python3")
+	}
+	python, err := exec.Command("python3", "-c", "import sys; print(sys.executable)").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(strings.TrimSpace(string(python)), filepath.Join(f.bin, "python3")); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(f.bin, "test ctl")
 	const stub = `#!/bin/bash
 set -eu
@@ -25,7 +38,18 @@ if [[ "$method" == "$TOOL_STATUS" ]]; then
     echo "fixture failure" >&2
     exit 1
 fi
-printf '%s\n' '{"chain":"obtctestnet"}'
+if [[ "$method" == "$BUILD_STATUS" ]]; then
+    printf '%s\n' "$TOOL_STATUS"
+    exit 0
+fi
+case "$method" in
+    getblockchaininfo) echo '{"chain":"obtctestnet","blocks":0}' ;;
+    getpeerinfo) echo '[]' ;;
+    getchaintips) echo '[{"status":"active","height":0}]' ;;
+    getmempoolinfo) echo '{"size":0,"bytes":0}' ;;
+    getexpiryindexstats) echo '{"disabled":false,"tip_height":0,"total_utxos":0,"total_expiry_keys":0}' ;;
+    *) exit 9 ;;
+esac
 `
 	if err := os.WriteFile(path, []byte(stub), 0700); err != nil {
 		t.Fatal(err)
@@ -90,6 +114,37 @@ func TestSmokeRejectsMissingValues(t *testing.T) {
 		}
 		if _, err := os.Stat(f.trace + ".calls"); !os.IsNotExist(err) {
 			t.Errorf("ran RPC despite invalid flags: %v", args)
+		}
+	}
+}
+
+func TestSmokeRejectsUnavailableDataOnSuccessfulExit(t *testing.T) {
+	for _, tc := range []struct {
+		method, reply string
+		strict        bool
+		code          int
+	}{
+		{"getblockchaininfo", `{"chain":"obtcregtest","blocks":120}`, false, 1},
+		{"getblockchaininfo", `{"chain":"obtctestnet","blocks":true}`, false, 1},
+		{"getblockchaininfo", "null", false, 1},
+		{"getpeerinfo", `[null]`, false, 1},
+		{"getchaintips", `[]`, false, 1},
+		{"getchaintips", `[{"status":"active","height":1},{"status":"active","height":1}]`, true, 1},
+		{"getmempoolinfo", `{"size":0,"bytes":-1}`, false, 1},
+		{"getexpiryindexstats", `{"disabled":true}`, true, 1},
+		{"getexpiryindexstats", `{"disabled":true}`, false, 0},
+		{"getexpiryindexstats", `{"disabled":false}`, true, 1},
+		{"getexpiryindexstats", "malformed", true, 1},
+		{"getexpiryindexstats", "", false, 0},
+	} {
+		f, path := newSmokeCommand(t)
+		args := []string{"--btcctl", path, "--rpcuser", "u", "--rpcpass", "p"}
+		if tc.strict {
+			args = append(args, "--strict-expiryindex")
+		}
+		code, out := f.run(t, "testnet_smoke.sh", tc.method, tc.reply, args...)
+		if code != tc.code || (code == 0) != strings.Contains(out, "SMOKE CHECK PASSED") || code == 0 && !strings.Contains(out, "[WARN]") || len(f.read(t, "calls")) != 5 {
+			t.Errorf("%s reply=%q strict=%t exit %d: %s", tc.method, tc.reply, tc.strict, code, out)
 		}
 	}
 }

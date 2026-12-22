@@ -26,7 +26,7 @@ Options:
   --rpcserver <host:port>   RPC endpoint (default: 127.0.0.1:19528)
   --rpccert <path>          RPC TLS certificate path
   --btcctl <path>           btcctl binary path (default: ./cmd/btcctl/btcctl)
-  --strict-expiryindex      fail when getexpiryindexstats is unavailable
+  --strict-expiryindex      require enabled expiry index and valid statistics
   -h, --help                show this help
 EOF
 }
@@ -87,10 +87,55 @@ run_rpc() {
     "$BTCCTL_BIN" "${options[@]}" "$@"
 }
 
+# A successful btcctl process can still report a different network, a
+# disabled index or an empty result. Check the actual JSON on stdin.
+validate_reply() {
+    python3 -c '
+import json
+import sys
+
+
+def count(value):
+    return type(value) is int and value >= 0
+
+
+def height(value):
+    return count(value) and value <= 2147483647
+
+
+def valid(method, value):
+    if method in ("getpeerinfo", "getchaintips"):
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            return False
+        if method == "getpeerinfo":
+            return True
+        active = [tip for tip in value if tip.get("status") == "active"]
+        return len(active) == 1 and height(active[0].get("height"))
+
+    if not isinstance(value, dict):
+        return False
+    if method == "getblockchaininfo":
+        return value.get("chain") == "obtctestnet" and height(value.get("blocks"))
+    if method == "getmempoolinfo":
+        return count(value.get("size")) and count(value.get("bytes"))
+    if method == "getexpiryindexstats":
+        return (value.get("disabled") is False and height(value.get("tip_height"))
+                and count(value.get("total_utxos")) and count(value.get("total_expiry_keys")))
+    return False
+
+
+try:
+    result = json.load(sys.stdin)
+except (ValueError, RecursionError):
+    sys.exit(1)
+sys.exit(0 if valid(sys.argv[1], result) else 1)
+' "$1"
+}
+
 check_required() {
     local method="$1"
     echo "[CHECK] ${method}"
-    if run_rpc "${method}" >/dev/null; then
+    if run_rpc "$method" | validate_reply "$method"; then
         echo "[ OK ] ${method}"
     else
         echo "[FAIL] ${method}" >&2
@@ -101,14 +146,12 @@ check_required() {
 check_optional_expiryindex() {
     echo "[CHECK] getexpiryindexstats (optional unless --strict-expiryindex)"
 
-    local output
-    if output="$(run_rpc getexpiryindexstats 2>&1)"; then
+    if run_rpc getexpiryindexstats | validate_reply getexpiryindexstats; then
         echo "[ OK ] getexpiryindexstats"
         return 0
     fi
 
-    echo "[WARN] getexpiryindexstats unavailable"
-    echo "       details: ${output}" >&2
+    echo "[WARN] getexpiryindexstats unavailable, disabled or incomplete" >&2
 
     if [[ ${STRICT_EXPIRYINDEX} -eq 1 ]]; then
         echo "[FAIL] strict mode enabled; treating expiryindex RPC as required" >&2
@@ -120,6 +163,7 @@ check_optional_expiryindex() {
 }
 
 main() {
+    command -v python3 >/dev/null || { echo "[ERROR] python3 is required for JSON checks" >&2; exit 1; }
     local failed=0
 
     check_required getblockchaininfo || failed=1
