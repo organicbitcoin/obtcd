@@ -2124,16 +2124,46 @@ func newPeerConfig(sp *serverPeer) *peer.Config {
 	}
 }
 
+// beginPeer registers a socket handoff before shutdown can wait for peers.
+// An accept or dial callback may arrive after the manager itself has stopped.
+func (s *server) beginPeer(conn net.Conn) bool {
+	s.lifecycleMu.Lock()
+	accepted := atomic.LoadInt32(&s.shutdown) == 0
+	if accepted {
+		s.wg.Add(1)
+	}
+	s.lifecycleMu.Unlock()
+
+	if !accepted {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			srvrLog.Debugf("Closing late peer connection: %v", err)
+		}
+	}
+	return accepted
+}
+
+// associatePeer keeps the handoff registered until disconnect cleanup has
+// finished, including peers that never reach the active maps.
+func (s *server) associatePeer(sp *serverPeer, conn net.Conn) {
+	sp.AssociateConnection(conn)
+	go func() {
+		defer s.wg.Done()
+		s.peerDoneHandler(sp)
+	}()
+}
+
 // inboundPeerConnected is invoked by the connection manager when a new inbound
 // connection is established.  It initializes a new inbound server peer
 // instance, associates it with the connection, and starts a goroutine to wait
 // for disconnection.
 func (s *server) inboundPeerConnected(conn net.Conn) {
+	if !s.beginPeer(conn) {
+		return
+	}
 	sp := newServerPeer(s, false)
 	sp.isWhitelisted = isWhitelisted(conn.RemoteAddr())
 	sp.Peer = peer.NewInboundPeer(newPeerConfig(sp))
-	sp.AssociateConnection(conn)
-	go s.peerDoneHandler(sp)
+	s.associatePeer(sp, conn)
 }
 
 // outboundPeerConnected is invoked by the connection manager when a new
@@ -2142,7 +2172,9 @@ func (s *server) inboundPeerConnected(conn net.Conn) {
 // request instance and the connection itself, and finally notifies the address
 // manager of the attempt.
 func (s *server) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) {
-	// Just an alias.
+	if !s.beginPeer(conn) {
+		return
+	}
 	peerAddr := c.Addr.String()
 	sp := newServerPeer(s, c.Permanent)
 
@@ -2159,6 +2191,7 @@ func (s *server) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) {
 
 	p, err := peer.NewOutboundPeer(peerCfg, peerAddr)
 	if err != nil {
+		defer s.wg.Done()
 		srvrLog.Debugf("Cannot create outbound peer %s: %v",
 			c.Addr, err)
 
@@ -2174,14 +2207,18 @@ func (s *server) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) {
 	sp.Peer = p
 	sp.connReq = c
 	sp.isWhitelisted = isWhitelisted(conn.RemoteAddr())
-	sp.AssociateConnection(conn)
-	go s.peerDoneHandler(sp)
+	s.associatePeer(sp, conn)
 }
 
-// peerDoneHandler handles peer disconnects by notifying the server that it's
-// done along with other performing other desirable cleanup.
+// peerDoneHandler closes pending handshakes at shutdown and notifies the
+// server of disconnection. Disconnect can also be in progress elsewhere.
 func (s *server) peerDoneHandler(sp *serverPeer) {
-	sp.WaitForDisconnect()
+	select {
+	case <-sp.DisconnectNotify():
+	case <-s.quit:
+		sp.Disconnect()
+		sp.WaitForDisconnect()
+	}
 
 	// If this is an outbound peer and the shouldDowngradeToV1 bool is set
 	// on the underlying Peer, trigger a reconnect using the OG v1
