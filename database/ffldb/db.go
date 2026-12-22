@@ -211,6 +211,10 @@ func (c *cursor) Delete() error {
 	if err := c.bucket.tx.checkClosed(); err != nil {
 		return err
 	}
+	if !c.bucket.tx.writable {
+		return makeDbErr(database.ErrTxNotWritable,
+			"cursor deletion requires a writable database transaction", nil)
+	}
 
 	// Error if the cursor is exhausted.
 	if c.currentIter == nil {
