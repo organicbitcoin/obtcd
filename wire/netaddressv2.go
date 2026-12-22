@@ -151,10 +151,14 @@ func (na *NetAddressV2) TorV3Key() byte {
 }
 
 // NetAddressV2FromBytes creates a NetAddressV2 from a byte slice. It will
-// also handle a torv2 address using the OnionCat encoding.
+// also handle a torv2 address using the OnionCat encoding. IPv4-mapped
+// IPs use the same four-byte representation as native IPv4 addresses.
 func NetAddressV2FromBytes(timestamp time.Time, services ServiceFlag,
 	addrBytes []byte, port uint16) *NetAddressV2 {
 
+	if ip := net.IP(addrBytes).To4(); ip != nil {
+		addrBytes = ip
+	}
 	var netAddr net.Addr
 	switch len(addrBytes) {
 	case ipv4Size:
@@ -330,12 +334,18 @@ func readNetAddressV2(r io.Reader, pver uint32, na *NetAddressV2) error {
 			return err
 		}
 
-		na.Addr = addr
-
 		// BIP-155 says to ignore OnionCat addresses in addrv2
 		// messages.
 		if isOnionCatTor(addr.addr[:]) {
 			return ErrSkippedNetworkID
+		}
+
+		// Older senders could put mapped IPv4 addresses under the
+		// IPv6 network ID. Preserve the endpoint on a subsequent relay.
+		if ip := net.IP(addr.addr[:]).To4(); ip != nil {
+			na.Addr = &ipv4Addr{netID: ipv4, addr: [ipv4Size]byte(ip)}
+		} else {
+			na.Addr = addr
 		}
 	case torv2:
 		addr := &torv2Addr{}
