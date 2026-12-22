@@ -135,7 +135,7 @@ func TestExpiryStagedSequence(t *testing.T) {
 			require.False(t, errors.As(err, &rule))
 			require.NoError(t, idx.CheckIndexTip(tx, *current.Hash(), 2))
 			if tc.stop {
-				require.ErrorIs(t, err, errRebuildInterrupted)
+				require.ErrorIs(t, err, ErrRebuildInterrupted)
 				return
 			}
 			require.NoError(t, view.Attach(child))

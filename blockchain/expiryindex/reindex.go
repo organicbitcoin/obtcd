@@ -123,7 +123,7 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 // the published tip. Each batch either commits in full or can be retried.
 func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize int) error {
 	if isInterruptRequested(interrupt) {
-		return errRebuildInterrupted
+		return ErrRebuildInterrupted
 	}
 
 	startedAt := time.Now()
@@ -172,7 +172,7 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 				totalDeleted, float64(totalDeleted)/elapsed.Seconds())
 		}
 		if isInterruptRequested(interrupt) {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 	}
 
@@ -221,8 +221,18 @@ func isInterruptRequested(interrupt <-chan struct{}) bool {
 // ReindexExpiryIndex explicitly resets the persisted expiry index state so the
 // next startup rebuilds it from chain state.
 func ReindexExpiryIndex(db database.DB) error {
+	return ReindexExpiryIndexWithInterrupt(db, nil)
+}
+
+// ReindexExpiryIndexWithInterrupt honors shutdown before resetting the
+// published tip and between deletion batches. Once the reset is committed,
+// Init resumes any unfinished work on the next startup.
+func ReindexExpiryIndexWithInterrupt(db database.DB, interrupt <-chan struct{}) error {
 	if db == nil {
 		return fmt.Errorf("db is nil")
+	}
+	if isInterruptRequested(interrupt) {
+		return ErrRebuildInterrupted
 	}
 
 	log.Warnf("ExpiryIndex: explicit reindex requested, clearing persisted state")
@@ -242,7 +252,7 @@ func ReindexExpiryIndex(db database.DB) error {
 	}); err != nil {
 		return err
 	}
-	if err := clearExpiryDataBatches(db, nil, defaultClearBatchSize); err != nil {
+	if err := clearExpiryDataBatches(db, interrupt, defaultClearBatchSize); err != nil {
 		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
 	}
 	return nil

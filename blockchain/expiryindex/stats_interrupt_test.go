@@ -71,13 +71,13 @@ func TestLegacyStatsMigrationInterrupt(t *testing.T) {
 			err = db.Update(func(tx database.Tx) error {
 				return idx.Create(statsStopTx{tx, target, stop})
 			})
-			require.ErrorIs(t, err, errRebuildInterrupted)
+			require.ErrorIs(t, err, ErrRebuildInterrupted)
 			require.NoError(t, db.View(func(tx database.Tx) error {
 				_, found, err := dbGetIndexStats(tx)
 				require.False(t, found)
 				return err
 			}))
-			require.ErrorIs(t, idx.Init(), errRebuildInterrupted)
+			require.ErrorIs(t, idx.Init(), ErrRebuildInterrupted)
 			idx.SetInterrupt(nil)
 			require.NoError(t, idx.Init())
 			after, err := idx.AuditStats()

@@ -280,7 +280,7 @@ func TestBatchedClearInterruptInvalidatesTipBeforeDeleting(t *testing.T) {
 	interrupt := make(chan struct{})
 	close(interrupt)
 	err = clearExpiryIndexBucketsBatchedWithSize(db, interrupt, 1)
-	if !errors.Is(err, errRebuildInterrupted) {
+	if !errors.Is(err, ErrRebuildInterrupted) {
 		t.Fatalf("got error %v, want rebuild interrupted", err)
 	}
 
@@ -318,7 +318,7 @@ func TestInterruptedBatchedClearResumesBeforeStatsMigration(t *testing.T) {
 		return meta
 	}}
 	err := clearExpiryIndexBucketsBatchedWithSize(wrapped, interrupt, 1)
-	if !errors.Is(err, errRebuildInterrupted) {
+	if !errors.Is(err, ErrRebuildInterrupted) {
 		t.Fatalf("clear returned %v, want interrupt", err)
 	}
 	if _, err := idx.GetStats(); !errors.Is(err, errIndexClearing) {

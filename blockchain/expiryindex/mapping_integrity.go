@@ -114,7 +114,7 @@ func auditStrictMappings(tx database.Tx, want uint64, interrupt <-chan struct{})
 	cursor := forward.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
 		if isInterruptRequested(interrupt) {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 		key := cursor.Key()
 		height, _, op, err := decodeReapStrictCompositeKey(key)
@@ -138,7 +138,7 @@ func auditStrictMappings(tx database.Tx, want uint64, interrupt <-chan struct{})
 	cursor = reverse.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
 		if isInterruptRequested(interrupt) {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 		n++
 	}

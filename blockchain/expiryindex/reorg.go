@@ -99,7 +99,7 @@ func (idx *ExpiryIndex) NewReorgView(tx database.Tx, hash chainhash.Hash, height
 
 func (v *reorgView) Detach(block *btcutil.Block, spent []blockchain.SpentTxOut) error {
 	if v.index.interruptRequested() {
-		return errRebuildInterrupted
+		return ErrRebuildInterrupted
 	}
 	// A prospective reorg calls the index directly, outside the manager.
 	// Apply the same tip checks before changing any staged mappings.
@@ -111,7 +111,7 @@ func (v *reorgView) Detach(block *btcutil.Block, spent []blockchain.SpentTxOut) 
 
 func (v *reorgView) Attach(block *btcutil.Block) error {
 	if v.index.interruptRequested() {
-		return errRebuildInterrupted
+		return ErrRebuildInterrupted
 	}
 	// Blocks without REAP transactions also have to extend the staged tip.
 	parent := block.MsgBlock().Header.PrevBlock

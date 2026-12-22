@@ -178,9 +178,16 @@ func btcdMain(serverChan chan<- *server) (result error) {
 
 	if cfg.ReindexExpiry {
 		btcdLog.Warnf("Resetting ExpiryIndex state due to --reindex-expiry")
-		if err := expiryindex.ReindexExpiryIndex(db); err != nil {
+		err := expiryindex.ReindexExpiryIndexWithInterrupt(db, interrupt)
+		if errors.Is(err, expiryindex.ErrRebuildInterrupted) {
+			return nil
+		}
+		if err != nil {
 			btcdLog.Errorf("%v", err)
 			return err
+		}
+		if interruptRequested(interrupt) {
+			return nil
 		}
 	}
 

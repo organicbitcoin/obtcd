@@ -112,7 +112,7 @@ func TestFastRebuildHonorsPreexistingInterrupt(t *testing.T) {
 	idx.SetInterrupt(interrupt)
 
 	err = idx.tryFastRebuildOrFallback(5)
-	if !errors.Is(err, errRebuildInterrupted) {
+	if !errors.Is(err, ErrRebuildInterrupted) {
 		t.Fatalf("got error %v, want rebuild interrupted", err)
 	}
 	mock := idx.chain.(*rebuildMockChain)
@@ -161,7 +161,7 @@ func TestFastRebuildInterruptResetsPartialIndex(t *testing.T) {
 	idx.SetInterrupt(interrupt)
 
 	err = idx.tryFastRebuildOrFallback(5)
-	if !errors.Is(err, errRebuildInterrupted) {
+	if !errors.Is(err, ErrRebuildInterrupted) {
 		t.Fatalf("got error %v, want rebuild interrupted", err)
 	}
 	stats, err := idx.GetStats()
