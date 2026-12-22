@@ -119,10 +119,11 @@ go build -o ./btcd .
 make unit-rpctest
 ```
 
-The reporter matches passing top-level tests to `go test -list` for each
-module or tagged package. Skipped tests, skipped subtests and unfinished
-runs fail the job. The normal Go run includes fuzz seeds and examples with
-expected output. Benchmarks and sustained fuzzing are separate activities.
+The reporter matches top-level tests and their counts to `go test -list`
+for each module or tagged package. Missing results, unexpected repetitions,
+skips (including subtests) and unfinished runs fail the job. The normal Go
+run includes fuzz seeds and examples with expected output. Run benchmarks
+and sustained fuzzing separately.
 
 For a plain run, `make unit` runs each module's default tests and then
 `make unit-rpctest`. The latter discovers packages with additional test
@@ -131,17 +132,28 @@ tests that require the default build, such as the harness startup checks,
 in the plain run.
 
 The **Build Matrix** also exercises native disk space errors, prune
-recovery and metadata flush retries on Linux, Windows and macOS. The
-local workflow script runs these checks on the host and cross-compiles
-the node and CLI for all target platforms.
+recovery and metadata flush retries on Linux, Windows and macOS. Each
+runner must report a pass for all three tests. The local workflow script
+runs these checks on the host and cross-compiles the node and CLI for
+all target platforms.
 
 The **Unit coverage** job reports per-module and total statement coverage
 in the Actions summary. It counts each source range once across test
 binaries in a module. The separate race, recovery and tagged runs do not
-contribute to this total. Download the `go-coverage-<commit>` artifact
-within 14 days and extract it at the matching checkout's root. Run
-`go tool cover -func=coverage.txt` from any module directory or
-`python3 scripts/ci_coverage.py` from the repository root.
+contribute to this total. The report checks source files against the
+selected Go build. Files with only declarations or documentation can
+legitimately have no coverage rows.
+
+Download the `go-coverage-<commit>` artifact within 14 days and extract
+it at the matching checkout's root. The commit for a pull request run
+can be GitHub's temporary merge commit. For a single module, run
+`go tool cover -func=coverage.txt` in its directory. To reproduce the
+Actions summary on another platform, select the Linux runner's build
+when checking the downloaded profiles from the repository root.
+
+```bash
+GOOS=linux GOARCH=amd64 CGO_ENABLED=1 python3 scripts/ci_coverage.py
+```
 
 Run `make check-chain-recovery` separately to exercise the 1,088-block
 competing branch and an expiry bucket with 100,000 outputs. Allow several
