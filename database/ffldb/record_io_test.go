@@ -133,7 +133,7 @@ func TestFlatFileRollover(t *testing.T) {
 	for _, scenario := range []string{"last number", "close"} {
 		t.Run(scenario, func(t *testing.T) {
 			path := t.TempDir()
-			store, err := newBlockStore(path, chaincfg.ObtcRegTestParams.Net)
+			store, _, err := newBlockStore(path, chaincfg.ObtcRegTestParams.Net)
 			require.NoError(t, err)
 			wc := store.writeCursor
 			wc.curOffset = store.maxBlockFileSize

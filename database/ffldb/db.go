@@ -2385,13 +2385,14 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 	// according to the data that is actually on disk.  Also create the
 	// database cache which wraps the underlying leveldb database to provide
 	// write caching.
-	store, err := newBlockStore(dbPath, network)
+	store, first, err := newBlockStore(dbPath, network)
 	if err != nil {
 		_ = ldb.Close()
 		return nil, convertErr(err.Error(), err)
 	}
 	cache := newDbCache(ldb, store, defaultCacheSize, defaultFlushSecs)
 	pdb := &db{store: store, cache: cache}
+	pdb.prune.nextFile = first
 
 	// Perform any reconciliation needed between the block and metadata as
 	// well as database initialization, if needed.

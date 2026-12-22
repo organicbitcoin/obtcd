@@ -291,3 +291,20 @@ func TestFailedScanDoesNotReturnPartialMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestPrunedPrefixReadFailure(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	require.NoError(t, f.prune(nil))
+	err := f.db.View(func(tx database.Tx) error {
+		stopSnapshot(tx)
+		return checkPrunedPrefix(tx.(*transaction).snapshot, recoveryPruned)
+	})
+	require.ErrorIs(t, err, leveldb.ErrSnapshotReleased)
+	require.NoError(t, f.db.Update(func(tx database.Tx) error {
+		return tx.(*transaction).blockIdxBucket.Put(f.blocks[recoveryPruned].Hash()[:], []byte{1})
+	}))
+	err = f.db.View(func(tx database.Tx) error {
+		return checkPrunedPrefix(tx.(*transaction).snapshot, recoveryPruned)
+	})
+	requireRegionError(t, err, database.ErrCorruption)
+}

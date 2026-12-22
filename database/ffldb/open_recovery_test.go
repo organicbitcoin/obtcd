@@ -214,3 +214,42 @@ func TestFlatFileInteriorGap(t *testing.T) {
 		})
 	}
 }
+
+func TestFlatFilePrefixLoss(t *testing.T) {
+	for _, mode := range []string{"full", "pruned", "legacy", "interrupted-tail"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			var first uint32
+			if mode == "legacy" || mode == "pruned" {
+				require.NoError(t, f.prune(nil))
+				first = recoveryPruned
+				if mode == "legacy" {
+					require.NoError(t, f.db.Update(func(tx database.Tx) error { return tx.Metadata().Delete(prunedKeyName) }))
+				}
+			}
+			require.NoError(t, f.db.Close())
+			f.db = nil
+			missing := blockFilePath(f.path, first)
+			require.NoError(t, os.Rename(missing, missing+".saved"))
+			tail := blockFilePath(f.path, recoveryBlocks)
+			if mode == "interrupted-tail" {
+				require.NoError(t, os.WriteFile(tail, []byte("partial"), 0600))
+			}
+			opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			if opened != nil {
+				require.NoError(t, opened.Close())
+			}
+			require.True(t, database.IsCorruption(err), "missing live prefix treated as pruned: %v", err)
+			require.NoFileExists(t, missing)
+			if mode == "interrupted-tail" {
+				require.FileExists(t, tail)
+			}
+			require.NoError(t, os.Rename(missing+".saved", missing))
+			opened, err = database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			require.NoError(t, err)
+			f.db = opened.(*db)
+			f.checkCurrent(t, first > 0)
+			require.NoFileExists(t, tail)
+		})
+	}
+}

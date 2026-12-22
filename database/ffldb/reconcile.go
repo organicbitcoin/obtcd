@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 
 	"github.com/btcsuite/btcd/database"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 // The serialized write cursor location format is:
@@ -51,6 +52,33 @@ func deserializeWriteRow(writeRow []byte) (uint32, uint32, error) {
 	return fileNum, fileOffset, nil
 }
 
+// A valid prune removes index rows before their files. An incomplete
+// restore can also leave a contiguous suffix, but the missing files
+// will still have live rows. Only scan the index if a prefix is absent.
+func checkPrunedPrefix(snapshot *dbCacheSnapshot, first uint32) error {
+	if first == 0 {
+		return nil
+	}
+	// No pending writes at startup. Consume each row before advancing
+	// the iterator to avoid a per-block allocation.
+	rows := snapshot.NewIterator(util.BytesPrefix(blockIdxBucketID[:]))
+	defer rows.Release()
+	for ok := rows.First(); ok; ok = rows.Next() {
+		loc, err := deserializeBlockLoc(rows.Value())
+		if err != nil {
+			return err
+		}
+		if loc.blockFileNum < first {
+			desc := fmt.Sprintf("index references missing block file %d before file %d", loc.blockFileNum, first)
+			return makeDbErr(database.ErrCorruption, desc, nil)
+		}
+	}
+	if err := rows.Error(); err != nil {
+		return convertErr("check pruned block locations", err)
+	}
+	return nil
+}
+
 // reconcileDB reconciles the metadata with the flat block files on disk.  It
 // will also initialize the underlying database if the create flag is set.
 func reconcileDB(pdb *db, create bool) (database.DB, error) {
@@ -73,7 +101,10 @@ func reconcileDB(pdb *db, create bool) (database.DB, error) {
 
 		var err error
 		curFileNum, curOffset, err = deserializeWriteRow(writeRow)
-		return err
+		if err != nil {
+			return err
+		}
+		return checkPrunedPrefix(tx.(*transaction).snapshot, pdb.prune.nextFile)
 	})
 	if err != nil {
 		return nil, err

@@ -817,17 +817,18 @@ func blockFileSize(dbPath string, fileNum uint32) (uint32, error) {
 	return uint32(info.Size()), nil
 }
 
-// newBlockStore returns a new block store with the current block file number
-// and offset set and all fields initialized.
-func newBlockStore(basePath string, network wire.BitcoinNet) (*blockStore, error) {
+// newBlockStore returns a block store and the first file still present
+// on disk. An empty store starts at file zero.
+func newBlockStore(basePath string, network wire.BitcoinNet) (*blockStore, uint32, error) {
 	// Look for the end of the latest block to file to determine what the
 	// write cursor position is from the viewpoint of the block files on
 	// disk.
-	_, fileNum, fileOff, err := scanBlockFiles(basePath)
+	first, fileNum, fileOff, err := scanBlockFiles(basePath)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if fileNum == -1 {
+		first = 0
 		fileNum = 0
 		fileOff = 0
 	}
@@ -849,5 +850,5 @@ func newBlockStore(basePath string, network wire.BitcoinNet) (*blockStore, error
 	store.openFileFunc = store.openFile
 	store.openWriteFileFunc = store.openWriteFile
 	store.deleteFileFunc = store.deleteFile
-	return store, nil
+	return store, uint32(first), nil
 }

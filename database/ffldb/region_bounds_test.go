@@ -182,7 +182,7 @@ func TestBlockLocationConsistency(t *testing.T) {
 
 func TestBlockRecordLength(t *testing.T) {
 	params := &chaincfg.RegressionNetParams
-	store, err := newBlockStore(t.TempDir(), params.Net)
+	store, _, err := newBlockStore(t.TempDir(), params.Net)
 	require.NoError(t, err)
 	file := &mockFile{maxSize: -1}
 	store.writeCursor.curFile.file = file
