@@ -100,6 +100,7 @@ func connectResponsePeerVersion(t *testing.T, s *server, version uint32) *respon
 	stopped := make(chan struct{})
 	remote := &peer.Config{ChainParams: s.chainParams, UserAgentName: "chain-response-test",
 		ProtocolVersion:  version,
+		UsingV2Conn:      local.UsingV2Conn,
 		UserAgentVersion: "1.0", Services: s.services, AllowSelfConns: true,
 		TrickleInterval: time.Millisecond, DisableStallHandler: true,
 		Listeners: peer.MessageListeners{OnRead: func(_ *peer.Peer, _ int, m wire.Message, err error) {
@@ -161,6 +162,8 @@ func (c *responsePeer) exchange(t *testing.T, msg wire.Message) []wire.Message {
 				continue
 			}
 			replies = append(replies, got)
+		case <-c.request.DisconnectNotify():
+			t.Fatalf("peer disconnected after %s", msg.Command())
 		case <-timer.C:
 			t.Fatalf("%s timed out after %d replies", msg.Command(), len(replies))
 		}

@@ -358,14 +358,6 @@ func (sp *serverPeer) addKnownAddresses(addresses []*wire.NetAddressV2) {
 	sp.addressesMtx.Unlock()
 }
 
-// addressKnown true if the given address is already known to the peer.
-func (sp *serverPeer) addressKnown(na *wire.NetAddressV2) bool {
-	sp.addressesMtx.RLock()
-	exists := sp.knownAddresses.Contains(addrmgr.NetAddressKey(na))
-	sp.addressesMtx.RUnlock()
-	return exists
-}
-
 // setDisableRelayTx toggles relaying of transactions for the given peer.
 // It is safe for concurrent access.
 func (sp *serverPeer) setDisableRelayTx(disable bool) {
@@ -385,73 +377,64 @@ func (sp *serverPeer) relayTxDisabled() bool {
 	return isDisabled
 }
 
-// pushAddrMsg sends a legacy addr message to the connected peer using the
-// provided addresses.
-func (sp *serverPeer) pushAddrMsg(addresses []*wire.NetAddressV2) {
-	if sp.WantsAddrV2() {
-		// If the peer supports addrv2, we'll be pushing an addrv2
-		// message instead. The logic is otherwise identical to the
-		// addr case below.
-		addrs := make([]*wire.NetAddressV2, 0, len(addresses))
-		for _, addr := range addresses {
-			// Filter addresses already known to the peer.
-			if sp.addressKnown(addr) {
-				continue
-			}
-
-			addrs = append(addrs, addr)
+// addressesToSend removes known and repeated endpoints before sampling.
+// Legacy addr cannot carry Tor v3. BIP155 retires Tor v2 in both formats.
+func (sp *serverPeer) addressesToSend(addresses []*wire.NetAddressV2, v2 bool) []*wire.NetAddressV2 {
+	seen := make(map[string]struct{}, len(addresses))
+	addrs := make([]*wire.NetAddressV2, 0, len(addresses))
+	sp.addressesMtx.RLock()
+	defer sp.addressesMtx.RUnlock()
+	for _, addr := range addresses {
+		key := addrmgr.NetAddressKey(addr)
+		if key == "" || addr.IsTorV2() || (!v2 && addr.IsTorV3()) {
+			continue
 		}
+		if _, ok := seen[key]; ok || sp.knownAddresses.Contains(key) {
+			continue
+		}
+		seen[key] = struct{}{}
+		addrs = append(addrs, addr)
+	}
+	return addrs
+}
 
+// pushAddrMsg marks only the addresses selected for the outgoing message.
+func (sp *serverPeer) pushAddrMsg(addresses []*wire.NetAddressV2) {
+	v2 := sp.WantsAddrV2()
+	addrs := sp.addressesToSend(addresses, v2)
+	if len(addrs) == 0 {
+		return
+	}
+
+	if v2 {
 		known, err := sp.PushAddrV2Msg(addrs)
 		if err != nil {
-			peerLog.Errorf("Can't push addrv2 message to %s: %v",
-				sp.Peer, err)
+			peerLog.Errorf("Can't push addrv2 message to %s: %v", sp.Peer, err)
 			sp.Disconnect()
 			return
 		}
-
-		// Add the final set of addresses sent to the set the peer
-		// knows of.
 		sp.addKnownAddresses(known)
 		return
 	}
 
-	addrs := make([]*wire.NetAddress, 0, len(addresses))
-	for _, addr := range addresses {
-		// Filter addresses already known to the peer.
-		if sp.addressKnown(addr) {
-			continue
-		}
-
-		// Must skip the V3 addresses for legacy ADDR messages.
-		if addr.IsTorV3() {
-			continue
-		}
-
-		// Convert the NetAddressV2 to a legacy address.
-		addrs = append(addrs, addr.ToLegacy())
+	legacy := make([]*wire.NetAddress, 0, len(addrs))
+	for _, addr := range addrs {
+		legacy = append(legacy, addr.ToLegacy())
 	}
-
-	known, err := sp.PushAddrMsg(addrs)
+	known, err := sp.PushAddrMsg(legacy)
 	if err != nil {
-		peerLog.Errorf(
-			"Can't push address message to %s: %v", sp.Peer, err,
-		)
+		peerLog.Errorf("Can't push address message to %s: %v", sp.Peer, err)
 		sp.Disconnect()
 		return
 	}
 
-	// Convert all of the known addresses to NetAddressV2 to add them to
-	// the set of known addresses.
-	knownAddrs := make([]*wire.NetAddressV2, 0, len(known))
-	for _, knownAddr := range known {
-		currentKna := wire.NetAddressV2FromBytes(
-			knownAddr.Timestamp, knownAddr.Services,
-			knownAddr.IP, knownAddr.Port,
-		)
-		knownAddrs = append(knownAddrs, currentKna)
+	addrs = addrs[:0]
+	for _, addr := range known {
+		addrs = append(addrs, wire.NetAddressV2FromBytes(
+			addr.Timestamp, addr.Services, addr.IP, addr.Port,
+		))
 	}
-	sp.addKnownAddresses(knownAddrs)
+	sp.addKnownAddresses(addrs)
 }
 
 // addBanScore increases the persistent and decaying ban score fields by the
@@ -1312,6 +1295,9 @@ func (sp *serverPeer) OnAddr(_ *peer.Peer, msg *wire.MsgAddr) {
 		if !sp.Connected() {
 			return
 		}
+		if na == nil {
+			continue
+		}
 		addrs = append(addrs, wire.NetAddressV2FromBytes(
 			na.Timestamp, na.Services, na.IP, na.Port,
 		))
@@ -1338,29 +1324,29 @@ func (sp *serverPeer) OnAddrV2(_ *peer.Peer, msg *wire.MsgAddrV2) {
 	sp.recordAddresses(msg.AddrList, time.Now())
 }
 
-// recordAddresses applies the same timestamp policy to both address
-// formats. Copy only when a correction is needed so observers of the
-// decoded packet continue to see the original announcement.
+// recordAddresses applies the same timestamp and address policy to both
+// formats without modifying the decoded announcement.
 func (sp *serverPeer) recordAddresses(received []*wire.NetAddressV2, now time.Time) {
-	addrs := received
 	cutoff := now.Add(10 * time.Minute)
-	copied := false
-	for i, na := range received {
+	addrs := make([]*wire.NetAddressV2, 0, len(received))
+	for _, na := range received {
 		if !sp.Connected() {
 			return
 		}
+		if na == nil || na.Addr == nil || na.IsTorV2() {
+			continue
+		}
 		if na.Timestamp.After(cutoff) {
-			if !copied {
-				addrs = slices.Clone(received)
-				copied = true
-			}
 			corrected := *na
 			corrected.Timestamp = now.Add(-5 * 24 * time.Hour)
-			addrs[i] = &corrected
+			na = &corrected
 		}
+		addrs = append(addrs, na)
 	}
-	sp.addKnownAddresses(addrs)
-	sp.server.addrManager.AddAddresses(addrs, sp.NA())
+	if len(addrs) > 0 {
+		sp.addKnownAddresses(addrs)
+		sp.server.addrManager.AddAddresses(addrs, sp.NA())
+	}
 }
 
 // OnRead is invoked when a peer receives a message and it is used to update

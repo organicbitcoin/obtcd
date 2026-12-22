@@ -170,3 +170,10 @@ func TestOutboundGetAddrIgnored(t *testing.T) {
 	sp.OnGetAddr(sp.Peer, wire.NewMsgGetAddr())
 	require.False(t, sp.sentAddrs)
 }
+
+func (sp *serverPeer) addressKnown(na *wire.NetAddressV2) bool {
+	sp.addressesMtx.RLock()
+	exists := sp.knownAddresses.Contains(addrmgr.NetAddressKey(na))
+	sp.addressesMtx.RUnlock()
+	return exists
+}

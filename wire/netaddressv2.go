@@ -131,6 +131,13 @@ func (na *NetAddressV2) ToLegacy() *NetAddress {
 	return legacyNa
 }
 
+// IsTorV2 reports whether this is a retired Tor v2 address. Such addresses
+// remain decodable for compatibility with existing address data.
+func (na *NetAddressV2) IsTorV2() bool {
+	_, ok := na.Addr.(*torv2Addr)
+	return ok
+}
+
 // IsTorV3 returns a bool that signals to the caller whether or not this is a
 // torv3 address.
 func (na *NetAddressV2) IsTorV3() bool {

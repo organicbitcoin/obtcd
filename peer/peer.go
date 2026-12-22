@@ -1575,6 +1575,12 @@ out:
 			}
 
 		case *wire.MsgAddrV2:
+			// A nonzero CompactSize count followed entirely by skipped
+			// networks has nothing to deliver. Preserve the listener's
+			// handling of an actual zero count.
+			if len(msg.AddrList) == 0 && len(buf) > 0 && buf[0] != 0 {
+				break
+			}
 			if p.cfg.Listeners.OnAddrV2 != nil {
 				p.cfg.Listeners.OnAddrV2(p, msg)
 			}
