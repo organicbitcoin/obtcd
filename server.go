@@ -231,6 +231,7 @@ type server struct {
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
 	shutdownDone         chan struct{}
+	peerStopErr          error // Set by peerHandler before wg.Done, read after wg.Wait.
 	nat                  NAT
 	db                   database.DB
 	timeSource           blockchain.MedianTimeSource
@@ -2292,8 +2293,12 @@ out:
 
 	s.connManager.Stop()
 	s.connManager.Wait()
-	s.syncManager.Stop()
-	s.addrManager.Stop()
+	if err := s.syncManager.Stop(); err != nil {
+		s.peerStopErr = fmt.Errorf("stop sync manager: %w", err)
+	}
+	if err := s.addrManager.Stop(); err != nil {
+		s.peerStopErr = errors.Join(s.peerStopErr, fmt.Errorf("save peer addresses: %w", err))
+	}
 
 	// Handshakes that completed before the shutdown signal may still
 	// own a socket in the queue, outside the active peer maps.
@@ -2540,6 +2545,7 @@ func (s *server) Stop() error {
 	// taking the shutdown snapshot. Avoid holding a database transaction
 	// while serializing the estimator.
 	s.wg.Wait()
+	stopErr = errors.Join(stopErr, s.peerStopErr)
 	state := s.feeEstimator.Save()
 	err := s.db.Update(func(tx database.Tx) error {
 		return tx.Metadata().Put(mempool.EstimateFeeDatabaseKey, state)
