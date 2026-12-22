@@ -165,6 +165,33 @@ func TestManagerInitResume(t *testing.T) {
 	}
 }
 
+func TestManagerSetsInterruptBeforeCreation(t *testing.T) {
+	db, chain := indexResumeChain(t, 1)
+	idx := &resumeIndex{name: "expiry"}
+	manager := NewManager(db, []Indexer{idx})
+	var attempts int
+	for range 2 {
+		stop := make(chan struct{})
+		idx.hook = func(event string) error {
+			if event == "expiry create" {
+				attempts++
+				require.Equal(t, (<-chan struct{})(stop), idx.interrupt)
+				if attempts == 1 {
+					close(stop)
+				}
+			}
+			return nil
+		}
+		err := manager.Init(chain, stop)
+		if attempts == 1 {
+			require.ErrorIs(t, err, errInterruptRequested)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	require.Equal(t, 2, attempts)
+}
+
 func TestManagerIndexSnapshot(t *testing.T) {
 	db, chain := indexResumeChain(t, 0)
 	var events []string
