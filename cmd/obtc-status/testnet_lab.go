@@ -965,13 +965,10 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		return nil, err
 	}
 
-	var result btcjson.ListExpiringResult
-	if err := caller.Call(ctx, "listexpiring", []interface{}{
-		startHeight, endHeight, limit,
-	}, &result); err != nil {
+	result, err := fetchExpiryPage(ctx, caller, startHeight, endHeight, limit)
+	if err != nil {
 		return nil, err
 	}
-
 	params, err := diagnosticsNetworkParams(s.cfg)
 	if err != nil {
 		return nil, err
@@ -987,7 +984,7 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 	if ep == nil {
 		return nil, fmt.Errorf("expiry params unavailable for %s", params.Name)
 	}
-	candidates, err := validateExpiryPage(&result, startHeight, endHeight, limit, tip, ep)
+	candidates, err := validateExpiryPage(result, startHeight, endHeight, limit, tip, ep)
 	if err != nil {
 		return nil, err
 	}

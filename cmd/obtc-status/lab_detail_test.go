@@ -84,7 +84,7 @@ func TestLabHeightBoundaries(t *testing.T) {
 					t.Error("expected range arguments")
 					return nil
 				}
-				return btcjson.ListExpiringResult{StartHeight: start, EndHeight: end}
+				return btcjson.ListExpiringResult{StartHeight: start, EndHeight: end, ExpiringUTXOs: []btcjson.ExpiringUTXOResult{}}
 			}
 			return val
 		})

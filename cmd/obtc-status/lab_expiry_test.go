@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -15,7 +16,7 @@ import (
 )
 
 func labExpiryPage(dust, normal int) btcjson.ListExpiringResult {
-	p := btcjson.ListExpiringResult{StartHeight: 144, EndHeight: 288, TotalResults: dust + normal}
+	p := btcjson.ListExpiringResult{StartHeight: 144, EndHeight: 288, TotalResults: dust + normal, ExpiringUTXOs: make([]btcjson.ExpiringUTXOResult, 0, dust+normal)}
 	for i := range p.TotalResults {
 		amount := int64(720)
 		if i >= normal {
@@ -185,5 +186,44 @@ func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
 				t.Errorf("lost index metadata %+v, %v", d, err)
 			}
 		})
+	}
+}
+
+func TestLabExpiryExplicitZeroes(t *testing.T) {
+	for _, field := range []string{"complete", "vout", "amount_sat", "blocks_to_expiry", "expiring_utxos", "total_results"} {
+		for _, null := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/null=%t", field, null), func(t *testing.T) {
+				s, node := labDetailFixture(t, 145, func(method string, n int, _ []json.RawMessage, v any) any {
+					if method != "listexpiring" {
+						return v
+					}
+					row := map[string]any{
+						"txid": labTipID, "vout": 0, "expiry_height": 145, "create_height": 1,
+						"amount_sat": 0, "blocks_to_expiry": 0,
+					}
+					p := map[string]any{"start_height": 145, "end_height": 289, "total_results": 1, "expiring_utxos": []any{row}}
+					target := row
+					if field == "total_results" || field == "expiring_utxos" {
+						p["total_results"] = 0
+						p["expiring_utxos"] = []any{}
+						target = p
+					}
+					if null {
+						target[field] = nil
+					} else {
+						delete(target, field)
+					}
+					return p
+				})
+				d, err := s.loadLabExpiryIndexDetail(context.Background(), node, "", "", "")
+				if field == "complete" {
+					if err != nil || len(d.Rows) != 1 || d.Rows[0].AmountSat != 0 || d.Rows[0].Vout != 0 {
+						t.Errorf("valid explicit zero rejected: %v", err)
+					}
+				} else if err == nil || d != nil {
+					t.Errorf("accepted missing or null %s", field)
+				}
+			})
+		}
 	}
 }

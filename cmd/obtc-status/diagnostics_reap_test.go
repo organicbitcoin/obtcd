@@ -90,7 +90,9 @@ func TestDiagnosticExpiryPreview(t *testing.T) {
 
 func TestDiagnosticExpiryBounds(t *testing.T) {
 	src, node, f := expiryFixture(t, 2, 1)
-	f.change(func() { f.page = btcjson.ListExpiringResult{EndHeight: 2} })
+	f.change(func() {
+		f.page = btcjson.ListExpiringResult{EndHeight: 2, ExpiringUTXOs: []btcjson.ExpiringUTXOResult{}}
+	})
 	_, err := src.LoadExpiryOrdering(context.Background(), node, 10, 9, 10)
 	require.Error(t, err)
 	require.Zero(t, f.count("listexpiring"))

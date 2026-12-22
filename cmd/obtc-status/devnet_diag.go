@@ -394,9 +394,8 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 		return nil, fmt.Errorf("end height must be greater than or equal to start height")
 	}
 
-	var result btcjson.ListExpiringResult
-	args := []any{startHeight, endHeight, limit}
-	if err := caller.Call(ctx, "listexpiring", args, &result); err != nil {
+	result, err := fetchExpiryPage(ctx, caller, startHeight, endHeight, limit)
+	if err != nil {
 		return nil, err
 	}
 	after, err := readDiagnosticTip(ctx, caller, params)
@@ -406,7 +405,7 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 	if tip != after {
 		return nil, fmt.Errorf("chain tip changed while loading expiry rows")
 	}
-	candidates, err := validateExpiryPage(&result, startHeight, endHeight, limit, tip, ep)
+	candidates, err := validateExpiryPage(result, startHeight, endHeight, limit, tip, ep)
 	if err != nil {
 		return nil, err
 	}
