@@ -2237,15 +2237,6 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 	case <-s.quit:
 	}
 
-	if sp.VerAckReceived() {
-		// Evict any remaining orphans that were sent by the peer.
-		numEvicted := s.txMemPool.RemoveOrphansByTag(mempool.Tag(sp.ID()))
-		if numEvicted > 0 {
-			txmpLog.Debugf("Evicted %d %s from peer %v (id %d)",
-				numEvicted, pickNoun(numEvicted, "orphan",
-					"orphans"), sp, sp.ID())
-		}
-	}
 	close(sp.quit)
 }
 

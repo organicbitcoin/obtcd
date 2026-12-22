@@ -567,6 +567,10 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	log.Infof("Lost peer %s", peer)
 
+	// A disconnect can arrive while a queued tx is still being
+	// processed. Evict on this handler after all earlier submissions.
+	sm.removePeerOrphans(state)
+
 	retries := sm.clearRequestedState(state)
 
 	if peer == sm.syncPeer.Load() {
@@ -575,6 +579,15 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 		sm.updateSyncPeer(false)
 	}
 	sm.retryInventory(retries)
+}
+
+func (sm *SyncManager) removePeerOrphans(state *peerSyncState) {
+	if sm.txMemPool == nil || state.id == 0 {
+		return
+	}
+	if n := sm.txMemPool.RemoveOrphansByTag(mempool.Tag(state.id)); n > 0 {
+		log.Debugf("Evicted %d orphan transactions for peer %d", n, state.id)
+	}
 }
 
 // Group retries by source so a disconnect or a batch of notfound

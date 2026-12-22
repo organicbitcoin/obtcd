@@ -1,0 +1,46 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package netsync
+
+import (
+	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/mempool"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+// The network can disconnect while a transaction is still in the queue.
+// Cleanup must run after the transaction and keep unrelated orphans.
+func TestQueuedOrphanCleanup(t *testing.T) {
+	sm := shutdownTestManager(t, 6)
+	peer, _ := createConnectedSyncPeer(t, sm.chainParams, 0, wire.SFNodeWitness, "127.0.0.1:19001")
+	newReorgPool(sm, func() int32 { return 1 })
+	sm.Start()
+	t.Cleanup(func() { require.NoError(t, sm.Stop()) })
+	sm.NewPeer(peer)
+	resume := sm.Pause()
+	keep := reorgSpend(wire.OutPoint{Index: 1}, 50000)
+	_, err := sm.txMemPool.ProcessTransaction(keep, true, false, 0)
+	require.NoError(t, err)
+	drop := reorgSpend(wire.OutPoint{Index: 2}, 50000)
+	done := make(chan struct{}, 1)
+	sm.QueueTx(drop, peer, done)
+	peer.Disconnect()
+	require.Zero(t, sm.txMemPool.RemoveOrphansByTag(mempool.Tag(peer.ID())))
+	sm.DonePeer(peer)
+	close(resume)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued transaction was not processed")
+	}
+	resume = sm.Pause()
+	defer close(resume)
+	require.Empty(t, sm.peerStates)
+	require.Zero(t, len(sm.rejectedTxns))
+	require.True(t, sm.txMemPool.IsOrphanInPool(keep.Hash()))
+	require.False(t, sm.txMemPool.HaveTransaction(drop.Hash()))
+}
