@@ -106,3 +106,46 @@ func TestRecentBlocksNoPartialOrMixedHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestRecentBlocksInconsistentParents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tip  int
+		prev []string
+		ok   bool
+	}{
+		{"genesis null", 0, []string{""}, true},
+		{"genesis zero", 0, []string{strings.Repeat("0", 64)}, true},
+		{"genesis nonzero", 0, []string{strings.Repeat("c", 64)}, false},
+		{"parent cycle", 4, []string{strings.Repeat("b", 64), "tip", strings.Repeat("c", 64)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, node, f := diagnosticsFixture(t, tc.tip)
+			tip := f.blocks[tc.tip].BlockHash().String()
+			f.change(func() {
+				f.intercept = func(method string, n int, v any) any {
+					if method != "getblock" {
+						return v
+					}
+					parent := tc.prev[n-1]
+					hash := tip
+					if n > 1 {
+						hash = tc.prev[n-2]
+					}
+					if hash == "tip" {
+						hash = tip
+					}
+					if parent == "tip" {
+						parent = tip
+					}
+					return map[string]any{"hash": hash, "height": tc.tip - n + 1, "previousblockhash": parent}
+				}
+			})
+			view := rpcDevnetBlockFetcher{cfg: src.cfg}
+			rows, err := view.FetchRecentBlocks(context.Background(), node, len(tc.prev), devnetBlockViewModeRPC)
+			if tc.ok && (err != nil || len(rows) != len(tc.prev)) || !tc.ok && (err == nil || rows != nil) {
+				t.Fatalf("rows=%d err=%v", len(rows), err)
+			}
+		})
+	}
+}

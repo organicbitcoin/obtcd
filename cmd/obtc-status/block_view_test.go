@@ -66,6 +66,8 @@ func TestVerboseBlockViewChecksIdentityAndPreservesNumbers(t *testing.T) {
 		{"missing height", map[string]any{"hash": id, "previousblockhash": prev}, false},
 		{"missing previous", map[string]any{"hash": id, "height": 1}, false},
 		{"invalid previous", map[string]any{"hash": id, "height": 1, "previousblockhash": "00"}, false},
+		{"self parent", map[string]any{"hash": id, "height": 1, "previousblockhash": id}, false},
+		{"zero parent above genesis", map[string]any{"hash": id, "height": 1, "previousblockhash": strings.Repeat("0", 64)}, false},
 		{"not object", "text", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
@@ -244,36 +245,55 @@ func (f *rpcDevnetBlockFetcher) FetchRecentBlocks(ctx context.Context, node devn
 	if err != nil {
 		return nil, err
 	}
-	// Walk a single ancestry. Independent height lookups can combine
-	// blocks from different branches if the node reorganizes mid-page.
 	limit = max(1, min(50, limit))
-	count := min(int64(limit), tip.height+1)
-	blocks := make([]devnetBlockListItem, 0, count)
-	ref := blockRef{hash: tip.hash, height: tip.height}
-	for range count {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if ref.height == 0 && ref.hash != params.GenesisHash.String() {
-			return nil, fmt.Errorf("unexpected genesis for %s", params.Name)
-		}
+	blocks := make([]devnetBlockListItem, 0, limit)
+	err = walkRecentBlocks(ctx, caller, params, tip, limit, func(ref blockRef) (string, error) {
 		payload, parent, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		blocks = append(blocks, devnetBlockListItem{
 			Height: ref.height, Hash: ref.hash, PrettyJSON: payload,
 		})
+		return parent, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return blocks, nil
+}
+
+// Follow parents from a single tip. Independent height lookups can combine
+// blocks from different branches if the node reorganizes mid-page. Callers
+// discard any collected rows on error, including a failed final tip check.
+func walkRecentBlocks(ctx context.Context, caller rpcCaller, params *chaincfg.Params, tip diagnosticTip, limit int, visit func(blockRef) (string, error)) error {
+	ref := blockRef{hash: tip.hash, height: tip.height}
+	seen := make(map[string]struct{})
+	for range min(int64(limit), tip.height+1) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ref.height == 0 && ref.hash != params.GenesisHash.String() {
+			return fmt.Errorf("unexpected genesis for %s", params.Name)
+		}
+		seen[ref.hash] = struct{}{}
+		parent, err := visit(ref)
+		if err != nil {
+			return err
+		}
+		if _, repeat := seen[parent]; repeat {
+			return fmt.Errorf("repeated block %s in recent history", parent)
+		}
 		ref = blockRef{hash: parent, height: ref.height - 1}
 	}
 	after, err := readDiagnosticTip(ctx, caller, params)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if after != tip {
-		return nil, fmt.Errorf("chain tip changed while loading recent blocks")
+		return fmt.Errorf("chain tip changed while loading recent blocks")
 	}
-	return blocks, nil
+	return nil
 }
 
 func checkedBlockHash(value string) (string, error) {
@@ -331,9 +351,21 @@ func fetchPrettyBlockJSON(ctx context.Context, caller rpcCaller, ref blockRef, m
 		return string(payload), block.Header.PrevBlock.String(), err
 	}
 
+	raw, parent, err := fetchVerboseBlock(ctx, caller, ref)
+	if err != nil {
+		return "", "", err
+	}
+	var payload bytes.Buffer
+	if err := json.Indent(&payload, raw, "", "  "); err != nil {
+		return "", "", err
+	}
+	return payload.String(), parent, nil
+}
+
+func fetchVerboseBlock(ctx context.Context, caller rpcCaller, ref blockRef) (json.RawMessage, string, error) {
 	var raw json.RawMessage
 	if err := caller.Call(ctx, "getblock", []any{ref.hash, 2}, &raw); err != nil {
-		return "", "", err
+		return nil, "", err
 	}
 	var meta struct {
 		Hash         string `json:"hash"`
@@ -341,27 +373,27 @@ func fetchPrettyBlockJSON(ctx context.Context, caller rpcCaller, ref blockRef, m
 		PreviousHash string `json:"previousblockhash"`
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
-		return "", "", fmt.Errorf("decode verbose block: %w", err)
+		return nil, "", fmt.Errorf("decode verbose block: %w", err)
 	}
 	if hash, err := checkedBlockHash(meta.Hash); err != nil || hash != ref.hash {
-		return "", "", fmt.Errorf("block does not match requested hash %s", ref.hash)
+		return nil, "", fmt.Errorf("block does not match requested hash %s", ref.hash)
 	}
 	if meta.Height == nil || *meta.Height < 0 || (ref.height >= 0 && int64(*meta.Height) != ref.height) {
-		return "", "", fmt.Errorf("inconsistent block height for %s", ref.hash)
+		return nil, "", fmt.Errorf("inconsistent block height for %s", ref.hash)
 	}
 	parent := meta.PreviousHash
 	if *meta.Height > 0 || parent != "" {
 		var err error
 		parent, err = checkedBlockHash(parent)
 		if err != nil {
-			return "", "", fmt.Errorf("invalid parent of %s: %w", ref.hash, err)
+			return nil, "", fmt.Errorf("invalid parent of %s: %w", ref.hash, err)
 		}
 	}
-	var payload bytes.Buffer
-	if err := json.Indent(&payload, raw, "", "  "); err != nil {
-		return "", "", err
+	noParent := parent == "" || parent == (chainhash.Hash{}).String()
+	if (*meta.Height == 0) != noParent || parent == ref.hash {
+		return nil, "", fmt.Errorf("inconsistent parent of %s at height %d", ref.hash, *meta.Height)
 	}
-	return payload.String(), parent, nil
+	return raw, parent, nil
 }
 
 type rawBlockJSON struct {
