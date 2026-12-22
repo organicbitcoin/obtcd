@@ -32,6 +32,7 @@ import (
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/mempool"
+	"github.com/btcsuite/btcd/netsync"
 	"github.com/btcsuite/btcd/peer"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/go-socks/socks"
@@ -414,12 +415,9 @@ func fileExists(name string) bool {
 // validateResourceLimits checks derived values in the units used by the
 // server. Zero retains its existing meaning for each setting.
 func (cfg *config) validateResourceLimits() error {
-	// Peer counts are reported as int32. The sync manager also uses a
-	// channel sized to three times the peer count.
-	maxPeers := min(math.MaxInt32, math.MaxInt/3)
 	switch {
-	case cfg.MaxPeers < 0 || cfg.MaxPeers > maxPeers:
-		return fmt.Errorf("maxpeers must be between 0 and %d", maxPeers)
+	case cfg.MaxPeers < 0 || cfg.MaxPeers > netsync.MaxPeerCount:
+		return fmt.Errorf("maxpeers must be between 0 and %d", netsync.MaxPeerCount)
 	case cfg.RPCMaxClients < 0:
 		return errors.New("rpcmaxclients must be non-negative")
 	case cfg.RPCMaxWebsockets < 0:

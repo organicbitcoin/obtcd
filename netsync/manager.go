@@ -8,6 +8,7 @@ import (
 	"container/list"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"sync"
@@ -25,6 +26,11 @@ import (
 )
 
 const (
+	// MaxPeerCount keeps peer counts representable in RPC reports
+	// and the sync queue length representable on 32-bit platforms.
+	MaxPeerCount    = min(math.MaxInt32, math.MaxInt/messagesPerPeer)
+	messagesPerPeer = 3
+
 	// minInFlightBlocks is the minimum number of blocks that should be
 	// in the request queue for headers-first mode before requesting
 	// more.
@@ -1804,18 +1810,28 @@ func (sm *SyncManager) Pause() chan<- struct{} {
 // New constructs a new SyncManager. Use Start to begin processing asynchronous
 // block, tx, and inv updates.
 func New(config *Config) (*SyncManager, error) {
+	if config == nil || config.Chain == nil {
+		return nil, errors.New("sync manager requires a chain")
+	}
+	if config.MaxPeers < 0 || config.MaxPeers > MaxPeerCount {
+		return nil, fmt.Errorf("maxpeers must be between 0 and %d", MaxPeerCount)
+	}
+	params := config.ChainParams
+	if params == nil {
+		params = config.Chain.ChainParams()
+	}
 	sm := SyncManager{
 		peerNotifier:       config.PeerNotifier,
 		chain:              config.Chain,
 		txMemPool:          config.TxMemPool,
-		chainParams:        config.ChainParams,
+		chainParams:        params,
 		disableCheckpoints: config.DisableCheckpoints,
 		rejectedTxns:       make(map[chainhash.Hash]struct{}),
 		requestedTxns:      make(requestOwners),
 		requestedBlocks:    make(requestOwners),
 		peerStates:         make(map[*peerpkg.Peer]*peerSyncState),
 		progressLogger:     newBlockProgressLogger("Processed", log),
-		msgChan:            make(chan interface{}, config.MaxPeers*3),
+		msgChan:            make(chan interface{}, config.MaxPeers*messagesPerPeer),
 		headerList:         list.New(),
 		quit:               make(chan struct{}),
 		feeEstimator:       config.FeeEstimator,
