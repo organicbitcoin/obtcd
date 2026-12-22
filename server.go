@@ -724,11 +724,10 @@ func (sp *serverPeer) OnHeaders(_ *peer.Peer, msg *wire.MsgHeaders) {
 // OnGetData is invoked when a peer receives a getdata bitcoin message and is
 // used to deliver block and transaction information.
 func (sp *serverPeer) OnGetData(_ *peer.Peer, msg *wire.MsgGetData) {
-	// failedMsg is an inventory that stores all the failed msgs - either
-	// the msg is an unknown type, or there's an error processing it.
-	failedMsg := wire.NewMsgNotFound()
-
 	length := len(msg.InvList)
+	if length == 0 {
+		return
+	}
 
 	// A decaying ban score increase is applied to prevent exhausting
 	// resources with unusually large inventory queries.
@@ -743,81 +742,69 @@ func (sp *serverPeer) OnGetData(_ *peer.Peer, msg *wire.MsgGetData) {
 		return
 	}
 
-	// We wait on this wait channel periodically to prevent queuing far
-	// more data than we can send in a reasonable time, wasting memory. The
-	// waiting occurs after the database fetch for the next one to provide
-	// a little pipelining.
-
-	// We now create a doneChans with a size of 5, which essentially
-	// behaves like a semaphore that allows 5 goroutines to be running at
-	// the same time.
-	const numBuffered = 5
-	doneChans := make([]chan struct{}, 0, numBuffered)
-
-	for i, iv := range msg.InvList {
-		// doneChan behaves like a semaphore - every time a msg is
-		// processed, either succeeded or failed, a signal is sent to
-		// this doneChan.
-		doneChan := make(chan struct{}, 1)
-
-		// Add this doneChan for tracking.
-		doneChans = append(doneChans, doneChan)
-
-		err := sp.server.pushInventory(sp, iv, doneChan)
-		if err != nil {
-			failedMsg.AddInvVect(iv)
-		}
-
-		// Move to the next item if we haven't processed 5 times yet.
-		if (i+1)%numBuffered != 0 {
-			continue
-		}
-
-		// Empty all the slots.
-		for _, dc := range doneChans {
+	// Each request completes exactly once, including lookup failures
+	// and filtered blocks with no response. A single buffered channel has
+	// room for every outstanding completion even if shutdown ends the wait.
+	const window = 5
+	done := make(chan struct{}, window)
+	disconnected := sp.DisconnectNotify()
+	pending := 0
+	wait := func() bool {
+		for pending > 0 {
+			// A synchronous lookup failure or filtered request
+			// already completed before we entered the wait.
 			select {
-			// NOTE: We always expect am empty struct to be sent to
-			// this doneChan, even when `pushInventory` failed.
-			case <-dc:
+			case <-done:
+				pending--
+				continue
+			default:
+			}
 
-			// Exit if the server is shutting down.
+			select {
+			case <-done:
+				pending--
+			case <-disconnected:
+				return false
 			case <-sp.quit:
-				peerLog.Debug("Server shutting down in " +
-					"OnGetData")
+				return false
+			case <-sp.server.quit:
+				return false
+			}
+		}
+		return true
+	}
 
+	stopped := func() bool {
+		return interruptRequested(disconnected) || interruptRequested(sp.quit) ||
+			interruptRequested(sp.server.quit)
+	}
+	var failed *wire.MsgNotFound
+	for _, iv := range msg.InvList {
+		// Avoid opening more database transactions for a closed peer.
+		if stopped() {
+			return
+		}
+		if err := sp.server.pushInventory(sp, iv, done); err != nil {
+			if failed == nil {
+				failed = &wire.MsgNotFound{}
+			}
+			if err := failed.AddInvVect(iv); err != nil {
+				peerLog.Warnf("Cannot build notfound response: %v", err)
 				return
 			}
 		}
-
-		// Re-initialize the done chans.
-		doneChans = make([]chan struct{}, 0, numBuffered)
-	}
-
-	if len(failedMsg.InvList) != 0 {
-		doneChan := make(chan struct{}, 1)
-
-		// Add this doneChan for tracking.
-		doneChans = append(doneChans, doneChan)
-
-		// Send the failed msgs.
-		sp.QueueMessage(failedMsg, doneChan)
-	}
-
-	// Wait for messages to be sent. We can send quite a lot of data at
-	// this point and this will keep the peer busy for a decent amount of
-	// time. We don't process anything else by them in this time so that we
-	// have an idea of when we should hear back from them - else the idle
-	// timeout could fire when we were only half done sending the blocks.
-	for _, dc := range doneChans {
-		select {
-		case <-dc:
-
-		// Exit if the server is shutting down.
-		case <-sp.quit:
-			peerLog.Debug("Server shutting down in OnGetData")
+		pending++
+		if pending == window && !wait() {
 			return
 		}
 	}
+
+	// A partial window always has room for the final notfound reply.
+	if failed != nil && !stopped() {
+		sp.QueueMessage(failed, done)
+		pending++
+	}
+	wait()
 }
 
 // pushInventory sends the requested inventory to the given peer.
