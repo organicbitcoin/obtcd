@@ -29,24 +29,23 @@ type MsgAddr struct {
 
 // AddAddress adds a known active peer to the message.
 func (msg *MsgAddr) AddAddress(na *NetAddress) error {
-	if len(msg.AddrList)+1 > MaxAddrPerMsg {
-		str := fmt.Sprintf("too many addresses in message [max %v]",
-			MaxAddrPerMsg)
-		return messageError("MsgAddr.AddAddress", str)
-	}
-
-	msg.AddrList = append(msg.AddrList, na)
-	return nil
+	return msg.AddAddresses(na)
 }
 
-// AddAddresses adds multiple known active peers to the message.
+// AddAddresses adds multiple known active peers to the message. An invalid
+// batch leaves the list unchanged.
 func (msg *MsgAddr) AddAddresses(netAddrs ...*NetAddress) error {
+	if len(netAddrs) > MaxAddrPerMsg-len(msg.AddrList) {
+		str := fmt.Sprintf("too many addresses in message [max %v]",
+			MaxAddrPerMsg)
+		return messageError("MsgAddr.AddAddresses", str)
+	}
 	for _, na := range netAddrs {
-		err := msg.AddAddress(na)
-		if err != nil {
-			return err
+		if na == nil {
+			return messageError("MsgAddr.AddAddresses", "nil address")
 		}
 	}
+	msg.AddrList = append(msg.AddrList, netAddrs...)
 	return nil
 }
 
@@ -94,12 +93,17 @@ func (msg *MsgAddr) BtcEncode(w io.Writer, pver uint32, enc MessageEncoding) err
 		str := fmt.Sprintf("too many addresses for message of "+
 			"protocol version %v [count %v, max 1]", pver, count)
 		return messageError("MsgAddr.BtcEncode", str)
-
 	}
 	if count > MaxAddrPerMsg {
 		str := fmt.Sprintf("too many addresses for message "+
 			"[count %v, max %v]", count, MaxAddrPerMsg)
 		return messageError("MsgAddr.BtcEncode", str)
+	}
+
+	for _, na := range msg.AddrList {
+		if na == nil {
+			return messageError("MsgAddr.BtcEncode", "nil address")
+		}
 	}
 
 	err := WriteVarInt(w, pver, uint64(count))

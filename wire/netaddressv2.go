@@ -199,8 +199,32 @@ func NetAddressV2FromBytes(timestamp time.Time, services ServiceFlag,
 	}
 }
 
+// wireAddress returns the network and raw bytes for a supported address.
+// Callers can check the entire list before writing the message prefix.
+func (na *NetAddressV2) wireAddress() (networkID, []byte) {
+	if na == nil {
+		return 0, nil
+	}
+	switch a := na.Addr.(type) {
+	case *ipv4Addr:
+		return a.netID, a.addr[:]
+	case *ipv6Addr:
+		return a.netID, a.addr[:]
+	case *torv2Addr:
+		return a.netID, a.addr[:]
+	case *torv3Addr:
+		return a.netID, a.addr[:]
+	default:
+		return 0, nil
+	}
+}
+
 // writeNetAddressV2 writes a NetAddressV2 to a writer.
 func writeNetAddressV2(w io.Writer, pver uint32, na *NetAddressV2) error {
+	netID, address := na.wireAddress()
+	if address == nil {
+		return messageError("writeNetAddressV2", "unexpected address type")
+	}
 	err := writeElement(w, uint32(na.Timestamp.Unix()))
 	if err != nil {
 		return err
@@ -208,29 +232,6 @@ func writeNetAddressV2(w io.Writer, pver uint32, na *NetAddressV2) error {
 
 	if err := WriteVarInt(w, pver, uint64(na.Services)); err != nil {
 		return err
-	}
-
-	var (
-		netID   networkID
-		address []byte
-	)
-
-	switch a := na.Addr.(type) {
-	case *ipv4Addr:
-		netID = a.netID
-		address = a.addr[:]
-	case *ipv6Addr:
-		netID = a.netID
-		address = a.addr[:]
-	case *torv2Addr:
-		netID = a.netID
-		address = a.addr[:]
-	case *torv3Addr:
-		netID = a.netID
-		address = a.addr[:]
-	default:
-		// This should not occur.
-		return fmt.Errorf("unexpected address type")
 	}
 
 	if err := writeElement(w, netID); err != nil {

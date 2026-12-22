@@ -67,6 +67,12 @@ func (m *MsgAddrV2) BtcEncode(w io.Writer, pver uint32,
 		return messageError("MsgAddrV2.BtcEncode", str)
 	}
 
+	for _, na := range m.AddrList {
+		if _, address := na.wireAddress(); address == nil {
+			return messageError("MsgAddrV2.BtcEncode", "missing or unsupported address")
+		}
+	}
+
 	err := WriteVarInt(w, pver, uint64(count))
 	if err != nil {
 		return err

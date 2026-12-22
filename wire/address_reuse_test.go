@@ -69,3 +69,43 @@ func TestSkipUnknownAddressAndContinue(t *testing.T) {
 	require.Equal(t, "192.0.2.2", msg.AddrList[1].Addr.String())
 	require.Equal(t, uint16(8334), msg.AddrList[1].Port)
 }
+
+func TestAddressBatchValidation(t *testing.T) {
+	msg := NewMsgAddr()
+	addr := &NetAddress{}
+	require.Error(t, msg.AddAddress(nil))
+	require.Error(t, msg.AddAddresses(addr, nil, addr))
+	require.Empty(t, msg.AddrList)
+	for i := 0; i < MaxAddrPerMsg-1; i++ {
+		require.NoError(t, msg.AddAddress(addr))
+	}
+	require.Error(t, msg.AddAddresses(addr, addr))
+	require.Len(t, msg.AddrList, MaxAddrPerMsg-1)
+	require.NoError(t, msg.AddAddresses(addr))
+	require.NoError(t, msg.AddAddresses())
+	require.Len(t, msg.AddrList, MaxAddrPerMsg)
+	var buf bytes.Buffer
+	// A non-nil legacy entry with an unspecified IP still encodes as all zeroes.
+	require.NoError(t, msg.BtcEncode(&buf, ProtocolVersion, BaseEncoding))
+	require.Equal(t, 3+MaxAddrPerMsg*int(maxNetAddressPayload(ProtocolVersion)), buf.Len())
+}
+
+func TestIncompleteAddressEncoding(t *testing.T) {
+	good := NetAddressV2FromBytes(time.Unix(1, 0), 0, net.ParseIP("192.0.2.1"), 8333)
+	for name, msg := range map[string]Message{
+		"nil legacy":          &MsgAddr{[]*NetAddress{good.ToLegacy(), nil}},
+		"nil v2":              &MsgAddrV2{[]*NetAddressV2{good, nil}},
+		"missing network":     &MsgAddrV2{[]*NetAddressV2{good, {}}},
+		"unsupported network": &MsgAddrV2{[]*NetAddressV2{good, {Addr: &net.TCPAddr{}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			var err error
+			require.NotPanics(t, func() {
+				err = msg.BtcEncode(&buf, ProtocolVersion, BaseEncoding)
+			})
+			require.ErrorAs(t, err, new(*MessageError))
+			require.Zero(t, buf.Len())
+		})
+	}
+}
