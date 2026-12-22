@@ -3,7 +3,12 @@
 
 package ffldb
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+
+	"github.com/btcsuite/btcd/database"
+)
 
 // Each committed prune closes one group of read snapshots. Later readers
 // cannot see the deleted block locations and should not delay file removal.
@@ -43,7 +48,12 @@ func (p *pruneState) release(store *blockStore, group *pruneReaders) {
 func (p *pruneState) scan(store *blockStore) (int, int, uint32, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return scanBlockFiles(store.basePath)
+	first, last, size, err := scanBlockFiles(store.basePath)
+	if err == nil && first > int(p.nextFile) {
+		desc := fmt.Sprintf("missing retained block file %d before file %d", p.nextFile, first)
+		return 0, 0, 0, makeDbErr(database.ErrCorruption, desc, nil)
+	}
+	return first, last, size, err
 }
 
 func (p *pruneState) covers(end uint32) bool {

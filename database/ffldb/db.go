@@ -1910,6 +1910,20 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 	if err != nil {
 		return nil, err
 	}
+	// The writer owns this cursor. Pending appends have not touched
+	// disk yet, so a missing or shortened tail means the retained
+	// block data changed independently of this transaction.
+	wc := tx.db.store.writeCursor
+	empty := last < 0 && wc.curFileNum == 0 && wc.curOffset == 0
+	if !empty && (last < int(wc.curFileNum) ||
+		last == int(wc.curFileNum) && lastFileSize < wc.curOffset) {
+		desc := fmt.Sprintf("incomplete block data at file %d, offset %d", wc.curFileNum, wc.curOffset)
+		return nil, makeDbErr(database.ErrCorruption, desc, nil)
+	}
+	if last > int(wc.curFileNum) {
+		return nil, makeDbErr(database.ErrDriverSpecific,
+			"reopen database to reconcile uncommitted block files before pruning", nil)
+	}
 
 	// If we have no files on disk or just a single file on disk, return early.
 	if first == last {
