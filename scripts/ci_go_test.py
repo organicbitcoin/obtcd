@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The OBTC developers
 # Use of this source code is governed by an ISC license.
 
-"""Render go test -json output and require actual test execution on Linux CI."""
+"""Run tagged suites and verify go test -json results against Go's inventory."""
 
 import argparse
 from collections import Counter
@@ -50,6 +50,23 @@ def module_directories(root):
     }
 
 
+def run_tagged(tag):
+    """Run node harness packages serially and stream a module-labelled report."""
+    found = False
+    for module, packages in tagged_packages(tag):
+        found = True
+        print("Go module", module, flush=True)
+        command = ["go", "test", "-mod=readonly", "-p", "1", "-tags=" + tag,
+                   "-count=1", "-timeout=20m", "-json", *packages]
+        result = subprocess.run(command, cwd=module)
+        if result.returncode:
+            return result.returncode
+    if not found:
+        print("No test packages found for tag", tag, file=sys.stderr)
+        return 1
+    return 0
+
+
 def listed_tests(module, packages, *flags):
     """Let Go select runnable tests, fuzz targets and examples with output."""
     cmd = ["go", "test", "-mod=readonly", "-json", "-list", "^(Test|Fuzz|Example)",
@@ -77,7 +94,13 @@ def main():
                        help="verify every selected top-level test in every Go module")
     scope.add_argument("--check-tag", metavar="TAG",
                        help="require tests in every package that gains tests under TAG")
+    scope.add_argument("--run-tag", metavar="TAG",
+                       help="emit go test -json for all packages that gain tests under TAG")
     args = parser.parse_args()
+    if args.run_tag:
+        if args.require:
+            parser.error("--require belongs on the report checker")
+        return run_tagged(args.run_tag)
     missing = set(args.require)
     observed = Counter()
     running = set()

@@ -104,11 +104,8 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", calls)
         self.assertIn("make check-operator-tests", calls)
-        rpc_test = next(line for line in calls.splitlines() if "-tags=rpctest" in line)
-        self.assertIn("go test -p 1 -tags=rpctest", rpc_test)
-        self.assertIn("-json", rpc_test.split())
-        for package in ("./integration/...", "./cmd/devnetsim", "./cmd/obtc-status"):
-            self.assertIn(package, rpc_test.split())
+        rpc_test = "python3 -u scripts/ci_go_test.py --run-tag rpctest"
+        self.assertIn(rpc_test, calls)
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: " + rpc_test, workflow_text)
@@ -134,7 +131,7 @@ class RunnerTests(unittest.TestCase):
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
-            ("go test -p 1 -tags=rpctest", "RPC integration (rpctest)"),
+            ("python3 -u scripts/ci_go_test.py --run-tag", "RPC integration (rpctest)"),
             ("go vet", "Code quality"),
             ("gofmt", "Code quality"),
         ):
@@ -367,6 +364,21 @@ func TestB(t *testing.T) {}
             run, summary = self.invoke([parent, "Go module child", nested], *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 2 top-level tests", summary)
+
+            # Run the actual tagged binaries, including the nested one.
+            events = subprocess.run(
+                ["python3", str(ROOT / "scripts" / "ci_go_test.py"), "--run-tag", "rpctest"],
+                cwd=temp, env=dict(os.environ, GOWORK="off"), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
+            )
+            self.assertEqual(events.returncode, 0, events.stderr)
+            self.assertIn("Go module child", events.stdout)
+            run, summary = self.invoke(events.stdout.splitlines(), *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 2 top-level tests", summary)
+            run, _ = self.invoke([], "--run-tag", "absent", cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("No test packages", run.stdout)
 
     def test_tagged_package_coverage(self):
         # Ask the Go tool to select files. Include an external test package,

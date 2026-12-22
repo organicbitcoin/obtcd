@@ -243,7 +243,7 @@ job_rpctest() {
     run_cmd "Building btcd for rpctest harness" go build -o btcd . || return 1
 
     print_status "Running rpctest integration suite"
-    go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -v -json |
+    python3 -u scripts/ci_go_test.py --run-tag rpctest |
         python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC || return 1
 }
 
