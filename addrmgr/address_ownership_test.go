@@ -5,6 +5,7 @@ package addrmgr
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -73,5 +74,46 @@ func BenchmarkAddressCacheSnapshot(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestConcurrentAddressSamples(t *testing.T) {
+	a := New(t.TempDir(), nil)
+	now := time.Now().Truncate(time.Second)
+	addresses := make([]*wire.NetAddressV2, 32)
+	for i := range addresses {
+		na := bucketAddress(i, now)
+		a.AddAddress(na, na)
+		addresses[i] = na
+	}
+	var wg sync.WaitGroup
+	begin := make(chan struct{})
+	for i := range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-begin
+			for _, na := range addresses {
+				if i%2 == 0 {
+					a.SetServices(na, wire.SFNodeWitness)
+					a.Attempt(na)
+					continue
+				}
+				sample := a.AddressCache()
+				if len(sample) != len(addresses)*getAddrPercent/100 {
+					t.Errorf("unexpected sample size %d", len(sample))
+				}
+				for _, item := range sample {
+					item.Port = 1
+				}
+			}
+		}()
+	}
+	close(begin)
+	wg.Wait()
+	for _, na := range addresses {
+		got := a.find(na).NetAddress()
+		require.Equal(t, na.Port, got.Port)
+		require.Equal(t, wire.SFNodeWitness, got.Services)
 	}
 }

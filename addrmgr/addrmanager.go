@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	randv2 "math/rand/v2"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -470,52 +471,44 @@ func (a *AddrManager) NeedMoreAddresses() bool {
 // AddressCache returns a random sample of known addresses. Callers may
 // edit the returned records without changing the manager's index.
 func (a *AddrManager) AddressCache() []*wire.NetAddressV2 {
-	allAddr := a.getAddresses()
-
-	numAddresses := len(allAddr) * getAddrPercent / 100
-	if numAddresses > getAddrMax {
-		numAddresses = getAddrMax
-	}
-
-	// Fisher-Yates shuffle the array. We only need to do the first
-	// `numAddresses' since we are throwing the rest.
-	for i := 0; i < numAddresses; i++ {
-		// pick a number between current index and the end
-		j := rand.Intn(len(allAddr)-i) + i
-		allAddr[i], allAddr[j] = allAddr[j], allAddr[i]
-	}
-
-	if numAddresses == 0 {
+	selected := a.sampleAddresses()
+	if len(selected) == 0 {
 		return nil
 	}
 
-	// Copy only the chosen records and release references to the rest.
-	values := make([]wire.NetAddressV2, numAddresses)
-	selected := make([]*wire.NetAddressV2, numAddresses)
-	for i := range selected {
-		values[i] = *allAddr[i]
+	// Copy only the chosen records after releasing the read lock.
+	values := make([]wire.NetAddressV2, len(selected))
+	for i, addr := range selected {
+		values[i] = *addr
 		selected[i] = &values[i]
 	}
+	randv2.Shuffle(len(selected), func(i, j int) {
+		selected[i], selected[j] = selected[j], selected[i]
+	})
 	return selected
 }
 
-// getAddresses returns all of the addresses currently found within the
-// manager's address cache.
-func (a *AddrManager) getAddresses() []*wire.NetAddressV2 {
+// sampleAddresses uses reservoir sampling to limit the temporary storage
+// to the response size. Indexed addresses are immutable once published.
+func (a *AddrManager) sampleAddresses() []*wire.NetAddressV2 {
 	a.mtx.RLock()
 	defer a.mtx.RUnlock()
 
-	addrIndexLen := len(a.addrIndex)
-	if addrIndexLen == 0 {
+	n := min(len(a.addrIndex)*getAddrPercent/100, getAddrMax)
+	if n == 0 {
 		return nil
 	}
-
-	addrs := make([]*wire.NetAddressV2, 0, addrIndexLen)
-	for _, v := range a.addrIndex {
-		addrs = append(addrs, v.na)
+	selected := make([]*wire.NetAddressV2, n)
+	i := 0
+	for _, ka := range a.addrIndex {
+		if i < n {
+			selected[i] = ka.na
+		} else if j := randv2.IntN(i + 1); j < n {
+			selected[j] = ka.na
+		}
+		i++
 	}
-
-	return addrs
+	return selected
 }
 
 // initBuckets allocates the address index and its empty bucket tables.
