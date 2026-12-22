@@ -266,3 +266,47 @@ func TestExpirySnapshotPinsFlushedChain(t *testing.T) {
 		return VerifyUTXOCheckpoint(tx, 9, hash)
 	}))
 }
+
+type countSnapshotViews struct {
+	database.DB
+	views int
+}
+
+func (db *countSnapshotViews) View(fn func(database.Tx) error) error {
+	db.views++
+	return db.DB.View(fn)
+}
+
+func TestExpirySnapshotUsesOneReadView(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 8, 1)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	db := &countSnapshotViews{DB: chain.db}
+	chain.db = db
+	source := NewExpiryChainAccessor(chain)
+	for _, stop := range []int{1, 4, 8, 0} {
+		db.views = 0
+		count := 0
+		hash, err := source.ForEachUTXOAtTip(8, func(op wire.OutPoint, h int32, amount int64) error {
+			count++
+			coinbase := blocks[h-1].MsgBlock().Transactions[0]
+			require.Equal(t, coinbase.TxHash(), op.Hash)
+			require.Equal(t, coinbase.TxOut[0].Value, amount)
+			if count == stop {
+				return errTestIndexAbort
+			}
+			return nil
+		})
+		require.Equal(t, 1, db.views)
+		if stop > 0 {
+			require.ErrorIs(t, err, errTestIndexAbort)
+			require.Equal(t, stop, count)
+			require.Zero(t, hash)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, 8, count)
+			require.Equal(t, *blocks[7].Hash(), hash)
+		}
+	}
+}
