@@ -19,7 +19,7 @@ func main() { os.Exit(runStatus(os.Args[1:], os.Stdout, os.Stderr, http.ListenAn
 func runStatus(args []string, out, errOut io.Writer, serve func(string, http.Handler) error) int {
 	printAndExit := func(message string) int {
 		if _, err := fmt.Fprintln(out, message); err != nil {
-			fmt.Fprintln(errOut, "write output:", err)
+			_, _ = fmt.Fprintln(errOut, "write output:", err)
 			return 1
 		}
 		return 0
@@ -30,7 +30,7 @@ func runStatus(args []string, out, errOut io.Writer, serve func(string, http.Han
 		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
 			return printAndExit(err.Error())
 		}
-		fmt.Fprintln(errOut, err)
+		_, _ = fmt.Fprintln(errOut, err)
 		return 2
 	}
 	if cfg.ShowVersion {
