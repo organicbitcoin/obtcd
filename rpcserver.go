@@ -350,6 +350,18 @@ func rpcDatabaseError(err error, context string) *btcjson.RPCError {
 	return btcjson.NewRPCError(btcjson.ErrRPCDatabase, context)
 }
 
+// A local processing error says nothing about whether a submission
+// satisfies the rules. Return an RPC error, not a rejection verdict.
+func rpcSubmissionError(err error, context string) *btcjson.RPCError {
+	var dbErr database.Error
+	var dbPtr *database.Error
+	if database.IsStorageUnavailable(err) || errors.As(err, &dbErr) || errors.As(err, &dbPtr) {
+		return rpcDatabaseError(err, context)
+	}
+	rpcsLog.Errorf("%s: %v", context, err)
+	return btcjson.NewRPCError(btcjson.ErrRPCVerify, context)
+}
+
 // rpcDecodeHexError is a convenience function for returning a nicely formatted
 // RPC error which indicates the provided hex string failed to decode.
 func rpcDecodeHexError(gotHex string) *btcjson.RPCError {
@@ -3628,7 +3640,11 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	// nodes.  This will in turn relay it to the network like normal.
 	isOrphan, err := s.cfg.SyncMgr.SubmitBlock(block, blockchain.BFNone)
 	if err != nil {
-		return fmt.Sprintf("rejected: %s", err.Error()), nil
+		var rule blockchain.RuleError
+		if errors.As(err, &rule) {
+			return fmt.Sprintf("rejected: %s", rule.Error()), nil
+		}
+		return nil, rpcSubmissionError(err, "Could not process submitted block")
 	}
 	if isOrphan {
 		// The node accepted the submission into its orphan pool. Keep

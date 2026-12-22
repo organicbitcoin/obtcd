@@ -161,3 +161,40 @@ func TestIndexedTransactionReadFailure(t *testing.T) {
 		requireQueryCode(t, err, btcjson.ErrRPCNoTxInfo)
 	}
 }
+
+func TestSubmitBlockStorageRetry(t *testing.T) {
+	block := generatePeerBlock(t)
+	data, err := messageToHex(block)
+	require.NoError(t, err)
+	cmd := btcjson.NewSubmitBlockCmd(data, nil)
+	db := &failNextUpdateDB{DB: startupDB(t), err: database.Error{
+		ErrorCode: database.ErrDriverSpecific, Description: "temporary block storage failure",
+	}}
+	cfg.DisableListen = true
+	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	s.Start()
+	t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+	require.Zero(t, s.ConnectedCount())
+	submit := func() (interface{}, error) { return handleSubmitBlock(s.rpcServer, cmd, nil) }
+
+	db.fail.Store(true)
+	got, err := submit()
+	require.False(t, db.fail.Load())
+	require.Equal(t, *activeNetParams.GenesisHash, s.chain.BestSnapshot().Hash)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.Nil(t, got)
+	got, err = submit()
+	require.NoError(t, err)
+	require.Nil(t, got)
+	require.Equal(t, block.BlockHash(), s.chain.BestSnapshot().Hash)
+
+	// Preserve the established reply for an actual rule rejection.
+	got, err = submit()
+	require.NoError(t, err)
+	require.Contains(t, got, "rejected:")
+	require.NoError(t, s.Stop())
+	got, err = submit()
+	requireQueryCode(t, err, btcjson.ErrRPCVerify)
+	require.Nil(t, got)
+}

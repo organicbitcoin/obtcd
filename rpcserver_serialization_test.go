@@ -66,10 +66,14 @@ func TestRPCSingleBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, result, "queued orphan submissions retain the RPC success response")
 	capture.orphan = false
-	capture.err = errors.New("block not accepted")
+	capture.err = blockchain.RuleError{ErrorCode: blockchain.ErrDuplicateBlock, Description: "block not accepted"}
 	result, err = submit(data)
 	require.NoError(t, err)
 	require.Equal(t, "rejected: block not accepted", result)
+	capture.err = errors.New("block processing interrupted")
+	result, err = submit(data)
+	require.Nil(t, result)
+	requireQueryCode(t, err, btcjson.ErrRPCVerify)
 	capture.err = nil
 	capture.submitted = nil
 
