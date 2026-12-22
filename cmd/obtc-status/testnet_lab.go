@@ -1300,6 +1300,12 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 		critNoBlock = int64(defaultLabNoBlockCritical.Seconds())
 	}
 
+	// The height spread alone cannot distinguish competing tips.
+	type sample struct {
+		name, hash string
+		reported   bool
+	}
+	tips := make(map[int32]sample)
 	for _, node := range snapshot.Nodes {
 		name := node.Node.Name
 		if name == "" {
@@ -1310,6 +1316,17 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 			continue
 		}
 		status := node.Snapshot
+		height, hash := status.Chain.Blocks, status.Chain.BestBlockHash
+		if hash != "" {
+			if first, ok := tips[height]; !ok {
+				tips[height] = sample{name: name, hash: hash}
+			} else if !first.reported && !strings.EqualFold(first.hash, hash) {
+				alerts = append(alerts, criticalAlert("node_tip_disagreement", "nodes",
+					fmt.Sprintf("%s and %s reported different tips at height %d", first.name, name, height)))
+				first.reported = true
+				tips[height] = first
+			}
+		}
 		if status.Chain.TipAgeSeconds > critNoBlock {
 			alerts = append(alerts, criticalAlert("node_stale_tip", name,
 				fmt.Sprintf("tip age %ds exceeds %ds", status.Chain.TipAgeSeconds, critNoBlock)))

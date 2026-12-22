@@ -76,3 +76,38 @@ func TestLabUnknownActivationNetwork(t *testing.T) {
 		t.Errorf("unexpected network alerts %+v", alerts)
 	}
 }
+
+func TestLabHashDisagreement(t *testing.T) {
+	a, b := labTipID, strings.Repeat("b", 64)
+	missing := labAlertNode("off", 101, b)
+	missing.Healthy = false
+	for _, tc := range []struct {
+		name      string
+		nodes     []labNodeSnapshot
+		conflicts int
+	}{
+		{"same tip", []labNodeSnapshot{labAlertNode("one", 101, a), labAlertNode("two", 101, a)}, 0},
+		{"case", []labNodeSnapshot{labAlertNode("one", 101, a), labAlertNode("two", 101, strings.ToUpper(a))}, 0},
+		{"other height", []labNodeSnapshot{labAlertNode("one", 101, a), labAlertNode("two", 102, b)}, 0},
+		{"offline", []labNodeSnapshot{labAlertNode("one", 101, a), missing}, 0},
+		{"same height different tips", []labNodeSnapshot{labAlertNode("one", 101, a), labAlertNode("two", 101, b)}, 1},
+		{"one conflict per height", []labNodeSnapshot{labAlertNode("first", 101, a), labAlertNode("two", 101, b), labAlertNode("three", 101, b), labAlertNode("four", 102, b), labAlertNode("five", 102, a)}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &testnetLabSnapshot{Network: "obtctestnet", Nodes: tc.nodes}
+			alerts := evaluateLabAlerts(s, &labManifest{})
+			var conflicts int
+			for _, alert := range alerts {
+				if alert.Code == "node_tip_disagreement" {
+					conflicts++
+					if alert.Severity != "critical" || !strings.Contains(alert.Message, "height 10") {
+						t.Errorf("incomplete alert %+v", alert)
+					}
+				}
+			}
+			if conflicts != tc.conflicts {
+				t.Errorf("wanted %d conflicts, got %+v", tc.conflicts, alerts)
+			}
+		})
+	}
+}
