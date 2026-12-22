@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
@@ -108,7 +109,7 @@ func (na *NetAddressV2) AddService(service ServiceFlag) {
 // ToLegacy attempts to convert a NetAddressV2 to a legacy NetAddress. This
 // only works for ipv4, ipv6, or torv2 addresses as they can be encoded with
 // the OnionCat encoding. If this method is called on a torv3 address, nil will
-// be returned.
+// be returned. The returned IP bytes are independent of the source address.
 func (na *NetAddressV2) ToLegacy() *NetAddress {
 	legacyNa := &NetAddress{
 		Timestamp: na.Timestamp,
@@ -118,9 +119,9 @@ func (na *NetAddressV2) ToLegacy() *NetAddress {
 
 	switch a := na.Addr.(type) {
 	case *ipv4Addr:
-		legacyNa.IP = a.addr[:]
+		legacyNa.IP = bytes.Clone(a.addr[:])
 	case *ipv6Addr:
-		legacyNa.IP = a.addr[:]
+		legacyNa.IP = bytes.Clone(a.addr[:])
 	case *torv2Addr:
 		legacyNa.IP = a.onionCatEncoding()
 	case *torv3Addr:
@@ -507,7 +508,7 @@ func (a *ipv6Addr) Network() string {
 
 // Compile-time constraints to check that ipv6Addr meets the net.Addr
 // interface.
-var _ net.Addr = (*ipv4Addr)(nil)
+var _ net.Addr = (*ipv6Addr)(nil)
 
 type torv2Addr struct {
 	addr  [torv2Size]byte
