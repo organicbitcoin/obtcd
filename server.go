@@ -2452,38 +2452,53 @@ func (s *server) rebroadcastHandler() {
 // Schedule each round after the previous round finishes. A slow relay
 // should not cause the next timer to fire during the current batch.
 func (s *server) rebroadcast(ticks <-chan time.Time, schedule func()) {
-	pendingInvs := make(map[wire.InvVect]interface{})
-	for {
+	pending := make(map[wire.InvVect]interface{})
+	var batch []wire.InvVect
+	for !interruptRequested(s.quit) {
+		// Enable a send only for an item still pending in this round.
+		// Keep accepting confirmations while the relay queue is full.
+		var send chan<- relayMsg
+		var next relayMsg
+		if len(batch) != 0 {
+			iv := batch[0]
+			data, ok := pending[iv]
+			// A confirmation can precede an RPC add, and evictions do
+			// not send confirmations. Only relay transactions we have.
+			if ok && iv.Type&^wire.InvWitnessFlag == wire.InvTypeTx &&
+				!s.txMemPool.IsTransactionInPool(&iv.Hash) {
+				delete(pending, iv)
+				ok = false
+			}
+			if !ok {
+				batch = batch[1:]
+				continue
+			}
+			send = s.relayInv
+			next = relayMsg{invVect: iv, data: data}
+		} else if batch != nil {
+			batch = nil
+			schedule()
+		}
+
 		select {
 		case riv := <-s.modifyRebroadcastInv:
 			switch msg := riv.(type) {
-			// Incoming InvVects are added to our map of RPC txs.
 			case broadcastInventoryAdd:
-				pendingInvs[msg.invVect] = msg.data
-
-			// When an InvVect has been added to a block, we can
-			// now remove it, if it was present.
+				pending[msg.invVect] = msg.data
 			case broadcastInventoryDel:
-				delete(pendingInvs, wire.InvVect(msg))
+				delete(pending, wire.InvVect(msg))
 			}
 
 		case <-ticks:
-			for iv, data := range pendingInvs {
-				if interruptRequested(s.quit) {
-					return
-				}
-				// A confirmation can precede an RPC add, and
-				// evictions do not send confirmation callbacks.
-				// Announce only transactions we can still serve.
-				if iv.Type&^wire.InvWitnessFlag == wire.InvTypeTx &&
-					!s.txMemPool.IsTransactionInPool(&iv.Hash) {
-					delete(pendingInvs, iv)
-					continue
-				}
-				s.RelayInventory(&iv, data)
+			// Snapshot just the keys. New submissions join the next
+			// round, and deleted entries release their payloads now.
+			batch = make([]wire.InvVect, 0, len(pending))
+			for iv := range pending {
+				batch = append(batch, iv)
 			}
 
-			schedule()
+		case send <- next:
+			batch = batch[1:]
 
 		case <-s.quit:
 			return

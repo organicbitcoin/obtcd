@@ -129,3 +129,63 @@ func TestRebroadcastRetiresUnavailableTransactions(t *testing.T) {
 		})
 	}
 }
+
+// TransactionConfirmed runs on the sync path. Even when the peer handler
+// cannot receive inventory it must be able to cancel the current relay.
+func TestRebroadcastBackpressure(t *testing.T) {
+	s, low, high := inventoryServer(t)
+	s.rpcServer = &rpcServer{}
+	s.modifyRebroadcastInv = make(chan interface{})
+	s.relayInv = make(chan relayMsg)
+	s.quit = make(chan struct{})
+	ticks := make(chan time.Time)
+	rescheduled := make(chan struct{}, 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.rebroadcast(ticks, func() { rescheduled <- struct{}{} })
+	}()
+	defer func() {
+		close(s.quit)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("rebroadcast worker stuck on a relay")
+		}
+	}()
+	first := wire.NewInvVect(wire.InvTypeTx, low.Tx.Hash())
+	second := wire.NewInvVect(wire.InvTypeTx, high.Tx.Hash())
+	s.AddRebroadcastInventory(first, low)
+	ticks <- time.Now()
+	// No receiver on relayInv. Update the next round, then retire
+	// the transaction still waiting on delivery in the first round.
+	updated := make(chan struct{})
+	go func() {
+		s.AddRebroadcastInventory(second, high)
+		s.TransactionConfirmed(low.Tx)
+		close(updated)
+	}()
+	select {
+	case <-updated:
+	case <-time.After(time.Second):
+		t.Fatal("relay backpressure prevented a confirmation")
+	}
+	select {
+	case <-rescheduled:
+	case msg := <-s.relayInv:
+		t.Fatalf("unexpected first-round relay %v", msg.invVect)
+	case <-time.After(time.Second):
+		t.Fatal("round remained blocked after cancellation")
+	}
+	ticks <- time.Now()
+	select {
+	case msg := <-s.relayInv:
+		require.Equal(t, *second, msg.invVect)
+		require.Same(t, high, msg.data)
+	case <-time.After(time.Second):
+		t.Fatal("new submission did not reach the next round")
+	}
+	<-rescheduled
+	// Exit with one more round blocked on delivery.
+	ticks <- time.Now()
+}
