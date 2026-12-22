@@ -736,6 +736,10 @@ func (cm *ConnManager) Stop() {
 		return
 	}
 
+	// Wake registration, retry and dial waiters before calling into
+	// listeners. A listener's Close may itself wait for other activity.
+	close(cm.quit)
+
 	// Stop all the listeners.  There will not be any listeners if
 	// listening is disabled.
 	for _, listener := range cm.cfg.Listeners {
@@ -744,7 +748,6 @@ func (cm *ConnManager) Stop() {
 		_ = listener.Close()
 	}
 
-	close(cm.quit)
 	log.Trace("Connection manager stopped")
 }
 
