@@ -10,10 +10,11 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"math/big"
 	"net"
 	"runtime"
 	"slices"
@@ -1371,22 +1372,17 @@ func (sp *serverPeer) OnNotFound(p *peer.Peer, msg *wire.MsgNotFound) {
 	sp.server.syncManager.QueueNotFound(msg, p)
 }
 
-// randomUint16Number returns a random uint16 in a specified input range.  Note
-// that the range is in zeroth ordering; if you pass it 1800, you will get
-// values from 0 to 1800.
-func randomUint16Number(max uint16) uint16 {
-	// In order to avoid modulo bias and ensure every possible outcome in
-	// [0, max) has equal probability, the random number must be sampled
-	// from a random source that has a range limited to a multiple of the
-	// modulus.
-	var randomNumber uint16
-	var limitRange = (math.MaxUint16 / max) * max
-	for {
-		binary.Read(rand.Reader, binary.LittleEndian, &randomNumber)
-		if randomNumber < limitRange {
-			return (randomNumber % max)
-		}
+const firstRebroadcastDelay = 5 * time.Minute
+
+// rebroadcastDelay schedules the next attempt in 1 to 1800 seconds.
+// A failed read must not reset the timer to zero in a tight loop.
+func rebroadcastDelay(r io.Reader) time.Duration {
+	seconds, err := rand.Int(r, big.NewInt(1800))
+	if err != nil {
+		srvrLog.Warnf("Unable to choose rebroadcast interval: %v", err)
+		return firstRebroadcastDelay
 	}
+	return (1 + time.Duration(seconds.Int64())) * time.Second
 }
 
 // AddRebroadcastInventory adds 'iv' to the list of inventories to be
@@ -2446,7 +2442,7 @@ func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight i
 // them in case our peers restarted or otherwise lost track of them.
 func (s *server) rebroadcastHandler() {
 	// Wait 5 min before first tx rebroadcast.
-	timer := time.NewTimer(5 * time.Minute)
+	timer := time.NewTimer(firstRebroadcastDelay)
 	pendingInvs := make(map[wire.InvVect]interface{})
 
 out:
@@ -2471,10 +2467,7 @@ out:
 				s.RelayInventory(&iv, data)
 			}
 
-			// Process at a random time up to 30mins (in seconds)
-			// in the future.
-			timer.Reset(time.Second *
-				time.Duration(randomUint16Number(1800)))
+			timer.Reset(rebroadcastDelay(rand.Reader))
 
 		case <-s.quit:
 			break out
