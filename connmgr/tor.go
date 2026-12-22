@@ -6,8 +6,11 @@ package connmgr
 
 import (
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net"
+	"time"
 )
 
 const (
@@ -48,23 +51,41 @@ var (
 	}
 )
 
-// TorLookupIP uses Tor to resolve DNS via the SOCKS extension they provide for
-// resolution over the Tor network. Tor itself doesn't support ipv6 so this
-// doesn't either.
+// TorLookupIP resolves a host to an IPv4 address. The 30 second timeout
+// covers both opening the connection and waiting for the resolver.
 func TorLookupIP(host, proxy string) ([]net.IP, error) {
-	conn, err := net.Dial("tcp", proxy)
+	if len(host) == 0 || len(host) > math.MaxUint8 {
+		return nil, fmt.Errorf("invalid resolver host length %d", len(host))
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.Dial("tcp", proxy)
 	if err != nil {
 		return nil, err
 	}
+	return finishTorLookup(conn, host, deadline)
+}
+
+func finishTorLookup(conn net.Conn, host string, deadline time.Time) ([]net.IP, error) {
 	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
 	return readTorLookup(conn, host)
+}
+
+func writeLookupRequest(w io.Writer, request []byte) error {
+	n, err := w.Write(request)
+	if err == nil && n != len(request) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // readTorLookup exchanges one lookup on an established stream.
 func readTorLookup(conn io.ReadWriter, host string) ([]net.IP, error) {
-
 	buf := []byte{'\x05', '\x01', '\x00'}
-	if _, err := conn.Write(buf); err != nil {
+	if err := writeLookupRequest(conn, buf); err != nil {
 		return nil, err
 	}
 
@@ -88,7 +109,7 @@ func readTorLookup(conn io.ReadWriter, host string) ([]net.IP, error) {
 	copy(buf[5:], host)
 	buf[5+len(host)] = 0 // Port 0
 
-	if _, err := conn.Write(buf); err != nil {
+	if err := writeLookupRequest(conn, buf); err != nil {
 		return nil, err
 	}
 

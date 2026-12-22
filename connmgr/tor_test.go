@@ -8,8 +8,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -75,4 +77,88 @@ func TestLookupResponseErrors(t *testing.T) {
 			require.Nil(t, got)
 		})
 	}
+}
+
+type shortLookupWrite struct {
+	failed int
+	calls  int
+	err    error
+}
+
+func (w *shortLookupWrite) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == w.failed {
+		return len(p) - 1, w.err
+	}
+	return len(p), nil
+}
+
+func TestLookupWriteCompletion(t *testing.T) {
+	failure := errors.New("write failed")
+	for _, failed := range []int{1, 2} {
+		for _, err := range []error{failure, nil} {
+			writer := &shortLookupWrite{failed: failed, err: err}
+			reader := bytes.NewReader([]byte{5, 0, 5, 0, 0, 1, 192, 0, 2, 1})
+			result, got := readTorLookup(lookupStream{reader, writer}, "example.invalid")
+			want := err
+			if want == nil {
+				want = io.ErrShortWrite
+			}
+			require.ErrorIs(t, got, want)
+			require.Nil(t, result)
+			require.Equal(t, failed, writer.calls)
+		}
+	}
+}
+
+func TestLookupHostLength(t *testing.T) {
+	for _, size := range []int{0, 256, 512} {
+		_, err := TorLookupIP(strings.Repeat("x", size), "missing-port")
+		require.ErrorContains(t, err, "host length")
+	}
+}
+
+func TestExpiredLookupClosesStream(t *testing.T) {
+	client, remote := net.Pipe()
+	defer func() { _ = remote.Close() }()
+	require.NoError(t, remote.SetWriteDeadline(time.Now().Add(time.Second)))
+	ips, err := finishTorLookup(client, "example.invalid", time.Now().Add(-time.Second))
+	require.Nil(t, ips)
+	var timeout net.Error
+	require.ErrorAs(t, err, &timeout)
+	require.True(t, timeout.Timeout())
+	_, err = remote.Write([]byte{0})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
+func TestResolverHostBoundaries(t *testing.T) {
+	for _, size := range []int{1, 255} {
+		var output bytes.Buffer
+		host := strings.Repeat("x", size)
+		_, dialErr := TorLookupIP(host, "missing-port")
+		var addrErr *net.AddrError
+		require.ErrorAs(t, dialErr, &addrErr)
+		reader := bytes.NewReader([]byte{5, 0, 5, 0, 0, 1, 192, 0, 2, 1})
+		_, err := readTorLookup(lookupStream{reader, &output}, host)
+		require.NoError(t, err)
+		request := output.Bytes()
+		require.Len(t, request, size+10)
+		require.Equal(t, byte(size), request[7])
+		require.Equal(t, host, string(request[8:8+size]))
+	}
+}
+
+type failingLookupDeadline struct {
+	trackedConn
+	err error
+}
+
+func (c *failingLookupDeadline) SetDeadline(time.Time) error { return c.err }
+
+func TestLookupDeadlineError(t *testing.T) {
+	conn := &failingLookupDeadline{err: errors.New("deadline unavailable")}
+	ips, err := finishTorLookup(conn, "example.invalid", time.Now())
+	require.ErrorIs(t, err, conn.err)
+	require.Nil(t, ips)
+	require.Equal(t, int32(1), conn.closes.Load())
 }
