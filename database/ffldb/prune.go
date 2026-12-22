@@ -38,6 +38,14 @@ func (p *pruneState) release(store *blockStore, group *pruneReaders) {
 	}
 }
 
+// A reader finishing an older snapshot can remove the pruned prefix
+// while the next writer is sizing its target. Inspect one file set.
+func (p *pruneState) scan(store *blockStore) (int, int, uint32, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return scanBlockFiles(store.basePath)
+}
+
 func (p *pruneState) covers(end uint32) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

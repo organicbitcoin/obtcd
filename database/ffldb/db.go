@@ -141,6 +141,10 @@ func makeDbErr(c database.ErrorCode, desc string, err error) database.Error {
 // equivalent error code  and the passed description.  It also sets the passed
 // error as the underlying error.
 func convertErr(desc string, ldbErr error) database.Error {
+	if dbErr, ok := ldbErr.(database.Error); ok {
+		return dbErr
+	}
+
 	// Use the driver-specific error code by default.  The code below will
 	// update this with the converted error if it's recognized.
 	var code = database.ErrDriverSpecific
@@ -1902,7 +1906,7 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 			targetSize, maxSize)
 	}
 
-	first, last, lastFileSize, err := scanBlockFiles(tx.db.store.basePath)
+	first, last, lastFileSize, err := tx.db.prune.scan(tx.db.store)
 	if err != nil {
 		return nil, err
 	}
@@ -1992,7 +1996,7 @@ func (tx *transaction) BeenPruned() (bool, error) {
 	}
 	// Older databases have no marker. One retained file is sufficient
 	// evidence when its number is greater than zero.
-	first, _, _, err := scanBlockFiles(tx.db.store.basePath)
+	first, _, _, err := tx.db.prune.scan(tx.db.store)
 	return first > 0, err
 }
 

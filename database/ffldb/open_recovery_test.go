@@ -162,3 +162,55 @@ func TestFlatFileOpenRetry(t *testing.T) {
 		})
 	}
 }
+
+// A prune removes a prefix. A gap between retained files cannot be
+// explained by either a normal prune or a partial rollover.
+func TestFlatFileInteriorGap(t *testing.T) {
+	for _, op := range []string{"open", "prune", "open-after-prune"} {
+		t.Run(op, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			if op == "open-after-prune" {
+				require.NoError(t, f.db.Update(func(tx database.Tx) error {
+					_, err := tx.PruneBlocks(4 * recoveryFileSize)
+					return err
+				}))
+				f.checkFiles(t, 2)
+			}
+			if op != "prune" {
+				require.NoError(t, f.db.Close())
+				f.db = nil
+			}
+			middle := blockFilePath(f.path, 3)
+			require.NoError(t, os.Rename(middle, middle+".saved"))
+			if op == "prune" {
+				err := f.prune(nil)
+				require.True(t, database.IsCorruption(err), "incomplete store was pruned: %v", err)
+			} else {
+				opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+				if opened != nil {
+					require.NoError(t, opened.Close())
+				}
+				require.True(t, database.IsCorruption(err), "missing interior file accepted: %v", err)
+			}
+			require.NoError(t, os.Rename(middle+".saved", middle))
+			if f.db == nil {
+				opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+				require.NoError(t, err)
+				f.db = opened.(*db)
+			}
+			if op == "open-after-prune" {
+				f.checkFiles(t, 2)
+				require.NoError(t, f.db.View(func(tx database.Tx) error {
+					for _, b := range f.blocks[2:] {
+						_, err := tx.FetchBlock(b.Hash())
+						require.NoError(t, err)
+					}
+					return nil
+				}))
+			} else {
+				f.checkCurrent(t, false)
+				f.checkFiles(t, 0)
+			}
+		})
+	}
+}

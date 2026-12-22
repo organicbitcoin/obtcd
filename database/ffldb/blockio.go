@@ -762,6 +762,7 @@ func scanBlockFiles(dbPath string) (int, int, uint32, error) {
 		return 0, 0, 0, err
 	}
 	first, last := -1, -1
+	var count uint64
 	for _, entry := range entries {
 		name := entry.Name()
 		stem, ok := strings.CutSuffix(name, blockFileExtension)
@@ -776,6 +777,7 @@ func scanBlockFiles(dbPath string) (int, int, uint32, error) {
 			return 0, 0, 0, fmt.Errorf("block file %q is a directory", name)
 		}
 		n := int(number)
+		count++
 		if first < 0 || n < first {
 			first = n
 		}
@@ -785,6 +787,13 @@ func scanBlockFiles(dbPath string) (int, int, uint32, error) {
 	}
 	if last < 0 {
 		return -1, -1, 0, nil
+	}
+	// Numbers are unique because only canonical names are accepted.
+	// Pruning may remove a prefix, never an interior file. Check the
+	// span without iterating over potentially absent file numbers.
+	if uint64(last-first)+1 != count {
+		desc := fmt.Sprintf("missing block files between %d and %d (%d present)", first, last, count)
+		return 0, 0, 0, makeDbErr(database.ErrCorruption, desc, nil)
 	}
 
 	size, err := blockFileSize(dbPath, uint32(last))
