@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 )
 
 type rpcCaller interface {
@@ -421,6 +422,9 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.rpc.Call(ctx, "getexpirycommitment", nil, &commitment); err != nil {
 		snapshot.ExpiryCommitment.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpirycommitment failed")
+	} else if commitment.EnableAtHeight < 0 || !commitment.Enabled && (commitment.Active || commitment.ActiveAtNextHeight) {
+		snapshot.ExpiryCommitment.Error = "inconsistent expiry commitment activation"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
 	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || !strings.EqualFold(commitment.TipHash, snapshot.Chain.BestBlockHash)) {
 		snapshot.ExpiryCommitment.Error = "expiry commitment does not match the chain tip"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
@@ -439,6 +443,9 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.rpc.Call(ctx, "getreapplan", nil, &reapPlan); err != nil {
 		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getreapplan failed")
+	} else if !validReapTotals(&reapPlan) {
+		snapshot.ReapPlan.Error = "inconsistent REAP activation or preview totals"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
 	} else if reapPlan.Enabled && int64(reapPlan.Height) != int64(snapshot.Chain.Blocks)+1 {
 		snapshot.ReapPlan.Error = "REAP plan does not match the next block height"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
@@ -454,6 +461,15 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ReapPlan.MarkerHash = reapPlan.MarkerHash
 		snapshot.ReapPlan.Reason = reapPlan.Reason
 	}
+}
+
+func validReapTotals(plan *btcjson.GetReapPlanResult) bool {
+	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
+		return false
+	}
+	// Avoid adding two untrusted amounts before validating the total.
+	return plan.Picked >= 0 && plan.EstWeight >= 0 && plan.TaxTotal >= 0 && plan.RefundTotal >= 0 &&
+		plan.TaxTotal <= btcutil.MaxSatoshi-plan.RefundTotal
 }
 
 type statusServer struct {

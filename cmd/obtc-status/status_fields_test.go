@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 )
 
@@ -133,6 +134,54 @@ func TestExpiryIndexAvailabilityAndJSON(t *testing.T) {
 			}
 			if !tc.valid && (len(s.Warnings) != 1 || s.ExpiryIndex.Error == "") {
 				t.Error("missing optional section warning")
+			}
+		})
+	}
+}
+
+func TestInconsistentOptionalPreviews(t *testing.T) {
+	for _, name := range []string{"inactive candidates", "active without index", "negative count", "negative weight", "negative tax", "negative refund", "sum too large", "maximum sum", "commitment active disabled", "commitment enable negative"} {
+		t.Run(name, func(t *testing.T) {
+			f := statusFixture(labTipID)
+			plan := btcjson.GetReapPlanResult{Height: 145, Enabled: true, Active: true, Picked: 1, TaxTotal: 50, RefundTotal: 50, EstWeight: 500}
+			commitment := btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: labTipID, EnableAtHeight: 100, Active: true}
+			switch name {
+			case "inactive candidates":
+				plan.Active = false
+			case "active without index":
+				plan.Enabled = false
+			case "negative count":
+				plan.Picked = -1
+			case "negative weight":
+				plan.EstWeight = -1
+			case "negative tax":
+				plan.TaxTotal = -1
+			case "negative refund":
+				plan.RefundTotal = -1
+			case "sum too large":
+				plan.TaxTotal = btcutil.MaxSatoshi
+			case "maximum sum":
+				plan.TaxTotal = btcutil.MaxSatoshi - plan.RefundTotal
+			case "commitment active disabled":
+				commitment.Enabled = false
+			case "commitment enable negative":
+				commitment.EnableAtHeight = -1
+			}
+			f.results["getreapplan"] = plan
+			f.results["getexpirycommitment"] = commitment
+			s, err := (&statusCollector{rpc: f}).Snapshot(context.Background())
+			if err != nil || s.Chain.Blocks != 144 || !s.ExpiryIndex.Available {
+				t.Fatalf("unrelated status lost: %v", err)
+			}
+			if name == "maximum sum" {
+				if len(s.Warnings) != 0 || !s.ReapPlan.Available || !s.ExpiryCommitment.Available {
+					t.Fatal("valid boundary rejected")
+				}
+				return
+			}
+			badCommit := strings.HasPrefix(name, "commitment")
+			if len(s.Warnings) != 1 || s.ExpiryCommitment.Available == badCommit || s.ReapPlan.Available != badCommit {
+				t.Errorf("inconsistent preview published: %+v", s.Warnings)
 			}
 		})
 	}
