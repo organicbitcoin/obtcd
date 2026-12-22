@@ -237,3 +237,34 @@ func TestConfigPathAndOverrides(t *testing.T) {
 	require.Empty(t, out.String())
 	require.Contains(t, diagnostics.String(), "bad-option")
 }
+
+func TestInformationalOutputFailure(t *testing.T) {
+	for _, flag := range []string{"-h", "-l", "-V"} {
+		var diagnostics bytes.Buffer
+		code := run([]string{flag}, nil, failedOutput{}, &diagnostics)
+		require.Equal(t, 1, code)
+		require.Contains(t, diagnostics.String(), io.ErrClosedPipe.Error())
+		require.NotContains(t, diagnostics.String(), "load config")
+	}
+	var out, diagnostics bytes.Buffer
+	path := filepath.Join(t.TempDir(), "missing")
+	code := run([]string{"--unknown-option", "-C", path, "--version"}, nil, &out, &diagnostics)
+	require.Equal(t, 1, code)
+	require.Contains(t, diagnostics.String(), "unknown-option")
+	require.Empty(t, out.String())
+	require.NoFileExists(t, path)
+}
+
+func TestRunConfiguredNode(t *testing.T) {
+	node, requests := rpcFixture(t, 200, `{"id":1,"result":"block-at-seven"}`)
+	path := filepath.Join(t.TempDir(), "client.conf")
+	require.NoError(t, os.WriteFile(path, []byte("obtcregtest=1\nnotls=1\nrpcserver=localhost\n"), 0600))
+	var out, diagnostics bytes.Buffer
+	code := run([]string{"-C", path, "--rpcserver=" + node.RPCServer, "getblockhash", "-"},
+		strings.NewReader("7\n"), &out, &diagnostics)
+	require.Zero(t, code, diagnostics.String())
+	require.Empty(t, diagnostics.String())
+	require.Equal(t, "block-at-seven\n", out.String())
+	require.Len(t, requests, 1)
+	require.JSONEq(t, `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[7]}`, <-requests)
+}

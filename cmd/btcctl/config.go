@@ -40,7 +40,7 @@ var (
 
 // listCommands categorizes and lists all of the usable commands along with
 // their one-line usage.
-func listCommands(out io.Writer) {
+func listCommands(out io.Writer) error {
 	const (
 		categoryChain uint8 = iota
 		categoryWallet
@@ -83,12 +83,19 @@ func listCommands(out io.Writer) {
 	categoryTitles[categoryChain] = "Chain Server Commands:"
 	categoryTitles[categoryWallet] = "Wallet Server Commands (--wallet):"
 	for category := uint8(0); category < numCategories; category++ {
-		fmt.Fprintln(out, categoryTitles[category])
-		for _, usage := range categorized[category] {
-			fmt.Fprintln(out, usage)
+		if _, err := fmt.Fprintln(out, categoryTitles[category]); err != nil {
+			return err
 		}
-		fmt.Fprintln(out)
+		for _, usage := range categorized[category] {
+			if _, err := fmt.Fprintln(out, usage); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintln(out); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // config defines the configuration options for btcctl.
@@ -252,22 +259,20 @@ func loadConfig(args []string, out, stderr io.Writer) (*config, []string, error)
 	}
 
 	// Pre-parse the command line options to see if an alternative config
-	// file, the version flag, or the list commands flag was specified.  Any
-	// errors aside from the help message error can be ignored here since
-	// they will be caught by the final parse below.
+	// file, the version flag, or the list commands flag was specified.
+	// Stop on an option error before touching any configuration file.
 	preCfg := cfg
-	preParser := flags.NewParser(&preCfg, flags.HelpFlag)
+	preParser := flags.NewParser(&preCfg, flags.Default&^flags.PrintErrors)
 	_, err := preParser.ParseArgs(args)
 	if err != nil {
 		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			fmt.Fprintln(out, err)
-			fmt.Fprintln(out)
-			fmt.Fprintln(out, "The special parameter `-` "+
+			_, writeErr := fmt.Fprintf(out, "%s\n\nThe special parameter `-` "+
 				"indicates that a parameter should be read "+
 				"from the\nnext unread line from standard "+
-				"input.")
-			return nil, nil, errCommandComplete
+				"input.\n", err)
+			return nil, nil, commandResult(writeErr)
 		}
+		return nil, nil, err
 	}
 
 	// Show the version and exit if the version flag was specified.
@@ -275,15 +280,14 @@ func loadConfig(args []string, out, stderr io.Writer) (*config, []string, error)
 	appName = strings.TrimSuffix(appName, filepath.Ext(appName))
 	usageMessage := fmt.Sprintf("Use %s -h to show options", appName)
 	if preCfg.ShowVersion {
-		fmt.Fprintln(out, appName, "version", version())
-		return nil, nil, errCommandComplete
+		_, err := fmt.Fprintln(out, appName, "version", version())
+		return nil, nil, commandResult(err)
 	}
 
 	// Show the available commands and exit if the associated flag was
 	// specified.
 	if preCfg.ListCommands {
-		listCommands(out)
-		return nil, nil, errCommandComplete
+		return nil, nil, commandResult(listCommands(out))
 	}
 
 	explicit := preParser.FindOptionByLongName("configfile").IsSet()

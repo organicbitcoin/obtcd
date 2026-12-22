@@ -49,6 +49,14 @@ func usage(w io.Writer, errorMessage string) {
 }
 
 var errCommandComplete = errors.New("informational command completed")
+var errCommandOutput = errors.New("failed to write command output")
+
+func commandResult(err error) error {
+	if err != nil {
+		return fmt.Errorf("%w: %w", errCommandOutput, err)
+	}
+	return errCommandComplete
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -58,6 +66,10 @@ func run(args []string, in io.Reader, out, stderr io.Writer) int {
 	cfg, args, err := loadConfig(args, out, stderr)
 	if errors.Is(err, errCommandComplete) {
 		return 0
+	}
+	if errors.Is(err, errCommandOutput) {
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "Failed to load config:", err)
