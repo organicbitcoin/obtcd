@@ -45,7 +45,7 @@ const (
 	// outputBufferSize is the number of elements the output channels use.
 	outputBufferSize = 50
 
-	// invTrickleSize is the maximum amount of inventory to send in a single
+	// maxInvTrickleSize is the maximum amount of inventory to send in a single
 	// message when trickling inventory to remote peers.
 	maxInvTrickleSize = 1000
 
@@ -1701,10 +1701,16 @@ out:
 // handlers will not block on us sending a message.  That data is then passed on
 // to outHandler to be actually written.
 func (p *Peer) queueHandler() {
-	pendingMsgs := list.New()
-	invSendQueue := list.New()
 	trickleTicker := time.NewTicker(p.cfg.TrickleInterval)
 	defer trickleTicker.Stop()
+	p.queueMessages(trickleTicker.C)
+}
+
+// queueMessages serializes packets for the writer and flushes transaction
+// inventory at each trickle tick.
+func (p *Peer) queueMessages(trickle <-chan time.Time) {
+	pendingMsgs := list.New()
+	var invSendQueue []*wire.InvVect
 
 	// We keep the waiting flag so that we know if we have a message queued
 	// to the outHandler or not.  We could use the presence of a head of
@@ -1715,21 +1721,19 @@ func (p *Peer) queueHandler() {
 	// passed to outHandler.
 	waiting := false
 
-	// To avoid duplication below.
-	queuePacket := func(msg outMsg, list *list.List, waiting bool) bool {
-		if !waiting {
-			p.sendQueue <- msg
-		} else {
-			list.PushBack(msg)
+	queuePacket := func(msg outMsg) {
+		if waiting {
+			pendingMsgs.PushBack(msg)
+			return
 		}
-		// we are always waiting now.
-		return true
+		p.sendQueue <- msg
+		waiting = true
 	}
 out:
 	for {
 		select {
 		case msg := <-p.outputQueue:
-			waiting = queuePacket(msg, pendingMsgs, waiting)
+			queuePacket(msg)
 
 		// This channel is notified when a message has been sent across
 		// the network socket.
@@ -1761,51 +1765,54 @@ out:
 						continue
 					}
 					p.AddKnownInventory(iv)
-					invMsg := wire.NewMsgInvSizeHint(1)
-					invMsg.AddInvVect(iv)
-					waiting = queuePacket(outMsg{msg: invMsg},
-						pendingMsgs, waiting)
+					invMsg := &wire.MsgInv{InvList: []*wire.InvVect{iv}}
+					queuePacket(outMsg{msg: invMsg})
 				} else {
-					invSendQueue.PushBack(iv)
+					invSendQueue = append(invSendQueue, iv)
 				}
 			}
 
-		case <-trickleTicker.C:
+		case <-trickle:
 			// Don't send anything if we're disconnecting or there
 			// is no queued inventory.
 			// version is known if send queue has any entries.
 			if atomic.LoadInt32(&p.disconnect) != 0 ||
-				invSendQueue.Len() == 0 {
+				len(invSendQueue) == 0 {
 				continue
 			}
 
-			// Create and send as many inv messages as needed to
-			// drain the inventory send queue.
-			invMsg := wire.NewMsgInvSizeHint(uint(invSendQueue.Len()))
-			for e := invSendQueue.Front(); e != nil; e = invSendQueue.Front() {
-				iv := invSendQueue.Remove(e).(*wire.InvVect)
-
-				// Don't send inventory that became known after
-				// the initial check.
+			// Allocate at most one batch at a time, even if the
+			// trickle interval accumulated many batches of inventory.
+			var invMsg *wire.MsgInv
+			for i, iv := range invSendQueue {
+				// Skip inventory that became known after enqueue.
 				if p.knownInventory.Contains(inventoryKey(*iv)) {
 					continue
 				}
-
-				invMsg.AddInvVect(iv)
-				if len(invMsg.InvList) >= maxInvTrickleSize {
-					waiting = queuePacket(
-						outMsg{msg: invMsg},
-						pendingMsgs, waiting)
-					invMsg = wire.NewMsgInvSizeHint(uint(invSendQueue.Len()))
+				if invMsg == nil {
+					size := min(len(invSendQueue)-i, maxInvTrickleSize)
+					invMsg = wire.NewMsgInvSizeHint(uint(size))
 				}
-
-				// Add the inventory that is being relayed to
-				// the known inventory for the peer.
+				if err := invMsg.AddInvVect(iv); err != nil {
+					log.Errorf("Unable to queue inventory: %v", err)
+					continue
+				}
 				p.AddKnownInventory(iv)
+				if len(invMsg.InvList) == maxInvTrickleSize {
+					queuePacket(outMsg{msg: invMsg})
+					invMsg = nil
+				}
 			}
-			if len(invMsg.InvList) > 0 {
-				waiting = queuePacket(outMsg{msg: invMsg},
-					pendingMsgs, waiting)
+			if invMsg != nil && len(invMsg.InvList) > 0 {
+				queuePacket(outMsg{msg: invMsg})
+			}
+			// Retain only a small reusable buffer. Drop references
+			// to inventory that has already been sent.
+			if cap(invSendQueue) > maxInvTrickleSize {
+				invSendQueue = nil
+			} else {
+				clear(invSendQueue)
+				invSendQueue = invSendQueue[:0]
 			}
 
 		case <-p.quit:
