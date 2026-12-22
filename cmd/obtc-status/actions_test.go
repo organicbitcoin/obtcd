@@ -106,7 +106,7 @@ func localActionRunners(t testing.TB) (*scriptActionRunner, *testnetLabServer) {
 		t.Skip("bash unavailable")
 	}
 	dir := t.TempDir()
-	script := writeLabLog(t, dir, "local fixture.sh", `
+	script := writeLabFixture(t, dir, "local fixture.sh", `
 case "$1" in
   show) printf '%s|%s|%s' "$DEVNET_NETWORK" "$DEVNET_NODE_COUNT" "$2" ;;
   health-check) printf '%s|%s' "$OBTC_NETWORK" "$OBTC_LAB_MANIFEST" ;;

@@ -32,7 +32,7 @@ func TestTailFileLines(t *testing.T) {
 		{"large middle", "head\n" + long + "\r\nlast\n", []string{"head", long, "last"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := writeLabLog(t, dir, tc.name, tc.text, 0)
+			path := writeLabFixture(t, dir, tc.name, tc.text, 0)
 			for i := -1; i <= len(tc.want)+2; i++ {
 				got, err := tailFileLines(path, i)
 				want := tc.want[max(0, len(tc.want)-max(i, 0)):]
@@ -48,7 +48,7 @@ func BenchmarkLabLogTail(b *testing.B) {
 	for _, lines := range []int{400, 200000} {
 		b.Run(fmt.Sprintf("rows=%d", lines), func(b *testing.B) {
 			text := strings.Repeat("2026-01-01 10:11:12 [INF] Processed sample record on local node\n", lines)
-			path := writeLabLog(b, b.TempDir(), "service.log", text, 0)
+			path := writeLabFixture(b, b.TempDir(), "service.log", text, 0)
 			b.ReportAllocs()
 			for b.Loop() {
 				got, err := tailFileLines(path, 400)

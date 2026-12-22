@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func writeLabLog(t testing.TB, dir, base, text string, age int64) string {
+func writeLabFixture(t testing.TB, dir, base, text string, age int64) string {
 	t.Helper()
 	p := filepath.Join(dir, base)
 	if err := os.WriteFile(p, []byte(text), 0600); err != nil {
@@ -28,10 +28,10 @@ func writeLabLog(t testing.TB, dir, base, text string, age int64) string {
 
 func TestRecentRotatedLogs(t *testing.T) {
 	dir := t.TempDir()
-	writeLabLog(t, dir, "service.log.2", "fatal first\nwarn first\n", 20)
-	writeLabLog(t, dir, "service.log.1", "ignored\nerror older\nwarn older", 10)
-	writeLabLog(t, dir, "service.log", "error latest\nwarn latest\n", 0)
-	writeLabLog(t, dir, "empty.log", "", -10)
+	writeLabFixture(t, dir, "service.log.2", "fatal first\nwarn first\n", 20)
+	writeLabFixture(t, dir, "service.log.1", "ignored\nerror older\nwarn older", 10)
+	writeLabFixture(t, dir, "service.log", "error latest\nwarn latest\n", 0)
+	writeLabFixture(t, dir, "empty.log", "", -10)
 	if err := os.Mkdir(filepath.Join(dir, "archive"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -50,8 +50,8 @@ func TestRecentRotatedLogs(t *testing.T) {
 
 func TestRotatedLogReadErrors(t *testing.T) {
 	dir := t.TempDir()
-	writeLabLog(t, dir, "old", strings.Repeat("x", 2<<20), 10)
-	writeLabLog(t, dir, "current", "fatal current\n", 0)
+	writeLabFixture(t, dir, "old", strings.Repeat("x", 2<<20), 10)
+	writeLabFixture(t, dir, "current", "fatal current\n", 0)
 	s := summarizeLabLogForMode(labLog{Path: dir}, 2, true)
 	if s.Error == "" || s.Deferred || s.LastError != "fatal current" || s.CriticalCount != 1 || s.ScannedLines != 1 {
 		t.Errorf("incomplete tail silently dropped: %+v", s)
@@ -67,7 +67,7 @@ func TestRotatedLogReadErrors(t *testing.T) {
 
 func TestLabLogNodeSeverityCodes(t *testing.T) {
 	// Actual btclog tags can appear without a corresponding English keyword.
-	path := writeLabLog(t, t.TempDir(), "node.log", strings.Join([]string{
+	path := writeLabFixture(t, t.TempDir(), "node.log", strings.Join([]string{
 		"2026-01-01 10:11:12.123 [WRN] PEER: slow",
 		"2026-01-01 10:11:13.123 [ERR] DB: unavailable",
 		"[CRT] MAIN: shutdown",
