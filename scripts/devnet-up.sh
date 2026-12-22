@@ -265,6 +265,7 @@ write_manifest() {
     python3 <<'PY'
 import json
 import os
+import tempfile
 from datetime import datetime, timezone
 
 count = int(os.environ["DEVNET_NODE_COUNT"])
@@ -300,9 +301,32 @@ payload = {
     "nodes": nodes,
 }
 
-with open(manifest_file, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2)
-    f.write("\n")
+# Dashboard clients reopen this file on every request. Publish only a
+# complete document and keep the mode of the previous manifest on resume.
+try:
+    mode = os.stat(manifest_file).st_mode & 0o777
+except FileNotFoundError:
+    mask = os.umask(0o077)
+    os.umask(mask)
+    mode = 0o666 & ~mask
+
+temporary = None
+try:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(manifest_file),
+        prefix=".manifest-", delete=False,
+    ) as f:
+        temporary = f.name
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fchmod(f.fileno(), mode)
+        os.fsync(f.fileno())
+    os.replace(temporary, manifest_file)
+    temporary = None
+finally:
+    if temporary is not None:
+        os.unlink(temporary)
 PY
 }
 
