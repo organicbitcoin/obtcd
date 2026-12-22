@@ -157,3 +157,20 @@ func TestInconclusiveSelectionIsNotAMismatch(t *testing.T) {
 		t.Errorf("selection error: %+v", a.report)
 	}
 }
+
+func TestSelectionSkipsOrdinaryTransactions(t *testing.T) {
+	ordinary := wire.NewMsgTx(1)
+	a := testAuditor()
+	// A selection attempt would fail with this invalid limit.
+	// An ordinary block needs no selection.
+	a.reapParams.MaxInputs = 0
+	a.auditSelection([]*wire.MsgTx{ordinary}, 200, "block")
+	if a.report.Summary.IssueCount != 0 {
+		t.Fatalf("ran selection for an ordinary block: %+v", a.report)
+	}
+	a, tx := tierFixture(t, "D")
+	a.auditSelection([]*wire.MsgTx{ordinary, tx, ordinary}, 200, "block")
+	if a.report.Summary.IssueCount != 0 {
+		t.Errorf("ordinary neighbors changed the selected prefix: %+v", a.report)
+	}
+}
