@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -231,37 +232,50 @@ type statusCollector struct {
 	network   string
 }
 
+// An omitted or null height must never look like genesis. A fresh
+// negative sentinel survives both forms of incomplete JSON.
+func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*btcjson.GetBlockChainInfoResult, error) {
+	info := btcjson.GetBlockChainInfoResult{Blocks: -1}
+	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+		return nil, err
+	}
+	if info.Chain == "" || network != "" && info.Chain != network {
+		return nil, fmt.Errorf("node reports chain %q, expected %q", info.Chain, network)
+	}
+	// Older snapshots can report -1 for an unknown header height.
+	if info.Blocks < 0 || info.Headers < -1 {
+		return nil, fmt.Errorf("missing or invalid chain height")
+	}
+	hash, err := checkedBlockHash(info.BestBlockHash)
+	if err != nil {
+		return nil, fmt.Errorf("invalid chain tip: %w", err)
+	}
+	info.BestBlockHash = hash
+	return &info, nil
+}
+
 // Sample the best block on both sides of the report. A block can arrive
 // between any two RPC calls, including a reorganization at the same height.
 // Retry once within the existing request deadline.
 func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error) {
-	var info btcjson.GetBlockChainInfoResult
-	if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+	info, err := readChainInfo(ctx, c.rpc, c.network)
+	if err != nil {
 		return nil, err
-	}
-	if c.network != "" && info.Chain != c.network {
-		return nil, fmt.Errorf("node reports chain %q, expected %q", info.Chain, c.network)
 	}
 	for range 2 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if _, err := chainTipFromInfo(&info); err != nil {
-			return nil, err
-		}
-		snapshot, err := c.snapshotAtTip(ctx, &info)
+		snapshot, err := c.snapshotAtTip(ctx, info)
 		if err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var after btcjson.GetBlockChainInfoResult
-		if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &after); err != nil {
+		after, err := readChainInfo(ctx, c.rpc, info.Chain)
+		if err != nil {
 			return nil, err
-		}
-		if after.Chain != info.Chain {
-			return nil, fmt.Errorf("node changed networks during status collection")
 		}
 		if after.Blocks == info.Blocks && after.BestBlockHash == info.BestBlockHash &&
 			snapshot.Tips.ActiveHeight == info.Blocks && snapshot.Tips.ActiveHash == info.BestBlockHash {
@@ -275,14 +289,21 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.GetBlockChainInfoResult) (*statusSnapshot, error) {
 	var (
 		peerInfo    []btcjson.GetPeerInfoResult
-		mempoolInfo btcjson.GetMempoolInfoResult
-		chainTips   []*btcjson.GetChainTipsResult
+		mempoolInfo = btcjson.GetMempoolInfoResult{Size: -1, Bytes: -1}
+		chainTips   []*struct {
+			Height *int32 `json:"height"`
+			Hash   string `json:"hash"`
+			Status string `json:"status"`
+		}
 	)
 	if err := c.rpc.Call(ctx, "getpeerinfo", nil, &peerInfo); err != nil {
 		return nil, err
 	}
 	if err := c.rpc.Call(ctx, "getmempoolinfo", nil, &mempoolInfo); err != nil {
 		return nil, err
+	}
+	if mempoolInfo.Size < 0 || mempoolInfo.Bytes < 0 {
+		return nil, fmt.Errorf("missing or negative mempool counters")
 	}
 	if err := c.rpc.Call(ctx, "getchaintips", nil, &chainTips); err != nil {
 		return nil, err
@@ -292,7 +313,7 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.
 	tipTimeUnix := chainInfo.MedianTime
 	var warnings []string
 	err := c.rpc.Call(ctx, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)
-	if err == nil && header.Time > 0 && header.Hash == chainInfo.BestBlockHash && header.Height == chainInfo.Blocks {
+	if err == nil && header.Time > 0 && strings.EqualFold(header.Hash, chainInfo.BestBlockHash) && header.Height == chainInfo.Blocks {
 		tipTimeUnix = header.Time
 	} else {
 		warnings = append(warnings, "tip header unavailable or inconsistent, using median time")
@@ -361,8 +382,11 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.
 				return nil, fmt.Errorf("multiple active chain tips")
 			}
 			active = true
-			snapshot.Tips.ActiveHeight = tip.Height
-			snapshot.Tips.ActiveHash = tip.Hash
+			if tip.Height == nil || *tip.Height < 0 {
+				return nil, fmt.Errorf("missing or negative active tip height")
+			}
+			snapshot.Tips.ActiveHeight = *tip.Height
+			snapshot.Tips.ActiveHash = strings.ToLower(tip.Hash)
 		default:
 			snapshot.Tips.ForkCount++
 		}
@@ -396,7 +420,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.rpc.Call(ctx, "getexpirycommitment", nil, &commitment); err != nil {
 		snapshot.ExpiryCommitment.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpirycommitment failed")
-	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || commitment.TipHash != snapshot.Chain.BestBlockHash) {
+	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || !strings.EqualFold(commitment.TipHash, snapshot.Chain.BestBlockHash)) {
 		snapshot.ExpiryCommitment.Error = "expiry commitment does not match the chain tip"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
 	} else {
@@ -404,7 +428,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ExpiryCommitment.Enabled = commitment.Enabled
 		snapshot.ExpiryCommitment.Root = commitment.Root
 		snapshot.ExpiryCommitment.TipHeight = commitment.TipHeight
-		snapshot.ExpiryCommitment.TipHash = commitment.TipHash
+		snapshot.ExpiryCommitment.TipHash = strings.ToLower(commitment.TipHash)
 		snapshot.ExpiryCommitment.EnableAtHeight = commitment.EnableAtHeight
 		snapshot.ExpiryCommitment.Active = commitment.Active
 		snapshot.ExpiryCommitment.ActiveAtNextHeight = commitment.ActiveAtNextHeight

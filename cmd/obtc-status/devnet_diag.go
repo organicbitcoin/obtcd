@@ -456,25 +456,11 @@ type diagnosticTip struct {
 }
 
 func readDiagnosticTip(ctx context.Context, caller rpcCaller, params *chaincfg.Params) (diagnosticTip, error) {
-	var info btcjson.GetBlockChainInfoResult
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+	info, err := readChainInfo(ctx, caller, params.Name)
+	if err != nil {
 		return diagnosticTip{}, err
 	}
-	if info.Chain != params.Name {
-		return diagnosticTip{}, fmt.Errorf("node reports chain %q, expected %q", info.Chain, params.Name)
-	}
-	return chainTipFromInfo(&info)
-}
-
-func chainTipFromInfo(info *btcjson.GetBlockChainInfoResult) (diagnosticTip, error) {
-	if info.Chain == "" || info.Blocks < 0 || len(info.BestBlockHash) != chainhash.MaxHashStringSize {
-		return diagnosticTip{}, fmt.Errorf("invalid chain tip at height %d", info.Blocks)
-	}
-	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
-	if err != nil {
-		return diagnosticTip{}, fmt.Errorf("invalid tip hash: %w", err)
-	}
-	return diagnosticTip{height: int64(info.Blocks), hash: hash.String()}, nil
+	return diagnosticTip{height: int64(info.Blocks), hash: info.BestBlockHash}, nil
 }
 
 func (s *rpcDevnetDiagnosticsSource) loadChainState(ctx context.Context, node devnetNode, params *chaincfg.Params) (*devnetChainState, error) {
