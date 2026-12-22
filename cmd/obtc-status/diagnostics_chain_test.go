@@ -255,6 +255,27 @@ func TestDiagnosticCacheCancellation(t *testing.T) {
 	require.Equal(t, int64(3), r.Blocks[0].Height)
 }
 
+func TestDiagnosticCanceledCacheHit(t *testing.T) {
+	src, node, f := diagnosticsFixture(t, 3)
+	params := &chaincfg.ObtcRegTestParams
+	cached, err := src.loadChainState(context.Background(), node, params)
+	require.NoError(t, err)
+	caller, err := newJSONRPCCallerForEndpoint(src.cfg, node.RPCServer)
+	require.NoError(t, err)
+	defer caller.httpClient.CloseIdleConnections()
+	tip := diagnosticTip{height: cached.BestHeight, hash: cached.BestHash}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := src.stateAtTip(ctx, caller, params, tip)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
+	got, err = src.stateAtTip(context.Background(), caller, params, tip)
+	require.NoError(t, err)
+	require.Same(t, cached, got)
+	require.Equal(t, 4, f.count("getblock"))
+}
+
 func TestDiagnosticNetwork(t *testing.T) {
 	for _, p := range []*chaincfg.Params{&chaincfg.ObtcMainNetParams, &chaincfg.ObtcMainNet72hParams, &chaincfg.ObtcRegTestParams, &chaincfg.ObtcTestNetParams} {
 		t.Run(p.Name, func(t *testing.T) {

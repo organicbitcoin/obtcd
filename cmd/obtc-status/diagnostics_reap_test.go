@@ -274,6 +274,23 @@ func TestDiagnosticBadSourceValues(t *testing.T) {
 	}
 }
 
+func TestDiagnosticCanceledPreview(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p := reap.DefaultREAPParamsForNet(&chaincfg.ObtcRegTestParams, reap.SortModeStrict)
+	scan := []blockchain.ReapPrefixCandidate{
+		{OutPoint: wire.OutPoint{Index: 1}, Amount: 900, ExpiryKey: 145},
+		{OutPoint: wire.OutPoint{Index: 2}, Amount: 720, ExpiryKey: 145},
+	}
+	for _, tip := range []int32{100, 144, math.MaxInt32} {
+		candidates := slices.Clone(scan)
+		preview, err := previewExpiryPage(ctx, candidates, p, tip, 110)
+		require.ErrorIs(t, err, context.Canceled, "tip %d", tip)
+		require.Empty(t, preview)
+		require.Equal(t, scan, candidates, "canceled preview reordered the page")
+	}
+}
+
 func TestDiagnosticStrictOrder(t *testing.T) {
 	// These hash bytes give opposite orders when displayed and on the wire.
 	a := wire.OutPoint{Hash: chainhash.Hash{0: 2, 31: 1}}

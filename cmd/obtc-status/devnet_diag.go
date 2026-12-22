@@ -190,6 +190,9 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 		}
 
 		for i, tx := range block.Txs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if block.Height < int64(expiryParams.EnableAtHeight) {
 				break
 			}
@@ -325,6 +328,10 @@ func previewExpiryPage(ctx context.Context, candidates []blockchain.ReapPrefixCa
 	p reap.REAPParams, tip, activationHeight int32) (expiryPreview, error) {
 
 	var result expiryPreview
+	// Even before activation a preview sorts the page in place.
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	byOutPoint := make(map[wire.OutPoint]int, len(candidates))
 	for i, c := range candidates {
 		byOutPoint[c.OutPoint] = i
@@ -335,6 +342,9 @@ func previewExpiryPage(ctx context.Context, candidates []blockchain.ReapPrefixCa
 		result.order[i] = byOutPoint[c.OutPoint]
 	}
 	next := int64(tip) + 1
+	if err := ctx.Err(); err != nil {
+		return expiryPreview{}, err
+	}
 	if next > math.MaxInt32 || next < int64(activationHeight) {
 		return result, nil
 	}
@@ -430,6 +440,9 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 		return nil, err
 	}
 	for i, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		meta, ok := state.Outputs[c.OutPoint]
 		r := result.ExpiringUTXOs[i]
 		if !ok || meta.Amount != c.Amount || uint64(meta.CreateHeight) != r.CreateHeight {
@@ -484,6 +497,9 @@ func (s *rpcDevnetDiagnosticsSource) stateAtTip(ctx context.Context, caller *jso
 	s.mu.RLock()
 	cached := s.cache[key]
 	s.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if cached != nil && cached.BestHash == tip.hash && cached.BestHeight == tip.height {
 		return cached, nil
 	}
@@ -502,10 +518,13 @@ func (s *rpcDevnetDiagnosticsSource) stateAtTip(ctx context.Context, caller *jso
 
 	// Do not replace a snapshot published by another reader during the scan.
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.cache[key] == cached {
 		s.cache[key] = state
 	}
-	s.mu.Unlock()
 	return state, nil
 }
 
