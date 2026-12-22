@@ -28,11 +28,26 @@ class ModuleCommands(unittest.TestCase):
             (self.root / path).mkdir(parents=True, exist_ok=True)
             (self.root / path / "go.mod").touch()
         shutil.copy(ROOT / "Makefile", self.root)
-        for script in ("tidy_modules.sh", "for_each_go_module.sh"):
+        for script in ("tidy_modules.sh", "for_each_go_module.sh", "ci_go_test.py"):
             shutil.copy(ROOT / "scripts" / script, self.root / "scripts")
         go = self.root / "go"
         go.write_text("""#!/bin/bash
 if [[ $1 == env ]]; then exit 0; fi
+if [[ $1 == list ]]; then
+    if [[ $PWD == "$TEST_ROOT" && " $* " == *" -tags=rpctest "* ]]; then
+        echo 'sample node_test.go'
+    fi
+    exit 0
+fi
+if [[ " $* " == *" -list "* ]]; then
+    echo '{"Action":"output","Output":"TestOBTCChainSnapshotRPC","Package":"sample"}'
+    exit 0
+fi
+if [[ " $* " == *" -tags=rpctest "* ]]; then
+    echo '{"Action":"pass","Test":"TestOBTCChainSnapshotRPC","Package":"sample"}'
+    echo "$*" >> "$TEST_ROOT/tagged"
+    exit 0
+fi
 echo "$PWD" >> "$TEST_LOG"
 if [[ $PWD == "$FAIL_AT" ]]; then exit 23; fi
 if [[ " $* " == *" -coverprofile=coverage.txt "* ]]; then
@@ -45,7 +60,7 @@ fi
         self.log.write_text("", encoding="utf-8")
         env = dict(
             os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
-            TEST_LOG=str(self.log), FAIL_AT=fail,
+            TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
         )
         result = subprocess.run(
             command, cwd=self.root, env=env, text=True, stdout=subprocess.PIPE,
@@ -68,6 +83,19 @@ fi
                 result, visits = self.invoke(command, str(self.root / "btcutil/psbt"))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(visits[-1], "btcutil/psbt")
+
+    def test_unit_includes_default_and_tagged_tests(self):
+        result, visits = self.invoke(["make", "unit"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertCountEqual(visits, self.modules)
+        tagged = (self.root / "tagged").read_text().splitlines()
+        self.assertEqual(len(tagged), 1)
+        self.assertIn("-p 1 -tags=rpctest", tagged[0])
+        self.assertIn("Verified 1 top-level tests", result.stdout)
+        (self.root / "tagged").unlink()
+        result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "tagged").exists())
 
     def test_coverage_paths_and_cleanup(self):
         result, _ = self.invoke(["make", "unit-cover"])

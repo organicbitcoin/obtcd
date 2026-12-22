@@ -18,8 +18,6 @@ GOIMPORTS_COMMIT := a24facf9e5586c95743d2f4ad15d148c7a8cf00b
 
 GOBUILD := go build -v
 GOINSTALL := go install -v 
-DEV_TAGS := rpctest
-GOTEST_DEV = go test -v -tags=$(DEV_TAGS)
 GOTEST := go test -v
 EACH_MODULE := bash scripts/for_each_go_module.sh
 # Include the current module as validation-tools has a separate import path.
@@ -128,10 +126,15 @@ check-obtc-parameters-tests:
 	@$(call print, "Running OBTC parameter checker tests.")
 	python3 -m unittest discover -s scripts -p '*parameter*test*.py'
 
-#? unit: Run unit tests
+#? unit: Run default tests in every module followed by the tagged integration tests
 unit:
 	@$(call print, "Running unit tests.")
-	$(EACH_MODULE) $(GOTEST_DEV) ./... -test.timeout=20m
+	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m ./...
+	$(MAKE) unit-rpctest
+
+#? unit-rpctest: Run and verify all packages with additional rpctest files
+unit-rpctest:
+	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC'
 
 #? unit-cover: Run unit coverage tests
 unit-cover:
@@ -186,6 +189,7 @@ tidy-module:
 	check-obtc-parameters \
 	check-obtc-parameters-tests \
 	unit \
+	unit-rpctest \
 	unit-cover \
 	unit-race \
 	fmt \
