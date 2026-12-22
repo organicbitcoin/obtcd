@@ -54,9 +54,7 @@ func (b *blockProgressLogger) LogBlockHeight(block *btcutil.Block) {
 		return
 	}
 
-	// Truncate the duration to 10s of milliseconds.
-	durationMillis := int64(duration / time.Millisecond)
-	tDuration := 10 * time.Millisecond * time.Duration(durationMillis/10)
+	tDuration := duration.Truncate(10 * time.Millisecond)
 
 	// Log information about new block height.
 	blockStr := "blocks"
