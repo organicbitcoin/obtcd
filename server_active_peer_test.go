@@ -39,13 +39,20 @@ func (c *activePeerPipe) read(t *testing.T) wire.Message {
 
 func openPeerPipe(t *testing.T, s *server, disableRelay bool) *activePeerPipe {
 	t.Helper()
+	return openPeerServicePipe(t, s, disableRelay, wire.SFNodeWitness, 7)
+}
+
+func openPeerServicePipe(t *testing.T, s *server, disableRelay bool,
+	services wire.ServiceFlag, height int32) *activePeerPipe {
+
+	t.Helper()
 	local, remote := net.Pipe()
 	t.Cleanup(func() { _ = remote.Close(); _ = local.Close() })
 	c := &activePeerPipe{s: s, remote: remote, socket: &handoffConn{Conn: local, closed: make(chan struct{})}}
 	s.inboundPeerConnected(c.socket)
 	addr := wire.NewNetAddressIPPort(net.IPv4(127, 0, 0, 1), 18555, 0)
-	version := wire.NewMsgVersion(addr, addr, 123, 7)
-	version.Services = wire.SFNodeWitness
+	version := wire.NewMsgVersion(addr, addr, 123, height)
+	version.Services = services
 	version.DisableRelayTx = disableRelay
 	require.NoError(t, version.AddUserAgent("lifecycle-test", "1"))
 	c.write(t, version)
