@@ -20,7 +20,7 @@ import (
 const maxFailedAttempts = 25
 
 var (
-	//ErrDialNil is used to indicate that Dial cannot be nil in the configuration.
+	// ErrDialNil indicates that the connection manager has no dial function.
 	ErrDialNil = errors.New("Config: Dial cannot be nil")
 
 	// maxRetryDuration is the max duration of time retrying of a persistent
@@ -707,29 +707,34 @@ func (cm *ConnManager) Stop() {
 	log.Trace("Connection manager stopped")
 }
 
-// New returns a new connection manager.
-// Use Start to start connecting to the network.
+// New returns a new connection manager without changing cfg. Ownership of
+// enabled listeners transfers only on success. Use Start to start connecting.
 func New(cfg *Config) (*ConnManager, error) {
-	if cfg.Dial == nil {
+	if cfg == nil || cfg.Dial == nil {
 		return nil, ErrDialNil
 	}
-	// Default to sane values
-	if cfg.RetryDuration <= 0 {
-		cfg.RetryDuration = defaultRetryDuration
-	}
-	if cfg.TargetOutbound == 0 {
-		cfg.TargetOutbound = defaultTargetOutbound
-	}
 	cm := ConnManager{
-		cfg:      *cfg, // Copy so caller can't mutate
+		cfg:      *cfg,
 		requests: make(chan interface{}),
 		quit:     make(chan struct{}),
 	}
+	if cm.cfg.RetryDuration <= 0 {
+		cm.cfg.RetryDuration = defaultRetryDuration
+	}
+	if cm.cfg.TargetOutbound == 0 {
+		cm.cfg.TargetOutbound = defaultTargetOutbound
+	}
+
 	// Own only the listeners that will be served. The caller may
 	// reuse its configuration slice immediately after New returns.
 	if cm.cfg.OnAccept == nil {
 		cm.cfg.Listeners = nil
 	} else {
+		for i, listener := range cfg.Listeners {
+			if listener == nil {
+				return nil, fmt.Errorf("connmgr: listener %d is nil", i)
+			}
+		}
 		cm.cfg.Listeners = slices.Clone(cfg.Listeners)
 	}
 	return &cm, nil
