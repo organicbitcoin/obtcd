@@ -20,7 +20,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -669,8 +668,7 @@ type devnetServer struct {
 	blockFetcher  devnetBlockFetcher
 	diagnostics   devnetDiagnosticsSource
 
-	mu         sync.RWMutex
-	lastAction *devnetActionResult
+	lastActionStore
 }
 
 func newDevnetServer(cfg *config) (*devnetServer, error) {
@@ -1047,31 +1045,6 @@ func (s *devnetServer) loadManifest() (*devnetManifest, []string) {
 		"showing planned local node layout until the devnet starts",
 	}
 	return plannedManifest(s.cfg), warnings
-}
-
-func (s *devnetServer) setLastAction(result *devnetActionResult) {
-	if result == nil {
-		return
-	}
-	copyResult := *result
-	copyResult.Args = append([]string(nil), result.Args...)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lastAction = &copyResult
-}
-
-func (s *devnetServer) getLastAction() *devnetActionResult {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.lastAction == nil {
-		return nil
-	}
-
-	copyResult := *s.lastAction
-	copyResult.Args = append([]string(nil), s.lastAction.Args...)
-	return &copyResult
 }
 
 func findDevnetNode(nodes []devnetNode, name string) (devnetNode, error) {

@@ -242,15 +242,14 @@ type testnetLabSnapshot struct {
 }
 
 type testnetLabServer struct {
-	cfg             *config
-	manifestPath    string
-	scriptPath      string
-	refresh         time.Duration
-	timeout         time.Duration
-	actionTimeout   time.Duration
-	logTailLines    int
-	lastActionMutex sync.Mutex
-	lastAction      *devnetActionResult
+	cfg           *config
+	manifestPath  string
+	scriptPath    string
+	refresh       time.Duration
+	timeout       time.Duration
+	actionTimeout time.Duration
+	logTailLines  int
+	lastActionStore
 }
 
 func newTestnetLabServer(cfg *config) (*testnetLabServer, error) {
@@ -1460,23 +1459,6 @@ func sortLabSnapshot(snapshot *testnetLabSnapshot) {
 		return snapshot.Logs[i].Log.Name < snapshot.Logs[j].Log.Name
 	})
 	sort.Strings(snapshot.Warnings)
-}
-
-func (s *testnetLabServer) setLastAction(result *devnetActionResult) {
-	s.lastActionMutex.Lock()
-	defer s.lastActionMutex.Unlock()
-	s.lastAction = result
-}
-
-func (s *testnetLabServer) getLastAction() *devnetActionResult {
-	s.lastActionMutex.Lock()
-	defer s.lastActionMutex.Unlock()
-	if s.lastAction == nil {
-		return nil
-	}
-	cp := *s.lastAction
-	cp.Args = append([]string(nil), s.lastAction.Args...)
-	return &cp
 }
 
 var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doctype html>
