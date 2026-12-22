@@ -36,15 +36,27 @@ type LookupFunc func(string) ([]net.IP, error)
 func SeedFromDNS(chainParams *chaincfg.Params, reqServices wire.ServiceFlag,
 	lookupFn LookupFunc, seedFn OnSeed) {
 
-	if chainParams == nil || lookupFn == nil || seedFn == nil {
+	if lookupFn == nil || seedFn == nil {
 		return
+	}
+	hosts, port := seedTargets(chainParams, reqServices)
+	for _, host := range hosts {
+		go lookupSeed(host, port, lookupFn, seedFn)
+	}
+}
+
+// seedTargets snapshots the network settings before any lookup can run.
+func seedTargets(chainParams *chaincfg.Params, reqServices wire.ServiceFlag) ([]string, uint16) {
+	if chainParams == nil {
+		return nil, 0
 	}
 	port, err := strconv.ParseUint(chainParams.DefaultPort, 10, 16)
 	if err != nil || port == 0 {
 		log.Warnf("Skipping DNS seeds with invalid default port %q", chainParams.DefaultPort)
-		return
+		return nil, 0
 	}
 
+	hosts := make([]string, 0, len(chainParams.DNSSeeds))
 	for _, seed := range chainParams.DNSSeeds {
 		host := seed.Host
 		if host == "" {
@@ -53,8 +65,9 @@ func SeedFromDNS(chainParams *chaincfg.Params, reqServices wire.ServiceFlag,
 		if seed.HasFiltering && reqServices != wire.SFNodeNetwork {
 			host = fmt.Sprintf("x%x.%s", uint64(reqServices), host)
 		}
-		go lookupSeed(host, uint16(port), lookupFn, seedFn)
+		hosts = append(hosts, host)
 	}
+	return hosts, uint16(port)
 }
 
 // lookupSeed normalizes the resolver's IPv4 representations before

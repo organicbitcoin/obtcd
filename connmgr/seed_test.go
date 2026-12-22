@@ -117,25 +117,28 @@ func TestSeedServiceFilters(t *testing.T) {
 }
 
 func TestSeedInvalidConfiguration(t *testing.T) {
-	queried := make(chan string, 12)
-	lookup := func(host string) ([]net.IP, error) {
-		queried <- host
-		return nil, nil
-	}
-	seed := func([]*wire.NetAddressV2) {}
 	for _, port := range []string{"", "-1", "0", "65536", "abc"} {
 		params := &chaincfg.Params{DefaultPort: port, DNSSeeds: []chaincfg.DNSSeed{
 			{Host: "seed.invalid"},
 		}}
-		SeedFromDNS(params, wire.SFNodeNetwork, lookup, seed)
+		hosts, portNum := seedTargets(params, wire.SFNodeNetwork)
+		require.Empty(t, hosts, "invalid port %q", port)
+		require.Zero(t, portNum)
 	}
 	params := &chaincfg.Params{
 		DefaultPort: "18555", DNSSeeds: []chaincfg.DNSSeed{{Host: ""}},
 	}
-	SeedFromDNS(params, wire.SFNodeNetwork, lookup, seed)
+	hosts, port := seedTargets(params, wire.SFNodeNetwork)
+	require.Empty(t, hosts)
+	require.Equal(t, uint16(18555), port)
+	hosts, port = seedTargets(nil, 0)
+	require.Empty(t, hosts)
+	require.Zero(t, port)
+
+	// Missing callbacks also disable lookup for a valid target.
 	params.DNSSeeds[0].Host = "seed.invalid"
-	SeedFromDNS(nil, 0, lookup, seed)
-	SeedFromDNS(params, 0, nil, seed)
-	SeedFromDNS(params, 0, lookup, nil)
-	require.Empty(t, queried)
+	SeedFromDNS(params, 0, nil, func([]*wire.NetAddressV2) {})
+	SeedFromDNS(params, 0, func(string) ([]net.IP, error) {
+		return []net.IP{{192, 0, 2, 1}}, nil
+	}, nil)
 }
