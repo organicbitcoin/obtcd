@@ -487,7 +487,8 @@ type Peer struct {
 	timeConnected      time.Time
 	startingHeight     int32
 	lastBlock          int32
-	lastAnnouncedBlock *chainhash.Hash
+	lastAnnouncedBlock chainhash.Hash
+	hasAnnouncement    bool
 	lastPingNonce      uint64    // Set to nonce if we have a pending ping.
 	lastPingTime       time.Time // Time we sent last ping.
 	lastPingMicros     int64     // Time for last ping to return.
@@ -527,15 +528,19 @@ func (p *Peer) UpdateLastBlockHeight(newHeight int32) {
 	p.statsMtx.Unlock()
 }
 
-// UpdateLastAnnouncedBlock updates meta-data about the last block hash this
-// peer is known to have announced.
+// UpdateLastAnnouncedBlock records a copy of the last announced block hash.
+// Passing nil clears the announcement. The source may belong to a large
+// inventory message and is never retained.
 //
 // This function is safe for concurrent access.
 func (p *Peer) UpdateLastAnnouncedBlock(blkHash *chainhash.Hash) {
 	log.Tracef("Updating last blk for peer %v, %v", p.Addr(), blkHash)
 
 	p.statsMtx.Lock()
-	p.lastAnnouncedBlock = blkHash
+	p.hasAnnouncement = blkHash != nil
+	if blkHash != nil {
+		p.lastAnnouncedBlock = *blkHash
+	}
 	p.statsMtx.Unlock()
 }
 
@@ -659,15 +664,18 @@ func (p *Peer) UserAgent() string {
 	return userAgent
 }
 
-// LastAnnouncedBlock returns the last announced block of the remote peer.
+// LastAnnouncedBlock returns a copy of the last announcement, or nil
+// if there is no outstanding announcement.
 //
 // This function is safe for concurrent access.
 func (p *Peer) LastAnnouncedBlock() *chainhash.Hash {
 	p.statsMtx.RLock()
-	lastAnnouncedBlock := p.lastAnnouncedBlock
-	p.statsMtx.RUnlock()
-
-	return lastAnnouncedBlock
+	defer p.statsMtx.RUnlock()
+	if !p.hasAnnouncement {
+		return nil
+	}
+	hash := p.lastAnnouncedBlock
+	return &hash
 }
 
 // LastPingNonce returns the last ping nonce of the remote peer.
