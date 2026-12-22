@@ -5,11 +5,9 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -18,8 +16,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1416,156 +1412,6 @@ func criticalAlert(code, subject, message string) labAlert {
 
 func warningAlert(code, subject, message string) labAlert {
 	return labAlert{Severity: "warning", Code: code, Subject: subject, Message: message}
-}
-
-func summarizeLabLog(spec labLog, maxLines int) labLogSummary {
-	summary := labLogSummary{Log: spec}
-	lines, err := readRecentLogLines(spec.Path, maxLines)
-	if err != nil {
-		summary.Error = err.Error()
-	}
-	summary.ScannedLines = len(lines)
-	for _, line := range lines {
-		lower := strings.ToLower(line)
-		if isBenignLabLogLine(lower) {
-			continue
-		}
-		switch {
-		case strings.Contains(lower, "panic") ||
-			strings.Contains(lower, "fatal") ||
-			strings.Contains(lower, "corrupt"):
-			summary.CriticalCount++
-			summary.LastError = line
-		case strings.Contains(lower, "error") ||
-			strings.Contains(lower, "failed") ||
-			strings.Contains(lower, "auth failure"):
-			summary.ErrorCount++
-			summary.LastError = line
-		case strings.Contains(lower, "warn"):
-			summary.WarningCount++
-			summary.LastWarning = line
-		}
-	}
-	return summary
-}
-
-func summarizeLabLogForMode(spec labLog, maxLines int, deferMissing bool) labLogSummary {
-	summary := summarizeLabLog(spec, maxLines)
-	if !deferMissing || summary.Error == "" {
-		return summary
-	}
-	if _, err := os.Stat(spec.Path); errors.Is(err, os.ErrNotExist) {
-		summary.Error = ""
-		summary.Deferred = true
-	}
-	return summary
-}
-
-func (s *testnetLabServer) deferMissingLogs() bool {
-	return strings.TrimSpace(os.Getenv("OBTC_LAB_LOG_FETCH_SPEC")) != ""
-}
-
-func isBenignLabLogLine(lower string) bool {
-	return strings.Contains(lower, "transport closed by client") ||
-		(strings.Contains(lower, "websocket receive error") &&
-			strings.Contains(lower, "unexpected eof"))
-}
-
-func readRecentLogLines(path string, maxLines int) ([]string, error) {
-	if maxLines <= 0 {
-		return nil, nil
-	}
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("empty log path")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode().IsRegular() {
-		return tailFileLines(path, maxLines)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("log source %s is not a regular file or directory", path)
-	}
-
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return nil, err
-	}
-	type fileInfo struct {
-		path    string
-		modTime time.Time
-	}
-	var files []fileInfo
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		info, err := entry.Info()
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		} // Rotated between ReadDir and Info.
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		files = append(files, fileInfo{
-			path:    filepath.Join(path, entry.Name()),
-			modTime: info.ModTime(),
-		})
-	}
-	// ReadDir supplies name order as a deterministic tie breaker when
-	// rotations share a modification time.
-	sort.SliceStable(files, func(i, j int) bool { return files[i].modTime.After(files[j].modTime) })
-	// Read only as far back as needed. Reverse twice so each file's
-	// lines, and the complete result, run oldest to newest.
-	var lines []string
-	var readErr error
-	for _, file := range files {
-		chunk, err := tailFileLines(file.path, maxLines-len(lines))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			readErr = fmt.Errorf("read %s: %w", file.path, err)
-			break
-		}
-		slices.Reverse(chunk)
-		lines = append(lines, chunk...)
-		if len(lines) >= maxLines {
-			break
-		}
-	}
-	slices.Reverse(lines)
-	return lines, readErr
-}
-
-func tailFileLines(path string, maxLines int) ([]string, error) {
-	if maxLines <= 0 {
-		return nil, nil
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	var lines []string
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-		if len(lines) > maxLines {
-			copy(lines, lines[len(lines)-maxLines:])
-			lines = lines[:maxLines]
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return lines, nil
 }
 
 func resolveSecret(value, envName string) string {
