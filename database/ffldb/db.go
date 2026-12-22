@@ -185,6 +185,41 @@ type cursor struct {
 // Enforce cursor implements the database.Cursor interface.
 var _ database.Cursor = (*cursor)(nil)
 
+// Value rows and child buckets live in separate key ranges. Compare
+// their names as exposed by Cursor.Key, keeping the original encoded keys
+// for pending updates, deletes, and bucket identification.
+func cursorName(key []byte) []byte {
+	if bytes.HasPrefix(key, bucketIndexPrefix) {
+		key = key[len(bucketIndexPrefix):]
+	}
+	return key[len(metadataBucketID):]
+}
+
+type cursorComparer struct{ comparer.Comparer }
+
+func (cursorComparer) Compare(a, b []byte) int {
+	return bytes.Compare(cursorName(a), cursorName(b))
+}
+
+var cursorOrder = cursorComparer{comparer.DefaultComparer}
+
+// A merged iterator passes the same seek key to both inputs, including
+// when changing direction. Translate it to each input's physical range.
+type cursorRange struct {
+	iterator.Iterator
+	prefix []byte
+}
+
+func (r cursorRange) Seek(key []byte) bool {
+	if !bytes.HasPrefix(key, r.prefix) {
+		name := cursorName(key)
+		key = make([]byte, len(r.prefix)+len(name))
+		copy(key, r.prefix)
+		copy(key[len(r.prefix):], name)
+	}
+	return r.Iterator.Seek(key)
+}
+
 // Bucket returns the bucket the cursor was created for.
 //
 // This function is part of the database.Cursor interface implementation.
@@ -297,7 +332,7 @@ func (c *cursor) chooseIterator(forwards bool) bool {
 
 	// Both iterators are valid, so choose the iterator with either the
 	// smaller or larger key depending on the forwards flag.
-	compare := bytes.Compare(c.dbIter.Key(), c.pendingIter.Key())
+	compare := cursorOrder.Compare(c.dbIter.Key(), c.pendingIter.Key())
 	if (forwards && compare > 0) || (!forwards && compare < 0) {
 		c.currentIter = c.pendingIter
 	} else {
@@ -401,7 +436,7 @@ func (c *cursor) Seek(seek []byte) bool {
 	}
 
 	// Seek to the provided key in both the database and pending iterators
-	// then choose the iterator that is both valid and has the larger key.
+	// then choose the first visible name at or after the seek key.
 	seekKey := bucketizedKey(c.bucket.id, seek)
 	c.dbIter.Seek(seekKey)
 	c.pendingIter.Seek(seekKey)
@@ -433,21 +468,8 @@ func (c *cursor) Key() []byte {
 		return nil
 	}
 
-	// Slice out the actual key name and make a copy since it is no longer
-	// valid after iterating to the next item.
-	//
-	// The key is after the bucket index prefix and parent ID when the
-	// cursor is pointing to a nested bucket.
-	key := c.currentIter.Key()
-	if bytes.HasPrefix(key, bucketIndexPrefix) {
-		key = key[len(bucketIndexPrefix)+4:]
-		return copySlice(key)
-	}
-
-	// The key is after the bucket ID when the cursor is pointing to a
-	// normal entry.
-	key = key[len(c.bucket.id):]
-	return copySlice(key)
+	// The underlying key is only valid until the iterator moves.
+	return copySlice(cursorName(c.currentIter.Key()))
 }
 
 // rawValue returns the current value the cursor is pointing to without
@@ -555,18 +577,20 @@ func newCursor(b *bucket, bucketID []byte, cursorTyp cursorType) *cursor {
 		// a merged iterator from them.
 		dbKeyIter := b.tx.snapshot.NewIterator(keyRange)
 		dbBucketIter := b.tx.snapshot.NewIterator(bucketRange)
-		iters := []iterator.Iterator{dbKeyIter, dbBucketIter}
-		dbIter = iterator.NewMergedIterator(iters,
-			comparer.DefaultComparer, true)
+		merge := func(values, buckets iterator.Iterator) iterator.Iterator {
+			return iterator.NewMergedIterator([]iterator.Iterator{
+				cursorRange{values, keyRange.Start},
+				cursorRange{buckets, bucketRange.Start},
+			}, cursorOrder, true)
+		}
+		dbIter = merge(dbKeyIter, dbBucketIter)
 
 		// Since both keys and buckets are needed from the pending keys,
 		// create an individual iterator for each prefix and then create
 		// a merged iterator from them.
 		pendingKeyIter := newLdbTreapIter(b.tx, keyRange)
 		pendingBucketIter := newLdbTreapIter(b.tx, bucketRange)
-		iters = []iterator.Iterator{pendingKeyIter, pendingBucketIter}
-		pendingIter = iterator.NewMergedIterator(iters,
-			comparer.DefaultComparer, true)
+		pendingIter = merge(pendingKeyIter, pendingBucketIter)
 	}
 
 	// Create the cursor using the iterators.

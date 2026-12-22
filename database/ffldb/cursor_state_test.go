@@ -20,6 +20,80 @@ func cursorStore(t testing.TB) *db {
 	return raw.(*db)
 }
 
+func TestCursorMixedBucketOrder(t *testing.T) {
+	db := cursorStore(t)
+	name := []byte("parent")
+	add := func(b database.Bucket, entries, children string) {
+		t.Helper()
+		for _, k := range []byte(entries) {
+			require.NoError(t, b.Put([]byte{k}, []byte{k, k}))
+		}
+		for _, k := range []byte(children) {
+			_, err := b.CreateBucket([]byte{k})
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b, err := tx.Metadata().CreateBucket(name)
+		require.NoError(t, err)
+		add(b, "be", "ad")
+		return nil
+	}))
+	require.NoError(t, db.cache.flush())
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		add(tx.Metadata().Bucket(name), "f", "c")
+		return nil
+	}))
+	check := func(b database.Bucket) {
+		t.Helper()
+		c := b.Cursor()
+		at := func(k byte) {
+			t.Helper()
+			require.Equal(t, []byte{k}, c.Key())
+			switch k {
+			case 'a', 'c', 'd', 'g':
+				require.Nil(t, c.Value())
+			default:
+				require.Equal(t, []byte{k, k}, c.Value())
+			}
+		}
+		require.True(t, c.First())
+		for k := byte('a'); k <= 'h'; k++ {
+			at(k)
+			require.Equal(t, k < 'h', c.Next())
+		}
+		require.True(t, c.Last())
+		for k := byte('h'); k >= 'a'; k-- {
+			at(k)
+			require.Equal(t, k > 'a', c.Prev())
+		}
+		for k := byte('b'); k < 'h'; k++ {
+			require.True(t, c.Seek([]byte{k - 1, 0}))
+			at(k)
+			require.True(t, c.Prev())
+			at(k - 1)
+			require.True(t, c.Next())
+			at(k)
+			require.True(t, c.Seek([]byte{k}))
+			at(k)
+		}
+		require.False(t, c.Seek([]byte("z")))
+	}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b := tx.Metadata().Bucket(name)
+		add(b, "h", "g")
+		check(b)
+		return nil
+	}))
+	for range 2 {
+		require.NoError(t, db.View(func(tx database.Tx) error {
+			check(tx.Metadata().Bucket(name))
+			return nil
+		}))
+		require.NoError(t, db.cache.flush())
+	}
+}
+
 func TestIterationEndsWithTransaction(t *testing.T) {
 	db := cursorStore(t)
 	name := []byte("coins")
