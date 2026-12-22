@@ -182,6 +182,8 @@ type Config struct {
 	GetNewAddress func() (net.Addr, error)
 
 	// Dial connects to the address on the named network. It cannot be nil.
+	// The manager owns any returned connection, including one returned
+	// alongside an error. Success requires a non-nil connection.
 	Dial func(net.Addr) (net.Conn, error)
 }
 
@@ -566,7 +568,15 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 	log.Debugf("Attempting to connect to %v", c)
 
 	conn, err := cm.cfg.Dial(c.Addr)
+	if err == nil && conn == nil {
+		err = errors.New("dial returned no connection")
+	}
 	if err != nil {
+		// A dial adapter can fail during setup after opening its socket.
+		// Release it even if the request has already been canceled.
+		if conn != nil {
+			_ = conn.Close()
+		}
 		select {
 		case cm.requests <- handleFailed{c, err}:
 		case <-cm.quit:
@@ -577,9 +587,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 	select {
 	case cm.requests <- handleConnected{c, conn}:
 	case <-cm.quit:
-		if conn != nil {
-			conn.Close()
-		}
+		_ = conn.Close()
 	}
 }
 
