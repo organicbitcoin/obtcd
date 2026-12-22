@@ -54,6 +54,10 @@ Substitute an actual manifest name. Omit `node` to use the first entry.
   can require a refresh. The transaction version and final marker output
   identify candidates. Use [block replay](../../scripts/validation/README.md)
   to check the spending and refund rules.
+- Check `expiry_index_lag_available` and `commitment_lag_available` in
+  `/commitment.json` before reading the lag counters. A disabled feature
+  or failed call has no measured lag. The numerical fields stay zero for
+  compatibility when the measurement is unavailable.
 - Lab alerts use the selected network's activation heights. The code
   `node_tip_disagreement` identifies nodes that reported distinct tips at
   the same height during collection. Recheck the tips after propagation.

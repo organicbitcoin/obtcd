@@ -217,15 +217,17 @@ type labReapTx struct {
 }
 
 type labCommitmentDetail struct {
-	Node                 labNode                `json:"node"`
-	Chain                chainStatus            `json:"chain"`
-	ExpiryIndex          expiryIndexStatus      `json:"expiry_index"`
-	ExpiryCommitment     expiryCommitmentStatus `json:"expiry_commitment"`
-	ReapPlan             reapPlanStatus         `json:"reap_plan"`
-	NextHeight           int64                  `json:"next_height"`
-	ExpiryIndexLag       int64                  `json:"expiry_index_lag"`
-	CommitmentLag        int64                  `json:"commitment_lag"`
-	CommitmentTipMatches bool                   `json:"commitment_tip_matches"`
+	Node                    labNode                `json:"node"`
+	Chain                   chainStatus            `json:"chain"`
+	ExpiryIndex             expiryIndexStatus      `json:"expiry_index"`
+	ExpiryCommitment        expiryCommitmentStatus `json:"expiry_commitment"`
+	ReapPlan                reapPlanStatus         `json:"reap_plan"`
+	NextHeight              int64                  `json:"next_height"`
+	ExpiryIndexLag          int64                  `json:"expiry_index_lag"`
+	ExpiryIndexLagAvailable bool                   `json:"expiry_index_lag_available"`
+	CommitmentLagAvailable  bool                   `json:"commitment_lag_available"`
+	CommitmentLag           int64                  `json:"commitment_lag"`
+	CommitmentTipMatches    bool                   `json:"commitment_tip_matches"`
 }
 
 type testnetLabSnapshot struct {
@@ -1122,19 +1124,22 @@ func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node lab
 	}
 
 	detail := &labCommitmentDetail{
-		Node:             node,
-		Chain:            status.Chain,
-		ExpiryIndex:      status.ExpiryIndex,
-		ExpiryCommitment: status.ExpiryCommitment,
-		ReapPlan:         status.ReapPlan,
-		NextHeight:       int64(status.Chain.Blocks) + 1,
-		CommitmentTipMatches: status.ExpiryCommitment.TipHash != "" &&
-			status.ExpiryCommitment.TipHash == status.Chain.BestBlockHash,
+		Node:                    node,
+		Chain:                   status.Chain,
+		ExpiryIndex:             status.ExpiryIndex,
+		ExpiryCommitment:        status.ExpiryCommitment,
+		ReapPlan:                status.ReapPlan,
+		NextHeight:              int64(status.Chain.Blocks) + 1,
+		ExpiryIndexLagAvailable: status.ExpiryIndex.Available && !status.ExpiryIndex.Disabled,
+		CommitmentLagAvailable:  status.ExpiryCommitment.Available && status.ExpiryCommitment.Enabled,
 	}
-	if status.ExpiryIndex.Available {
+	// The RPC reports a zero tip for a disabled feature. Keep the lag
+	// fields numeric for existing clients and mark missing measurements.
+	if detail.ExpiryIndexLagAvailable {
 		detail.ExpiryIndexLag = int64(status.Chain.Blocks) - int64(status.ExpiryIndex.TipHeight)
 	}
-	if status.ExpiryCommitment.Available {
+	if detail.CommitmentLagAvailable {
+		detail.CommitmentTipMatches = status.ExpiryCommitment.TipHash == status.Chain.BestBlockHash
 		detail.CommitmentLag = int64(status.Chain.Blocks) - int64(status.ExpiryCommitment.TipHeight)
 	}
 	return detail, nil
@@ -1753,9 +1758,9 @@ var testnetLabCommitmentTemplate = template.Must(template.New("testnet-lab-commi
     <tr><th>Best Block</th><td colspan="3"><code>{{.Chain.BestBlockHash}}</code></td></tr>
     <tr><th>Enabled</th><td>{{.ExpiryCommitment.Enabled}}</td><th>Available</th><td>{{.ExpiryCommitment.Available}}</td></tr>
     <tr><th>Active</th><td>{{.ExpiryCommitment.Active}}</td><th>Active At Next Height</th><td>{{.ExpiryCommitment.ActiveAtNextHeight}}</td></tr>
-    <tr><th>Tip Height</th><td>{{.ExpiryCommitment.TipHeight}}</td><th>Commitment Lag</th><td>{{.CommitmentLag}}</td></tr>
+    <tr><th>Tip Height</th><td>{{if .CommitmentLagAvailable}}{{.ExpiryCommitment.TipHeight}}{{else}}Unavailable{{end}}</td><th>Commitment Lag</th><td>{{if .CommitmentLagAvailable}}{{.CommitmentLag}}{{else}}Unavailable{{end}}</td></tr>
     <tr><th>Enable At Height</th><td>{{.ExpiryCommitment.EnableAtHeight}}</td><th>Next Height</th><td>{{.NextHeight}}</td></tr>
-    <tr><th>Tip Hash Matches Chain</th><td>{{.CommitmentTipMatches}}</td><th>Tip Hash</th><td><code>{{.ExpiryCommitment.TipHash}}</code></td></tr>
+    <tr><th>Tip Hash Matches Chain</th><td>{{if .CommitmentLagAvailable}}{{.CommitmentTipMatches}}{{else}}Unavailable{{end}}</td><th>Tip Hash</th><td><code>{{.ExpiryCommitment.TipHash}}</code></td></tr>
     <tr><th>Root</th><td colspan="3"><code>{{.ExpiryCommitment.Root}}</code></td></tr>
     <tr><th>Error</th><td colspan="3">{{.ExpiryCommitment.Error}}</td></tr>
   </table>
@@ -1763,7 +1768,7 @@ var testnetLabCommitmentTemplate = template.Must(template.New("testnet-lab-commi
   <h2>Related State</h2>
   <table>
     <tr><th>ExpiryIndex Available</th><td>{{.ExpiryIndex.Available}}</td><th>Disabled</th><td>{{.ExpiryIndex.Disabled}}</td></tr>
-    <tr><th>ExpiryIndex Tip</th><td>{{.ExpiryIndex.TipHeight}}</td><th>ExpiryIndex Lag</th><td>{{.ExpiryIndexLag}}</td></tr>
+    <tr><th>ExpiryIndex Tip</th><td>{{if .ExpiryIndexLagAvailable}}{{.ExpiryIndex.TipHeight}}{{else}}Unavailable{{end}}</td><th>ExpiryIndex Lag</th><td>{{if .ExpiryIndexLagAvailable}}{{.ExpiryIndexLag}}{{else}}Unavailable{{end}}</td></tr>
     <tr><th>Total UTXOs</th><td>{{.ExpiryIndex.TotalUTXOs}}</td><th>Total Expiry Keys</th><td>{{.ExpiryIndex.TotalExpiryKeys}}</td></tr>
     <tr><th>REAP Active</th><td>{{.ReapPlan.Active}}</td><th>REAP Picked</th><td>{{.ReapPlan.Picked}}</td></tr>
   </table>

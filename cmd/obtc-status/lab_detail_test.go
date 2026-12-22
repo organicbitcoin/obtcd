@@ -98,3 +98,57 @@ func TestLabHeightBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestLabCommitmentLagAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		stats, commitment       any
+		hasIndex, hasCommitment bool
+		indexLag                int64
+	}{
+		{"disabled", btcjson.ExpiryIndexStatsResult{Disabled: true}, btcjson.GetExpiryCommitmentResult{}, false, false, 0},
+		{"unreachable", nil, nil, false, false, 0},
+		{"index behind", btcjson.ExpiryIndexStatsResult{TipHeight: 140}, nil, true, false, 4},
+		{"on tip", btcjson.ExpiryIndexStatsResult{TipHeight: 144},
+			btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: labTipID}, true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, node := labDetailFixture(t, 144, func(method string, _ int, _ []json.RawMessage, val any) any {
+				switch method {
+				case "getexpiryindexstats":
+					return tc.stats
+				case "getexpirycommitment":
+					return tc.commitment
+				}
+				return val
+			})
+			data, err := json.Marshal(labManifest{Network: "obtcregtest", Nodes: []labNode{node}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.manifestPath = writeLabFixture(t, t.TempDir(), "lag.json", string(data), 0)
+			h := s.routes()
+			rec := readDashboard(h, "/commitment.json")
+			var fields map[string]any
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &fields) != nil {
+				t.Fatalf("commitment status %d: %s", rec.Code, rec.Body.String())
+			}
+			for key, want := range map[string]any{
+				"expiry_index_lag_available": tc.hasIndex, "commitment_lag_available": tc.hasCommitment,
+				"expiry_index_lag": float64(tc.indexLag), "commitment_lag": float64(0),
+				"commitment_tip_matches": tc.hasCommitment,
+			} {
+				if fields[key] != want {
+					t.Errorf("%s = %v, want %v", key, fields[key], want)
+				}
+			}
+			page := readDashboard(h, "/commitment")
+			for title, available := range map[string]bool{"ExpiryIndex Lag": tc.hasIndex, "Commitment Lag": tc.hasCommitment} {
+				missing := strings.Contains(page.Body.String(), title+"</th><td>Unavailable</td>")
+				if page.Code != http.StatusOK || missing == available {
+					t.Errorf("wrong HTML availability for %s", title)
+				}
+			}
+		})
+	}
+}
