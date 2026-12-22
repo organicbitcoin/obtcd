@@ -620,7 +620,7 @@ func (b *bucket) Bucket(key []byte) database.Bucket {
 
 	// Attempt to fetch the ID for the child bucket.  The bucket does not
 	// exist if the bucket index entry does not exist.
-	childID := b.tx.fetchKey(bucketIndexKey(b.id, key))
+	childID := b.tx.fetchBucketID(bucketIndexKey(b.id, key))
 	if childID == nil {
 		return nil
 	}
@@ -664,6 +664,9 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 	if b.tx.hasKey(bidxKey) {
 		str := "bucket already exists"
 		return nil, makeDbErr(database.ErrBucketExists, str, nil)
+	}
+	if err := b.tx.snapshot.err(); err != nil {
+		return nil, err
 	}
 
 	// Find the appropriate next bucket ID to use for the new bucket.  In
@@ -741,7 +744,10 @@ func (b *bucket) DeleteBucket(key []byte) error {
 	// exist if the bucket index entry does not exist.  In the case of the
 	// special internal block index, keep the fixed ID.
 	bidxKey := bucketIndexKey(b.id, key)
-	childID := b.tx.fetchKey(bidxKey)
+	childID := b.tx.fetchBucketID(bidxKey)
+	if err := b.tx.snapshot.err(); err != nil {
+		return err
+	}
 	if childID == nil {
 		str := fmt.Sprintf("bucket %q does not exist", key)
 		return makeDbErr(database.ErrBucketNotFound, str, nil)
@@ -769,6 +775,9 @@ func (b *bucket) DeleteBucket(key []byte) error {
 			// Push the id of the nested bucket onto the stack for
 			// the next iteration.
 			childID := bucketCursor.rawValue()
+			if !b.tx.validBucketID(childID) {
+				break
+			}
 			childIDs = append(childIDs, childID)
 
 			// Remove the nested bucket from the bucket index.
@@ -1134,6 +1143,25 @@ func (tx *transaction) deleteKey(key []byte, notifyIterators bool) {
 	}
 }
 
+// validBucketID prevents an incomplete bucket index row from becoming a
+// shorter key prefix or an alias of the root bucket.
+func (tx *transaction) validBucketID(id []byte) bool {
+	if len(id) != len(metadataBucketID) || bytes.Equal(id, metadataBucketID[:]) {
+		tx.snapshot.recordError(makeDbErr(database.ErrCorruption,
+			"invalid bucket identifier", nil))
+		return false
+	}
+	return true
+}
+
+func (tx *transaction) fetchBucketID(key []byte) []byte {
+	id := tx.fetchKey(key)
+	if id == nil || !tx.validBucketID(id) {
+		return nil
+	}
+	return id
+}
+
 // nextBucketID returns the next bucket ID to use for creating a new bucket.
 //
 // NOTE: This function must only be called on a writable transaction.  Since it
@@ -1141,11 +1169,21 @@ func (tx *transaction) deleteKey(key []byte, notifyIterators bool) {
 func (tx *transaction) nextBucketID() ([4]byte, error) {
 	// Load the currently highest used bucket ID.
 	curIDBytes := tx.fetchKey(curBucketIDKeyName)
+	if err := tx.snapshot.err(); err != nil {
+		return [4]byte{}, err
+	}
+	if !tx.validBucketID(curIDBytes) {
+		return [4]byte{}, tx.snapshot.err()
+	}
 	curBucketNum := binary.BigEndian.Uint32(curIDBytes)
 
 	// Increment and update the current bucket ID and return it.
 	var nextBucketID [4]byte
 	binary.BigEndian.PutUint32(nextBucketID[:], curBucketNum+1)
+	if nextBucketID == metadataBucketID || bytes.Equal(nextBucketID[:], bucketIndexPrefix) {
+		return [4]byte{}, makeDbErr(database.ErrDriverSpecific,
+			"bucket identifier space exhausted", nil)
+	}
 	if err := tx.putKey(curBucketIDKeyName, nextBucketID[:]); err != nil {
 		return [4]byte{}, err
 	}

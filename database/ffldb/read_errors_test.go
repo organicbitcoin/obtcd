@@ -59,6 +59,97 @@ func TestBlockIndexReadFailure(t *testing.T) {
 	}))
 }
 
+func TestBucketIndexReadFailure(t *testing.T) {
+	db := cursorStore(t)
+	for _, mode := range []string{"create", "ensure", "delete", "lookup", "allocate"} {
+		t.Run(mode, func(t *testing.T) {
+			err := db.Update(func(tx database.Tx) error {
+				name := []byte("coins")
+				stopSnapshot(tx)
+				var err error
+				switch mode {
+				case "create":
+					_, err = tx.Metadata().CreateBucket(name)
+				case "ensure":
+					_, err = tx.Metadata().CreateBucketIfNotExists(name)
+				case "delete":
+					err = tx.Metadata().DeleteBucket(name)
+				case "lookup":
+					require.Nil(t, tx.Metadata().Bucket(name))
+					return nil
+				case "allocate":
+					_, err = tx.(*transaction).nextBucketID()
+				}
+				require.ErrorIs(t, err, leveldb.ErrSnapshotReleased)
+				return err
+			})
+			require.ErrorIs(t, err, leveldb.ErrSnapshotReleased)
+		})
+	}
+}
+
+func TestBucketIDRecovery(t *testing.T) {
+	db := cursorStore(t)
+	name := []byte("records")
+	for _, tc := range []struct {
+		name string
+		id   []byte
+		want database.ErrorCode
+	}{
+		{"missing counter", nil, database.ErrCorruption},
+		{"incomplete counter", []byte{0, 0, 1}, database.ErrCorruption},
+		{"zero counter", make([]byte, 4), database.ErrCorruption},
+		{"index prefix", []byte("bidw"), database.ErrDriverSpecific},
+		{"last identifier", []byte{255, 255, 255, 255}, database.ErrDriverSpecific},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := db.Update(func(tx database.Tx) error {
+				tr := tx.(*transaction)
+				if tc.id == nil {
+					tr.deleteKey(curBucketIDKeyName, true)
+				} else {
+					require.NoError(t, tr.putKey(curBucketIDKeyName, tc.id))
+				}
+				b, err := tx.Metadata().CreateBucket(name)
+				require.Nil(t, b)
+				return err
+			})
+			requireRegionError(t, err, tc.want)
+		})
+	}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b, err := tx.Metadata().CreateBucket(name)
+		require.NoError(t, err)
+		_, err = b.CreateBucket([]byte("inner"))
+		require.NoError(t, err)
+		return b.Put([]byte("row"), []byte("value"))
+	}))
+	for _, mode := range []string{"lookup", "delete", "nested delete"} {
+		t.Run(mode, func(t *testing.T) {
+			err := db.Update(func(tx database.Tx) error {
+				key := bucketIndexKey(metadataBucketID, name)
+				if mode == "nested delete" {
+					id := tx.Metadata().Bucket(name).(*bucket).id
+					key = bucketIndexKey(id, []byte("inner"))
+				}
+				require.NoError(t, tx.(*transaction).putKey(key, []byte{0}))
+				if mode == "lookup" {
+					require.Nil(t, tx.Metadata().Bucket(name))
+					return nil
+				}
+				return tx.Metadata().DeleteBucket(name)
+			})
+			requireRegionError(t, err, database.ErrCorruption)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				b := tx.Metadata().Bucket(name)
+				require.Equal(t, []byte("value"), b.Get([]byte("row")))
+				require.NotNil(t, b.Bucket([]byte("inner")))
+				return nil
+			}))
+		})
+	}
+}
+
 func TestSnapshotReadFailure(t *testing.T) {
 	db := cursorStore(t)
 	key, missing := []byte("stage"), []byte("missing")
