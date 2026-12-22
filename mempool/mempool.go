@@ -177,6 +177,14 @@ type orphanTx struct {
 	expiration time.Time
 }
 
+// OrphanFailure identifies a child released for redelivery after a
+// local error. The parent was accepted and must not be resubmitted.
+type OrphanFailure struct {
+	Hash chainhash.Hash
+	Tag  Tag
+	Err  error
+}
+
 // relayUsage holds the decaying free relay total and its timestamp.
 // Admission checks can apply the same policy to a private copy.
 type relayUsage struct {
@@ -191,13 +199,14 @@ type TxPool struct {
 	// The following variables must only be used atomically.
 	lastUpdated int64 // last main pool update in Unix nanoseconds
 
-	mtx           sync.RWMutex
-	cfg           Config
-	pool          map[chainhash.Hash]*TxDesc
-	orphans       map[chainhash.Hash]*orphanTx
-	orphansByPrev map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
-	outpoints     map[wire.OutPoint]*btcutil.Tx
-	freeRelay     relayUsage
+	mtx            sync.RWMutex
+	cfg            Config
+	pool           map[chainhash.Hash]*TxDesc
+	orphans        map[chainhash.Hash]*orphanTx
+	orphansByPrev  map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
+	orphanFailures []OrphanFailure
+	outpoints      map[wire.OutPoint]*btcutil.Tx
+	freeRelay      relayUsage
 
 	// nextExpireScan is the time after which the orphan pool will be
 	// scanned in order to evict orphans.  This is NOT a hard deadline as
@@ -999,6 +1008,17 @@ func (mp *TxPool) MaybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit bool) 
 	return hashes, txD, err
 }
 
+// TakeOrphanFailures drains local failures encountered during orphan
+// promotion. This includes promotions triggered by local submissions or
+// block notifications. Only the sync handler should consume this list.
+func (mp *TxPool) TakeOrphanFailures() []OrphanFailure {
+	mp.mtx.Lock()
+	defer mp.mtx.Unlock()
+	failures := mp.orphanFailures
+	mp.orphanFailures = nil
+	return failures
+}
+
 // processOrphans is the internal function which implements the public
 // ProcessOrphans.  See the comment for ProcessOrphans for more details.
 //
@@ -1042,6 +1062,14 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 					// read failure only needs this transaction to be
 					// delivered again. Keep its descendants queued.
 					_, rejected := extractRejectCode(err)
+					// Bound undelivered reports by the pool limit, even
+					// for callers running without a sync manager.
+					if !rejected && len(mp.orphanFailures) < mp.cfg.Policy.MaxOrphanTxs {
+						hash := *tx.Hash()
+						mp.orphanFailures = append(mp.orphanFailures, OrphanFailure{
+							Hash: hash, Tag: mp.orphans[hash].tag, Err: err,
+						})
+					}
 					mp.removeOrphan(tx, rejected)
 					continue
 				}

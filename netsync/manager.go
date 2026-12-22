@@ -541,6 +541,11 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
+	// Local submissions can promote orphans outside this handler.
+	if sm.checkOrphanFailures() {
+		return
+	}
+
 	// A temporary read error may have interrupted the only announcement
 	// of a block or transaction. Retry even when we are caught up and
 	// have no selected sync peer. New errors wait for the next tick.
@@ -827,6 +832,24 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 	sm.startSync()
 }
 
+// checkOrphanFailures runs on the block handler. A failed child does
+// not invalidate the accepted parent. Retry from its original source.
+func (sm *SyncManager) checkOrphanFailures() bool {
+	if sm.txMemPool == nil {
+		return false
+	}
+	for _, failure := range sm.txMemPool.TakeOrphanFailures() {
+		if sm.recordStorageFailure(failure.Err) {
+			return true
+		}
+		id := int32(failure.Tag)
+		if mempool.Tag(id) == failure.Tag {
+			sm.deferInventory(id, wire.InvTypeTx, failure.Hash)
+		}
+	}
+	return false
+}
+
 // handleTxMsg handles transaction messages from all peers.
 func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	peer := tmsg.peer
@@ -885,6 +908,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		return
 	}
 
+	if sm.checkOrphanFailures() {
+		return
+	}
 	if sm.peerNotifier != nil {
 		sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
 	}
@@ -916,6 +942,9 @@ type orphanSource struct {
 func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (bool, error) {
 	_, orphan, err := sm.chain.ProcessBlock(block, flags)
 	if err != nil && sm.recordStorageFailure(err) {
+		return orphan, err
+	}
+	if sm.checkOrphanFailures() {
 		return orphan, err
 	}
 	_, ruleErr := err.(blockchain.RuleError)
@@ -976,6 +1005,9 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
 	isOrphan, err := sm.processBlock(bmsg.block, behaviorFlags)
+	if sm.stopErr != nil {
+		return
+	}
 	if err != nil {
 		// Only a rule error rejects a block. Local storage failures and
 		// concurrent tip changes may require another download.
@@ -987,9 +1019,6 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		} else {
 			log.Errorf("Failed to process block %v: %v",
 				blockHash, err)
-			if sm.stopErr != nil {
-				return
-			}
 			// A temporary write error can leave the block on disk
 			// without activating it. Recheck NeedsBlock on the next
 			// sample. Headers-first sync has its own recovery path.
@@ -1726,7 +1755,7 @@ out:
 
 			case processBlockMsg:
 				isOrphan, err := sm.processBlock(msg.block, msg.flags)
-				if err == nil && !isOrphan {
+				if err == nil && !isOrphan && sm.stopErr == nil {
 					sm.continueSync()
 				}
 				msg.reply <- processBlockResponse{

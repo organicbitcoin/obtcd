@@ -111,3 +111,105 @@ func TestTransactionStorageFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestOrphanTransactionStorageFailure(t *testing.T) {
+	for _, mode := range []string{"parent", "local", "confirmed", "already-arrived", "source-left", "fatal"} {
+		t.Run(mode, func(t *testing.T) {
+			sm, _ := inventoryLookupManager(t)
+			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			spend := func(tx *btcutil.Tx, amount int64) *btcutil.Tx {
+				return reorgSpend(wire.OutPoint{Hash: *tx.Hash()}, amount)
+			}
+			funding := reorgSpend(wire.OutPoint{Index: 1}, 50000)
+			parent := spend(funding, 40000)
+			child := spend(parent, 30000)
+			leaf := spend(child, 20000)
+			var failure error
+			confirmed := false
+			pool := mempool.New(&mempool.Config{
+				ChainParams:    sm.chainParams,
+				Policy:         mempool.Policy{AcceptNonStd: true, MaxSigOpCostPerTx: blockchain.MaxBlockSigOpsCost / 4, MaxOrphanTxs: 3, MaxOrphanTxSize: 1000},
+				BestHeight:     func() int32 { return 1 },
+				MedianTimePast: time.Now,
+				FetchUtxoView: func(tx *btcutil.Tx) (*blockchain.UtxoViewpoint, error) {
+					if tx == child && failure != nil {
+						err := failure
+						failure = nil
+						return nil, err
+					}
+					view := blockchain.NewUtxoViewpoint()
+					view.Entries()[tx.MsgTx().TxIn[0].PreviousOutPoint] = nil
+					view.AddTxOut(funding, 0, 1)
+					if confirmed {
+						view.AddTxOut(parent, 0, 1)
+					}
+					return view, nil
+				},
+				CalcSequenceLock: func(*btcutil.Tx, *blockchain.UtxoViewpoint) (*blockchain.SequenceLock, error) {
+					return &blockchain.SequenceLock{Seconds: -1, BlockHeight: -1}, nil
+				},
+			})
+			sm.txMemPool = pool
+			for _, tx := range []*btcutil.Tx{leaf, child} {
+				announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()})
+				require.Equal(t, *tx.Hash(), nextRequest(t, received.data).InvList[0].Hash)
+				sm.handleTxMsg(&txMsg{peer: p, tx: tx})
+				require.True(t, pool.IsOrphanInPool(tx.Hash()))
+			}
+			failure = errors.New("temporary child view failure")
+			switch mode {
+			case "confirmed":
+				confirmed = true
+				msg := wire.NewMsgBlock(&wire.BlockHeader{})
+				require.NoError(t, msg.AddTransaction(sm.chainParams.GenesisBlock.Transactions[0]))
+				require.NoError(t, msg.AddTransaction(parent.MsgTx()))
+				sm.handleBlockchainNotification(&blockchain.Notification{Type: blockchain.NTBlockConnected, Data: btcutil.NewBlock(msg)})
+			case "local":
+				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
+				require.NoError(t, err)
+				require.Len(t, accepted, 1)
+			case "fatal":
+				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable child UTXO"}
+				failure = cause
+				sm.Start()
+				done := make(chan struct{}, 1)
+				sm.QueueTx(parent, p, done)
+				select {
+				case <-sm.StorageFailed():
+				case <-time.After(5 * time.Second):
+					t.Fatal("orphan storage failure did not reach sync owner")
+				}
+				require.ErrorIs(t, sm.Stop(), cause)
+				require.Len(t, done, 1)
+				require.True(t, pool.IsTransactionInPool(parent.Hash()))
+				require.Empty(t, received.rejects)
+				return
+			default:
+				sm.handleTxMsg(&txMsg{peer: p, tx: parent})
+				require.True(t, pool.IsTransactionInPool(parent.Hash()))
+			}
+			require.NoError(t, failure)
+			require.False(t, pool.HaveTransaction(child.Hash()))
+			require.True(t, pool.IsOrphanInPool(leaf.Hash()))
+			switch mode {
+			case "already-arrived":
+				sm.handleTxMsg(&txMsg{peer: p, tx: child})
+			case "source-left":
+				sm.handleDonePeerMsg(p)
+			}
+			sm.handleStallSample()
+			if mode != "already-arrived" && mode != "source-left" {
+				require.Len(t, sm.requestedTxns, 1)
+				require.Equal(t, []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, child.Hash())}, nextRequest(t, received.data).InvList)
+				sm.handleTxMsg(&txMsg{peer: p, tx: child})
+			}
+			require.Equal(t, mode != "source-left", pool.IsTransactionInPool(child.Hash()))
+			require.Equal(t, mode != "source-left", pool.IsTransactionInPool(leaf.Hash()))
+			require.Empty(t, sm.requestedTxns)
+			require.Empty(t, sm.deferred)
+			require.Empty(t, sm.rejectedTxns)
+			require.Empty(t, received.rejects)
+		})
+	}
+}
