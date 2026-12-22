@@ -5,6 +5,8 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,10 @@ import (
 	"testing"
 	"time"
 )
+
+func summarizeLabLog(spec labLog, maxLines int) labLogSummary {
+	return summarizeLabLogForMode(spec, maxLines, false)
+}
 
 func writeLabFixture(t testing.TB, dir, base, text string, age int64) string {
 	t.Helper()
@@ -79,5 +85,56 @@ func TestLabLogNodeSeverityCodes(t *testing.T) {
 	s := summarizeLabLog(labLog{Path: path}, 10)
 	if s.Error != "" || s.ScannedLines != 7 || s.WarningCount != 1 || s.ErrorCount != 1 || s.CriticalCount != 3 || !strings.HasPrefix(s.LastError, "panic:") {
 		t.Fatalf("unexpected severity totals %+v", s)
+	}
+}
+
+func TestLabOnlyDefersConfiguredLogPaths(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "service.log")
+	data, err := json.Marshal(labManifest{Network: "obtctestnet", Logs: []labLog{
+		{Name: "unset"}, {Name: "blank", Path: "   "}, {Name: "pending", Path: path},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := labServerForManifest(t, string(data)).routes()
+	for _, spec := range []string{"", " ", "fixture"} {
+		t.Setenv("OBTC_LAB_LOG_FETCH_SPEC", spec)
+		w := readDashboard(h, "/logs")
+		var logs []labLogSummary
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &logs) != nil || len(logs) != 3 {
+			t.Fatalf("logs %d: %s", w.Code, w.Body.String())
+		}
+		for _, entry := range logs {
+			want := entry.Log.Name == "pending" && spec == "fixture"
+			if entry.Deferred != want || (entry.Error == "") != want {
+				t.Errorf("spec %q, log %+v", spec, entry)
+			}
+		}
+	}
+	writeLabFixture(t, dir, "service.log", "[WRN] test\n", 0)
+	if got := summarizeLabLogForMode(labLog{Path: path}, 1, true); got.Deferred || got.Error != "" || got.WarningCount != 1 {
+		t.Errorf("log was not collected after publication: %+v", got)
+	}
+}
+
+func TestLogSourceKinds(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := tailFileLines(filepath.Join(dir, "gone"), 1); !os.IsNotExist(err) {
+		t.Errorf("missing file: %v", err)
+	}
+	if _, err := tailFileLines(dir, 1); err == nil {
+		t.Error("accepted a directory as a regular log file")
+	}
+	if _, err := readRecentLogLines(os.DevNull, 1); err == nil {
+		t.Error("treated a device as an empty regular file")
+	}
+	path := writeLabFixture(t, dir, "current.log", "one line", 0)
+	if err := os.Symlink(path, filepath.Join(dir, "alias")); err != nil {
+		t.Skip(err)
+	}
+	lines, err := readRecentLogLines(dir, 2)
+	if err != nil || !slices.Equal(lines, []string{"one line"}) {
+		t.Errorf("duplicate rotated lines %v, %v", lines, err)
 	}
 }

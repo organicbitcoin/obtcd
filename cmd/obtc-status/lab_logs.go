@@ -16,9 +16,15 @@ import (
 	"time"
 )
 
-func summarizeLabLog(spec labLog, maxLines int) labLogSummary {
+func summarizeLabLogForMode(spec labLog, maxLines int, deferMissing bool) labLogSummary {
 	summary := labLogSummary{Log: spec}
 	lines, err := readRecentLogLines(spec.Path, maxLines)
+	// Defer only a missing file. A second Stat could hide the original
+	// error, including an empty configuration or a failed rotation.
+	if deferMissing && errors.Is(err, os.ErrNotExist) {
+		summary.Deferred = true
+		return summary
+	}
 	if err != nil {
 		summary.Error = err.Error()
 	}
@@ -44,18 +50,6 @@ func summarizeLabLog(spec labLog, maxLines int) labLogSummary {
 			summary.WarningCount++
 			summary.LastWarning = line
 		}
-	}
-	return summary
-}
-
-func summarizeLabLogForMode(spec labLog, maxLines int, deferMissing bool) labLogSummary {
-	summary := summarizeLabLog(spec, maxLines)
-	if !deferMissing || summary.Error == "" {
-		return summary
-	}
-	if _, err := os.Stat(spec.Path); errors.Is(err, os.ErrNotExist) {
-		summary.Error = ""
-		summary.Deferred = true
 	}
 	return summary
 }
