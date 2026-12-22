@@ -42,6 +42,26 @@ A planning estimate does not guarantee inclusion or exact serialized weight.
 See the [request types](../../btcjson/obtcextcmds.go),
 [response types](../../btcjson/obtcextresults.go) and [node handlers](../../rpcserver.go).
 
+## Reading storage and submission errors
+
+Check the JSON-RPC `error` field before interpreting `result`. If a read
+fails with code `-20`, check node logs and storage health. Repeat the
+query after recovery. Avoid caching the response as a missing record.
+
+| Method | Result when the read succeeds | Storage failure |
+|---|---|---|
+| `getblock` | A block, or error `-5` if its body is unavailable, including pruned history | A failed database read returns `-20` in all three verbosity modes. |
+| `gettxout` | Output details, or `null` for a spent or unknown output | A failed UTXO read returns `-20`. |
+| `getrawtransaction`, `searchrawtransactions` | Transaction data or the usual no-match response | An unreadable index or a missing block referenced by an index returns `-20`. |
+| `rescanblocks` | Matches for the requested blocks | Retry the full request after a failed read. The filter keeps its state from before the request. |
+
+For `submitblock`, `sendrawtransaction` and `testmempoolaccept`, code
+`-20` indicates a local storage failure. Other processing failures can
+return `-25`. A failed acceptance check aborts the whole batch. A completed
+check can report individual rejections. After an interrupted submission,
+check the chain tip and mempool before deciding whether to resubmit.
+A parent can commit before processing a waiting child fails.
+
 ## Shared RPC reference
 
 1. [Overview](#Overview)<br />
@@ -577,7 +597,8 @@ Example Return|`{`<br />&nbsp;&nbsp;`"bytes": 310768,`<br />&nbsp;&nbsp;`"size":
 |Method|submitblock|
 |Parameters|1. data (string, required) serialized, hex-encoded block<br />2. params (json object, optional, default=nil) this parameter is currently ignored|
 |Description|Attempts to submit a new serialized, hex-encoded block to the network.|
-|Returns (success)|Success: Nothing<br />Failure: `"rejected: reason"` (string)|
+|Returns|`null` when accepted for processing, including when queued for a missing parent. A rule rejection returns `"rejected: reason"` (string).|
+|Errors|See [storage and submission errors](#reading-storage-and-submission-errors) for local processing failures.|
 [Return to Overview](#MethodOverview)<br />
 
 ***
