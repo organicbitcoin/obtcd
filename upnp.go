@@ -37,6 +37,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -59,6 +60,16 @@ type NAT interface {
 	DeletePortMapping(protocol string, externalPort, internalPort int) (err error)
 }
 
+// Both the device description and SOAP requests run on the node's
+// startup or shutdown path. Bound the full exchange, including the body.
+var upnpHTTPClient = &http.Client{Timeout: 5 * time.Second}
+
+func closeUPnPResource(c io.Closer) {
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		srvrLog.Debugf("Closing UPnP resource: %v", err)
+	}
+}
+
 type upnpNAT struct {
 	serviceURL string
 	ourIP      string
@@ -76,7 +87,7 @@ func Discover() (nat NAT, err error) {
 		return
 	}
 	socket := conn.(*net.UDPConn)
-	defer socket.Close()
+	defer closeUPnPResource(socket)
 
 	err = socket.SetDeadline(time.Now().Add(3 * time.Second))
 	if err != nil {
@@ -101,8 +112,6 @@ func Discover() (nat NAT, err error) {
 		n, _, err = socket.ReadFromUDP(answerBytes)
 		if err != nil {
 			continue
-			// socket.Close()
-			// return
 		}
 		answer := string(answerBytes[0:n])
 		if !strings.Contains(answer, "\r\n"+st) {
@@ -224,14 +233,13 @@ func getOurIP() (ip string, err error) {
 // getServiceURL parses the xml description at the given root url to find the
 // url for the WANIPConnection service to be used for port forwarding.
 func getServiceURL(rootURL string) (url string, err error) {
-	r, err := http.Get(rootURL)
+	r, err := upnpHTTPClient.Get(rootURL)
 	if err != nil {
 		return
 	}
-	defer r.Body.Close()
+	defer closeUPnPResource(r.Body)
 	if r.StatusCode >= 400 {
-		err = errors.New(fmt.Sprint(r.StatusCode))
-		return
+		return "", fmt.Errorf("UPnP device description: HTTP %d", r.StatusCode)
 	}
 	var root root
 	err = xml.NewDecoder(r.Body).Decode(&root)
@@ -304,18 +312,14 @@ func soapRequest(url, function, message string) (replyXML []byte, err error) {
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("Pragma", "no-cache")
 
-	r, err := http.DefaultClient.Do(req)
+	r, err := upnpHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if r.Body != nil {
-		defer r.Body.Close()
-	}
+	defer closeUPnPResource(r.Body)
 
 	if r.StatusCode >= 400 {
-		err = errors.New("Error " + strconv.Itoa(r.StatusCode) + " for " + function)
-		r = nil
-		return
+		return nil, fmt.Errorf("UPnP %s: HTTP %d", function, r.StatusCode)
 	}
 	var reply soapEnvelope
 	err = xml.NewDecoder(r.Body).Decode(&reply)
