@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -133,6 +134,7 @@ func TestIndexStatisticsRequireExplicitCounters(t *testing.T) {
 		{"disabled", btcjson.ExpiryIndexStatsResult{Disabled: true}, false},
 		{"null", nil, true},
 		{"missing fields", map[string]any{}, true},
+		{"invalid field type", map[string]any{"disabled": "false"}, true},
 		{"missing disabled", map[string]any{"tip_height": 0, "total_utxos": 0, "total_expiry_keys": 0}, true},
 		{"null counter", map[string]any{"disabled": false, "tip_height": 0, "total_utxos": 0, "total_expiry_keys": nil}, true},
 		{"invalid height", btcjson.ExpiryIndexStatsResult{TipHeight: -2}, true},
@@ -239,6 +241,27 @@ func TestUnreadableNetworkReply(t *testing.T) {
 			rpcStep{"getblockchaininfo", "[]", reply})
 		if _, err := testConnectivity(ctx); err == nil || ctx.tipHeight != 7 {
 			t.Errorf("accepted %v", reply)
+		}
+	}
+}
+
+func TestParameterProbeReportsUnexpectedSuccess(t *testing.T) {
+	// Even an unhelpful response body means the server did not
+	// return the required invalid-parameter error.
+	replies := invalidCalls(map[string]any{})
+	details, err := testParameterValidation(fixtureContext(t, replies...))
+	if details["failed"] != 3 || err == nil || strings.Count(err.Error(), "was accepted") != 3 ||
+		strings.Contains(err.Error(), "unexpected error") {
+		t.Errorf("successful RPC calls misreported as transport or reply errors: %v, %v", details, err)
+	}
+}
+
+func TestUnavailableIndexStatistics(t *testing.T) {
+	for _, result := range []any{btcjson.NewRPCError(btcjson.ErrRPCMisc, "missing index"), map[string]any{"disabled": "no"}} {
+		ctx := fixtureContext(t, rpcStep{"getexpiryindexstats", "[]", result})
+		details, err := testIndexAvailability(ctx)
+		if err == nil || !strings.Contains(err.Error(), "expiry index not available") || details != nil || ctx.expiryStats != nil {
+			t.Errorf("statistics %+v, details %+v, err %v", ctx.expiryStats, details, err)
 		}
 	}
 }

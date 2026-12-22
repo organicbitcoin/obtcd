@@ -379,7 +379,10 @@ func testParameterValidation(ctx *testContext) (map[string]interface{}, error) {
 		{"zero result limit", 10, 10, 0},
 	}
 	for _, probe := range cases {
-		_, err := callListExpiring(ctx.client, &probe.start, &probe.end, &probe.limit)
+		// A successful RPC here is itself the failure. Decoding the page
+		// first can replace that diagnostic with a local range error.
+		params := buildListExpiringParams(&probe.start, &probe.end, &probe.limit)
+		_, err := ctx.client.RawRequest("listexpiring", params)
 		var failure *btcjson.RPCError
 		switch {
 		case err == nil:
