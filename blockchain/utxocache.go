@@ -427,18 +427,16 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 	for i := range s.cachedEntries.maps {
 		for outpoint, entry := range s.cachedEntries.maps[i] {
 			switch {
-			// If the entry is nil or spent, remove the entry from the database
-			// and the cache.
-			case entry == nil || entry.IsSpent():
+			// A cached miss has no corresponding row to delete.
+			case entry == nil || !entry.isModified():
+				continue
+			case entry.IsSpent():
 				err := dbDeleteUtxoEntry(utxoBucket, outpoint)
 				if err != nil {
 					return err
 				}
-
-			// No need to update the cache if the entry was not modified.
-			case !entry.isModified():
 			default:
-				// Entry is fresh and needs to be put into the database.
+				// Persist a new or updated output.
 				err := dbPutUtxoEntry(utxoBucket, outpoint, entry)
 				if err != nil {
 					return err
