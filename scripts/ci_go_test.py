@@ -113,6 +113,9 @@ def main():
             sys.stdout.write(line)
             if line.startswith("Go module "):
                 module = line.strip().removeprefix("Go module ")
+                if module in modules:
+                    print("Repeated Go module", module, file=sys.stderr)
+                    failed += 1
                 modules[module] = 0
             continue
 
@@ -122,10 +125,11 @@ def main():
         action = event.get("Action")
         name = event.get("Test")
         package = event.get("Package")
+        key = (module or ".", package, name)
         if action in ("start", "run"):
-            running.add((package, name))
+            running.add(key)
         elif action in ("pass", "fail", "skip"):
-            running.discard((package, name))
+            running.discard(key)
         if action in ("fail", "build-fail"):
             failed += 1
         # The Go tool also reports a skip for packages with no test files.
@@ -139,7 +143,7 @@ def main():
                 subtests += 1
             else:
                 passed += 1
-                # Go suffixes duplicate names in internal and external tests.
+                # Count internal and external tests even when names coincide.
                 observed[(module or ".", package, name.split("#", 1)[0])] += 1
                 missing.discard(name)
                 if module:
@@ -173,7 +177,10 @@ def main():
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
-    if expected and not omitted:
+    unexpected = observed - expected if args.check_modules or args.check_tag else Counter()
+    for directory, package, name in sorted(unexpected):
+        print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
+    if expected and not omitted and not unexpected:
         report += f" Verified {sum(expected.values())} top-level tests against go test -list."
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -181,15 +188,16 @@ def main():
         with open(summary, "a", encoding="utf-8") as output:
             print(report, file=output)
 
-    for package, name in sorted(running, key=str):
-        print("Missing result for", package, name or "(package)", file=sys.stderr)
+    for directory, package, name in sorted(running, key=str):
+        print("Missing result for", package, name or "(package)", "in module", directory, file=sys.stderr)
     if empty:
         print("No tests passed in", *empty, file=sys.stderr)
     if missing:
         print("Missing required tests", *sorted(missing), file=sys.stderr)
     if not passed:
         print("No top-level Go tests passed", file=sys.stderr)
-    return 1 if failed or skipped or missing or omitted or empty or running or not passed else 0
+    incomplete = failed or skipped or missing or omitted or unexpected or empty or running
+    return 1 if incomplete or not passed else 0
 
 
 if __name__ == "__main__":

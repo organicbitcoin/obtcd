@@ -278,6 +278,11 @@ class GoTestReport(unittest.TestCase):
             ("missing package result", [self.event("start"), passed]),
             ("missing test result", [self.event("run", "TestB"), passed]),
             ("missing subtest result", [self.event("run", "TestA/part"), passed]),
+            ("repeated module", ["Go module .", passed, "Go module .", passed]),
+            ("other module's unfinished package", [
+                "Go module .", self.event("start"), passed,
+                "Go module child", passed, self.event("pass"),
+            ]),
         ):
             with self.subTest(reason=reason):
                 run, _ = self.invoke(lines)
@@ -339,6 +344,13 @@ func TestB(t *testing.T) {}
             run, summary = self.invoke(lines + extra, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 5 top-level tests", summary)
+            for name in ("TestA", "TestA#01", "TestUnlisted"):
+                with self.subTest(unexpected=name):
+                    events = lines + [self.event("pass", name, "sample")] + extra
+                    run, summary = self.invoke(events, *options, cwd=temp)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("Unexpected or repeated result", run.stdout)
+                    self.assertNotIn("Verified", summary)
             for name in ("TestB", "FuzzC", "Example"):
                 partial = [line for line in lines if line != self.event("pass", name, "sample")]
                 run, _ = self.invoke(partial + extra, *options, cwd=temp)
@@ -351,6 +363,23 @@ func TestB(t *testing.T) {}
             run, _ = self.invoke(lines, *options, cwd=temp)
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("extra", run.stdout)
+
+    def test_matching_internal_and_external_test_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            for package in ("sample", "sample_test"):
+                (root / f"{package}_test.go").write_text(
+                    f'package {package}\nimport "testing"\nfunc TestA(t *testing.T) {{}}\n'
+                )
+            events = subprocess.check_output(
+                ["go", "test", "-cover", "-json", "./..."], cwd=temp, text=True,
+                env=dict(os.environ, GOWORK="off"), timeout=90,
+            )
+            run, summary = self.invoke(["Go module .", *events.splitlines()],
+                                       "--check-modules", "cover", cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 2 top-level tests", summary)
 
     def test_tagged_nested_module(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -374,6 +403,10 @@ func TestB(t *testing.T) {}
             run, summary = self.invoke([parent, "Go module child", nested], *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 2 top-level tests", summary)
+
+            run, _ = self.invoke([parent, "Go module child", nested, nested], *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("nested.TestNode in module child", run.stdout)
 
             # Run the actual tagged binaries, including the nested one.
             events = subprocess.run(
