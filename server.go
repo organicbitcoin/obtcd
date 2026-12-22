@@ -1186,7 +1186,7 @@ func (sp *serverPeer) OnFilterClear(_ *peer.Peer, msg *wire.MsgFilterClear) {
 }
 
 // OnFilterLoad is invoked when a peer receives a filterload bitcoin
-// message and it used to load a bloom filter that should be used for
+// message. The loaded filter is used for
 // delivering merkle blocks and associated transactions that match the filter.
 // The peer will be disconnected if the server is not configured to allow bloom
 // filters.
@@ -1197,9 +1197,10 @@ func (sp *serverPeer) OnFilterLoad(_ *peer.Peer, msg *wire.MsgFilterLoad) {
 		return
 	}
 
-	sp.setDisableRelayTx(false)
-
+	// Install the filter before enabling relay. An announcement that
+	// observes enabled relay must already be subject to this filter.
 	sp.filter.Reload(msg)
+	sp.setDisableRelayTx(false)
 }
 
 // OnGetAddr is invoked when a peer receives a getaddr bitcoin message
