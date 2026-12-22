@@ -71,6 +71,7 @@ var (
 	// blockIdxBucketName is the bucket used internally to track block
 	// metadata.
 	blockIdxBucketName = []byte("ffldb-blockidx")
+	blockIdxBucketKey  = bucketIndexKey(metadataBucketID, blockIdxBucketName)
 
 	// writeLocKeyName is the key used to store the current write file
 	// location.
@@ -716,6 +717,9 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 	var childID [4]byte
 	if b.id == metadataBucketID && bytes.Equal(key, blockIdxBucketName) {
 		childID = blockIdxBucketID
+		// A full metadata reset recreates this fixed ID in the same
+		// transaction. Ordinary buckets always receive a new ID.
+		delete(b.tx.deletedBuckets, childID)
 	} else {
 		var err error
 		childID, err = b.tx.nextBucketID()
@@ -825,13 +829,14 @@ func (b *bucket) DeleteBucket(key []byte) error {
 			// Push the id of the nested bucket onto the stack for
 			// the next iteration.
 			childID := bucketCursor.rawValue()
-			if !b.tx.validBucketID(childID) {
+			indexKey := bucketCursor.rawKey()
+			if !b.tx.validChildID(indexKey, childID) {
 				break
 			}
 			childIDs = append(childIDs, childID)
 
 			// Remove the nested bucket from the bucket index.
-			b.tx.deleteKey(bucketCursor.rawKey(), true)
+			b.tx.deleteKey(indexKey, true)
 		}
 		cursorFinalizer(bucketCursor)
 		if err := b.tx.snapshot.err(); err != nil {
@@ -1239,7 +1244,8 @@ func (tx *transaction) deleteKey(key []byte, notifyIterators bool) {
 // validBucketID prevents an incomplete bucket index row from becoming a
 // shorter key prefix or an alias of the root bucket.
 func (tx *transaction) validBucketID(id []byte) bool {
-	if len(id) != len(metadataBucketID) || bytes.Equal(id, metadataBucketID[:]) {
+	if len(id) != len(metadataBucketID) || bytes.Equal(id, metadataBucketID[:]) ||
+		bytes.Equal(id, bucketIndexPrefix) {
 		tx.snapshot.recordError(makeDbErr(database.ErrCorruption,
 			"invalid bucket identifier", nil))
 		return false
@@ -1247,9 +1253,23 @@ func (tx *transaction) validBucketID(id []byte) bool {
 	return true
 }
 
+// The block index has a fixed ID. No user bucket, including a nested
+// bucket being dropped, may share its storage.
+func (tx *transaction) validChildID(key, id []byte) bool {
+	if !tx.validBucketID(id) {
+		return false
+	}
+	if bytes.Equal(id, blockIdxBucketID[:]) != bytes.Equal(key, blockIdxBucketKey) {
+		tx.snapshot.recordError(makeDbErr(database.ErrCorruption,
+			"inconsistent block index bucket identifier", nil))
+		return false
+	}
+	return true
+}
+
 func (tx *transaction) fetchBucketID(key []byte) []byte {
 	id := tx.fetchKey(key)
-	if id == nil || !tx.validBucketID(id) {
+	if id == nil || !tx.validChildID(key, id) {
 		return nil
 	}
 	return id
@@ -2010,6 +2030,11 @@ func (tx *transaction) Commit() error {
 		return err
 	}
 
+	if _, removed := tx.deletedBuckets[blockIdxBucketID]; removed {
+		return makeDbErr(database.ErrIncompatibleValue,
+			"cannot commit without the internal block index", nil)
+	}
+
 	// Write pending data.  The function will rollback if any errors occur.
 	return tx.writePendingAndCommit()
 }
@@ -2289,8 +2314,7 @@ func initDB(ldb *leveldb.DB) error {
 	// there is no need to store the bucket index data for the metadata
 	// bucket in the database.  However, the first bucket ID to use does
 	// need to account for it to ensure there are no key collisions.
-	batch.Put(bucketIndexKey(metadataBucketID, blockIdxBucketName),
-		blockIdxBucketID[:])
+	batch.Put(blockIdxBucketKey, blockIdxBucketID[:])
 	batch.Put(curBucketIDKeyName, blockIdxBucketID[:])
 
 	// Write everything as a single batch.

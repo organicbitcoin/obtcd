@@ -99,6 +99,7 @@ func TestBucketIDRecovery(t *testing.T) {
 		{"missing counter", nil, database.ErrCorruption},
 		{"incomplete counter", []byte{0, 0, 1}, database.ErrCorruption},
 		{"zero counter", make([]byte, 4), database.ErrCorruption},
+		{"reserved counter", bucketIndexPrefix, database.ErrCorruption},
 		{"index prefix", []byte("bidw"), database.ErrDriverSpecific},
 		{"last identifier", []byte{255, 255, 255, 255}, database.ErrDriverSpecific},
 	} {
@@ -148,6 +149,41 @@ func TestBucketIDRecovery(t *testing.T) {
 			}))
 		})
 	}
+}
+
+func TestBlockIndexSurvivesBucketMaintenance(t *testing.T) {
+	db := cursorStore(t)
+	parent, child := []byte("records"), []byte("height")
+	genesis := btcutil.NewBlock(chaincfg.ObtcRegTestParams.GenesisBlock)
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b, err := tx.Metadata().CreateBucket(parent)
+		require.NoError(t, err)
+		_, err = b.CreateBucket(child)
+		require.NoError(t, err)
+		return tx.StoreBlock(genesis)
+	}))
+	require.NoError(t, db.cache.flush())
+	err := db.Update(func(tx database.Tx) error {
+		return tx.Metadata().DeleteBucket(blockIdxBucketName)
+	})
+	requireRegionError(t, err, database.ErrIncompatibleValue)
+	for _, id := range [][]byte{blockIdxBucketID[:], bucketIndexPrefix} {
+		err := db.Update(func(tx database.Tx) error {
+			b := tx.Metadata().Bucket(parent).(*bucket)
+			require.NoError(t, b.tx.putKey(bucketIndexKey(b.id, child), id))
+			return tx.Metadata().DeleteBucket(parent)
+		})
+		requireRegionError(t, err, database.ErrCorruption)
+	}
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		require.NotNil(t, tx.Metadata().Bucket(parent).Bucket(child))
+		got, err := tx.FetchBlock(genesis.Hash())
+		require.NoError(t, err)
+		want, err := genesis.Bytes()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		return nil
+	}))
 }
 
 func TestSnapshotReadFailure(t *testing.T) {
