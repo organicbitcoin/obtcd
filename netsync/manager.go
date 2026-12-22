@@ -764,8 +764,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 
 	// A copy from another peer might already have been rejected.
 	// Finish this peer's own request even when skipping processing.
+	_, requested := state.requestedTxns[*txHash]
 	delete(state.requestedTxns, *txHash)
-	sm.requestedTxns.release(state, *txHash)
+	alternate := sm.requestedTxns.release(state, *txHash)
 	if sm.txMemPool == nil {
 		return
 	}
@@ -783,11 +784,14 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	if err != nil {
 		var rule mempool.RuleError
 		if !errors.As(err, &rule) {
-			// A temporary local read failure leaves the transaction
-			// eligible for the next announcement, even at this tip.
+			// Retry only a transaction we explicitly requested. There
+			// may be no second announcement after a local read failure.
 			log.Errorf("Failed to process transaction %v: %v",
 				txHash, err)
-			sm.recordStorageFailure(err)
+			if !sm.recordStorageFailure(err) && requested && sm.phase == syncByInv {
+				sm.deferInventory(state.id, wire.InvTypeTx, *txHash)
+				sm.deferInventory(alternate, wire.InvTypeTx, *txHash)
+			}
 			return
 		}
 		limitAdd(sm.rejectedTxns, *txHash, struct{}{}, maxRejectedTxns)

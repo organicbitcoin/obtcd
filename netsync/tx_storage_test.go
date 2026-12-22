@@ -18,9 +18,12 @@ import (
 )
 
 func TestTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"temporary", "corruption"} {
+	for _, mode := range []string{"temporary", "corruption", "requested", "alternate"} {
 		t.Run(mode, func(t *testing.T) {
 			params := &chaincfg.ObtcRegTestParams
+			if mode == "requested" || mode == "alternate" {
+				params = currentSyncParams()
+			}
 			funding := reorgSpend(wire.OutPoint{Index: 1}, 50000)
 			tx := reorgSpend(wire.OutPoint{Hash: *funding.Hash()}, 40000)
 			failure := errors.New("temporary UTXO read failure")
@@ -45,11 +48,39 @@ func TestTransactionStorageFailure(t *testing.T) {
 					return &blockchain.SequenceLock{Seconds: -1, BlockHeight: -1}, nil
 				},
 			})
-			sm, err := New(&Config{Chain: createNetsyncTestChain(t, params), TxMemPool: pool, MaxPeers: 1})
+			sm, err := New(&Config{Chain: createNetsyncTestChain(t, params), TxMemPool: pool, MaxPeers: 2})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = sm.Stop() })
 			p, received := observeSyncPeer(t, params, 0, syncServices)
-			sm.peerStates[p] = newPeerSyncState()
+			sm.handleNewPeerMsg(p)
+			if mode == "requested" || mode == "alternate" {
+				item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+				want := []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, tx.Hash())}
+				announceInventory(t, sm, p, item)
+				require.Equal(t, want, nextRequest(t, received.data).InvList)
+				source, requests := p, received
+				if mode == "alternate" {
+					source, requests = observeSyncPeer(t, params, 0, syncServices)
+					sm.handleNewPeerMsg(source)
+					announceInventory(t, sm, source, item)
+				}
+				sm.handleTxMsg(&txMsg{peer: p, tx: tx})
+				require.False(t, pool.HaveTransaction(tx.Hash()))
+				require.Empty(t, sm.requestedTxns)
+				require.Empty(t, sm.rejectedTxns)
+				if mode == "alternate" {
+					sm.handleDonePeerMsg(p)
+				}
+				unavailable = false
+				sm.handleStallSample()
+				require.Same(t, sm.peerStates[source], sm.requestedTxns[item.Hash].owner)
+				require.Equal(t, want, nextRequest(t, requests.data).InvList)
+				sm.handleTxMsg(&txMsg{peer: source, tx: tx})
+				require.True(t, pool.IsTransactionInPool(tx.Hash()))
+				require.Empty(t, sm.requestedTxns)
+				require.Empty(t, sm.deferred)
+				return
+			}
 			sm.Start()
 			submit := func() {
 				t.Helper()
