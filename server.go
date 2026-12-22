@@ -2468,9 +2468,18 @@ func (s *server) rebroadcast(ticks <-chan time.Time, schedule func()) {
 			}
 
 		case <-ticks:
-			// Any inventory we have has not made it into a block
-			// yet. We periodically resubmit them until they have.
 			for iv, data := range pendingInvs {
+				if interruptRequested(s.quit) {
+					return
+				}
+				// A confirmation can precede an RPC add, and
+				// evictions do not send confirmation callbacks.
+				// Announce only transactions we can still serve.
+				if iv.Type&^wire.InvWitnessFlag == wire.InvTypeTx &&
+					!s.txMemPool.IsTransactionInPool(&iv.Hash) {
+					delete(pendingInvs, iv)
+					continue
+				}
 				s.RelayInventory(&iv, data)
 			}
 

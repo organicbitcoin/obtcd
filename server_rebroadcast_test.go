@@ -94,3 +94,38 @@ func TestRebroadcastRounds(t *testing.T) {
 	s.RemoveRebroadcastInventory(second)
 	require.Empty(t, round())
 }
+
+func TestRebroadcastRetiresUnavailableTransactions(t *testing.T) {
+	for _, event := range []string{"evicted", "confirmed before add", "witness"} {
+		t.Run(event, func(t *testing.T) {
+			s, low, high := inventoryServer(t)
+			round := startRebroadcast(t, s)
+			s.rpcServer = &rpcServer{}
+			kind := wire.InvTypeTx
+			if event == "witness" {
+				kind = wire.InvTypeWitnessTx
+			}
+			first := wire.NewInvVect(kind, low.Tx.Hash())
+			second := wire.NewInvVect(wire.InvTypeTx, high.Tx.Hash())
+			s.AddRebroadcastInventory(second, high)
+			if event == "confirmed before add" {
+				// RPC accepted the transaction, then a block arrived
+				// before the RPC handler submitted the rebroadcast.
+				s.txMemPool.RemoveTransaction(low.Tx, true)
+				s.TransactionConfirmed(low.Tx)
+				s.AddRebroadcastInventory(first, low)
+			} else {
+				s.AddRebroadcastInventory(first, low)
+				require.Len(t, round(), 2)
+				s.txMemPool.RemoveTransaction(low.Tx, true)
+			}
+			want := []relayMsg{{invVect: *second, data: high}}
+			require.Equal(t, want, round())
+			// Restoring the same transaction outside the RPC must
+			// not revive a stale rebroadcast request.
+			_, err := s.txMemPool.ProcessTransaction(low.Tx, false, false, 0)
+			require.NoError(t, err)
+			require.Equal(t, want, round())
+		})
+	}
+}
