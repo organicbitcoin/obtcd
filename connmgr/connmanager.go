@@ -127,10 +127,16 @@ func (c *ConnReq) State() ConnState {
 
 // String returns a human-readable string for the connection request.
 func (c *ConnReq) String() string {
-	if c.Addr == nil || c.Addr.String() == "" {
-		return fmt.Sprintf("reqid %d", atomic.LoadUint64(&c.id))
+	// An automatic address may still be resolving during cancellation.
+	c.stateMtx.RLock()
+	addr := c.Addr
+	c.stateMtx.RUnlock()
+	if addr != nil {
+		if name := addr.String(); name != "" {
+			return fmt.Sprintf("%s (reqid %d)", name, c.ID())
+		}
 	}
-	return fmt.Sprintf("%s (reqid %d)", c.Addr, atomic.LoadUint64(&c.id))
+	return fmt.Sprintf("reqid %d", c.ID())
 }
 
 // Config holds the configuration options related to the connection manager.
@@ -482,49 +488,64 @@ out:
 	cm.wg.Done()
 }
 
-// NewConnReq creates a new connection request and connects to the
-// corresponding address.
-func (cm *ConnManager) NewConnReq() {
-	if atomic.LoadInt32(&cm.stop) != 0 {
-		return
-	}
-	if cm.cfg.GetNewAddress == nil {
-		return
-	}
-
-	c := &ConnReq{}
+// register reserves an ID before resolving the address or dialing. Both
+// operations can block, so the handler must be able to cancel them first.
+func (cm *ConnManager) register(c *ConnReq) bool {
 	atomic.StoreUint64(&c.id, atomic.AddUint64(&cm.connReqCount, 1))
-
-	// Submit a request of a pending connection attempt to the connection
-	// manager. By registering the id before the connection is even
-	// established, we'll be able to later cancel the connection via the
-	// Remove method.
 	done := make(chan struct{})
 	select {
 	case cm.requests <- registerPending{c, done}:
 	case <-cm.quit:
+		c.updateState(ConnCanceled)
+		return false
+	}
+
+	select {
+	case <-done:
+		return atomic.LoadInt32(&cm.stop) == 0 && c.State() != ConnCanceled
+	case <-cm.quit:
+		// Once accepted, the handler also owns shutdown cleanup.
+		return false
+	}
+}
+
+// reportFailure hands an address or dial failure to the handler so it
+// can decide whether to retry a still active request.
+func (cm *ConnManager) reportFailure(c *ConnReq, err error) {
+	select {
+	case cm.requests <- handleFailed{c, err}:
+	case <-cm.quit:
+	}
+}
+
+// NewConnReq creates a new connection request and connects to the
+// corresponding address.
+func (cm *ConnManager) NewConnReq() {
+	if atomic.LoadInt32(&cm.stop) != 0 || cm.cfg.GetNewAddress == nil {
 		return
 	}
 
-	// Wait for the registration to successfully add the pending conn req to
-	// the conn manager's internal state.
-	select {
-	case <-done:
-	case <-cm.quit:
+	c := &ConnReq{}
+	if !cm.register(c) {
 		return
 	}
 
 	addr, err := cm.cfg.GetNewAddress()
+	if err == nil && addr == nil {
+		err = errors.New("address lookup returned no address")
+	}
 	if err != nil {
-		select {
-		case cm.requests <- handleFailed{c, err}:
-		case <-cm.quit:
-		}
+		cm.reportFailure(c, err)
 		return
 	}
 
+	c.stateMtx.Lock()
+	if c.state == ConnCanceled {
+		c.stateMtx.Unlock()
+		return
+	}
 	c.Addr = addr
-
+	c.stateMtx.Unlock()
 	cm.Connect(c)
 }
 
@@ -540,32 +561,14 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 		return
 	}
 
-	if atomic.LoadUint64(&c.id) == 0 {
-		atomic.StoreUint64(&c.id, atomic.AddUint64(&cm.connReqCount, 1))
-
-		// Submit a request of a pending connection attempt to the
-		// connection manager. By registering the id before the
-		// connection is even established, we'll be able to later
-		// cancel the connection via the Remove method.
-		done := make(chan struct{})
-		select {
-		case cm.requests <- registerPending{c, done}:
-		case <-cm.quit:
-			c.updateState(ConnCanceled)
-			return
-		}
-
-		// Wait for the registration to successfully add the pending
-		// conn req to the conn manager's internal state.
-		select {
-		case <-done:
-		case <-cm.quit:
-			return
-		}
+	if c.ID() == 0 && !cm.register(c) {
+		return
 	}
-
-	// A caller can withdraw the request before registration.
 	if c.State() == ConnCanceled {
+		return
+	}
+	if c.Addr == nil {
+		cm.reportFailure(c, errors.New("connection request has no address"))
 		return
 	}
 
@@ -581,10 +584,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 		if conn != nil {
 			_ = conn.Close()
 		}
-		select {
-		case cm.requests <- handleFailed{c, err}:
-		case <-cm.quit:
-		}
+		cm.reportFailure(c, err)
 		return
 	}
 
