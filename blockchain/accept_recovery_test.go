@@ -63,3 +63,66 @@ func TestBlockHeaderCommitRetry(t *testing.T) {
 	assertBestRecord(t, chain)
 	assertBranchStatus(t, chain, block, false)
 }
+
+// A block can have a durable header but no chain or index updates. Repeating
+// the submission should complete that work even across a database reload.
+func TestPendingBlockRetry(t *testing.T) {
+	for _, mode := range []string{"immediate", "reload", "read error"} {
+		t.Run(mode, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			genesis, err := chain.BlockByHeight(0)
+			require.NoError(t, err)
+			block, _, err := newBlock(chain, genesis, nil)
+			require.NoError(t, err)
+			chain.indexManager = new(abortingIndex)
+			_, _, err = chain.ProcessBlock(block, BFNone)
+			require.ErrorIs(t, err, errTestIndexAbort)
+			chain.indexManager = nil
+			if mode == "reload" {
+				chain, err = New(&Config{DB: chain.db, ChainParams: p,
+					TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+				require.NoError(t, err)
+			}
+			have, err := chain.HaveBlock(block.Hash())
+			require.NoError(t, err)
+			require.True(t, have)
+			require.Equal(t, *genesis.Hash(), chain.BestSnapshot().Hash)
+			original := chain.index.LookupNode(block.Hash())
+			require.Equal(t, statusDataStored, chain.index.NodeStatus(original))
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			if mode == "read error" {
+				db := chain.db
+				chain.db = &replayBlockDB{DB: db, at: *block.Hash()}
+				_, _, err = chain.ProcessBlock(block, BFNone)
+				var dbErr database.Error
+				require.ErrorAs(t, err, &dbErr)
+				require.Empty(t, events)
+				chain.db = db
+			}
+			block.SetHeight(-1)
+			main, orphan, err := chain.ProcessBlock(block, BFNone)
+			require.NoError(t, err)
+			require.Equal(t, int32(1), block.Height())
+			require.True(t, main)
+			require.False(t, orphan)
+			require.Same(t, original, chain.bestChain.Tip())
+			require.Equal(t, *block.Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			assertBranchStatus(t, chain, block, false)
+			_, _, err = chain.ProcessBlock(block, BFNone)
+			var duplicate RuleError
+			require.ErrorAs(t, err, &duplicate)
+			require.Equal(t, ErrDuplicateBlock, duplicate.ErrorCode)
+			require.Equal(t, []NotificationType{NTBlockConnected, NTBlockAccepted}, events)
+
+			// Operator invalidation must never be undone by a resubmission.
+			require.NoError(t, chain.InvalidateBlock(block.Hash()))
+			_, _, err = chain.ProcessBlock(block, BFNone)
+			require.ErrorAs(t, err, &duplicate)
+			require.Equal(t, ErrDuplicateBlock, duplicate.ErrorCode)
+			require.Equal(t, *genesis.Hash(), chain.BestSnapshot().Hash)
+		})
+	}
+}

@@ -17,11 +17,12 @@ import (
 // before adding it.  The block is expected to have already gone through
 // ProcessBlock before calling this function with it.
 //
+// The node is non-nil only when resuming a previously stored block.
 // The flags are also passed to checkBlockContext and connectBestChain.  See
 // their documentation for how the flags modify their behavior.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags) (bool, error) {
+func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags, node *blockNode) (bool, error) {
 	// The height of this block is one more than the referenced previous
 	// block.
 	prevHash := &block.MsgBlock().Header.PrevBlock
@@ -44,28 +45,31 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags)
 		return false, err
 	}
 
-	// Persist the data and its index row together. Publish the node only
-	// after commit, so a failed write cannot suppress a later retry as
-	// a duplicate. The block may still end up on a side chain.
-	newNode := newBlockNode(&block.MsgBlock().Header, prevNode)
-	newNode.status = statusDataStored
-	err = b.db.Update(func(dbTx database.Tx) error {
-		if err := dbStoreBlock(dbTx, block); err != nil {
-			return err
+	// Reuse a pending node on retry. Descendants can already point to it.
+	if node == nil {
+		// Persist the data and its index row together. Publish the node only
+		// after commit, so a failed write cannot suppress a later retry as
+		// a duplicate. The block may still end up on a side chain.
+		node = newBlockNode(&block.MsgBlock().Header, prevNode)
+		node.status = statusDataStored
+		err = b.db.Update(func(dbTx database.Tx) error {
+			if err := dbStoreBlock(dbTx, block); err != nil {
+				return err
+			}
+			return dbStoreBlockNode(dbTx, node)
+		})
+		if err != nil {
+			return false, err
 		}
-		return dbStoreBlockNode(dbTx, newNode)
-	})
-	if err != nil {
-		return false, err
+		b.index.Lock()
+		b.index.addNode(node)
+		b.index.Unlock()
 	}
-	b.index.Lock()
-	b.index.addNode(newNode)
-	b.index.Unlock()
 
 	// Connect the passed block to the chain while respecting proper chain
 	// selection according to the chain with the most proof of work.  This
 	// also handles validation of the transaction scripts.
-	isMainChain, err := b.connectBestChain(newNode, block, flags)
+	isMainChain, err := b.connectBestChain(node, block, flags)
 	if err != nil {
 		return false, err
 	}

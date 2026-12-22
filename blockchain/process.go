@@ -115,7 +115,7 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			i--
 
 			// Potentially accept the block into the block chain.
-			_, err := b.maybeAcceptBlock(orphan.block, flags)
+			_, err := b.maybeAcceptBlock(orphan.block, flags, nil)
 			if err != nil {
 				return err
 			}
@@ -127,6 +127,21 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 		}
 	}
 	return nil
+}
+
+// pendingBlock identifies a stored candidate whose chain update did not
+// complete. Ordinary side branches, validated blocks and invalidated blocks
+// retain their usual duplicate semantics. Caller holds the chain lock.
+func (b *BlockChain) pendingBlock(hash *chainhash.Hash) *blockNode {
+	node := b.index.LookupNode(hash)
+	if node == nil || node.workSum.Cmp(b.bestChain.Tip().workSum) <= 0 {
+		return nil
+	}
+	status := b.index.NodeStatus(node)
+	if !status.HaveData() || status.KnownValid() || status.KnownInvalid() {
+		return nil
+	}
+	return node
 }
 
 // ProcessBlock is the main workhorse for handling insertion of new blocks into
@@ -143,19 +158,34 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
 
-	fastAdd := flags&BFFastAdd == BFFastAdd
-
 	blockHash := block.Hash()
 	log.Tracef("Processing block %v", blockHash)
 
-	// The block must not already exist in the main chain or side chains.
+	// A previous attempt may have stored the block before a local index
+	// write failed. Use the durable record and recheck it in full.
 	exists, err := b.blockExists(blockHash)
 	if err != nil {
 		return false, false, err
 	}
+	var pending *blockNode
 	if exists {
-		str := fmt.Sprintf("already have block %v", blockHash)
-		return false, false, ruleError(ErrDuplicateBlock, str)
+		pending = b.pendingBlock(blockHash)
+		if pending == nil {
+			str := fmt.Sprintf("already have block %v", blockHash)
+			return false, false, ruleError(ErrDuplicateBlock, str)
+		}
+		var stored *btcutil.Block
+		err = b.db.View(func(tx database.Tx) error {
+			var err error
+			stored, err = dbFetchBlockByNode(tx, pending)
+			return err
+		})
+		if err != nil {
+			return false, false, err
+		}
+		block.SetHeight(pending.height)
+		block = stored
+		flags &^= BFFastAdd
 	}
 
 	// The block must not already exist as an orphan.
@@ -190,7 +220,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 				blockHeader.Timestamp, checkpointTime)
 			return false, false, ruleError(ErrCheckpointTimeTooOld, str)
 		}
-		if !fastAdd {
+		if flags&BFFastAdd == 0 {
 			// Even though the checks prior to now have already ensured the
 			// proof of work exceeds the claimed amount, the claimed amount
 			// is a field in the block header which could be forged.  This
@@ -225,7 +255,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 
 	// The block has passed all context independent checks and appears sane
 	// enough to potentially accept it into the block chain.
-	isMainChain, err := b.maybeAcceptBlock(block, flags)
+	isMainChain, err := b.maybeAcceptBlock(block, flags, pending)
 	if err != nil {
 		return false, false, err
 	}
