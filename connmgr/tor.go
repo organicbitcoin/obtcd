@@ -5,8 +5,8 @@
 package connmgr
 
 import (
-	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 )
 
@@ -56,17 +56,20 @@ func TorLookupIP(host, proxy string) ([]net.IP, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
+	return readTorLookup(conn, host)
+}
+
+// readTorLookup exchanges one lookup on an established stream.
+func readTorLookup(conn io.ReadWriter, host string) ([]net.IP, error) {
 
 	buf := []byte{'\x05', '\x01', '\x00'}
-	_, err = conn.Write(buf)
-	if err != nil {
+	if _, err := conn.Write(buf); err != nil {
 		return nil, err
 	}
 
 	buf = make([]byte, 2)
-	_, err = conn.Read(buf)
-	if err != nil {
+	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, err
 	}
 	if buf[0] != '\x05' {
@@ -85,23 +88,19 @@ func TorLookupIP(host, proxy string) ([]net.IP, error) {
 	copy(buf[5:], host)
 	buf[5+len(host)] = 0 // Port 0
 
-	_, err = conn.Write(buf)
-	if err != nil {
+	if _, err := conn.Write(buf); err != nil {
 		return nil, err
 	}
 
 	buf = make([]byte, 4)
-	_, err = conn.Read(buf)
-	if err != nil {
+	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, err
 	}
 	if buf[0] != 5 {
 		return nil, ErrTorInvalidProxyResponse
 	}
 	if buf[1] != 0 {
-		if int(buf[1]) >= len(torStatusErrors) {
-			return nil, ErrTorInvalidProxyResponse
-		} else if err := torStatusErrors[buf[1]]; err != nil {
+		if err, ok := torStatusErrors[buf[1]]; ok {
 			return nil, err
 		}
 		return nil, ErrTorInvalidProxyResponse
@@ -112,18 +111,11 @@ func TorLookupIP(host, proxy string) ([]net.IP, error) {
 	}
 
 	buf = make([]byte, 4)
-	bytes, err := conn.Read(buf)
-	if err != nil {
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, ErrTorInvalidAddressResponse
+		}
 		return nil, err
 	}
-	if bytes != 4 {
-		return nil, ErrTorInvalidAddressResponse
-	}
-
-	r := binary.BigEndian.Uint32(buf)
-
-	addr := make([]net.IP, 1)
-	addr[0] = net.IPv4(byte(r>>24), byte(r>>16), byte(r>>8), byte(r))
-
-	return addr, nil
+	return []net.IP{net.IPv4(buf[0], buf[1], buf[2], buf[3])}, nil
 }
