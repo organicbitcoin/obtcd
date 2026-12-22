@@ -139,10 +139,9 @@ type BlockChain struct {
 
 	// These fields are related to handling of orphan blocks.  They are
 	// protected by a combination of the chain lock and the orphan lock.
-	orphanLock   sync.RWMutex
-	orphans      map[chainhash.Hash]*orphanBlock
-	prevOrphans  map[chainhash.Hash][]*orphanBlock
-	oldestOrphan *orphanBlock
+	orphanLock  sync.RWMutex
+	orphans     map[chainhash.Hash]*orphanBlock
+	prevOrphans map[chainhash.Hash][]*orphanBlock
 
 	// The state is used as a fairly efficient way to cache information
 	// about the current best chain state that is returned to callers when
@@ -230,7 +229,8 @@ func (b *BlockChain) IsKnownOrphan(hash *chainhash.Hash) bool {
 }
 
 // GetOrphanRoot returns the head of the chain for the provided hash from the
-// map of orphan blocks.
+// map of orphan blocks. The result is a copy of the root hash or of the
+// requested hash when it is not an orphan.
 //
 // This function is safe for concurrent access.
 func (b *BlockChain) GetOrphanRoot(hash *chainhash.Hash) *chainhash.Hash {
@@ -241,18 +241,18 @@ func (b *BlockChain) GetOrphanRoot(hash *chainhash.Hash) *chainhash.Hash {
 
 	// Keep looping while the parent of each orphaned block is
 	// known and is an orphan itself.
-	orphanRoot := hash
-	prevHash := hash
+	orphanRoot := *hash
+	prevHash := orphanRoot
 	for {
-		orphan, exists := b.orphans[*prevHash]
+		orphan, exists := b.orphans[prevHash]
 		if !exists {
 			break
 		}
 		orphanRoot = prevHash
-		prevHash = &orphan.block.MsgBlock().Header.PrevBlock
+		prevHash = orphan.block.MsgBlock().Header.PrevBlock
 	}
 
-	return orphanRoot
+	return &orphanRoot
 }
 
 // removeOrphanBlock removes the passed orphan block from the orphan pool and
@@ -297,25 +297,25 @@ func (b *BlockChain) removeOrphanBlock(orphan *orphanBlock) {
 // blocks and will remove the oldest received orphan block if the limit is
 // exceeded.
 func (b *BlockChain) addOrphanBlock(block *btcutil.Block) {
-	// Remove expired orphan blocks.
+	// A previously selected oldest orphan may have been accepted or
+	// expired since the last insertion. Only consider current entries.
+	now := time.Now()
+	var oldest *orphanBlock
 	for _, oBlock := range b.orphans {
-		if time.Now().After(oBlock.expiration) {
+		if !now.Before(oBlock.expiration) {
 			b.removeOrphanBlock(oBlock)
 			continue
 		}
 
-		// Update the oldest orphan block pointer so it can be discarded
-		// in case the orphan pool fills up.
-		if b.oldestOrphan == nil || oBlock.expiration.Before(b.oldestOrphan.expiration) {
-			b.oldestOrphan = oBlock
+		if oldest == nil || oBlock.expiration.Before(oldest.expiration) {
+			oldest = oBlock
 		}
 	}
 
 	// Limit orphan blocks to prevent memory exhaustion.
 	if len(b.orphans)+1 > maxOrphanBlocks {
 		// Remove the oldest orphan to make room for the new one.
-		b.removeOrphanBlock(b.oldestOrphan)
-		b.oldestOrphan = nil
+		b.removeOrphanBlock(oldest)
 	}
 
 	// Protect concurrent access.  This is intentionally done here instead
@@ -326,7 +326,7 @@ func (b *BlockChain) addOrphanBlock(block *btcutil.Block) {
 
 	// Insert the block into the orphan map with an expiration time
 	// 1 hour from now.
-	expiration := time.Now().Add(time.Hour)
+	expiration := now.Add(time.Hour)
 	oBlock := &orphanBlock{
 		block:      block,
 		expiration: expiration,
