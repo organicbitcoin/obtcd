@@ -436,3 +436,32 @@ func TestReorganizationRetryAfterConcurrentExtension(t *testing.T) {
 		})
 	}
 }
+
+// A previously selected alternative can be withdrawn by an independent
+// operator action while the first block of the branch is being connected.
+func TestInvalidateBlockReselectsAlternative(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 7, 1)
+	preferred := branchBlocks(t, chain, active[0], 5, 2)
+	other := branchBlocks(t, chain, active[0], 4, 3)
+	changed := false
+	chain.Subscribe(func(n *Notification) {
+		if !changed && n.Type == NTBlockConnected {
+			changed = true
+			require.Equal(t, *preferred[0].Hash(), chain.BestSnapshot().Hash)
+			require.NoError(t, chain.InvalidateBlock(preferred[1].Hash()))
+		}
+	})
+	require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
+	require.True(t, changed)
+	require.Equal(t, *other[3].Hash(), chain.BestSnapshot().Hash)
+	assertBestRecord(t, chain)
+	for _, branch := range [][]*btcutil.Block{active[1:], preferred[1:]} {
+		for _, block := range branch {
+			assertBranchStatus(t, chain, block, true)
+		}
+	}
+	require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
+	require.Equal(t, *other[3].Hash(), chain.BestSnapshot().Hash)
+}

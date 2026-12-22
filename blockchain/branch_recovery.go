@@ -138,7 +138,14 @@ func (b *BlockChain) activateBestBranch(tips []*blockNode) error {
 		if b.index.NodeStatus(best).KnownInvalid() {
 			continue
 		}
-		return b.applyReorganization(detach, attach, oldBlocks, newBlocks, spent, nil)
+		err = b.applyReorganization(detach, attach, oldBlocks, newBlocks, spent, nil)
+		if err == ErrReorganizationChanged && b.index.NodeStatus(best).KnownInvalid() {
+			// A notification allowed another operator action to withdraw
+			// the preferred fork. Include the newly detached tip as well.
+			tips = b.index.InactiveTips(b.bestChain)
+			continue
+		}
+		return err
 	}
 }
 
