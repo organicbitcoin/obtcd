@@ -8,6 +8,7 @@ import (
 	"fmt"
 	mrand "math/rand"
 	"net"
+	"net/netip"
 	"strconv"
 	"time"
 
@@ -30,46 +31,64 @@ type OnSeed func(addrs []*wire.NetAddressV2)
 type LookupFunc func(string) ([]net.IP, error)
 
 // SeedFromDNS uses DNS seeding to populate the address manager with peers.
+// Each successful seed invokes seedFn asynchronously with at least one
+// address. The caller can reuse chainParams once this function returns.
 func SeedFromDNS(chainParams *chaincfg.Params, reqServices wire.ServiceFlag,
 	lookupFn LookupFunc, seedFn OnSeed) {
 
-	for _, dnsseed := range chainParams.DNSSeeds {
-		var host string
-		if !dnsseed.HasFiltering || reqServices == wire.SFNodeNetwork {
-			host = dnsseed.Host
-		} else {
-			host = fmt.Sprintf("x%x.%s", uint64(reqServices), dnsseed.Host)
+	if chainParams == nil || lookupFn == nil || seedFn == nil {
+		return
+	}
+	port, err := strconv.ParseUint(chainParams.DefaultPort, 10, 16)
+	if err != nil || port == 0 {
+		log.Warnf("Skipping DNS seeds with invalid default port %q", chainParams.DefaultPort)
+		return
+	}
+
+	for _, seed := range chainParams.DNSSeeds {
+		host := seed.Host
+		if host == "" {
+			continue
 		}
+		if seed.HasFiltering && reqServices != wire.SFNodeNetwork {
+			host = fmt.Sprintf("x%x.%s", uint64(reqServices), host)
+		}
+		go lookupSeed(host, uint16(port), lookupFn, seedFn)
+	}
+}
 
-		go func(host string) {
-			randSource := mrand.New(mrand.NewSource(time.Now().UnixNano()))
+// lookupSeed normalizes the resolver's IPv4 representations before
+// deduplicating. Keep the order of the first occurrence of each address.
+func lookupSeed(host string, port uint16, lookupFn LookupFunc, seedFn OnSeed) {
+	ips, err := lookupFn(host)
+	if err != nil {
+		log.Infof("DNS discovery failed on seed %s: %v", host, err)
+		return
+	}
 
-			seedpeers, err := lookupFn(host)
-			if err != nil {
-				log.Infof("DNS discovery failed on seed %s: %v", host, err)
-				return
-			}
-			numPeers := len(seedpeers)
+	now := time.Now()
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	addresses := make([]*wire.NetAddressV2, 0, len(ips))
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if _, ok := seen[addr]; ok {
+			continue
+		}
+		seen[addr] = struct{}{}
 
-			log.Infof("%d addresses found from DNS seed %s", numPeers, host)
+		// Match the existing last-seen range of three to seven days ago.
+		age := secondsIn3Days + mrand.Int31n(secondsIn4Days)
+		addresses = append(addresses, wire.NetAddressV2FromBytes(
+			now.Add(-time.Second*time.Duration(age)), 0, addr.AsSlice(), port,
+		))
+	}
 
-			if numPeers == 0 {
-				return
-			}
-			addresses := make([]*wire.NetAddressV2, len(seedpeers))
-			// if this errors then we have *real* problems
-			intPort, _ := strconv.Atoi(chainParams.DefaultPort)
-			for i, peer := range seedpeers {
-				addresses[i] = wire.NetAddressV2FromBytes(
-					// bitcoind seeds with addresses from
-					// a time randomly selected between 3
-					// and 7 days ago.
-					time.Now().Add(-1*time.Second*time.Duration(secondsIn3Days+
-						randSource.Int31n(secondsIn4Days))),
-					0, peer, uint16(intPort))
-			}
-
-			seedFn(addresses)
-		}(host)
+	log.Infof("%d addresses found from DNS seed %s", len(addresses), host)
+	if len(addresses) != 0 {
+		seedFn(addresses)
 	}
 }
