@@ -57,6 +57,9 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	}()
 	tcfg, args, err := loadConfig()
 	if err != nil {
+		if err == errCommandComplete {
+			return nil
+		}
 		var parseErr *flags.Error
 		if errors.As(err, &parseErr) && parseErr.Type == flags.ErrHelp {
 			return nil

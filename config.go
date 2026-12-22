@@ -88,6 +88,17 @@ var (
 // to parse and execute service commands specified via the -s flag.
 var runServiceCommand func(string) error
 
+// A one-shot command completed without starting a node. Let the caller
+// unwind normally so deferred cleanup and output errors are respected.
+var errCommandComplete = errors.New("node command complete")
+
+func printCommandResult(values ...any) error {
+	if _, err := fmt.Fprintln(os.Stdout, values...); err != nil {
+		return fmt.Errorf("write command result: %w", err)
+	}
+	return errCommandComplete
+}
+
 // minUint32 is a helper function to return the minimum of two uint32s.
 // This avoids a math import and the need to cast to floats.
 func minUint32(a, b uint32) uint32 {
@@ -523,8 +534,7 @@ func loadConfig() (*config, []string, error) {
 
 	// Show the version and exit if the version flag was specified.
 	if preCfg.ShowVersion {
-		fmt.Println(appName, "version", version())
-		os.Exit(0)
+		return nil, nil, printCommandResult(appName, "version", version())
 	}
 
 	// Perform service command and exit if specified.  Invalid service
@@ -534,8 +544,15 @@ func loadConfig() (*config, []string, error) {
 		err := runServiceCommand(serviceOpts.ServiceCommand)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
 		}
-		os.Exit(0)
+		return nil, nil, errCommandComplete
+	}
+
+	// A command line request for the supported subsystems needs neither
+	// an existing configuration nor a newly initialized node home.
+	if preCfg.DebugLevel == "show" {
+		return nil, nil, printCommandResult("Supported subsystems", supportedSubsystems())
 	}
 
 	// Preserve a legacy default configuration before creating a fresh
@@ -556,17 +573,30 @@ func loadConfig() (*config, []string, error) {
 	if !(preCfg.RegressionTest || preCfg.SimNet || preCfg.SigNet) ||
 		preCfg.ConfigFile != defaultConfigFile {
 
-		if _, err := os.Stat(preCfg.ConfigFile); os.IsNotExist(err) {
+		info, statErr := os.Stat(preCfg.ConfigFile)
+		switch {
+		case os.IsNotExist(statErr):
 			err := createDefaultConfigFile(preCfg.ConfigFile)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error creating a "+
 					"default config file: %v\n", err)
 			}
+		case statErr != nil:
+			fmt.Fprintln(os.Stderr, statErr)
+			return nil, nil, statErr
+		case info.IsDir():
+			err := fmt.Errorf("config file %s is a directory", preCfg.ConfigFile)
+			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
 		}
 
 		err := flags.NewIniParser(parser).ParseFile(preCfg.ConfigFile)
 		if err != nil {
-			if _, ok := err.(*os.PathError); !ok {
+			// A fresh installation can run without the optional default
+			// file when the sample is unavailable. Never ignore a failed
+			// read of an existing file or a separate configuration path.
+			if preCfg.ConfigFile != defaultConfigFile ||
+				!os.IsNotExist(statErr) || !os.IsNotExist(err) {
 				fmt.Fprintf(os.Stderr, "Error parsing config "+
 					"file: %v\n", err)
 				fmt.Fprintln(os.Stderr, usageMessage)
@@ -588,6 +618,10 @@ func loadConfig() (*config, []string, error) {
 			fmt.Fprintln(os.Stderr, usageMessage)
 		}
 		return nil, nil, err
+	}
+
+	if cfg.DebugLevel == "show" {
+		return nil, nil, printCommandResult("Supported subsystems", supportedSubsystems())
 	}
 
 	// Create the home directory if it doesn't already exist.
@@ -748,12 +782,6 @@ func loadConfig() (*config, []string, error) {
 	// per network in the same fashion as the data directory.
 	cfg.LogDir = cleanAndExpandPath(cfg.LogDir)
 	cfg.LogDir = filepath.Join(cfg.LogDir, netName(selectedNet))
-
-	// Special show command to list supported subsystems and exit.
-	if cfg.DebugLevel == "show" {
-		fmt.Println("Supported subsystems", supportedSubsystems())
-		os.Exit(0)
-	}
 
 	// Initialize log rotation.  After log rotation has been initialized, the
 	// logger variables may be used.
