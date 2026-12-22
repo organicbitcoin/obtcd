@@ -538,16 +538,7 @@ func (sm *SyncManager) handleStallSample() {
 	// of a block or transaction. Retry even when we are caught up and
 	// have no selected sync peer. New errors wait for the next tick.
 	if sm.phase == syncByInv && sm.deferredCount != 0 {
-		pending := make(requestRetries, len(sm.deferred))
-		for id, batch := range sm.deferred {
-			for _, iv := range batch.order {
-				if batch.wanted[iv] {
-					pending.add(id, iv.Type, iv.Hash)
-				}
-			}
-		}
-		sm.deferred, sm.deferredCount = nil, 0
-		sm.retryInventory(pending)
+		sm.retryDeferred()
 		if sm.stopErr != nil {
 			return
 		}
@@ -699,6 +690,34 @@ func (sm *SyncManager) deferInventory(id int32, kind wire.InvType, hash chainhas
 	sm.deferredCount++
 }
 
+// A source that was current at announcement time may be temporarily
+// ineligible while a higher peer catches us up. Keep its batch until
+// we can use it again or the peer leaves.
+func (sm *SyncManager) retryDeferred() {
+	active, current := sm.syncPeer.Load(), sm.current()
+	for peer, state := range sm.peerStates {
+		batch := sm.deferred[state.id]
+		if batch == nil || (peer != active && !current) {
+			continue
+		}
+		delete(sm.deferred, state.id)
+		sm.deferredCount -= len(batch.order)
+		if !peer.Connected() {
+			continue
+		}
+		pending := batch.order[:0]
+		for _, iv := range batch.order {
+			if batch.wanted[iv] {
+				pending = append(pending, iv)
+			}
+		}
+		sm.retryFromPeer(peer, state, pending)
+		if sm.stopErr != nil {
+			return
+		}
+	}
+}
+
 func (sm *SyncManager) retryInventory(retries requestRetries) {
 	if len(retries) == 0 || sm.phase != syncByInv {
 		return
@@ -710,35 +729,50 @@ func (sm *SyncManager) retryInventory(retries requestRetries) {
 		if len(items) == 0 || !peer.Connected() || (peer != active && !current) {
 			continue
 		}
-		// The chain or pool may have caught up since the announcement.
-		for i := range items {
-			iv := &items[i]
-			if iv.Type == wire.InvTypeTx {
-				if _, rejected := sm.rejectedTxns[iv.Hash]; rejected {
-					continue
-				}
-			}
-			have, err := sm.haveInventory(iv)
-			if iv.Type == wire.InvTypeBlock && peer == active && (err != nil || !have) {
-				// Time waiting on our database is not a peer stall.
-				sm.lastProgressTime = time.Now()
-			}
-			if err != nil {
-				if sm.recordStorageFailure(err) {
-					return
-				}
-				sm.deferInventory(state.id, iv.Type, iv.Hash)
+		sm.retryFromPeer(peer, state, items)
+		if sm.stopErr != nil {
+			return
+		}
+	}
+}
+
+func (sm *SyncManager) retryFromPeer(peer *peerpkg.Peer, state *peerSyncState, items []wire.InvVect) {
+	active := sm.syncPeer.Load()
+	// The chain or pool may have caught up since the announcement.
+	for i := range items {
+		iv := &items[i]
+		owners := sm.requestedBlocks
+		if iv.Type == wire.InvTypeTx {
+			owners = sm.requestedTxns
+			if _, rejected := sm.rejectedTxns[iv.Hash]; rejected {
 				continue
 			}
-			if !have {
-				state.requestQueue = append(state.requestQueue, iv)
+		}
+		// A new announcement may already have started the download.
+		// Record a backup without extending the stall deadline.
+		if owners.pending(state, iv.Hash) {
+			continue
+		}
+		have, err := sm.haveInventory(iv)
+		if iv.Type == wire.InvTypeBlock && peer == active && (err != nil || !have) {
+			// Time waiting on our database is not a peer stall.
+			sm.lastProgressTime = time.Now()
+		}
+		if err != nil {
+			if sm.recordStorageFailure(err) {
+				return
 			}
+			sm.deferInventory(state.id, iv.Type, iv.Hash)
+			continue
 		}
-		// A departing peer can have both a full transaction window
-		// and a full block window.
-		for len(state.requestQueue) > 0 {
-			sm.sendInventoryRequests(peer, state)
+		if !have {
+			state.requestQueue = append(state.requestQueue, iv)
 		}
+	}
+	// A departing peer can have both a full transaction window
+	// and a full block window.
+	for len(state.requestQueue) > 0 {
+		sm.sendInventoryRequests(peer, state)
 	}
 }
 

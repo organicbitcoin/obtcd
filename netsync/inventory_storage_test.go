@@ -180,3 +180,68 @@ func TestDeferredInventoryBound(t *testing.T) {
 		}
 	}
 }
+
+// The first source announced the next tip while we were current. Defer
+// asking it during catch-up, then recheck the announcement against the new tip.
+func TestDeferredInventoryDuringCatchup(t *testing.T) {
+	for _, event := range []string{"needed", "connected", "withdrawn", "left"} {
+		t.Run(event, func(t *testing.T) {
+			sm, db := inventoryLookupManager(t)
+			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			blocks := syncBlocks(t, sm.chainParams, 2)
+			item := wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[1].Hash()}
+			db.hash, db.remaining = item.Hash, 1
+			announceInventory(t, sm, p, item)
+			require.Zero(t, db.remaining)
+			source, _ := observeSyncPeer(t, sm.chainParams, 1, syncServices)
+			sm.handleNewPeerMsg(source)
+			require.Same(t, source, sm.syncPeer.Load())
+			require.False(t, sm.current())
+			sm.handleStallSample()
+			require.Empty(t, sm.requestedBlocks)
+			connectSyncBlock(t, sm, blocks[0])
+			require.True(t, sm.current())
+			switch event {
+			case "connected":
+				connectSyncBlock(t, sm, blocks[1])
+			case "withdrawn":
+				missingInventory(t, sm, p, item)
+			case "left":
+				sm.handleDonePeerMsg(p)
+			}
+			sm.handleStallSample()
+			if event == "needed" {
+				require.Same(t, sm.peerStates[p], sm.requestedBlocks[item.Hash].owner)
+				requireBlockRequests(t, received, blocks[1])
+				sm.handleBlockMsg(&blockMsg{peer: p, block: blocks[1]})
+				require.Equal(t, item.Hash, sm.chain.BestSnapshot().Hash)
+			}
+			require.Empty(t, sm.requestedBlocks)
+			require.Empty(t, sm.deferred)
+			require.Zero(t, sm.deferredCount)
+		})
+	}
+}
+
+func TestDeferredInventoryInFlight(t *testing.T) {
+	sm, db := inventoryLookupManager(t)
+	p, received := observeSyncPeer(t, sm.chainParams, 1, syncServices)
+	sm.handleNewPeerMsg(p)
+	block := syncBlocks(t, sm.chainParams, 1)[0]
+	item := wire.InvVect{Type: wire.InvTypeBlock, Hash: *block.Hash()}
+	db.hash, db.remaining = item.Hash, 1
+	announceInventory(t, sm, p, item)
+	announceInventory(t, sm, p, item)
+	requireBlockRequests(t, received, block)
+	progress := sm.lastProgressTime
+	db.remaining = 1
+	sm.handleStallSample()
+	require.Equal(t, 1, db.remaining, "do not re-read a pending request")
+	require.Equal(t, progress, sm.lastProgressTime)
+	require.Empty(t, sm.deferred)
+	require.Len(t, sm.requestedBlocks, 1)
+	db.remaining = 0
+	sm.handleBlockMsg(&blockMsg{peer: p, block: block})
+	require.Equal(t, item.Hash, sm.chain.BestSnapshot().Hash)
+}
