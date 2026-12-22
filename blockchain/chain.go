@@ -1535,7 +1535,7 @@ func (b *BlockChain) MainChainHasBlock(hash *chainhash.Hash) bool {
 func (b *BlockChain) BlockLocatorFromHash(hash *chainhash.Hash) BlockLocator {
 	b.chainLock.RLock()
 	node := b.index.LookupNode(hash)
-	locator := b.bestChain.blockLocator(node)
+	locator := b.bestChain.BlockLocator(node)
 	b.chainLock.RUnlock()
 	return locator
 }
@@ -1577,7 +1577,8 @@ func (b *BlockChain) BlockHashByHeight(blockHeight int32) (*chainhash.Hash, erro
 
 	}
 
-	return &node.hash, nil
+	hash := node.hash
+	return &hash, nil
 }
 
 // HeightRange returns a range of block hashes for the given start and end
