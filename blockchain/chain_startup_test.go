@@ -152,6 +152,44 @@ func TestStartupLegacyBlockIndex(t *testing.T) {
 	}
 }
 
+func TestStartupStatusRepairRetry(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+	side := branchBlocks(t, chain, active[0], 2, 2)
+	// Older shutdowns could persist the active tip before flushing all
+	// the status bits. The inactive branch has never been validated.
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		headers := tx.Metadata().Bucket(blockIndexBucketName)
+		for _, block := range active {
+			key := blockIndexKey(block.Hash(), uint32(block.Height()))
+			row := bytes.Clone(headers.Get(key))
+			row[blockHdrSize] &^= byte(statusValid)
+			if err := headers.Put(key, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	_, err := reloadChainIndex(chain, abortCacheDB{chain.db})
+	require.ErrorIs(t, err, errTestIndexAbort)
+	for _, block := range active {
+		require.False(t, diskBranchStatus(t, chain, block).KnownValid())
+	}
+	reloaded, err := reloadChainIndex(chain, chain.db)
+	require.NoError(t, err)
+	require.Equal(t, chain.BestSnapshot(), reloaded.BestSnapshot())
+	for _, block := range active {
+		require.True(t, diskBranchStatus(t, reloaded, block).KnownValid())
+	}
+	for _, block := range side {
+		require.False(t, diskBranchStatus(t, reloaded, block).KnownValid())
+	}
+	// A second startup should need no writes.
+	_, err = reloadChainIndex(chain, abortCacheDB{chain.db})
+	require.NoError(t, err)
+}
+
 func TestStartupBestRecordConsistency(t *testing.T) {
 	for _, fault := range []string{
 		"wrong height", "wrong index height", "mismatched header key",
