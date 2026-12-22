@@ -4424,6 +4424,7 @@ type rpcServer struct {
 	started                bool
 	shutdown               int32 // Read atomically by request handlers.
 	shutdownErr            error
+	httpServer             *http.Server
 	serveErrors            []error // One writer per listener. Read after wg.Wait.
 	cfg                    rpcserverConfig
 	authsha                [sha256.Size]byte
@@ -4508,6 +4509,13 @@ func (s *rpcServer) Stop() error {
 	atomic.StoreInt32(&s.shutdown, 1)
 	rpcsLog.Warnf("RPC server shutting down")
 	err := closeListeners(s.cfg.Listeners)
+	// Closing listeners alone leaves accepted sockets waiting for
+	// request headers or bodies until their read deadlines expire.
+	if s.httpServer != nil {
+		if closeErr := s.httpServer.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			err = errors.Join(err, fmt.Errorf("close RPC HTTP server: %w", closeErr))
+		}
+	}
 	// Release sends to the notification queue before waiting for
 	// callbacks. The service may have been stopped before Start.
 	s.ntfnMgr.Shutdown()
@@ -5024,6 +5032,7 @@ func (s *rpcServer) Start() {
 		s.WebsocketHandler(ws, r.RemoteAddr, authenticated, isAdmin)
 	})
 
+	s.httpServer = httpServer
 	s.serveErrors = make([]error, len(s.cfg.Listeners))
 	for i, listener := range s.cfg.Listeners {
 		s.wg.Add(1)

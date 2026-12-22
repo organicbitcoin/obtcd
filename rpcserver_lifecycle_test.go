@@ -136,3 +136,56 @@ func TestRPCUnexpectedListenerExit(t *testing.T) {
 		require.NotErrorIs(t, err, net.ErrClosed)
 	}
 }
+
+type rpcPipeListener struct {
+	*rpcLifecycleListener
+	conn net.Conn
+}
+
+func (l *rpcPipeListener) Accept() (net.Conn, error) {
+	if l.accepts.Add(1) == 1 {
+		return l.conn, nil
+	}
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+type rpcIdleConn struct {
+	net.Conn
+	reading  chan struct{}
+	closed   chan struct{}
+	readOnce sync.Once
+	stopOnce sync.Once
+}
+
+func (c *rpcIdleConn) Read(p []byte) (int, error) {
+	c.readOnce.Do(func() { close(c.reading) })
+	return c.Conn.Read(p)
+}
+
+func (c *rpcIdleConn) Close() error {
+	err := c.Conn.Close()
+	c.stopOnce.Do(func() { close(c.closed) })
+	return err
+}
+
+func TestRPCShutdownBeforeRequest(t *testing.T) {
+	s, l := newLifecycleRPC(t)
+	l.err = nil
+	local, remote := net.Pipe()
+	t.Cleanup(func() { _ = remote.Close(); _ = local.Close() })
+	c := &rpcIdleConn{Conn: local, reading: make(chan struct{}), closed: make(chan struct{})}
+	s.cfg.Listeners[0] = &rpcPipeListener{l, c}
+	s.Start()
+	select {
+	case <-c.reading:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTP service did not begin reading")
+	}
+	require.NoError(t, s.Stop())
+	select {
+	case <-c.closed:
+	default:
+		t.Fatal("RPC shutdown left an accepted socket open")
+	}
+}
