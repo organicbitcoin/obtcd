@@ -1315,10 +1315,9 @@ type MempoolAcceptResult struct {
 	// transaction(RBF).
 	Conflicts map[chainhash.Hash]*btcutil.Tx
 
-	// MissingParents is a set of outpoints that are used by this
-	// transaction which cannot be found. Transaction is an orphan if any
-	// of the referenced transaction outputs don't exist or are already
-	// spent.
+	// MissingParents lists parent hashes in transaction input order,
+	// one per missing or spent output. Different missing outputs from
+	// the same transaction repeat that parent's hash.
 	//
 	// NOTE: this field is mutually exclusive with other fields. If this
 	// field is not nil, then other fields must be empty.
@@ -1449,8 +1448,8 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 		return nil, err
 	}
 
-	// Don't allow the transaction if it exists in the main chain and is
-	// already fully spent.
+	// A transaction already in the main chain with an unspent output
+	// cannot be admitted again.
 	prevOut := wire.OutPoint{Hash: *txHash}
 	for txOutIdx := range tx.MsgTx().TxOut {
 		prevOut.Index = uint32(txOutIdx)
@@ -1468,13 +1467,14 @@ func (mp *TxPool) checkMempoolAcceptance(tx *btcutil.Tx,
 	// outputs don't exist or are already spent. Adding orphans to the
 	// orphan pool is not handled by this function, and the caller should
 	// use maybeAddOrphan if this behavior is desired.
+	// Only the inputs determine dependencies. A sparse view may omit
+	// unavailable outputs entirely or contain other cached entries.
 	var missingParents []*chainhash.Hash
-	for outpoint, entry := range utxoView.Entries() {
+	for _, input := range tx.MsgTx().TxIn {
+		outpoint := input.PreviousOutPoint
+		entry := utxoView.LookupEntry(outpoint)
 		if entry == nil || entry.IsSpent() {
-			// Must make a copy of the hash here since the iterator
-			// is replaced and taking its address directly would
-			// result in all the entries pointing to the same
-			// memory location and thus all be the final hash.
+			// Give callers an independent copy for each input.
 			hashCopy := outpoint.Hash
 			missingParents = append(missingParents, &hashCopy)
 		}

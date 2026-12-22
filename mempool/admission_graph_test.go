@@ -64,14 +64,17 @@ func TestMempoolArrivalOrders(t *testing.T) {
 				if name == 'L' {
 					missing = append(missing, join.Hash())
 				} else {
+					if !seen['B'] {
+						missing = append(missing, b.Hash())
+					}
 					if !seen['A'] {
 						missing = append(missing, a.Hash())
 					}
 					if !seen['B'] {
-						missing = append(missing, b.Hash(), b.Hash())
+						missing = append(missing, b.Hash())
 					}
 				}
-				require.ElementsMatch(t, missing, preview.MissingParents)
+				require.Equal(t, missing, preview.MissingParents)
 				require.Zero(t, preview.TxFee)
 				require.Zero(t, preview.TxSize)
 				require.Empty(t, preview.Conflicts)
