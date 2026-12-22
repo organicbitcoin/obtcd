@@ -11,8 +11,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"encoding/hex"
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/mining/reap"
+	"github.com/btcsuite/btcd/wire"
 )
 
 func labMarkerTx() btcjson.TxRawResult {
@@ -145,6 +150,53 @@ func TestLabReapRejectsInvalidCountBeforeRPC(t *testing.T) {
 	for _, n := range []int{-1, 0, 201} {
 		if d, err := s.loadLabReapDetail(context.Background(), labNode{}, n); d != nil || err == nil || !strings.Contains(err.Error(), "block count") {
 			t.Errorf("count %d returned %+v, %v", n, d, err)
+		}
+	}
+}
+
+func TestHistoryStartsAtNetworkActivation(t *testing.T) {
+	active := chaincfg.GetExpiryParams(&chaincfg.ObtcRegTestParams).EnableAtHeight
+	marker, err := hex.DecodeString(labMarkerTx().Vout[2].ScriptPubKey.Hex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []int32{active - 1, active} {
+		want := 0
+		if h == active {
+			want = 1
+		}
+		s, node := labDetailFixture(t, h, func(method string, n int, args []json.RawMessage, v any) any {
+			if method == "getblockhash" {
+				return labTipID
+			}
+			if method == "getblock" {
+				return btcjson.GetBlockVerboseTxResult{
+					Hash: labTipID, Height: int64(h), PreviousHash: strings.Repeat("b", 64), Tx: []btcjson.TxRawResult{labMarkerTx()},
+				}
+			}
+			return v
+		})
+		d, err := s.loadLabReapDetail(context.Background(), node, 1)
+		if err != nil || len(d.History) != want || d.HistoryScanned != 1 {
+			t.Errorf("lab at %d: %+v, %v", h, d, err)
+		}
+
+		src, dev, f := diagnosticsFixture(t, int(h-1))
+		f.change(func() {
+			tx := wire.NewMsgTx(reap.REAPTxVersion)
+			tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: f.blocks[1].Transactions[0].TxHash()}, nil, nil))
+			tx.AddTxOut(wire.NewTxOut(0, marker))
+			b := diagnosticChild(f.blocks[h-1], uint32(h), tx)
+			// Metadata on the coinbase must not hide a genuine REAP later in the block.
+			coinbase := b.Transactions[0]
+			coinbase.Version = reap.REAPTxVersion
+			coinbase.AddTxOut(wire.NewTxOut(0, marker))
+			b.Header.MerkleRoot = blockchain.CalcMerkleRoot(btcutil.NewBlock(b).Transactions(), false)
+			f.blocks = append(f.blocks, b)
+		})
+		history, err := src.LoadReapHistory(context.Background(), dev, 1)
+		if err != nil || history.BlocksWithREAP != want || history.BlocksInspected != 1 || (want > 0 && history.Blocks[0].MissingPrevouts != 0) {
+			t.Errorf("devnet at %d: %+v, %v", h, history, err)
 		}
 	}
 }

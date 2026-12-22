@@ -153,12 +153,7 @@ func newRPCDevnetDiagnosticsSource(cfg *config) devnetDiagnosticsSource {
 }
 
 func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node devnetNode, count int) (*devnetReapHistoryData, error) {
-	if count < 1 {
-		count = 1
-	}
-	if count > 200 {
-		count = 200
-	}
+	count = max(1, min(maxReapHistoryCount, count))
 
 	params, err := diagnosticsNetworkParams(s.cfg)
 	if err != nil {
@@ -193,8 +188,11 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 			BlockLink: fmt.Sprintf("/block?node=%s&hash=%s&view=raw", node.Name, block.Hash),
 		}
 
-		for _, tx := range block.Txs {
-			if !reap.IsLikelyREAPTx(tx) {
+		for i, tx := range block.Txs {
+			if block.Height < int64(expiryParams.EnableAtHeight) {
+				break
+			}
+			if i == 0 || !reap.IsLikelyREAPTx(tx) {
 				continue
 			}
 

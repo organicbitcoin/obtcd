@@ -1053,6 +1053,10 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 	if err != nil {
 		return nil, err
 	}
+	ep := chaincfg.GetExpiryParams(params)
+	if ep == nil {
+		return nil, fmt.Errorf("expiry params unavailable for %s", params.Name)
+	}
 	caller := s.labNodeCaller(node)
 	defer caller.httpClient.CloseIdleConnections()
 	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: params.Name}).Snapshot(ctx)
@@ -1081,6 +1085,9 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 			return "", fmt.Errorf("missing transactions for %s", ref.hash)
 		}
 		detail.HistoryScanned++
+		if ref.height < int64(ep.EnableAtHeight) {
+			return parent, nil
+		}
 		if entries := labReapTxsFromBlock(txs); len(entries) != 0 {
 			detail.History = append(detail.History, labReapBlock{Height: ref.height, Hash: ref.hash, Time: block.Time, ReapTxs: entries})
 		}
