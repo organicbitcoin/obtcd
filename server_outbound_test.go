@@ -12,6 +12,7 @@ import (
 
 	"github.com/btcsuite/btcd/addrmgr"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/connmgr"
 	"github.com/btcsuite/btcd/wire"
 
 	"github.com/stretchr/testify/require"
@@ -161,4 +162,35 @@ func TestOutboundAddressSelection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfiguredOutboundReservations(t *testing.T) {
+	// Construction runs before the connection manager starts. Reserve
+	// configured targets synchronously, but do not dial until Start.
+	var calls atomic.Int32
+	cm, err := connmgr.New(&connmgr.Config{
+		Dial: func(net.Addr) (net.Conn, error) {
+			calls.Add(1)
+			return nil, errors.New("offline")
+		},
+	})
+	require.NoError(t, err)
+	s := &server{connManager: cm}
+	t.Cleanup(func() { cm.Stop(); cm.Wait() })
+	var requests []*connmgr.ConnReq
+	for i := range 8 {
+		dst := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18555 + i}
+		s.connectOutbound(dst.String(), dst, true)
+		req := s.persistentRequest(dst.String())
+		require.NotNil(t, req)
+		require.NotZero(t, req.ID(), "startup slot not yet reserved")
+		requests = append(requests, req)
+	}
+	require.Zero(t, calls.Load())
+	cm.Stop()
+	cm.Wait()
+	for _, req := range requests {
+		require.Equal(t, connmgr.ConnCanceled, req.State())
+	}
+	require.Zero(t, calls.Load())
 }

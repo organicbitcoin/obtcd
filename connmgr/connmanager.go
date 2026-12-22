@@ -213,7 +213,14 @@ type Config struct {
 // longer wanted.
 type registerPending struct {
 	c    *ConnReq
-	done chan struct{}
+	done chan struct{} // nil for a staged asynchronous dial.
+}
+
+func (r registerPending) cancel() {
+	r.c.updateState(ConnCanceled)
+	if r.done != nil {
+		close(r.done)
+	}
 }
 
 // ConnOption is a functional option type for various connection operations.
@@ -358,8 +365,17 @@ func (cm *ConnManager) handleFailedConn(c *ConnReq) {
 // The connection handler makes sure that we maintain a pool of active outbound
 // connections so that we remain connected to the network.  Connection requests
 // are processed and mapped by their assigned ids.
-func (cm *ConnManager) connHandler(pending map[uint64]*ConnReq) {
+func (cm *ConnManager) connHandler(initial map[uint64]registerPending) {
+	pending := make(map[uint64]*ConnReq, len(initial))
 	conns := make(map[uint64]*ConnReq, cm.cfg.TargetOutbound)
+	for id, reg := range initial {
+		pending[id] = reg.c
+		if reg.done == nil {
+			go cm.dial(reg.c)
+		} else {
+			close(reg.done)
+		}
+	}
 
 out:
 	for {
@@ -597,7 +613,30 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 	if c.ID() == 0 && !cm.register(c) {
 		return
 	}
-	if c.State() == ConnCanceled {
+	cm.dial(c)
+}
+
+// ConnectAsync requests a connection without waiting for network I/O.
+// Before Start, reserve the slot synchronously without launching a worker.
+// Use RemoveRequest to withdraw an asynchronous request at any point.
+func (cm *ConnManager) ConnectAsync(c *ConnReq) {
+	cm.lifecycleMu.Lock()
+	defer cm.lifecycleMu.Unlock()
+	if atomic.LoadInt32(&cm.stop) != 0 {
+		return
+	}
+	if cm.started {
+		go cm.Connect(c)
+		return
+	}
+	if cm.beginDial(c) && cm.acceptRequest(c) {
+		cm.initial[c.ID()] = registerPending{c: c}
+	}
+}
+
+// dial runs only after a request has a slot in the pending table.
+func (cm *ConnManager) dial(c *ConnReq) {
+	if atomic.LoadInt32(&cm.stop) != 0 || c.State() == ConnCanceled {
 		return
 	}
 	if c.Addr == nil {
@@ -679,8 +718,7 @@ func (cm *ConnManager) cancelBeforeStart(id uint64) bool {
 	}
 	if reg, ok := cm.initial[id]; ok {
 		delete(cm.initial, id)
-		reg.c.updateState(ConnCanceled)
-		close(reg.done)
+		reg.cancel()
 	}
 	return true
 }
@@ -757,18 +795,14 @@ func (cm *ConnManager) Start() {
 		return
 	}
 	cm.started = true
-	pending := make(map[uint64]*ConnReq, len(cm.initial))
-	for id, reg := range cm.initial {
-		pending[id] = reg.c
-		close(reg.done)
-	}
-	reserved := len(pending)
+	initial := cm.initial
+	reserved := len(initial)
 	cm.initial = nil
 	cm.wg.Add(1 + len(cm.cfg.Listeners))
 	cm.lifecycleMu.Unlock()
 
 	log.Trace("Connection manager started")
-	go cm.connHandler(pending)
+	go cm.connHandler(initial)
 
 	// New retains listeners only when OnAccept is configured.
 	for _, listener := range cm.cfg.Listeners {
@@ -793,8 +827,7 @@ func (cm *ConnManager) Stop() {
 	cm.lifecycleMu.Lock()
 	stopping := atomic.SwapInt32(&cm.stop, 1) != 0
 	for _, reg := range cm.initial {
-		reg.c.updateState(ConnCanceled)
-		close(reg.done)
+		reg.cancel()
 	}
 	cm.initial = nil
 	cm.lifecycleMu.Unlock()

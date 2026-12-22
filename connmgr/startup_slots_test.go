@@ -126,3 +126,59 @@ func TestPendingIDPublication(t *testing.T) {
 	require.Equal(t, ConnCanceled, c.State())
 	require.Zero(t, dials.Load())
 }
+
+func TestAsynchronousStartSlots(t *testing.T) {
+	for _, op := range []string{"live", "removed", "stopped", "running"} {
+		t.Run(op, func(t *testing.T) {
+			manual := mockAddr{"tcp", "127.0.0.1:18555"}
+			auto := mockAddr{"tcp", "127.0.0.1:18556"}
+			connected := make(chan *ConnReq, 4)
+			var attempts atomic.Int32
+			options := Config{
+				TargetOutbound: 1,
+				Dial:           func(addr net.Addr) (net.Conn, error) { attempts.Add(1); return mockDialer(addr) },
+				OnConnection:   func(c *ConnReq, _ net.Conn) { connected <- c },
+			}
+			if op != "running" {
+				options.GetNewAddress = func() (net.Addr, error) { return auto, nil }
+			}
+			cm, err := New(&options)
+			require.NoError(t, err)
+			t.Cleanup(func() { cm.Stop(); cm.Wait() })
+			c := &ConnReq{Addr: manual, Permanent: true}
+			if op == "stopped" {
+				cm.Stop()
+				cm.ConnectAsync(c)
+				require.Zero(t, c.ID())
+				require.Zero(t, attempts.Load())
+				return
+			}
+			if op == "running" {
+				cm.Start()
+			}
+			cm.ConnectAsync(c)
+			cm.ConnectAsync(c)
+			if op != "running" {
+				require.NotZero(t, c.ID())
+				require.Zero(t, attempts.Load())
+			}
+			if op == "removed" {
+				cm.RemoveRequest(c)
+			}
+			cm.Start()
+			got := waitForConnEvent(t, connected)
+			if op == "removed" {
+				require.Equal(t, auto, got.Addr)
+				require.Equal(t, ConnCanceled, c.State())
+			} else {
+				require.Same(t, c, got)
+				require.Equal(t, manual, got.Addr)
+			}
+			cm.Stop()
+			cm.Wait()
+			require.Equal(t, ConnDisconnected, got.State())
+			require.Equal(t, int32(1), attempts.Load())
+			require.Empty(t, connected)
+		})
+	}
+}

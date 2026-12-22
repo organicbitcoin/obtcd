@@ -1909,7 +1909,7 @@ func (s *server) connectOutbound(addr string, dst net.Addr, permanent bool) {
 		}
 		s.persistentRequests[req] = addr
 	}
-	go s.connManager.Connect(req)
+	s.connManager.ConnectAsync(req)
 }
 
 // submitPeerQuery hands a query to the peer handler or stops waiting when
