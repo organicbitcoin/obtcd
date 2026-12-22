@@ -4,8 +4,10 @@
 package blockchain
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -124,5 +126,53 @@ func TestPendingBlockRetry(t *testing.T) {
 			require.Equal(t, ErrDuplicateBlock, duplicate.ErrorCode)
 			require.Equal(t, *genesis.Hash(), chain.BestSnapshot().Hash)
 		})
+	}
+}
+
+// Branch verification records validity before the first detach. If an
+// optional index fails during attachment, the verified, higher-work tip
+// still needs to finish connecting, even after reloading the index.
+func TestPendingReorganizationRetry(t *testing.T) {
+	for _, reload := range []bool{false, true} {
+		for _, height := range []int32{2, 4, 5} {
+			t.Run(fmt.Sprintf("reload=%v/height=%d", reload, height), func(t *testing.T) {
+				chain, p, done := utxoCacheTestChain(t.Name())
+				defer done()
+				active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+				side := branchBlocks(t, chain, active[0], 3, 2)
+				tip, _, err := newBlock(chain, side[2], nil)
+				require.NoError(t, err)
+				chain.indexManager = abortBranchAttach{height: height}
+				_, _, err = chain.ProcessBlock(tip, BFNone)
+				require.ErrorIs(t, err, errTestIndexAbort)
+				require.Equal(t, height-1, chain.BestSnapshot().Height)
+				assertBestRecord(t, chain)
+				chain.indexManager = nil
+				if reload {
+					chain, err = New(&Config{DB: chain.db, ChainParams: p,
+						TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+					require.NoError(t, err)
+				}
+				node := chain.index.LookupNode(tip.Hash())
+				require.True(t, chain.index.NodeStatus(node).KnownValid())
+				need, err := chain.NeedsBlock(tip.Hash())
+				require.NoError(t, err)
+				require.True(t, need)
+				main, orphan, err := chain.ProcessBlock(tip, BFNone)
+				require.NoError(t, err)
+				require.True(t, main)
+				require.False(t, orphan)
+				require.Same(t, node, chain.bestChain.Tip())
+				assertBestRecord(t, chain)
+				for _, block := range append(side, tip) {
+					require.True(t, chain.MainChainHasBlock(block.Hash()))
+				}
+				for _, block := range append(active, tip) {
+					need, err := chain.NeedsBlock(block.Hash())
+					require.NoError(t, err)
+					require.False(t, need)
+				}
+			})
+		}
 	}
 }

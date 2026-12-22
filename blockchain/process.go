@@ -130,15 +130,16 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 }
 
 // pendingBlock identifies a stored candidate whose chain update did not
-// complete. Ordinary side branches, validated blocks and invalidated blocks
-// retain their usual duplicate semantics. Caller holds the chain lock.
+// complete. Reorganization verifies the entire candidate branch before
+// applying it, so even a known-valid candidate might still need to attach.
+// Only higher-work candidates are eligible. Caller holds the chain lock.
 func (b *BlockChain) pendingBlock(hash *chainhash.Hash) *blockNode {
 	node := b.index.LookupNode(hash)
 	if node == nil || node.workSum.Cmp(b.bestChain.Tip().workSum) <= 0 {
 		return nil
 	}
 	status := b.index.NodeStatus(node)
-	if !status.HaveData() || status.KnownValid() || status.KnownInvalid() {
+	if !status.HaveData() || status.KnownInvalid() {
 		return nil
 	}
 	return node
@@ -162,7 +163,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 	log.Tracef("Processing block %v", blockHash)
 
 	// A previous attempt may have stored the block before a local index
-	// write failed. Use the durable record and recheck it in full.
+	// write failed. Resume from the durable record with normal checks.
 	exists, err := b.blockExists(blockHash)
 	if err != nil {
 		return false, false, err
