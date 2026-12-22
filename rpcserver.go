@@ -4426,6 +4426,7 @@ type rpcServer struct {
 	authsha                [sha256.Size]byte
 	limitauthsha           [sha256.Size]byte
 	ntfnMgr                *wsNotificationManager
+	subscription           *blockchain.NotificationSubscription
 	numClients             int32
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
@@ -4501,7 +4502,12 @@ func (s *rpcServer) Stop() error {
 	}
 	rpcsLog.Warnf("RPC server shutting down")
 	err := closeListeners(s.cfg.Listeners)
+	// Release sends to the notification queue before waiting for
+	// callbacks. The service may have been stopped before Start.
 	s.ntfnMgr.Shutdown()
+	if s.subscription != nil {
+		<-s.subscription.Cancel()
+	}
 	s.ntfnMgr.WaitForShutdown()
 	close(s.quit)
 	s.wg.Wait()
@@ -5230,7 +5236,7 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 		rpc.limitauthsha = sha256.Sum256([]byte(auth))
 	}
 	rpc.ntfnMgr = newWsNotificationManager(&rpc)
-	rpc.cfg.Chain.Subscribe(rpc.handleBlockchainNotification)
+	rpc.subscription = rpc.cfg.Chain.SubscribeWithCancel(rpc.handleBlockchainNotification)
 
 	return &rpc, nil
 }
