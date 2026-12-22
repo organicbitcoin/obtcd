@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/mining/reap"
 )
@@ -1090,7 +1091,11 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 		if ref.height < int64(ep.EnableAtHeight) {
 			return parent, nil
 		}
-		if entries := labReapTxsFromBlock(txs); len(entries) != 0 {
+		entries, err := labReapTxsFromBlock(txs)
+		if err != nil {
+			return "", fmt.Errorf("block %s: %w", ref.hash, err)
+		}
+		if len(entries) != 0 {
 			detail.History = append(detail.History, labReapBlock{Height: ref.height, Hash: ref.hash, Time: block.Time, ReapTxs: entries})
 		}
 		return parent, nil
@@ -1135,7 +1140,7 @@ func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node lab
 	return detail, nil
 }
 
-func labReapTxsFromBlock(txs []btcjson.TxRawResult) []labReapTx {
+func labReapTxsFromBlock(txs []btcjson.TxRawResult) ([]labReapTx, error) {
 	var results []labReapTx
 	for _, tx := range txs {
 		payload, ok := labReapMarkerPayload(tx)
@@ -1143,8 +1148,17 @@ func labReapTxsFromBlock(txs []btcjson.TxRawResult) []labReapTx {
 			continue
 		}
 		var refundTotal int64
-		for _, out := range tx.Vout[:len(tx.Vout)-1] {
-			refundTotal += btcToSat(out.Value)
+		for i, out := range tx.Vout[:len(tx.Vout)-1] {
+			// Verbose RPC uses coin units. Round-trip through satoshis
+			// before adding to avoid silently rounding a partial unit.
+			if out.Value < 0 || out.Value > btcutil.Amount(btcutil.MaxSatoshi).ToBTC() {
+				return nil, fmt.Errorf("REAP refund out of range at output %d", i)
+			}
+			amount, err := btcutil.NewAmount(out.Value)
+			if err != nil || amount.ToBTC() != out.Value || int64(amount) > btcutil.MaxSatoshi-refundTotal {
+				return nil, fmt.Errorf("invalid REAP refund at output %d", i)
+			}
+			refundTotal += int64(amount)
 		}
 		results = append(results, labReapTx{
 			TxID:                 tx.Txid,
@@ -1155,7 +1169,7 @@ func labReapTxsFromBlock(txs []btcjson.TxRawResult) []labReapTx {
 			RefundOutputTotalSat: refundTotal,
 		})
 	}
-	return results
+	return results, nil
 }
 
 // Match the version and final marker output used by reap.IsLikelyREAPTx
@@ -1174,10 +1188,6 @@ func labReapMarkerPayload(tx btcjson.TxRawResult) (string, bool) {
 	}
 	payload, ok := reap.ExtractMarkerPayload(script)
 	return payload, ok && strings.HasPrefix(payload, "REAP:")
-}
-
-func btcToSat(value float64) int64 {
-	return int64(math.Round(value * 1e8))
 }
 
 func (s *testnetLabServer) labNodeCaller(node labNode) *jsonRPCCaller {

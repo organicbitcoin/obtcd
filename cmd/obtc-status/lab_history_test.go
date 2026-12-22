@@ -6,12 +6,12 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"encoding/hex"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
@@ -53,7 +53,10 @@ func TestLabReapMarkerShape(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := labMarkerTx()
 			tc.edit(&tx)
-			got := labReapTxsFromBlock([]btcjson.TxRawResult{{}, tx, {}})
+			got, err := labReapTxsFromBlock([]btcjson.TxRawResult{{}, tx, {}})
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !tc.want {
 				if len(got) != 0 {
 					t.Fatalf("reported ordinary transaction: %+v", got)
@@ -198,5 +201,41 @@ func TestHistoryStartsAtNetworkActivation(t *testing.T) {
 		if err != nil || history.BlocksWithREAP != want || history.BlocksInspected != 1 || (want > 0 && history.Blocks[0].MissingPrevouts != 0) {
 			t.Errorf("devnet at %d: %+v, %v", h, history, err)
 		}
+	}
+}
+
+func TestLabReapRefundBounds(t *testing.T) {
+	maximum := btcutil.Amount(btcutil.MaxSatoshi).ToBTC()
+	for _, tc := range []struct {
+		name          string
+		first, second float64
+		valid         bool
+	}{
+		{"limit", maximum, 0, true},
+		{"one sat over", maximum, 1e-8, false},
+		{"invalid output", maximum + 1, 0, false},
+		{"fractional sat", 1e-9, 0, false},
+		{"negative", -1e-8, 1, false},
+		{"out of range", 1e30, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, node := labDetailFixture(t, 144, func(method string, n int, _ []json.RawMessage, v any) any {
+				if method == "getblock" {
+					tx := labMarkerTx()
+					tx.Vout[0].Value = tc.first
+					tx.Vout[1].Value = tc.second
+					return btcjson.GetBlockVerboseTxResult{Hash: labTipID, PreviousHash: strings.Repeat("b", 64), Height: 144, Tx: []btcjson.TxRawResult{tx}}
+				}
+				return v
+			})
+			d, err := s.loadLabReapDetail(context.Background(), node, 1)
+			if !tc.valid {
+				if d != nil || err == nil {
+					t.Error("published invalid refund")
+				}
+			} else if err != nil || len(d.History) != 1 || len(d.History[0].ReapTxs) != 1 || d.History[0].ReapTxs[0].RefundOutputTotalSat != btcutil.MaxSatoshi {
+				t.Errorf("wrong total at the limit: %v", err)
+			}
+		})
 	}
 }
