@@ -5,6 +5,7 @@
 package rpctest
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"math/big"
@@ -100,12 +101,6 @@ func createCoinbaseTx(coinbaseScript []byte, nextBlockHeight int32,
 	addr btcutil.Address, mineTo []wire.TxOut,
 	net *chaincfg.Params) (*btcutil.Tx, error) {
 
-	// Create the script to pay to the provided payment address.
-	pkScript, err := txscript.PayToAddrScript(addr)
-	if err != nil {
-		return nil, err
-	}
-
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(&wire.TxIn{
 		// Coinbase transactions have no inputs, so previous outpoint is
@@ -116,13 +111,17 @@ func createCoinbaseTx(coinbaseScript []byte, nextBlockHeight int32,
 		Sequence:        wire.MaxTxInSequenceNum,
 	})
 	if len(mineTo) == 0 {
+		pkScript, err := txscript.PayToAddrScript(addr)
+		if err != nil {
+			return nil, err
+		}
 		tx.AddTxOut(&wire.TxOut{
 			Value:    blockchain.CalcBlockSubsidy(nextBlockHeight, net),
 			PkScript: pkScript,
 		})
 	} else {
-		for i := range mineTo {
-			tx.AddTxOut(&mineTo[i])
+		for _, out := range mineTo {
+			tx.AddTxOut(wire.NewTxOut(out.Value, bytes.Clone(out.PkScript)))
 		}
 	}
 	return btcutil.NewTx(tx), nil
@@ -169,8 +168,13 @@ func CreateBlock(prevBlock *btcutil.Block, inclusionTxs []*btcutil.Tx,
 
 	// Create a new block ready to be solved.
 	blockTxns := []*btcutil.Tx{coinbaseTx}
-	if inclusionTxs != nil {
-		blockTxns = append(blockTxns, inclusionTxs...)
+	for _, tx := range inclusionTxs {
+		if tx == nil || tx.MsgTx() == nil {
+			return nil, errors.New("missing transaction for block")
+		}
+		// The caller can reuse its transactions when constructing another
+		// branch without changing the block under an existing header.
+		blockTxns = append(blockTxns, btcutil.NewTx(tx.MsgTx().Copy()))
 	}
 
 	// We must add the witness commitment to the coinbase if any
