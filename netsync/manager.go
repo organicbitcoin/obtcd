@@ -296,6 +296,26 @@ func (sm *SyncManager) resetHeaderState() {
 	sm.nextCheckpoint = nil
 }
 
+// requestBlocks uses the same error handling for initial requests,
+// continuation and recovery. A failed request is not recorded by the peer.
+func requestBlocks(peer *peerpkg.Peer, locator blockchain.BlockLocator, stop *chainhash.Hash) {
+	if err := peer.PushGetBlocksMsg(locator, stop); err != nil {
+		log.Warnf("Failed to request blocks from %s: %v", peer, err)
+	}
+}
+
+// requestOrphanParents searches from the latest local tip to the earliest
+// known orphan, whether its body or another announcement triggered the search.
+func (sm *SyncManager) requestOrphanParents(peer *peerpkg.Peer, hash *chainhash.Hash) {
+	root := sm.chain.GetOrphanRoot(hash)
+	locator, err := sm.chain.LatestBlockLocator()
+	if err != nil {
+		log.Warnf("Failed to locate the latest block: %v", err)
+		return
+	}
+	requestBlocks(peer, locator, root)
+}
+
 // requestFromTip starts a round of synchronization. The locator, first
 // header and next checkpoint must all refer to the same tip, which can
 // change while waiting for a peer or between rounds.
@@ -309,9 +329,7 @@ func (sm *SyncManager) requestFromTip(peer *peerpkg.Peer, best *blockchain.BestS
 	if checkpoint == nil || peer.LastBlock() < checkpoint.Height ||
 		sm.chainParams == &chaincfg.RegressionNetParams {
 
-		if err := peer.PushGetBlocksMsg(locator, &zeroHash); err != nil {
-			log.Warnf("Failed to request blocks from %s: %v", peer, err)
-		}
+		requestBlocks(peer, locator, &zeroHash)
 		return
 	}
 
@@ -850,14 +868,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		_, pending := sm.requestedBlocks[header.PrevBlock]
 		if sm.phase != syncHeaderBlocks ||
 			(!pending && !sm.chain.IsKnownOrphan(&header.PrevBlock)) {
-			orphanRoot := sm.chain.GetOrphanRoot(blockHash)
-			locator, err := sm.chain.LatestBlockLocator()
-			if err != nil {
-				log.Warnf("Failed to get block locator for the "+
-					"latest block: %v", err)
-			} else {
-				peer.PushGetBlocksMsg(locator, orphanRoot)
-			}
+			sm.requestOrphanParents(peer, blockHash)
 		}
 	} else {
 		if peer == sm.syncPeer.Load() {
@@ -957,9 +968,7 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	}
 	sm.resetHeaderState()
 	locator := sm.chain.BlockLocatorFromHash(&best.Hash)
-	if err := peer.PushGetBlocksMsg(locator, &zeroHash); err != nil {
-		log.Warnf("Failed to request blocks from %s: %v", peer, err)
-	}
+	requestBlocks(peer, locator, &zeroHash)
 }
 
 // fetchHeaderBlocks creates and sends a request to the syncPeer for the next
@@ -1307,29 +1316,10 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		}
 
 		if kind == wire.InvTypeBlock {
-			// The block is an orphan block that we already have.
-			// When the existing orphan was processed, it requested
-			// the missing parent blocks.  When this scenario
-			// happens, it means there were more blocks missing
-			// than are allowed into a single inventory message.  As
-			// a result, once this peer requested the final
-			// advertised block, the remote peer noticed and is now
-			// resending the orphan block as an available block
-			// to signal there are more missing blocks that need to
-			// be requested.
+			// A repeated orphan announcement can signal the end of
+			// one batch of parents and the start of the next.
 			if sm.chain.IsKnownOrphan(&iv.Hash) {
-				// Request blocks starting at the latest known
-				// up to the root of the orphan that just came
-				// in.
-				orphanRoot := sm.chain.GetOrphanRoot(&iv.Hash)
-				locator, err := sm.chain.LatestBlockLocator()
-				if err != nil {
-					log.Errorf("PEER: Failed to get block "+
-						"locator for the latest block: "+
-						"%v", err)
-					continue
-				}
-				peer.PushGetBlocksMsg(locator, orphanRoot)
+				sm.requestOrphanParents(peer, &iv.Hash)
 				continue
 			}
 
@@ -1342,7 +1332,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 				// final one the remote peer knows about (zero
 				// stop hash).
 				locator := sm.chain.BlockLocatorFromHash(&iv.Hash)
-				peer.PushGetBlocksMsg(locator, &zeroHash)
+				requestBlocks(peer, locator, &zeroHash)
 			}
 		}
 	}
