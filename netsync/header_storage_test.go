@@ -176,6 +176,9 @@ func TestHeaderSyncRetriesStoredCandidate(t *testing.T) {
 	require.Zero(t, sm.chain.BestSnapshot().Height)
 	require.Equal(t, syncByInv, sm.phase)
 	req := nextRequest(t, r.blocks)
+	// The retry request is sent after the handling of the failed write,
+	// so it also establishes that earlier messages have been delivered.
+	require.Empty(t, r.rejects)
 	require.Equal(t, sm.chainParams.GenesisHash, req.BlockLocatorHashes[0])
 	announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[0].Hash()})
 	requireBlockRequests(t, r, blocks[0])

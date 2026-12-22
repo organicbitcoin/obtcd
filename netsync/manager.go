@@ -828,25 +828,20 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// handling, etc.
 	_, isOrphan, err := sm.chain.ProcessBlock(bmsg.block, behaviorFlags)
 	if err != nil {
-		// When the error is a rule error, it means the block was simply
-		// rejected as opposed to something actually going wrong, so log
-		// it as such.  Otherwise, something really did go wrong, so log
-		// it as an actual error.
+		// Only a rule error rejects a block. Local storage failures and
+		// concurrent tip changes may require another download.
 		if _, ok := err.(blockchain.RuleError); ok {
 			log.Infof("Rejected block %v from %s: %v", blockHash,
 				peer, err)
+			code, reason := mempool.ErrToRejectErr(err)
+			peer.PushRejectMsg(wire.CmdBlock, code, reason, blockHash, false)
 		} else {
 			log.Errorf("Failed to process block %v: %v",
 				blockHash, err)
+			if sm.recordStorageFailure(err) {
+				return
+			}
 		}
-		if sm.recordStorageFailure(err) {
-			return
-		}
-
-		// Convert the error into an appropriate reject message and
-		// send it.
-		code, reason := mempool.ErrToRejectErr(err)
-		peer.PushRejectMsg(wire.CmdBlock, code, reason, blockHash, false)
 		sm.advanceHeaderBlocks()
 		return
 	}
