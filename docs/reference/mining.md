@@ -25,5 +25,16 @@ height match the work you intend to build. Submit the final serialization in
 `proposal` mode to check your coinbase and selected transactions. With a
 different parent, refresh the work and repeat the check.
 
+For a valid proposal, `getblocktemplate` returns JSON `null`. Two OBTC
+rejection reasons identify REAP selection errors.
+
+- `bad-reap-multiple` means the block contains more than one REAP transaction.
+- `bad-reap-prefix` means the selected inputs do not form the required
+  prefix of the ordered expired outputs.
+
+Older nodes returned a free-form `rejected:` message for these two cases.
+An RPC verification error can indicate a local index problem. Check that the
+index and chain agree on the parent before retrying the proposal.
+
 See the [mining review checklist](../mining-review-checklist.md) for additional
 tests before operating a pool.

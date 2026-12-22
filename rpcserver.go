@@ -2050,9 +2050,8 @@ func handleGetBlockTemplateRequest(s *rpcServer, request *btcjson.TemplateReques
 	return state.blockTemplateResult(useCoinbaseValue, nil)
 }
 
-// chainErrToGBTErrString converts an error returned from btcchain to a string
-// which matches the reasons and format described in BIP0022 for rejection
-// reasons.
+// chainErrToGBTErrString maps chain errors to BIP22 rejection strings,
+// including OBTC-specific reasons for expiry commitments and REAP.
 func chainErrToGBTErrString(err error) string {
 	// When the passed error is not a RuleError, just return a generic
 	// rejected string with the error text.
@@ -2150,6 +2149,10 @@ func chainErrToGBTErrString(err error) string {
 		return "bad-expiry-commitment-format"
 	case blockchain.ErrBadExpiryCommitmentMismatch:
 		return "bad-expiry-commitment-mismatch"
+	case blockchain.ErrMultipleReapTx:
+		return "bad-reap-multiple"
+	case blockchain.ErrBadReapPrefix:
+		return "bad-reap-prefix"
 	case blockchain.ErrPreviousBlockUnknown:
 		return "prev-blk-not-found"
 	case blockchain.ErrInvalidAncestorBlock:
