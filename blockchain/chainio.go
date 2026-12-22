@@ -1341,18 +1341,9 @@ func (b *BlockChain) initChainState() error {
 			}
 		}
 
-		// Load the raw block bytes for the best block.
-		blockBytes, err := dbTx.FetchBlock(&state.hash)
+		block, err := dbFetchBlockByNode(dbTx, tip)
 		if err != nil {
 			return err
-		}
-		var block wire.MsgBlock
-		err = block.Deserialize(bytes.NewReader(blockBytes))
-		if err != nil {
-			return err
-		}
-		if block.BlockHash() != tip.hash {
-			return corruptBlockIndex("best block header disagrees with stored tip %s", tip.hash)
 		}
 		b.bestChain.SetTip(tip)
 
@@ -1379,9 +1370,9 @@ func (b *BlockChain) initChainState() error {
 		}
 
 		// Initialize the state related to the best block.
-		blockSize := uint64(len(blockBytes))
-		blockWeight := uint64(GetBlockWeight(btcutil.NewBlock(&block)))
-		numTxns := uint64(len(block.Transactions))
+		blockSize := uint64(block.MsgBlock().SerializeSize())
+		blockWeight := uint64(GetBlockWeight(block))
+		numTxns := uint64(len(block.MsgBlock().Transactions))
 		b.stateSnapshot = newBestState(tip, blockSize, blockWeight,
 			numTxns, state.totalTxns, CalcPastMedianTime(tip))
 
@@ -1488,9 +1479,17 @@ func dbFetchBlockByNode(dbTx database.Tx, node *blockNode) (*btcutil.Block, erro
 
 	// The bytes are borrowed until the transaction ends. The reader
 	// constructor does not cache them on the block or its transactions.
-	block, err := btcutil.NewBlockFromReader(bytes.NewReader(blockBytes))
+	r := bytes.NewReader(blockBytes)
+	block, err := btcutil.NewBlockFromReader(r)
 	if err != nil {
 		return nil, err
+	}
+	if *block.Hash() != node.hash {
+		return nil, corruptBlockIndex("stored block hash mismatch at height %d: got %s, expected %s",
+			node.height, block.Hash(), node.hash)
+	}
+	if r.Len() != 0 {
+		return nil, corruptBlockIndex("trailing data in block %s at height %d", node.hash, node.height)
 	}
 	block.SetHeight(node.height)
 

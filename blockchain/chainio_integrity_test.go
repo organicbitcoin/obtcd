@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -146,4 +147,55 @@ func TestLegacyUTXOValueIntegrity(t *testing.T) {
 		_, err := deserializeUtxoEntryV0(data)
 		require.Error(t, err)
 	}
+}
+
+type blockRecordTx struct {
+	database.Tx
+	data []byte
+}
+
+func (tx blockRecordTx) FetchBlock(*chainhash.Hash) ([]byte, error) {
+	return tx.data, nil
+}
+
+// A stale file mapping must not get a different block assigned the requested
+// height, even when both branches have a complete record at that height.
+func TestBlockReadMatchesIndex(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+	side := branchBlocks(t, chain, active[0], 3, 2)
+	tip := active[3]
+	db := chain.db
+	chain.db = &replayBlockDB{DB: db, at: *tip.Hash(), replacement: *side[2].Hash()}
+	check := func(block *btcutil.Block, err error) {
+		t.Helper()
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		require.Nil(t, block)
+	}
+	check(chain.BlockByHeight(tip.Height()))
+	check(chain.BlockByHash(tip.Hash()))
+	raw, err := tip.Bytes()
+	require.NoError(t, err)
+	record := blockRecordTx{data: append(bytes.Clone(raw), 0)}
+	check(dbFetchBlockByNode(record, chain.bestChain.Tip()))
+	_, err = reloadChainIndex(chain, chain.db)
+	require.Error(t, err)
+
+	// Fail on the attachment side, before disconnecting any active blocks.
+	next, _, err := newBlock(chain, side[2], nil)
+	require.NoError(t, err)
+	chain.db = &replayBlockDB{DB: db, at: *side[2].Hash(), replacement: *tip.Hash()}
+	_, _, err = chain.ProcessBlock(next, BFNone)
+	check(nil, err)
+	require.Equal(t, *tip.Hash(), chain.BestSnapshot().Hash)
+	for _, b := range side {
+		assertBranchStatus(t, chain, b, false)
+	}
+	chain.db = db
+	require.NoError(t, chain.ReconsiderBlock(next.Hash()))
+	require.Equal(t, *next.Hash(), chain.BestSnapshot().Hash)
+	assertBestRecord(t, chain)
 }

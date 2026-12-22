@@ -1068,12 +1068,6 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if n.hash != *block.Hash() {
-			return nil, nil, nil, AssertError(
-				fmt.Sprintf("detach block node hash %v (height "+
-					"%v) does not match previous parent block hash %v",
-					&n.hash, n.height, block.Hash()))
-		}
 
 		// Load all of the utxos referenced by the block that aren't
 		// already in the view.

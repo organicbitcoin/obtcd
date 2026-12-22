@@ -598,9 +598,6 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		if err != nil {
 			return err
 		}
-		if *block.Hash() != node.hash {
-			return corruptBlockIndex("UTXO recovery block hash mismatch at height %d", node.height)
-		}
 		if interruptRequested(interrupt) {
 			return errInterruptRequested
 		}
