@@ -903,7 +903,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 			// may be no second announcement after a local read failure.
 			log.Errorf("Failed to process transaction %v: %v",
 				txHash, err)
-			if !sm.recordStorageFailure(err) && requested && sm.phase == syncByInv {
+			// A response can arrive during a checkpoint download.
+			// The retry timer already waits for inventory mode.
+			if !sm.recordStorageFailure(err) && requested {
 				sm.deferInventory(state.id, wire.InvTypeTx, *txHash)
 				sm.deferInventory(alternate, wire.InvTypeTx, *txHash)
 			}

@@ -18,10 +18,11 @@ import (
 )
 
 func TestTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"temporary", "corruption", "requested", "alternate"} {
+	for _, mode := range []string{"temporary", "corruption", "requested", "alternate", "headers"} {
 		t.Run(mode, func(t *testing.T) {
 			params := &chaincfg.ObtcRegTestParams
-			if mode == "requested" || mode == "alternate" {
+			requested := mode == "requested" || mode == "alternate" || mode == "headers"
+			if requested {
 				params = currentSyncParams()
 			}
 			funding := reorgSpend(wire.OutPoint{Index: 1}, 50000)
@@ -48,12 +49,19 @@ func TestTransactionStorageFailure(t *testing.T) {
 					return &blockchain.SequenceLock{Seconds: -1, BlockHeight: -1}, nil
 				},
 			})
-			sm, err := New(&Config{Chain: createNetsyncTestChain(t, params), TxMemPool: pool, MaxPeers: 2})
+			var checkpoints []chaincfg.Checkpoint
+			var checkpoint *btcutil.Block
+			if mode == "headers" {
+				checkpoint = syncBlocks(t, params, 1)[0]
+				checkpoints = []chaincfg.Checkpoint{{Height: 1, Hash: checkpoint.Hash()}}
+			}
+			chain := createNetsyncTestChain(t, params, checkpoints...)
+			sm, err := New(&Config{Chain: chain, TxMemPool: pool, MaxPeers: 2})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = sm.Stop() })
 			p, received := observeSyncPeer(t, params, 0, syncServices)
 			sm.handleNewPeerMsg(p)
-			if mode == "requested" || mode == "alternate" {
+			if requested {
 				item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
 				want := []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, tx.Hash())}
 				announceInventory(t, sm, p, item)
@@ -64,6 +72,20 @@ func TestTransactionStorageFailure(t *testing.T) {
 					sm.handleNewPeerMsg(source)
 					announceInventory(t, sm, source, item)
 				}
+				finish := func() {}
+				if mode == "headers" {
+					next, headers := observeSyncPeer(t, params, 1, syncServices)
+					sm.handleNewPeerMsg(next)
+					requireHeaderRequest(t, headers, params.GenesisHash, checkpoint.Hash())
+					finish = func() {
+						sm.handleStallSample()
+						require.Empty(t, sm.requestedTxns)
+						sendSyncHeaders(t, sm, next, checkpoint)
+						requireBlockRequests(t, headers, checkpoint)
+						sm.handleBlockMsg(&blockMsg{peer: next, block: checkpoint})
+						require.Equal(t, syncByInv, sm.phase)
+					}
+				}
 				sm.handleTxMsg(&txMsg{peer: p, tx: tx})
 				require.False(t, pool.HaveTransaction(tx.Hash()))
 				require.Empty(t, sm.requestedTxns)
@@ -72,6 +94,7 @@ func TestTransactionStorageFailure(t *testing.T) {
 					sm.handleDonePeerMsg(p)
 				}
 				unavailable = false
+				finish()
 				sm.handleStallSample()
 				require.Same(t, sm.peerStates[source], sm.requestedTxns[item.Hash].owner)
 				require.Equal(t, want, nextRequest(t, requests.data).InvList)
