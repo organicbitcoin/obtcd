@@ -732,6 +732,16 @@ func decodeUTXORow(key, value []byte) (wire.OutPoint, *UtxoEntry, error) {
 	return op, entry, nil
 }
 
+// dbUtxoBucket distinguishes an unavailable table from an absent output.
+// A flush must never advance its checkpoint without the table it describes.
+func dbUtxoBucket(dbTx database.Tx) (database.Bucket, error) {
+	bucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	if bucket == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
+	}
+	return bucket, nil
+}
+
 // dbFetchUtxoEntryByHash attempts to find and fetch a utxo for the given hash.
 // It uses a cursor and seek to try and do this as efficiently as possible.
 //
@@ -741,9 +751,9 @@ func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry,
 	// index.  Due to the fact the keys are serialized as <hash><index>,
 	// where the index uses an MSB encoding, if there are any entries for
 	// the hash at all, one will be found.
-	bucket := dbTx.Metadata().Bucket(utxoSetBucketName)
-	if bucket == nil {
-		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
+	bucket, err := dbUtxoBucket(dbTx)
+	if err != nil {
+		return nil, err
 	}
 	cursor := bucket.Cursor()
 	key := outpointKey(wire.OutPoint{Hash: *hash, Index: 0})
@@ -818,7 +828,10 @@ func dbPutUtxoView(dbTx database.Tx, view *UtxoViewpoint) error {
 		return nil
 	}
 
-	utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	utxoBucket, err := dbUtxoBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	for outpoint, entry := range view.entries {
 		// No need to update the database if the entry was not modified.
 		if entry == nil || !entry.isModified() {

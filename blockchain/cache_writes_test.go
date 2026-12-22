@@ -78,3 +78,42 @@ func TestUtxoCacheFlushChangedRowsOnly(t *testing.T) {
 	require.Nil(t, entries[1])
 	require.EqualValues(t, 42, entries[2].Amount())
 }
+
+func TestUtxoCacheMissingTable(t *testing.T) {
+	db := syntheticUTXODatabase(t, 0)
+	cache := newUtxoCache(db, 1<<20)
+	old := &BestState{Hash: chainhash.Hash{1}}
+	next := &BestState{Hash: chainhash.Hash{2}}
+	require.NoError(t, cache.flush(FlushRequired, old))
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.Metadata().DeleteBucket(utxoSetBucketName)
+	}))
+	check := func(err error) {
+		t.Helper()
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+	}
+	check(cache.flush(FlushRequired, next))
+	entries, err := cache.fetchEntries([]wire.OutPoint{{Index: 1}})
+	check(err)
+	require.Nil(t, entries)
+	op := outpointFromInt(42)
+	out := wire.NewTxOut(42, []byte{0x51})
+	require.NoError(t, cache.addTxOut(op, out, false, 1))
+	check(cache.flush(FlushRequired, next))
+	view := NewUtxoViewpoint()
+	view.addTxOut(op, out, false, 1)
+	check(db.Update(func(tx database.Tx) error { return dbPutUtxoView(tx, view) }))
+	require.Equal(t, old.Hash, cache.lastFlushHash)
+	require.Equal(t, 1, cache.cachedEntries.length())
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		require.Equal(t, old.Hash[:], dbFetchUtxoStateConsistency(tx))
+		_, err := tx.Metadata().CreateBucket(utxoSetBucketName)
+		return err
+	}))
+	require.NoError(t, cache.flush(FlushRequired, next))
+	entries, err = cache.fetchEntries([]wire.OutPoint{op})
+	require.NoError(t, err)
+	require.EqualValues(t, 42, entries[0].Amount())
+}

@@ -317,7 +317,10 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	// Fetch the missing outpoints in the cache from the database.
 	dbEntries := make([]*UtxoEntry, len(missingOps))
 	err := s.db.View(func(dbTx database.Tx) error {
-		utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+		utxoBucket, err := dbUtxoBucket(dbTx)
+		if err != nil {
+			return err
+		}
 
 		for i := range missingOps {
 			entry, err := dbFetchUtxoEntry(dbTx, utxoBucket, missingOps[i])
@@ -423,7 +426,10 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 	// Update commits and flushes the cache to the database.
 	// NOTE: The database has its own cache which gets atomically written
 	// to leveldb.
-	utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	utxoBucket, err := dbUtxoBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	for i := range s.cachedEntries.maps {
 		for outpoint, entry := range s.cachedEntries.maps[i] {
 			switch {

@@ -229,9 +229,9 @@ func ForEachUTXOInDB(db database.DB, fn func(entry UTXOSnapshotEntry) error) err
 // must never be reported as a successful snapshot.
 func walkUTXOSet(db database.DB, fn func(wire.OutPoint, *UtxoEntry) error) error {
 	return db.View(func(tx database.Tx) error {
-		b := tx.Metadata().Bucket(utxoSetBucketName)
-		if b == nil {
-			return database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
+		b, err := dbUtxoBucket(tx)
+		if err != nil {
+			return err
 		}
 		c := b.Cursor()
 		for ok := c.First(); ok; ok = c.Next() {
