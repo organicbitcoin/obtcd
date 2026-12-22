@@ -410,11 +410,43 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 	return snapshot, nil
 }
 
+// The typed RPC results store feature flags as plain booleans. Check for
+// explicit values in these small responses before decoding the full result.
+// A disabled feature may omit its activation flags.
+func (c *statusCollector) readFeature(ctx context.Context, method string, result any) error {
+	var raw json.RawMessage
+	if err := c.rpc.Call(ctx, method, nil, &raw); err != nil {
+		return err
+	}
+	var flags struct {
+		Disabled *bool `json:"disabled"`
+		Enabled  *bool `json:"enabled"`
+		Active   *bool `json:"active"`
+		Next     *bool `json:"active_at_next_height"`
+	}
+	if err := json.Unmarshal(raw, &flags); err != nil {
+		return err
+	}
+	switch {
+	case method == "getexpiryindexstats":
+		if flags.Disabled == nil {
+			return fmt.Errorf("%s: missing disabled flag", method)
+		}
+	case flags.Enabled == nil:
+		return fmt.Errorf("%s: missing enabled flag", method)
+	case *flags.Enabled && flags.Active == nil:
+		return fmt.Errorf("%s: missing active flag", method)
+	case *flags.Enabled && method == "getexpirycommitment" && flags.Next == nil:
+		return fmt.Errorf("%s: missing active_at_next_height flag", method)
+	}
+	return json.Unmarshal(raw, result)
+}
+
 func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *statusSnapshot) {
 	// An index being initialized can have a tip of -1. Counters are
 	// always present for an enabled index, including when both are zero.
 	stats := btcjson.ExpiryIndexStatsResult{TipHeight: -2, TotalUTXOs: -1, TotalExpiryKeys: -1}
-	if err := c.rpc.Call(ctx, "getexpiryindexstats", nil, &stats); err != nil {
+	if err := c.readFeature(ctx, "getexpiryindexstats", &stats); err != nil {
 		snapshot.ExpiryIndex.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpiryindexstats failed")
 	} else if stats.Disabled {
@@ -431,7 +463,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	}
 
 	var commitment btcjson.GetExpiryCommitmentResult
-	if err := c.rpc.Call(ctx, "getexpirycommitment", nil, &commitment); err != nil {
+	if err := c.readFeature(ctx, "getexpirycommitment", &commitment); err != nil {
 		snapshot.ExpiryCommitment.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpirycommitment failed")
 	} else if commitment.EnableAtHeight < 0 || !commitment.Enabled && (commitment.Active || commitment.ActiveAtNextHeight) {
@@ -452,7 +484,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	}
 
 	var reapPlan btcjson.GetReapPlanResult
-	if err := c.rpc.Call(ctx, "getreapplan", nil, &reapPlan); err != nil {
+	if err := c.readFeature(ctx, "getreapplan", &reapPlan); err != nil {
 		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getreapplan failed")
 	} else if !validReapTotals(&reapPlan) {

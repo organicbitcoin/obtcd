@@ -186,3 +186,50 @@ func TestInconsistentOptionalPreviews(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusOptionalFeatureFlags(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		reply  map[string]any
+		valid  bool
+	}{
+		{"getexpiryindexstats", map[string]any{"tip_height": 144, "total_utxos": 0, "total_expiry_keys": 0}, false},
+		{"getexpiryindexstats", map[string]any{"disabled": nil, "tip_height": 144, "total_utxos": 0, "total_expiry_keys": 0}, false},
+		{"getexpiryindexstats", map[string]any{"disabled": false, "tip_height": 144, "total_utxos": 0, "total_expiry_keys": 0}, true},
+		{"getexpirycommitment", map[string]any{}, false},
+		{"getexpirycommitment", map[string]any{"enabled": nil}, false},
+		{"getexpirycommitment", map[string]any{"enabled": false}, true},
+		{"getexpirycommitment", map[string]any{"enabled": true, "tip_hash": labTipID, "tip_height": 144, "active": true}, false},
+		{"getexpirycommitment", map[string]any{"enabled": true, "tip_hash": labTipID, "tip_height": 144, "active": nil, "active_at_next_height": true}, false},
+		{"getreapplan", map[string]any{}, false},
+		{"getreapplan", map[string]any{"enabled": nil}, false},
+		{"getreapplan", map[string]any{"enabled": false}, true},
+		{"getreapplan", map[string]any{"enabled": true, "height": 145}, false},
+		{"getreapplan", map[string]any{"enabled": true, "height": 145, "active": nil}, false},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			f := statusFixture(labTipID)
+			f.results[tc.method] = tc.reply
+			got, err := (&statusCollector{rpc: f}).Snapshot(context.Background())
+			if err != nil || got.Chain.Blocks != 144 {
+				t.Fatalf("lost chain snapshot: %+v, %v", got, err)
+			}
+			if (len(got.Warnings) == 0) != tc.valid {
+				t.Errorf("reply %v produced warnings %v", tc.reply, got.Warnings)
+			}
+			for method, section := range map[string]struct {
+				ok     bool
+				detail string
+			}{
+				"getexpiryindexstats": {got.ExpiryIndex.Available, got.ExpiryIndex.Error},
+				"getexpirycommitment": {got.ExpiryCommitment.Available, got.ExpiryCommitment.Error},
+				"getreapplan":         {got.ReapPlan.Available, got.ReapPlan.Error},
+			} {
+				valid := method != tc.method || tc.valid
+				if section.ok != valid || (section.detail == "") != valid {
+					t.Errorf("reply %v affected %s: %+v warnings=%v", tc.reply, method, section, got.Warnings)
+				}
+			}
+		})
+	}
+}
