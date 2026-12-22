@@ -421,7 +421,11 @@ func (s *testnetLabServer) handleLabExpiryIndexJSON(w http.ResponseWriter, r *ht
 		strings.TrimSpace(r.URL.Query().Get("limit")),
 	)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		status := http.StatusServiceUnavailable
+		if _, ok := err.(expiryQueryError); ok {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	writeIndentedJSON(w, result)
@@ -936,7 +940,13 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	return snapshot
 }
 
+type expiryQueryError struct{ error }
+
 func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node labNode, startRaw, endRaw, limitRaw string) (*labExpiryIndexDetail, error) {
+	startHeight, endHeight, limit, err := parseExpiryQuery(startRaw, endRaw, limitRaw)
+	if err != nil {
+		return nil, expiryQueryError{err}
+	}
 	caller := s.labNodeCaller(node)
 	defer caller.httpClient.CloseIdleConnections()
 	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}).Snapshot(ctx)
@@ -959,20 +969,14 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		defaultEnd += int32(min(remaining, stats.NetworkParams.WindowBlocks))
 	}
 
-	startHeight, err := parseExpiryHeight(startRaw, defaultStart)
-	if err != nil {
-		return nil, err
+	if startHeight < 0 {
+		startHeight = defaultStart
 	}
-	endHeight, err := parseExpiryHeight(endRaw, defaultEnd)
-	if err != nil {
-		return nil, err
+	if endHeight < 0 {
+		endHeight = defaultEnd
 	}
 	if endHeight < startHeight {
-		return nil, fmt.Errorf("end height must be greater than or equal to start height")
-	}
-	limit, err := parseExpiryLimit(limitRaw)
-	if err != nil {
-		return nil, err
+		return nil, expiryQueryError{fmt.Errorf("end height must be greater than or equal to start height")}
 	}
 
 	result, err := fetchExpiryPage(ctx, caller, startHeight, endHeight, limit)

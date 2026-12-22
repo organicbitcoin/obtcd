@@ -800,6 +800,25 @@ func parseExpiryLimit(raw string) (int, error) {
 	return value, nil
 }
 
+// A negative height denotes an omitted parameter. The two dashboards
+// supply different defaults once the selected node is known.
+func parseExpiryQuery(startRaw, endRaw, limitRaw string) (start, end int32, limit int, err error) {
+	start, err = parseExpiryHeight(startRaw, -1)
+	if err != nil {
+		return
+	}
+	end, err = parseExpiryHeight(endRaw, -1)
+	if err != nil {
+		return
+	}
+	if end >= 0 && end < start {
+		err = fmt.Errorf("end height must be greater than or equal to start height")
+		return
+	}
+	limit, err = parseExpiryLimit(limitRaw)
+	return
+}
+
 func (s *devnetServer) handleReapHTML(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/reap" {
 		http.NotFound(w, r)
@@ -885,9 +904,8 @@ func (s *devnetServer) handleExpiryIndexHTML(w http.ResponseWriter, r *http.Requ
 		selectedNode = manifest.Nodes[0].Name
 	}
 
-	startHeight, startErr := parseExpiryHeight(startRaw, 0)
-	endHeight, endErr := parseExpiryHeight(endRaw, -1)
-	limit, limitErr := parseExpiryLimit(limitRaw)
+	startHeight, endHeight, limit, queryErr := parseExpiryQuery(startRaw, endRaw, limitRaw)
+	startHeight = max(startHeight, 0)
 
 	view := struct {
 		RefreshSeconds int
@@ -910,12 +928,8 @@ func (s *devnetServer) handleExpiryIndexHTML(w http.ResponseWriter, r *http.Requ
 	}
 
 	switch {
-	case startErr != nil:
-		view.Error = startErr.Error()
-	case endErr != nil:
-		view.Error = endErr.Error()
-	case limitErr != nil:
-		view.Error = limitErr.Error()
+	case queryErr != nil:
+		view.Error = queryErr.Error()
 	case len(manifest.Nodes) > 0 && selectedNode != "":
 		node, err := findDevnetNode(manifest.Nodes, selectedNode)
 		if err != nil {
@@ -934,7 +948,7 @@ func (s *devnetServer) handleExpiryIndexHTML(w http.ResponseWriter, r *http.Requ
 	if view.EndValue == "" && view.Result != nil {
 		view.EndValue = strconv.FormatInt(int64(view.Result.EndHeight), 10)
 	}
-	if view.LimitValue == "" {
+	if view.LimitValue == "" && limit > 0 {
 		view.LimitValue = strconv.Itoa(limit)
 	}
 
