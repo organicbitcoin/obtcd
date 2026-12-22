@@ -735,14 +735,23 @@ func (sm *SyncManager) retryDeferred() {
 }
 
 func (sm *SyncManager) retryInventory(retries requestRetries) {
-	if len(retries) == 0 || sm.phase != syncByInv {
+	if len(retries) == 0 {
 		return
 	}
 	active := sm.syncPeer.Load()
 	current := sm.current()
 	for peer, state := range sm.peerStates {
 		items := retries[state.id]
-		if len(items) == 0 || !peer.Connected() || (peer != active && !current) {
+		if len(items) == 0 || !peer.Connected() {
+			continue
+		}
+		// A new sync source can take us out of inventory mode or
+		// temporarily make a valid backup ineligible. Keep its only
+		// announcement until the next sample after catch-up.
+		if sm.phase != syncByInv || (peer != active && !current) {
+			for _, item := range items {
+				sm.deferInventory(state.id, item.Type, item.Hash)
+			}
 			continue
 		}
 		sm.retryFromPeer(peer, state, items)
