@@ -1513,9 +1513,9 @@ func (idx *ExpiryIndex) tryFastRebuildOrFallback(chainTipHeight int32) error {
 		return err
 	}
 
-	// Replaying history would mask a broken source database and leave
-	// the node serving inconsistent local data.
-	if database.IsCorruption(err) {
+	// Replaying history cannot repair a broken source or create room
+	// on a full volume. Preserve the error for the node operator.
+	if database.IsStorageUnavailable(err) {
 		return err
 	}
 

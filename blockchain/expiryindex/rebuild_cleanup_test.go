@@ -5,6 +5,7 @@ package expiryindex
 
 import (
 	"errors"
+	"syscall"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -151,6 +152,47 @@ func TestRebuildRejectsInvalidTip(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, -1, stats.TipHeight)
 			require.Zero(t, stats.TotalUTXOs)
+		})
+	}
+}
+
+func TestRebuildStorageCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		at    int
+		cause error
+	}{
+		{"batch", 3, syscall.ENOSPC},
+		{"tip", 4, syscall.EDQUOT},
+		{"joined", 4, errors.Join(errors.New("cleanup"), syscall.ENOSPC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			genesis, tip := createTestBlock(t, 0), createTestBlock(t, 1)
+			tip.MsgBlock().Header.PrevBlock = *genesis.Hash()
+			source := &rebuildMockChain{
+				bestHeight: 1,
+				blocks:     map[int32]*btcutil.Block{0: genesis, 1: tip},
+				utxos:      map[wire.OutPoint]int32{makeOutPoint(23, 0): 1},
+			}
+			idx.chain = source
+			idx.db = &rebuildCommitFaults{DB: db, fail: map[int]error{tc.at: tc.cause}}
+			err := idx.tryFastRebuildOrFallback(1)
+			require.ErrorIs(t, err, tc.cause)
+			require.True(t, database.IsStorageUnavailable(err))
+			require.Empty(t, source.spendJournalRequests, "a full volume cannot support another replay")
+			stats, err := idx.GetStats()
+			require.NoError(t, err)
+			require.EqualValues(t, -1, stats.TipHeight)
+			reopened, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+			require.NoError(t, err)
+			reopened.chain = source
+			require.NoError(t, reopened.Init())
+			stats, err = reopened.AuditStats()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, stats.TipHeight)
+			require.Equal(t, 1, stats.TotalUTXOs)
 		})
 	}
 }
