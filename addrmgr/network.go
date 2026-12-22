@@ -208,34 +208,30 @@ func IsRFC6598(na *wire.NetAddress) bool {
 	return rfc6598Net.Contains(na.IP)
 }
 
-// IsValid returns whether or not the passed address is valid.  The address is
-// considered invalid under the following circumstances:
-// IPv4: It is either a zero or all bits set address.
-// IPv6: It is either a zero or RFC3849 documentation address.
+// IsValid accepts well-formed IPv4 and IPv6 addresses other than the
+// unspecified addresses and IPv4 broadcast. IsRoutable checks reserved
+// address ranges separately.
 func IsValid(na *wire.NetAddress) bool {
-	// IsUnspecified returns if address is 0, so only all bits set, and
-	// RFC3849 need to be explicitly checked.
-	return na.IP != nil && !(na.IP.IsUnspecified() ||
-		na.IP.Equal(net.IPv4bcast))
+	return na != nil && na.IP.To16() != nil && !na.IP.IsUnspecified() &&
+		!na.IP.Equal(net.IPv4bcast)
 }
 
-// IsRoutable returns whether or not the passed address is routable over
-// the public internet.  This is true as long as the address is valid and is not
-// in any reserved ranges.
+// IsRoutable returns whether the address is usable over the public internet.
 func IsRoutable(na *wire.NetAddressV2) bool {
-	if na.IsTorV3() {
-		// na is a torv3 address, return true.
-		return true
+	if na == nil || na.Addr == nil {
+		return false
 	}
+	return na.IsTorV3() || isRoutableLegacy(na.ToLegacy())
+}
 
-	// Else na can be represented as a legacy NetAddress since i2p and
-	// cjdns are unsupported.
-	lna := na.ToLegacy()
-	return IsValid(lna) && !(IsRFC1918(lna) || IsRFC2544(lna) ||
-		IsRFC3927(lna) || IsRFC4862(lna) || IsRFC3849(lna) ||
-		IsRFC4843(lna) || IsRFC5737(lna) || IsRFC6598(lna) ||
-		IsLocal(lna) || (IsRFC4193(lna) &&
-		!IsOnionCatTor(lna)))
+// Reuse the same legacy address for routability and group classification.
+func isRoutableLegacy(na *wire.NetAddress) bool {
+	if !IsValid(na) || IsRFC1918(na) || IsRFC2544(na) || IsRFC3927(na) ||
+		IsRFC4862(na) || IsRFC3849(na) || IsRFC4843(na) || IsRFC5737(na) ||
+		IsRFC6598(na) || IsLocal(na) {
+		return false
+	}
+	return !IsRFC4193(na) || IsOnionCatTor(na)
 }
 
 // GroupKey returns a string representing the network group an address is part
@@ -244,6 +240,9 @@ func IsRoutable(na *wire.NetAddressV2) bool {
 // onion address for Tor address, and the string "unroutable" for an unroutable
 // address.
 func GroupKey(na *wire.NetAddressV2) string {
+	if na == nil || na.Addr == nil {
+		return "unroutable"
+	}
 	if na.IsTorV3() {
 		// na is a torv3 address. Use the same network group keying as
 		// for torv2.
@@ -255,7 +254,7 @@ func GroupKey(na *wire.NetAddressV2) string {
 	if IsLocal(lna) {
 		return "local"
 	}
-	if !IsRoutable(na) {
+	if !isRoutableLegacy(lna) {
 		return "unroutable"
 	}
 	if IsIPv4(lna) {

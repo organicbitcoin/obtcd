@@ -7,6 +7,8 @@ package netsync
 import (
 	"container/list"
 	"errors"
+	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"sync"
@@ -24,6 +26,11 @@ import (
 )
 
 const (
+	// MaxPeerCount keeps peer counts representable in RPC reports
+	// and the sync queue length representable on 32-bit platforms.
+	MaxPeerCount    = min(math.MaxInt32, math.MaxInt/messagesPerPeer)
+	messagesPerPeer = 3
+
 	// minInFlightBlocks is the minimum number of blocks that should be
 	// in the request queue for headers-first mode before requesting
 	// more.
@@ -255,12 +262,14 @@ type SyncManager struct {
 	started        int32
 	shutdown       int32
 	chain          *blockchain.BlockChain
+	subscription   *blockchain.NotificationSubscription
 	txMemPool      *mempool.TxPool
 	chainParams    *chaincfg.Params
 	progressLogger *blockProgressLogger
 	msgChan        chan interface{}
 	sendMu         sync.RWMutex // serializes queue closure with sends and Start
 	stopOnce       sync.Once
+	stopErr        error // written by the block handler before wg.Done
 	wg             sync.WaitGroup
 	quit           chan struct{}
 
@@ -280,6 +289,7 @@ type SyncManager struct {
 	phase              syncPhase
 	headerList         *list.List
 	startHeader        *list.Element
+	retryHeaderLookup  bool // a local read stopped the current download plan
 	nextCheckpoint     *chaincfg.Checkpoint
 
 	// An optional fee estimator.
@@ -291,7 +301,28 @@ func (sm *SyncManager) resetHeaderState() {
 	sm.phase = syncByInv
 	sm.headerList.Init()
 	sm.startHeader = nil
+	sm.retryHeaderLookup = false
 	sm.nextCheckpoint = nil
+}
+
+// requestBlocks uses the same error handling for initial requests,
+// continuation and recovery. A failed request is not recorded by the peer.
+func requestBlocks(peer *peerpkg.Peer, locator blockchain.BlockLocator, stop *chainhash.Hash) {
+	if err := peer.PushGetBlocksMsg(locator, stop); err != nil {
+		log.Warnf("Failed to request blocks from %s: %v", peer, err)
+	}
+}
+
+// requestOrphanParents searches from the latest local tip to the earliest
+// known orphan, whether its body or another announcement triggered the search.
+func (sm *SyncManager) requestOrphanParents(peer *peerpkg.Peer, hash *chainhash.Hash) {
+	root := sm.chain.GetOrphanRoot(hash)
+	locator, err := sm.chain.LatestBlockLocator()
+	if err != nil {
+		log.Warnf("Failed to locate the latest block: %v", err)
+		return
+	}
+	requestBlocks(peer, locator, root)
 }
 
 // requestFromTip starts a round of synchronization. The locator, first
@@ -307,9 +338,7 @@ func (sm *SyncManager) requestFromTip(peer *peerpkg.Peer, best *blockchain.BestS
 	if checkpoint == nil || peer.LastBlock() < checkpoint.Height ||
 		sm.chainParams == &chaincfg.RegressionNetParams {
 
-		if err := peer.PushGetBlocksMsg(locator, &zeroHash); err != nil {
-			log.Warnf("Failed to request blocks from %s: %v", peer, err)
-		}
+		requestBlocks(peer, locator, &zeroHash)
 		return
 	}
 
@@ -510,6 +539,13 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
+	// A paused download due to a local index read is not a peer
+	// stall. Retry once per sample even when no replies remain.
+	if sm.retryHeaderLookup {
+		sm.advanceHeaderBlocks()
+		return
+	}
+
 	// If the stall timeout has not elapsed, exit early.
 	if time.Since(sm.lastProgressTime) <= maxStallDuration {
 		return
@@ -567,6 +603,10 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	log.Infof("Lost peer %s", peer)
 
+	// A disconnect can arrive while a queued tx is still being
+	// processed. Evict on this handler after all earlier submissions.
+	sm.removePeerOrphans(state)
+
 	retries := sm.clearRequestedState(state)
 
 	if peer == sm.syncPeer.Load() {
@@ -575,6 +615,15 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 		sm.updateSyncPeer(false)
 	}
 	sm.retryInventory(retries)
+}
+
+func (sm *SyncManager) removePeerOrphans(state *peerSyncState) {
+	if sm.txMemPool == nil || state.id == 0 {
+		return
+	}
+	if n := sm.txMemPool.RemoveOrphansByTag(mempool.Tag(state.id)); n > 0 {
+		log.Debugf("Evicted %d orphan transactions for peer %d", n, state.id)
+	}
 }
 
 // Group retries by source so a disconnect or a batch of notfound
@@ -676,6 +725,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	// Finish this peer's own request even when skipping processing.
 	delete(state.requestedTxns, *txHash)
 	sm.requestedTxns.release(state, *txHash)
+	if sm.txMemPool == nil {
+		return
+	}
 	if _, exists = sm.rejectedTxns[*txHash]; exists {
 		log.Debugf("Ignoring previously rejected "+
 			"transaction %v from %s", txHash, peer)
@@ -711,7 +763,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		return
 	}
 
-	sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+	if sm.peerNotifier != nil {
+		sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+	}
 }
 
 // current returns true if we believe we are synced with our peers, false if we
@@ -835,14 +889,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		_, pending := sm.requestedBlocks[header.PrevBlock]
 		if sm.phase != syncHeaderBlocks ||
 			(!pending && !sm.chain.IsKnownOrphan(&header.PrevBlock)) {
-			orphanRoot := sm.chain.GetOrphanRoot(blockHash)
-			locator, err := sm.chain.LatestBlockLocator()
-			if err != nil {
-				log.Warnf("Failed to get block locator for the "+
-					"latest block: %v", err)
-			} else {
-				peer.PushGetBlocksMsg(locator, orphanRoot)
-			}
+			sm.requestOrphanParents(peer, blockHash)
 		}
 	} else {
 		if peer == sm.syncPeer.Load() {
@@ -869,9 +916,17 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	// if we're syncing the chain from scratch.
 	if blkHashUpdate != nil && heightUpdate != 0 {
 		peer.UpdateLastBlockHeight(heightUpdate)
-		if isOrphan || sm.current() {
-			go sm.peerNotifier.UpdatePeerHeights(blkHashUpdate, heightUpdate,
-				peer)
+		if sm.peerNotifier != nil && (isOrphan || sm.current()) {
+			// The handler remains registered while adding this worker.
+			// Give the notifier a private hash, not a pointer into the
+			// chain's published best state.
+			hash := *blkHashUpdate
+			notifier := sm.peerNotifier
+			sm.wg.Add(1)
+			go func() {
+				defer sm.wg.Done()
+				notifier.UpdatePeerHeights(&hash, heightUpdate, peer)
+			}()
 		}
 	}
 
@@ -901,6 +956,12 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	if sm.phase != syncHeaderBlocks {
 		return
 	}
+	retry := sm.retryHeaderLookup
+	if retry {
+		// Give the peer a full response interval after local recovery.
+		sm.retryHeaderLookup = false
+		sm.lastProgressTime = time.Now()
+	}
 	peer := sm.syncPeer.Load()
 	state := sm.peerStates[peer]
 	best := sm.chain.BestSnapshot()
@@ -925,7 +986,7 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 		sm.requestFromTip(peer, best)
 		return
 	}
-	if sm.startHeader != nil && (first == sm.startHeader ||
+	if sm.startHeader != nil && (retry || first == sm.startHeader ||
 		len(state.requestedBlocks) < minInFlightBlocks) {
 		sm.fetchHeaderBlocks()
 	}
@@ -937,14 +998,18 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	if first == sm.startHeader || sm.requestedBlocks[*hash].owner != nil {
 		return
 	}
-	if have, err := sm.chain.HaveBlock(hash); err != nil || have {
+	have, err := sm.chain.HaveBlock(hash)
+	if err != nil {
+		log.Warnf("Failed to check missing header block %s: %v", hash, err)
+		sm.retryHeaderLookup = true
+		return
+	}
+	if have {
 		return
 	}
 	sm.resetHeaderState()
 	locator := sm.chain.BlockLocatorFromHash(&best.Hash)
-	if err := peer.PushGetBlocksMsg(locator, &zeroHash); err != nil {
-		log.Warnf("Failed to request blocks from %s: %v", peer, err)
-	}
+	requestBlocks(peer, locator, &zeroHash)
 }
 
 // fetchHeaderBlocks creates and sends a request to the syncPeer for the next
@@ -970,9 +1035,10 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 	}
 	size := min(slots, sm.headerList.Len())
 	gdmsg := wire.NewMsgGetDataSizeHint(uint(size))
-	for sm.startHeader != nil && len(gdmsg.InvList) < slots {
+	// Only advance the cursor after a successful membership check.
+	// An earlier part of the batch can still be sent on a read error.
+	for ; sm.startHeader != nil && len(gdmsg.InvList) < slots; sm.startHeader = sm.startHeader.Next() {
 		node := sm.startHeader.Value.(*headerNode)
-		sm.startHeader = sm.startHeader.Next()
 		if sm.requestedBlocks[*node.hash].owner == state {
 			continue
 		}
@@ -981,11 +1047,16 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 		if err != nil {
 			log.Warnf("Failed to check inventory for block %s: %v",
 				node.hash, err)
+			sm.retryHeaderLookup = true
+			break
 		}
 		if !haveInv {
+			if err := gdmsg.AddInvVect(iv); err != nil {
+				log.Warnf("Could not queue header block %s: %v", node.hash, err)
+				break
+			}
 			sm.requestedBlocks.add(state, state.requestedBlocks,
 				*node.hash, maxRequestedBlocks)
-			gdmsg.AddInvVect(iv)
 		}
 	}
 	if len(gdmsg.InvList) > 0 {
@@ -1155,6 +1226,11 @@ func (sm *SyncManager) haveInventory(invVect *wire.InvVect) (bool, error) {
 	case wire.InvTypeWitnessTx:
 		fallthrough
 	case wire.InvTypeTx:
+		// Without a local pool, skip transaction downloads just as we
+		// skip inventory types we do not process.
+		if sm.txMemPool == nil {
+			return true, nil
+		}
 		// Ask the transaction memory pool if the transaction is known
 		// to it in any form (main pool or orphan).
 		if sm.txMemPool.HaveTransaction(&invVect.Hash) {
@@ -1292,29 +1368,10 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		}
 
 		if kind == wire.InvTypeBlock {
-			// The block is an orphan block that we already have.
-			// When the existing orphan was processed, it requested
-			// the missing parent blocks.  When this scenario
-			// happens, it means there were more blocks missing
-			// than are allowed into a single inventory message.  As
-			// a result, once this peer requested the final
-			// advertised block, the remote peer noticed and is now
-			// resending the orphan block as an available block
-			// to signal there are more missing blocks that need to
-			// be requested.
+			// A repeated orphan announcement can signal the end of
+			// one batch of parents and the start of the next.
 			if sm.chain.IsKnownOrphan(&iv.Hash) {
-				// Request blocks starting at the latest known
-				// up to the root of the orphan that just came
-				// in.
-				orphanRoot := sm.chain.GetOrphanRoot(&iv.Hash)
-				locator, err := sm.chain.LatestBlockLocator()
-				if err != nil {
-					log.Errorf("PEER: Failed to get block "+
-						"locator for the latest block: "+
-						"%v", err)
-					continue
-				}
-				peer.PushGetBlocksMsg(locator, orphanRoot)
+				sm.requestOrphanParents(peer, &iv.Hash)
 				continue
 			}
 
@@ -1327,7 +1384,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 				// final one the remote peer knows about (zero
 				// stop hash).
 				locator := sm.chain.BlockLocatorFromHash(&iv.Hash)
-				peer.PushGetBlocksMsg(locator, &zeroHash)
+				requestBlocks(peer, locator, &zeroHash)
 			}
 		}
 	}
@@ -1337,12 +1394,14 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 
 // sendInventoryRequests sends at most one getdata message.
 func (sm *SyncManager) sendInventoryRequests(peer *peerpkg.Peer, state *peerSyncState) {
-	witness := peer.IsWitnessEnabled()
-	gdmsg := wire.NewMsgGetData()
-	for len(state.requestQueue) > 0 && len(gdmsg.InvList) < wire.MaxInvPerMsg {
-		iv := state.requestQueue[0]
-		state.requestQueue[0] = nil
-		state.requestQueue = state.requestQueue[1:]
+	// Compact the selected pointers into the consumed prefix of the
+	// queue. Duplicate announcements need no outgoing allocation.
+	queue := state.requestQueue
+	selected := queue[:0]
+	consumed := 0
+	for consumed < len(queue) && len(selected) < wire.MaxInvPerMsg {
+		iv := queue[consumed]
+		consumed++
 
 		kind := iv.Type &^ wire.InvWitnessFlag
 		switch kind {
@@ -1362,16 +1421,34 @@ func (sm *SyncManager) sendInventoryRequests(peer *peerpkg.Peer, state *peerSync
 			continue
 		}
 
-		// Choose the encoding from the negotiated capabilities.
-		// Leave the received announcement intact.
-		if witness {
-			kind |= wire.InvWitnessFlag
-		}
-		gdmsg.AddInvVect(wire.NewInvVect(kind, &iv.Hash))
+		selected = append(selected, iv)
 	}
-	if len(gdmsg.InvList) > 0 {
-		peer.QueueMessage(gdmsg, nil)
+	state.requestQueue = queue[consumed:]
+	if len(state.requestQueue) == 0 {
+		state.requestQueue = nil
 	}
+	if len(selected) == 0 {
+		return
+	}
+
+	// Copy only the vectors that fit this message. The wire encoding
+	// belongs to this connection, not to the original announcement.
+	flag := wire.InvType(0)
+	if peer.IsWitnessEnabled() {
+		flag = wire.InvWitnessFlag
+	}
+	items := make([]wire.InvVect, len(selected))
+	msg := &wire.MsgGetData{InvList: make([]*wire.InvVect, len(items))}
+	for i, iv := range selected {
+		items[i] = *iv
+		items[i].Type = iv.Type&^wire.InvWitnessFlag | flag
+		msg.InvList[i] = &items[i]
+	}
+	if len(state.requestQueue) > 0 {
+		// Only a partial batch still shares the queue's backing array.
+		clear(queue[:consumed])
+	}
+	peer.QueueMessage(msg, nil)
 }
 
 // blockHandler is the main handler for the sync manager.  It must be run as a
@@ -1402,11 +1479,11 @@ out:
 
 			case *txMsg:
 				sm.handleTxMsg(msg)
-				msg.reply <- struct{}{}
+				signalProcessed(msg.reply)
 
 			case *blockMsg:
 				sm.handleBlockMsg(msg)
-				msg.reply <- struct{}{}
+				signalProcessed(msg.reply)
 
 			case *invMsg:
 				sm.handleInvMsg(msg)
@@ -1466,6 +1543,7 @@ out:
 
 	log.Debug("Block handler shutting down: flushing blockchain caches...")
 	if err := sm.chain.FlushUtxoCache(blockchain.FlushRequired); err != nil {
+		sm.stopErr = fmt.Errorf("flush UTXO cache: %w", err)
 		log.Errorf("Error while flushing blockchain caches: %v", err)
 	}
 
@@ -1482,7 +1560,7 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 	case blockchain.NTBlockAccepted:
 		// Don't relay if we are not current. Other peers that are
 		// current should already know about it.
-		if !sm.current() {
+		if sm.peerNotifier == nil || !sm.current() {
 			return
 		}
 
@@ -1501,7 +1579,7 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// The pool is normally empty during initial sync. A disconnect
 		// or a local submission can populate it while catching up.
 		current := sm.current()
-		if !current && sm.txMemPool.IsEmpty() {
+		if !current && (sm.txMemPool == nil || sm.txMemPool.IsEmpty()) {
 			return
 		}
 
@@ -1525,6 +1603,9 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			}
 		}
 
+		if sm.txMemPool == nil && sm.peerNotifier == nil {
+			return
+		}
 		// Remove all of the transactions (except the coinbase) in the
 		// connected block from the transaction pool.  Secondly, remove any
 		// transactions which are now double spends as a result of these
@@ -1533,13 +1614,19 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// transaction are NOT removed recursively because they are still
 		// valid.
 		for _, tx := range block.Transactions()[1:] {
-			sm.txMemPool.RemoveTransaction(tx, false)
-			sm.txMemPool.RemoveDoubleSpends(tx)
-			sm.txMemPool.RemoveOrphan(tx)
-			sm.peerNotifier.TransactionConfirmed(tx)
-			acceptedTxs := sm.txMemPool.ProcessOrphans(tx)
-			if current {
-				sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+			if sm.txMemPool != nil {
+				sm.txMemPool.RemoveTransaction(tx, false)
+				sm.txMemPool.RemoveDoubleSpends(tx)
+				sm.txMemPool.RemoveOrphan(tx)
+			}
+			if sm.peerNotifier != nil {
+				sm.peerNotifier.TransactionConfirmed(tx)
+			}
+			if sm.txMemPool != nil {
+				acceptedTxs := sm.txMemPool.ProcessOrphans(tx)
+				if current && sm.peerNotifier != nil {
+					sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
+				}
 			}
 		}
 
@@ -1551,16 +1638,15 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 			break
 		}
 
-		// Reinsert all of the transactions (except the coinbase) into
-		// the transaction pool.
-		for _, tx := range block.Transactions()[1:] {
-			missing, _, err := sm.txMemPool.MaybeAcceptTransaction(tx,
-				false, false)
-			if err != nil || len(missing) != 0 {
-				// Remove the transaction and all transactions
-				// that depend on it if it wasn't accepted into
-				// the transaction pool.
-				sm.txMemPool.RemoveTransaction(tx, true)
+		// Reinsert non-coinbase transactions. Roll back the fee
+		// estimator independently of whether a pool was configured.
+		if sm.txMemPool != nil {
+			for _, tx := range block.Transactions()[1:] {
+				missing, _, err := sm.txMemPool.MaybeAcceptTransaction(tx, false, false)
+				if err != nil || len(missing) != 0 {
+					// Also remove any remaining dependent transactions.
+					sm.txMemPool.RemoveTransaction(tx, true)
+				}
 			}
 		}
 
@@ -1579,14 +1665,21 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 // ErrShutdown reports that a block could not be processed before shutdown.
 var ErrShutdown = errors.New("sync manager shutting down")
 
+// signalProcessed acknowledges a peer message if completion was requested.
+func signalProcessed(done chan<- struct{}) {
+	if done != nil {
+		done <- struct{}{}
+	}
+}
+
 // cancelQueued completes requests which will never reach the handler.
 // Only the receiver of a queued message owns its reply.
 func cancelQueued(m interface{}) {
 	switch msg := m.(type) {
 	case *txMsg:
-		msg.reply <- struct{}{}
+		signalProcessed(msg.reply)
 	case *blockMsg:
-		msg.reply <- struct{}{}
+		signalProcessed(msg.reply)
 	case getSyncPeerMsg:
 		msg.reply <- 0
 	case processBlockMsg:
@@ -1621,16 +1714,18 @@ func (sm *SyncManager) NewPeer(peer *peerpkg.Peer) {
 
 // QueueTx adds the passed transaction message and peer to the block handling
 // queue. Responds to the done channel argument after the tx message is
-// processed. Supply a buffered done channel or a waiting receiver so
-// completion can also be delivered immediately during shutdown.
+// processed. Pass nil to omit the notification. Otherwise supply a
+// buffered channel or a waiting receiver so completion can also be
+// delivered immediately during shutdown.
 func (sm *SyncManager) QueueTx(tx *btcutil.Tx, peer *peerpkg.Peer, done chan struct{}) {
 	sm.enqueue(&txMsg{tx: tx, peer: peer, reply: done})
 }
 
 // QueueBlock adds the passed block message and peer to the block handling
 // queue. Responds to the done channel argument after the block message is
-// processed. Supply a buffered done channel or a waiting receiver so
-// completion can also be delivered immediately during shutdown.
+// processed. Pass nil to omit the notification. Otherwise supply a
+// buffered channel or a waiting receiver so completion can also be
+// delivered immediately during shutdown.
 func (sm *SyncManager) QueueBlock(block *btcutil.Block, peer *peerpkg.Peer, done chan struct{}) {
 	sm.enqueue(&blockMsg{block: block, peer: peer, reply: done})
 }
@@ -1671,7 +1766,8 @@ func (sm *SyncManager) Start() {
 }
 
 // Stop gracefully shuts down the sync manager by stopping all asynchronous
-// handlers and waiting for them to finish.
+// handlers and waiting for them to finish. All callers receive the result
+// of the final cache flush, including calls after shutdown.
 func (sm *SyncManager) Stop() error {
 	sm.stopOnce.Do(func() {
 		atomic.StoreInt32(&sm.shutdown, 1)
@@ -1687,8 +1783,26 @@ func (sm *SyncManager) Stop() error {
 			cancelQueued(m)
 		}
 		sm.wg.Wait()
+
+		// Let the last block finish its notifications, then detach even
+		// if the chain will outlive this manager.
+		if sm.subscription != nil {
+			<-sm.subscription.Cancel()
+		}
+
+		// DonePeer can be left in the cancelled queue. Release the
+		// remaining peers and their work without initiating retries.
+		for _, state := range sm.peerStates {
+			sm.removePeerOrphans(state)
+		}
+		sm.syncPeer.Store(nil)
+		sm.peerStates = nil
+		sm.requestedTxns = nil
+		sm.requestedBlocks = nil
+		sm.rejectedTxns = nil
+		sm.resetHeaderState()
 	})
-	return nil
+	return sm.stopErr
 }
 
 // SyncPeerID returns the ID of the current sync peer, or 0 if there is none.
@@ -1731,18 +1845,28 @@ func (sm *SyncManager) Pause() chan<- struct{} {
 // New constructs a new SyncManager. Use Start to begin processing asynchronous
 // block, tx, and inv updates.
 func New(config *Config) (*SyncManager, error) {
+	if config == nil || config.Chain == nil {
+		return nil, errors.New("sync manager requires a chain")
+	}
+	if config.MaxPeers < 0 || config.MaxPeers > MaxPeerCount {
+		return nil, fmt.Errorf("maxpeers must be between 0 and %d", MaxPeerCount)
+	}
+	params := config.ChainParams
+	if params == nil {
+		params = config.Chain.ChainParams()
+	}
 	sm := SyncManager{
 		peerNotifier:       config.PeerNotifier,
 		chain:              config.Chain,
 		txMemPool:          config.TxMemPool,
-		chainParams:        config.ChainParams,
+		chainParams:        params,
 		disableCheckpoints: config.DisableCheckpoints,
 		rejectedTxns:       make(map[chainhash.Hash]struct{}),
 		requestedTxns:      make(requestOwners),
 		requestedBlocks:    make(requestOwners),
 		peerStates:         make(map[*peerpkg.Peer]*peerSyncState),
 		progressLogger:     newBlockProgressLogger("Processed", log),
-		msgChan:            make(chan interface{}, config.MaxPeers*3),
+		msgChan:            make(chan interface{}, config.MaxPeers*messagesPerPeer),
 		headerList:         list.New(),
 		quit:               make(chan struct{}),
 		feeEstimator:       config.FeeEstimator,
@@ -1752,7 +1876,7 @@ func New(config *Config) (*SyncManager, error) {
 		log.Info("Checkpoints are disabled")
 	}
 
-	sm.chain.Subscribe(sm.handleBlockchainNotification)
+	sm.subscription = sm.chain.SubscribeWithCancel(sm.handleBlockchainNotification)
 
 	return &sm, nil
 }

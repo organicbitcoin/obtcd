@@ -342,7 +342,7 @@ func WriteMessageN(w io.Writer, msg Message, pver uint32, btcnet BitcoinNet) (in
 
 // WriteMessage writes a bitcoin Message to w including the necessary header
 // information.  This function is the same as WriteMessageN except it doesn't
-// doesn't return the number of bytes written.  This function is mainly provided
+// return the number of bytes written.  This function is mainly provided
 // for backwards compatibility with the original API, but it's also useful for
 // callers that don't care about byte counts.
 func WriteMessage(w io.Writer, msg Message, pver uint32, btcnet BitcoinNet) error {
@@ -350,78 +350,75 @@ func WriteMessage(w io.Writer, msg Message, pver uint32, btcnet BitcoinNet) erro
 	return err
 }
 
-// WriteV2MessageN writes a Message to the passed Writer using the bip324
-// v2 encoding.
-func WriteV2MessageN(w io.Writer, msg Message, pver uint32,
-	encoding MessageEncoding) (int, error) {
-
-	var totalBytes int
+// encodeMessagePayload validates the command and payload before either
+// transport writes a header. A local encoding failure leaves the writer untouched.
+func encodeMessagePayload(msg Message, pver uint32,
+	encoding MessageEncoding) (string, []byte, error) {
 
 	cmd := msg.Command()
 	if len(cmd) > CommandSize {
 		str := fmt.Sprintf("command [%s] is too long [max %v]",
 			cmd, CommandSize)
-		return totalBytes, messageError("WriteMessage", str)
-	}
-
-	index, exists := v2Messages[cmd]
-	if !exists {
-		var command [CommandSize]byte
-		copy(command[:], cmd)
-		hw := bytes.NewBuffer(make([]byte, 0, CommandSize+1))
-		writeElements(hw, byte(0x00), command)
-
-		n, err := w.Write(hw.Bytes())
-		if err != nil {
-			return 0, err
-		}
-
-		totalBytes += n
-	} else {
-		hw := bytes.NewBuffer(make([]byte, 0, 1))
-		writeElement(hw, index)
-
-		n, err := w.Write(hw.Bytes())
-		if err != nil {
-			return 0, err
-		}
-
-		totalBytes += n
+		return "", nil, messageError("WriteMessage", str)
 	}
 
 	var bw bytes.Buffer
-	err := msg.BtcEncode(&bw, pver, encoding)
-	if err != nil {
-		return totalBytes, err
+	if err := msg.BtcEncode(&bw, pver, encoding); err != nil {
+		return "", nil, err
 	}
-
-	payload := bw.Bytes()
-	lenp := len(payload)
-
-	// Enforce maximum overall message payload.
+	lenp := bw.Len()
 	if lenp > MaxMessagePayload {
 		str := fmt.Sprintf("message payload is too large - encoded "+
 			"%d bytes, but maximum message payload is %d bytes",
 			lenp, MaxMessagePayload)
-		return totalBytes, messageError("WriteMessage", str)
+		return "", nil, messageError("WriteMessage", str)
 	}
-
 	mpl := msg.MaxPayloadLength(pver)
 	if uint32(lenp) > mpl {
 		str := fmt.Sprintf("message payload is too large - encoded "+
 			"%d bytes, but maximum message payload size for "+
 			"messages of type [%s] is %d.", lenp, cmd, mpl)
-		return totalBytes, messageError("WriteMessage", str)
+		return "", nil, messageError("WriteMessage", str)
+	}
+	return cmd, bw.Bytes(), nil
+}
+
+// writeMessageParts accounts for bytes returned alongside an error. Never
+// append a payload to a partial header, even if the writer omitted the error.
+func writeMessageParts(w io.Writer, header, payload []byte) (int, error) {
+	n, err := w.Write(header)
+	if err != nil {
+		return n, err
+	}
+	if n != len(header) {
+		return n, io.ErrShortWrite
+	}
+	if len(payload) == 0 {
+		return n, nil
+	}
+	m, err := w.Write(payload)
+	if err == nil && m != len(payload) {
+		err = io.ErrShortWrite
+	}
+	return n + m, err
+}
+
+// WriteV2MessageN writes a Message using BIP 324 v2 framing and returns
+// the number of bytes written, including any bytes written on error.
+func WriteV2MessageN(w io.Writer, msg Message, pver uint32,
+	encoding MessageEncoding) (int, error) {
+
+	cmd, payload, err := encodeMessagePayload(msg, pver, encoding)
+	if err != nil {
+		return 0, err
 	}
 
-	if len(payload) > 0 {
-		n, err := w.Write(payload)
-		totalBytes += n
-
-		return totalBytes, err
+	if id, ok := v2Messages[cmd]; ok {
+		return writeMessageParts(w, []byte{id}, payload)
 	}
-
-	return totalBytes, nil
+	var command [1 + CommandSize]byte
+	copy(command[1:], cmd)
+	return writeMessageParts(w, command[:], payload)
 }
 
 // WriteMessageWithEncodingN writes a bitcoin Message to w including the
@@ -432,72 +429,17 @@ func WriteV2MessageN(w io.Writer, msg Message, pver uint32,
 func WriteMessageWithEncodingN(w io.Writer, msg Message, pver uint32,
 	btcnet BitcoinNet, encoding MessageEncoding) (int, error) {
 
-	totalBytes := 0
-
-	// Enforce max command size.
-	var command [CommandSize]byte
-	cmd := msg.Command()
-	if len(cmd) > CommandSize {
-		str := fmt.Sprintf("command [%s] is too long [max %v]",
-			cmd, CommandSize)
-		return totalBytes, messageError("WriteMessage", str)
-	}
-	copy(command[:], []byte(cmd))
-
-	// Encode the message payload.
-	var bw bytes.Buffer
-	err := msg.BtcEncode(&bw, pver, encoding)
+	cmd, payload, err := encodeMessagePayload(msg, pver, encoding)
 	if err != nil {
-		return totalBytes, err
-	}
-	payload := bw.Bytes()
-	lenp := len(payload)
-
-	// Enforce maximum overall message payload.
-	if lenp > MaxMessagePayload {
-		str := fmt.Sprintf("message payload is too large - encoded "+
-			"%d bytes, but maximum message payload is %d bytes",
-			lenp, MaxMessagePayload)
-		return totalBytes, messageError("WriteMessage", str)
+		return 0, err
 	}
 
-	// Enforce maximum message payload based on the message type.
-	mpl := msg.MaxPayloadLength(pver)
-	if uint32(lenp) > mpl {
-		str := fmt.Sprintf("message payload is too large - encoded "+
-			"%d bytes, but maximum message payload size for "+
-			"messages of type [%s] is %d.", lenp, cmd, mpl)
-		return totalBytes, messageError("WriteMessage", str)
-	}
-
-	// Create header for the message.
-	hdr := messageHeader{}
-	hdr.magic = btcnet
-	hdr.command = cmd
-	hdr.length = uint32(lenp)
-	copy(hdr.checksum[:], chainhash.DoubleHashB(payload)[0:4])
-
-	// Encode the header for the message.  This is done to a buffer
-	// rather than directly to the writer since writeElements doesn't
-	// return the number of bytes written.
-	hw := bytes.NewBuffer(make([]byte, 0, MessageHeaderSize))
-	writeElements(hw, hdr.magic, command, hdr.length, hdr.checksum)
-
-	// Write header.
-	n, err := w.Write(hw.Bytes())
-	totalBytes += n
-	if err != nil {
-		return totalBytes, err
-	}
-
-	// Only write the payload if there is one, e.g., verack messages don't
-	// have one.
-	if len(payload) > 0 {
-		n, err = w.Write(payload)
-		totalBytes += n
-	}
-
-	return totalBytes, err
+	var header [MessageHeaderSize]byte
+	littleEndian.PutUint32(header[:4], uint32(btcnet))
+	copy(header[4:16], cmd)
+	littleEndian.PutUint32(header[16:20], uint32(len(payload)))
+	copy(header[20:], chainhash.DoubleHashB(payload)[:4])
+	return writeMessageParts(w, header[:], payload)
 }
 
 // ReadV2MessageN takes the passed plaintext and attempts to construct a

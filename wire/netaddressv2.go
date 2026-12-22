@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
@@ -108,7 +109,7 @@ func (na *NetAddressV2) AddService(service ServiceFlag) {
 // ToLegacy attempts to convert a NetAddressV2 to a legacy NetAddress. This
 // only works for ipv4, ipv6, or torv2 addresses as they can be encoded with
 // the OnionCat encoding. If this method is called on a torv3 address, nil will
-// be returned.
+// be returned. The returned IP bytes are independent of the source address.
 func (na *NetAddressV2) ToLegacy() *NetAddress {
 	legacyNa := &NetAddress{
 		Timestamp: na.Timestamp,
@@ -118,9 +119,9 @@ func (na *NetAddressV2) ToLegacy() *NetAddress {
 
 	switch a := na.Addr.(type) {
 	case *ipv4Addr:
-		legacyNa.IP = a.addr[:]
+		legacyNa.IP = bytes.Clone(a.addr[:])
 	case *ipv6Addr:
-		legacyNa.IP = a.addr[:]
+		legacyNa.IP = bytes.Clone(a.addr[:])
 	case *torv2Addr:
 		legacyNa.IP = a.onionCatEncoding()
 	case *torv3Addr:
@@ -150,10 +151,14 @@ func (na *NetAddressV2) TorV3Key() byte {
 }
 
 // NetAddressV2FromBytes creates a NetAddressV2 from a byte slice. It will
-// also handle a torv2 address using the OnionCat encoding.
+// also handle a torv2 address using the OnionCat encoding. IPv4-mapped
+// IPs use the same four-byte representation as native IPv4 addresses.
 func NetAddressV2FromBytes(timestamp time.Time, services ServiceFlag,
 	addrBytes []byte, port uint16) *NetAddressV2 {
 
+	if ip := net.IP(addrBytes).To4(); ip != nil {
+		addrBytes = ip
+	}
 	var netAddr net.Addr
 	switch len(addrBytes) {
 	case ipv4Size:
@@ -194,8 +199,32 @@ func NetAddressV2FromBytes(timestamp time.Time, services ServiceFlag,
 	}
 }
 
+// wireAddress returns the network and raw bytes for a supported address.
+// Callers can check the entire list before writing the message prefix.
+func (na *NetAddressV2) wireAddress() (networkID, []byte) {
+	if na == nil {
+		return 0, nil
+	}
+	switch a := na.Addr.(type) {
+	case *ipv4Addr:
+		return a.netID, a.addr[:]
+	case *ipv6Addr:
+		return a.netID, a.addr[:]
+	case *torv2Addr:
+		return a.netID, a.addr[:]
+	case *torv3Addr:
+		return a.netID, a.addr[:]
+	default:
+		return 0, nil
+	}
+}
+
 // writeNetAddressV2 writes a NetAddressV2 to a writer.
 func writeNetAddressV2(w io.Writer, pver uint32, na *NetAddressV2) error {
+	netID, address := na.wireAddress()
+	if address == nil {
+		return messageError("writeNetAddressV2", "unexpected address type")
+	}
 	err := writeElement(w, uint32(na.Timestamp.Unix()))
 	if err != nil {
 		return err
@@ -203,29 +232,6 @@ func writeNetAddressV2(w io.Writer, pver uint32, na *NetAddressV2) error {
 
 	if err := WriteVarInt(w, pver, uint64(na.Services)); err != nil {
 		return err
-	}
-
-	var (
-		netID   networkID
-		address []byte
-	)
-
-	switch a := na.Addr.(type) {
-	case *ipv4Addr:
-		netID = a.netID
-		address = a.addr[:]
-	case *ipv6Addr:
-		netID = a.netID
-		address = a.addr[:]
-	case *torv2Addr:
-		netID = a.netID
-		address = a.addr[:]
-	case *torv3Addr:
-		netID = a.netID
-		address = a.addr[:]
-	default:
-		// This should not occur.
-		return fmt.Errorf("unexpected address type")
 	}
 
 	if err := writeElement(w, netID); err != nil {
@@ -329,12 +335,18 @@ func readNetAddressV2(r io.Reader, pver uint32, na *NetAddressV2) error {
 			return err
 		}
 
-		na.Addr = addr
-
 		// BIP-155 says to ignore OnionCat addresses in addrv2
 		// messages.
 		if isOnionCatTor(addr.addr[:]) {
 			return ErrSkippedNetworkID
+		}
+
+		// Older senders could put mapped IPv4 addresses under the
+		// IPv6 network ID. Preserve the endpoint on a subsequent relay.
+		if ip := net.IP(addr.addr[:]).To4(); ip != nil {
+			na.Addr = &ipv4Addr{netID: ipv4, addr: [ipv4Size]byte(ip)}
+		} else {
+			na.Addr = addr
 		}
 	case torv2:
 		addr := &torv2Addr{}
@@ -507,7 +519,7 @@ func (a *ipv6Addr) Network() string {
 
 // Compile-time constraints to check that ipv6Addr meets the net.Addr
 // interface.
-var _ net.Addr = (*ipv4Addr)(nil)
+var _ net.Addr = (*ipv6Addr)(nil)
 
 type torv2Addr struct {
 	addr  [torv2Size]byte

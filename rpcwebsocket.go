@@ -105,9 +105,18 @@ var wsHandlersBeforeInit = map[string]wsCommandHandler{
 func (s *rpcServer) WebsocketHandler(conn *websocket.Conn, remoteAddr string,
 	authenticated bool, isAdmin bool) {
 
-	// Clear the read deadline that was set before the websocket hijacked
-	// the connection.
-	conn.SetReadDeadline(timeZeroVal)
+	if !s.beginRequest() {
+		closeRPCConnection(conn)
+		return
+	}
+	defer s.requests.Done()
+
+	// Clear the read deadline set before the websocket upgrade.
+	if err := conn.SetReadDeadline(timeZeroVal); err != nil {
+		rpcsLog.Warnf("Could not clear websocket read deadline: %v", err)
+		closeRPCConnection(conn)
+		return
+	}
 
 	rpcsLog.Infof("New websocket client %s", remoteAddr)
 
@@ -117,7 +126,7 @@ func (s *rpcServer) WebsocketHandler(conn *websocket.Conn, remoteAddr string,
 	client, err := newWebsocketClient(s, conn, remoteAddr, authenticated, isAdmin)
 	if err != nil {
 		rpcsLog.Errorf("Failed to serve client %s: %v", remoteAddr, err)
-		conn.Close()
+		closeRPCConnection(conn)
 		return
 	}
 	if !s.ntfnMgr.AddClient(client, cfg.RPCMaxWebsockets) {
@@ -155,9 +164,12 @@ type wsNotificationManager struct {
 	// Access channel for current number of connected clients.
 	numClients chan int
 
-	// Shutdown handling
-	wg   sync.WaitGroup
-	quit chan struct{}
+	// Serialize worker registration with shutdown. Exactly one
+	// queue handler owns the notificationMsgs channel.
+	lifecycleMu sync.Mutex
+	started     bool
+	wg          sync.WaitGroup
+	quit        chan struct{}
 }
 
 // queueHandler manages a queue of empty interfaces, reading from in and
@@ -1260,6 +1272,12 @@ func (m *wsNotificationManager) RemoveClient(wsc *wsClient) {
 // Start starts the goroutines required for the manager to queue and process
 // websocket client notifications.
 func (m *wsNotificationManager) Start() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if m.started || interruptRequested(m.quit) {
+		return
+	}
+	m.started = true
 	m.wg.Add(2)
 	go m.queueHandler()
 	go m.notificationHandler()
@@ -1274,7 +1292,11 @@ func (m *wsNotificationManager) WaitForShutdown() {
 // Shutdown shuts down the manager, stopping the notification queue and
 // notification handler goroutines.
 func (m *wsNotificationManager) Shutdown() {
-	close(m.quit)
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if !interruptRequested(m.quit) {
+		close(m.quit)
+	}
 }
 
 // newWsNotificationManager returns a new notification manager ready for use.
@@ -1943,7 +1965,7 @@ func (c *wsClient) Disconnect() {
 
 	rpcsLog.Tracef("Disconnecting websocket client %s", c.addr)
 	close(c.quit)
-	c.conn.Close()
+	closeRPCConnection(c.conn)
 	c.disconnected = true
 }
 

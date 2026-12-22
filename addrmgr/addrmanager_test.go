@@ -14,6 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/addrmgr"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 // naTest is used to describe a test to be performed against the NetAddressKey
@@ -206,18 +207,13 @@ func TestAddLocalAddress(t *testing.T) {
 			true,
 		},
 	}
-	amgr := addrmgr.New("testaddlocaladdress", nil)
-	for x, test := range tests {
-		result := amgr.AddLocalAddress(&test.address, test.priority)
-		if result == nil && !test.valid {
-			t.Errorf("TestAddLocalAddress test #%d failed: %s should have "+
-				"been accepted", x, test.address.Addr.String())
-			continue
-		}
-		if result != nil && test.valid {
-			t.Errorf("TestAddLocalAddress test #%d failed: %s should not have "+
-				"been accepted", x, test.address.Addr.String())
-			continue
+	amgr := addrmgr.New(t.TempDir(), nil)
+	for _, test := range tests {
+		err := amgr.AddLocalAddress(&test.address, test.priority)
+		if test.valid {
+			require.NoError(t, err, test.address.Addr.String())
+		} else {
+			require.ErrorContains(t, err, "not routable", test.address.Addr.String())
 		}
 	}
 }
@@ -245,23 +241,31 @@ func TestAttempt(t *testing.T) {
 }
 
 func TestConnected(t *testing.T) {
-	n := addrmgr.New("testconnected", lookupFunc)
+	n := addrmgr.New(t.TempDir(), nil)
+	// Seed the actual manager with a stale address. Editing the
+	// snapshot returned by NetAddress cannot age the stored record.
+	old := time.Now().Add(-time.Hour)
+	addr := wire.NetAddressV2FromBytes(old, wire.SFNodeNetwork, net.ParseIP(someIP), 8333)
+	n.Connected(addr)
+	require.Zero(t, n.NumAddresses(), "unknown address must stay unknown")
+	n.AddAddress(addr, addr)
+	known := n.GetAddress()
+	require.NotNil(t, known)
+	before := known.NetAddress()
+	require.Equal(t, old, before.Timestamp)
 
-	// Add a new address and get it
-	err := n.AddAddressByIP(someIP + ":8333")
-	if err != nil {
-		t.Fatalf("Adding address failed: %v", err)
-	}
-	ka := n.GetAddress()
-	na := ka.NetAddress()
-	// make it an hour ago
-	na.Timestamp = time.Unix(time.Now().Add(time.Hour*-1).Unix(), 0)
+	started := time.Now()
+	n.Connected(before)
+	updated := known.NetAddress()
+	require.False(t, updated.Timestamp.Before(started))
+	require.False(t, updated.Timestamp.After(time.Now()))
+	require.Equal(t, old, before.Timestamp)
+	require.Equal(t, addr.Services, updated.Services)
 
-	n.Connected(na)
-
-	if !ka.NetAddress().Timestamp.After(na.Timestamp) {
-		t.Errorf("Address should have a new timestamp, but does not")
-	}
+	// A recently seen address is not refreshed again, even if the
+	// caller still holds and passes the original stale snapshot.
+	n.Connected(before)
+	require.Equal(t, updated.Timestamp, known.NetAddress().Timestamp)
 }
 
 func TestNeedMoreAddresses(t *testing.T) {
@@ -370,160 +374,50 @@ func TestGetAddress(t *testing.T) {
 }
 
 func TestGetBestLocalAddress(t *testing.T) {
-	localAddrs := []wire.NetAddressV2{
-		*wire.NetAddressV2FromBytes(
-			time.Now(), 0, net.ParseIP("192.168.0.100"), 0,
-		),
-		*wire.NetAddressV2FromBytes(
-			time.Now(), 0, net.ParseIP("::1"), 0,
-		),
-		*wire.NetAddressV2FromBytes(
-			time.Now(), 0, net.ParseIP("fe80::1"), 0,
-		),
-		*wire.NetAddressV2FromBytes(
-			time.Now(), 0, net.ParseIP("2001:470::1"), 0,
-		),
+	now := time.Now()
+	ip := func(host string) *wire.NetAddressV2 {
+		return wire.NetAddressV2FromBytes(now, 0, net.ParseIP(host), 0)
 	}
-
-	var tests = []struct {
-		remoteAddr wire.NetAddressV2
-		want0      wire.NetAddressV2
-		want1      wire.NetAddressV2
-		want2      wire.NetAddressV2
-		want3      wire.NetAddressV2
+	noV4, noV6 := ip("0.0.0.0"), ip("::")
+	localV4, localV6 := ip("204.124.8.100"), ip("2001:470::1")
+	const torV2Size = 10
+	localV2 := wire.NetAddressV2FromBytes(now, 0, make([]byte, torV2Size), 8333)
+	localV3 := wire.NetAddressV2FromBytes(now, 0, make([]byte, wire.TorV3Size), 8334)
+	remoteV2, remoteV3 := make([]byte, torV2Size), make([]byte, wire.TorV3Size)
+	remoteV2[0], remoteV3[0] = 1, 2
+	stages := []*wire.NetAddressV2{nil, localV6, localV2, localV4, localV3}
+	tests := []struct {
+		remote *wire.NetAddressV2
+		want   [5]*wire.NetAddressV2
 	}{
-		{
-			// Remote connection from public IPv4
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.ParseIP("204.124.8.1"), 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.IPv4zero, 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.IPv4zero, 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.ParseIP("204.124.8.100"), 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0,
-				net.ParseIP("fd87:d87e:eb43:25::1"), 0,
-			),
-		},
-		{
-			// Remote connection from private IPv4
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.ParseIP("172.16.0.254"), 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.IPv4zero, 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.IPv4zero, 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.IPv4zero, 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.IPv4zero, 0,
-			),
-		},
-		{
-			// Remote connection from public IPv6
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0,
-				net.ParseIP("2602:100:abcd::102"), 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.IPv6zero, 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.ParseIP("2001:470::1"), 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.ParseIP("2001:470::1"), 0,
-			),
-			*wire.NetAddressV2FromBytes(
-				time.Now(), 0, net.ParseIP("2001:470::1"), 0,
-			),
-		},
-		/* XXX
-		{
-			// Remote connection from Tor
-			wire.NetAddress{IP: net.ParseIP("fd87:d87e:eb43::100")},
-			wire.NetAddress{IP: net.IPv4zero},
-			wire.NetAddress{IP: net.ParseIP("204.124.8.100")},
-			wire.NetAddress{IP: net.ParseIP("fd87:d87e:eb43:25::1")},
-		},
-		*/
+		{ip("204.124.8.1"), [5]*wire.NetAddressV2{noV4, noV4, noV4, localV4, localV4}},
+		{ip("172.16.0.254"), [5]*wire.NetAddressV2{noV4, noV4, noV4, noV4, noV4}},
+		{ip("2001::1"), [5]*wire.NetAddressV2{noV6, localV6, localV6, localV4, localV4}},
+		{ip("2602:100:abcd::102"), [5]*wire.NetAddressV2{noV6, localV6, localV6, localV6, localV6}},
+		{wire.NetAddressV2FromBytes(now, 0, remoteV2, 1), [5]*wire.NetAddressV2{noV4, localV6, localV2, localV2, localV2}},
+		{wire.NetAddressV2FromBytes(now, 0, remoteV3, 1), [5]*wire.NetAddressV2{noV4, localV6, localV6, localV4, localV3}},
 	}
 
-	amgr := addrmgr.New("testgetbestlocaladdress", nil)
-
-	// Test against default when there's no address
-	for x, test := range tests {
-		got := amgr.GetBestLocalAddress(&test.remoteAddr)
-		wantAddr := test.want0.Addr.String()
-		gotAddr := got.Addr.String()
-		if wantAddr != gotAddr {
-			remoteAddr := test.remoteAddr.Addr.String()
-			t.Errorf("TestGetBestLocalAddress test1 #%d failed for remote address %s: want %s got %s",
-				x, remoteAddr, wantAddr, gotAddr)
-			continue
-		}
+	am := addrmgr.New(t.TempDir(), nil)
+	for _, host := range []string{"192.168.0.100", "::1", "fe80::1"} {
+		require.ErrorContains(t, am.AddLocalAddress(ip(host), addrmgr.InterfacePrio), "not routable", host)
 	}
-
-	for _, localAddr := range localAddrs {
-		amgr.AddLocalAddress(&localAddr, addrmgr.InterfacePrio)
-	}
-
-	// Test against want1
-	for x, test := range tests {
-		got := amgr.GetBestLocalAddress(&test.remoteAddr)
-		wantAddr := test.want1.Addr.String()
-		gotAddr := got.Addr.String()
-		if wantAddr != gotAddr {
-			remoteAddr := test.remoteAddr.Addr.String()
-			t.Errorf("TestGetBestLocalAddress test1 #%d failed for remote address %s: want %s got %s",
-				x, remoteAddr, wantAddr, gotAddr)
-			continue
-		}
-	}
-
-	// Add a public IP to the list of local addresses.
-	localAddr := wire.NetAddressV2FromBytes(
-		time.Now(), 0, net.ParseIP("204.124.8.100"), 0,
-	)
-	amgr.AddLocalAddress(localAddr, addrmgr.InterfacePrio)
-
-	// Test against want2
-	for x, test := range tests {
-		got := amgr.GetBestLocalAddress(&test.remoteAddr)
-		wantAddr := test.want2.Addr.String()
-		gotAddr := got.Addr.String()
-		if wantAddr != gotAddr {
-			remoteAddr := test.remoteAddr.Addr.String()
-			t.Errorf("TestGetBestLocalAddress test2 #%d failed for remote address %s: want %s got %s",
-				x, remoteAddr, wantAddr, gotAddr)
-			continue
-		}
-	}
-	/*
-		// Add a Tor generated IP address
-		localAddr = wire.NetAddress{IP: net.ParseIP("fd87:d87e:eb43:25::1")}
-		amgr.AddLocalAddress(&localAddr, addrmgr.ManualPrio)
-
-		// Test against want3
-		for x, test := range tests {
-			got := amgr.GetBestLocalAddress(&test.remoteAddr)
-			if !test.want3.IP.Equal(got.IP) {
-				t.Errorf("TestGetBestLocalAddress test3 #%d failed for remote address %s: want %s got %s",
-					x, test.remoteAddr.IP, test.want3.IP, got.IP)
-				continue
+	for i, local := range stages {
+		if local != nil {
+			priority := addrmgr.InterfacePrio
+			// Give the legacy address a higher preference than the
+			// native interface to distinguish reachability from priority.
+			if local == localV2 {
+				priority = addrmgr.ManualPrio
 			}
+			require.NoError(t, am.AddLocalAddress(local, priority))
 		}
-	*/
+		for _, test := range tests {
+			best := am.GetBestLocalAddress(test.remote)
+			require.Equal(t, addrmgr.NetAddressKey(test.want[i]), addrmgr.NetAddressKey(best),
+				"stage %d, remote %v", i, test.remote.Addr)
+		}
+	}
 }
 
 func TestNetAddressKey(t *testing.T) {

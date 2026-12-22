@@ -6,18 +6,15 @@ package connmgr
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-)
 
-func init() {
-	// Override the max retry duration when running tests.
-	maxRetryDuration = 2 * time.Millisecond
-}
+	"github.com/stretchr/testify/require"
+)
 
 // mockAddr mocks a network address
 type mockAddr struct {
@@ -302,54 +299,52 @@ func TestRetryPermanent(t *testing.T) {
 	cmgr.Stop()
 }
 
-// TestMaxRetryDuration tests the maximum retry duration.
-//
-// We have a timed dialer which initially returns err but after RetryDuration
-// hits maxRetryDuration returns a mock conn.
+// TestMaxRetryDuration exercises the production cap, including intervals
+// that would overflow time.Duration if multiplied by an attempt count.
 func TestMaxRetryDuration(t *testing.T) {
-	networkUp := make(chan struct{})
-	time.AfterFunc(5*time.Millisecond, func() {
-		close(networkUp)
-	})
-	timedDialer := func(addr net.Addr) (net.Conn, error) {
-		select {
-		case <-networkUp:
+	const limit = 5 * time.Minute
+	for _, tc := range []struct {
+		interval             time.Duration
+		first, second, third time.Duration
+	}{
+		{time.Nanosecond, 1, 2, 3},
+		{defaultRetryDuration, 5 * time.Second, 10 * time.Second, 15 * time.Second},
+		{limit / 2, limit / 2, limit, limit},
+		{limit - 1, limit - 1, limit, limit},
+		{limit, limit, limit, limit},
+		{limit + 1, limit, limit, limit},
+		{1<<63 - 1, limit, limit, limit},
+	} {
+		t.Run(tc.interval.String(), func(t *testing.T) {
+			var c ConnReq
+			for _, want := range []time.Duration{tc.first, tc.second, tc.third} {
+				require.Equal(t, want, c.nextRetryDelay(tc.interval))
+			}
+		})
+	}
+}
+
+func TestRetryRecoveryClearsBackoff(t *testing.T) {
+	var attempts atomic.Int32
+	connected := make(chan *ConnReq, 1)
+	cm, err := New(&Config{
+		RetryDuration: time.Millisecond,
+		Dial: func(addr net.Addr) (net.Conn, error) {
+			if attempts.Add(1) < 4 {
+				return nil, errors.New("network down")
+			}
 			return mockDialer(addr)
-		default:
-			return nil, errors.New("network down")
-		}
-	}
-
-	connected := make(chan *ConnReq)
-	cmgr, err := New(&Config{
-		RetryDuration:  time.Millisecond,
-		TargetOutbound: 1,
-		Dial:           timedDialer,
-		OnConnection: func(c *ConnReq, conn net.Conn) {
-			connected <- c
 		},
+		OnConnection: func(c *ConnReq, _ net.Conn) { connected <- c },
 	})
-	if err != nil {
-		t.Fatalf("New error: %v", err)
-	}
-
-	cr := &ConnReq{
-		Addr: &net.TCPAddr{
-			IP:   net.ParseIP("127.0.0.1"),
-			Port: 18555,
-		},
-		Permanent: true,
-	}
-	go cmgr.Connect(cr)
-	cmgr.Start()
-	// retry in 1ms
-	// retry in 2ms - max retry duration reached
-	// retry in 2ms - timedDialer returns mockDial
-	select {
-	case <-connected:
-	case <-time.Tick(100 * time.Millisecond):
-		t.Fatalf("max retry duration: connection timeout")
-	}
+	require.NoError(t, err)
+	cm.Start()
+	t.Cleanup(func() { cm.Stop(); cm.Wait() })
+	c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}, Permanent: true}
+	cm.Connect(c)
+	require.Same(t, c, waitForConnEvent(t, connected))
+	require.Equal(t, int32(4), attempts.Load())
+	require.Zero(t, c.retryDelay)
 }
 
 // TestNetworkFailure tests that the connection manager handles a network
@@ -387,172 +382,110 @@ func TestNetworkFailure(t *testing.T) {
 	}
 }
 
-// TestStopFailed tests that failed connections are ignored after connmgr is
-// stopped.
-//
-// We have a dailer which sets the stop flag on the conn manager and returns an
-// err so that the handler assumes that the conn manager is stopped and ignores
-// the failure.
+// TestStopFailed returns an error only after the manager has shut down.
+// The result must not arm a retry or alter the canceled state.
 func TestStopFailed(t *testing.T) {
-	done := make(chan struct{}, 1)
-	waitDialer := func(addr net.Addr) (net.Conn, error) {
-		done <- struct{}{}
-		time.Sleep(time.Millisecond)
-		return nil, errors.New("network down")
-	}
-	cmgr, err := New(&Config{
-		Dial: waitDialer,
-	})
-	if err != nil {
-		t.Fatalf("New error: %v", err)
-	}
-	cmgr.Start()
-	go func() {
-		<-done
-		atomic.StoreInt32(&cmgr.stop, 1)
-		time.Sleep(2 * time.Millisecond)
-		atomic.StoreInt32(&cmgr.stop, 0)
-		cmgr.Stop()
-	}()
-	cr := &ConnReq{
-		Addr: &net.TCPAddr{
-			IP:   net.ParseIP("127.0.0.1"),
-			Port: 18555,
+	entered, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	var calls atomic.Int32
+	cm, err := New(&Config{
+		Dial: func(net.Addr) (net.Conn, error) {
+			if calls.Add(1) == 1 {
+				close(entered)
+			}
+			<-finish
+			return nil, errors.New("network down")
 		},
-		Permanent: true,
-	}
-	go cmgr.Connect(cr)
-	cmgr.Wait()
+	})
+	require.NoError(t, err)
+	cm.Start()
+	stop := sync.OnceFunc(func() { cm.Stop(); cm.Wait() })
+	t.Cleanup(stop)
+
+	c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}, Permanent: true}
+	done := make(chan struct{})
+	go func() { cm.Connect(c); close(done) }()
+	waitForConnEvent(t, entered)
+	stop()
+	release()
+	waitForConnEvent(t, done)
+	require.Equal(t, ConnCanceled, c.State())
+	require.Equal(t, int32(1), calls.Load())
+	require.Nil(t, c.retry)
 }
 
-// TestRemovePendingConnection tests that it's possible to cancel a pending
-// connection, removing its internal state from the ConnMgr.
+// TestRemovePendingConnection removes a registered connection while its
+// dial is still in progress.
 func TestRemovePendingConnection(t *testing.T) {
-	// Create a ConnMgr instance with an instance of a dialer that'll never
-	// succeed.
-	wait := make(chan struct{})
-	indefiniteDialer := func(addr net.Addr) (net.Conn, error) {
-		<-wait
-		return nil, fmt.Errorf("error")
-	}
-	cmgr, err := New(&Config{
-		Dial: indefiniteDialer,
-	})
-	if err != nil {
-		t.Fatalf("New error: %v", err)
-	}
-	cmgr.Start()
-
-	// Establish a connection request to a random IP we've chosen.
-	cr := &ConnReq{
-		Addr: &net.TCPAddr{
-			IP:   net.ParseIP("127.0.0.1"),
-			Port: 18555,
+	entered, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	cm, err := New(&Config{
+		Dial: func(net.Addr) (net.Conn, error) {
+			close(entered)
+			<-finish
+			return nil, errors.New("network down")
 		},
-		Permanent: true,
-	}
-	go cmgr.Connect(cr)
+	})
+	require.NoError(t, err)
+	cm.Start()
+	t.Cleanup(func() { cm.Stop(); cm.Wait() })
 
-	time.Sleep(10 * time.Millisecond)
-
-	if cr.State() != ConnPending {
-		t.Fatalf("pending request hasn't been registered, status: %v",
-			cr.State())
-	}
-
-	// The request launched above will actually never be able to establish
-	// a connection. So we'll cancel it _before_ it's able to be completed.
-	cmgr.Remove(cr.ID())
-
-	time.Sleep(10 * time.Millisecond)
-
-	// Now examine the status of the connection request, it should read a
-	// status of ConnCanceled.
-	if cr.State() != ConnCanceled {
-		t.Fatalf("request wasn't canceled, status is: %v", cr.State())
-	}
-
-	close(wait)
-	cmgr.Stop()
+	c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}, Permanent: true}
+	done := make(chan struct{})
+	go func() { cm.Connect(c); close(done) }()
+	waitForConnEvent(t, entered)
+	require.NotZero(t, c.ID())
+	require.Equal(t, ConnPending, c.State())
+	cm.Remove(c.ID())
+	require.Eventually(t, func() bool {
+		return c.State() == ConnCanceled
+	}, time.Second, time.Millisecond)
+	release()
+	waitForConnEvent(t, done)
 }
 
-// TestCancelIgnoreDelayedConnection tests that a canceled connection request will
-// not execute the on connection callback, even if an outstanding retry
-// succeeds.
+// TestCancelIgnoreDelayedConnection removes a permanent request during
+// the second dial. The handler must close its late result exactly once.
 func TestCancelIgnoreDelayedConnection(t *testing.T) {
-	retryTimeout := 10 * time.Millisecond
-
-	// Setup a dialer that will continue to return an error until the
-	// connect chan is signaled, the dial attempt immediately after will
-	// succeed in returning a connection.
-	connect := make(chan struct{})
-	failingDialer := func(addr net.Addr) (net.Conn, error) {
-		select {
-		case <-connect:
-			return mockDialer(addr)
-		default:
-		}
-
-		return nil, fmt.Errorf("error")
-	}
-
-	connected := make(chan *ConnReq)
-	cmgr, err := New(&Config{
-		Dial:          failingDialer,
-		RetryDuration: retryTimeout,
-		OnConnection: func(c *ConnReq, conn net.Conn) {
-			connected <- c
+	var attempts atomic.Int32
+	retrying, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	connected := make(chan *ConnReq, 1)
+	socket := new(trackedConn)
+	cm, err := New(&Config{
+		RetryDuration: time.Millisecond,
+		Dial: func(net.Addr) (net.Conn, error) {
+			switch attempts.Add(1) {
+			case 1:
+				return nil, errors.New("first attempt failed")
+			case 2:
+				close(retrying)
+			}
+			<-finish
+			return socket, nil
 		},
+		OnConnection: func(c *ConnReq, _ net.Conn) { connected <- c },
 	})
-	if err != nil {
-		t.Fatalf("New error: %v", err)
-	}
-	cmgr.Start()
-	defer cmgr.Stop()
+	require.NoError(t, err)
+	cm.Start()
+	t.Cleanup(func() { cm.Stop(); cm.Wait() })
 
-	// Establish a connection request to a random IP we've chosen.
-	cr := &ConnReq{
-		Addr: &net.TCPAddr{
-			IP:   net.ParseIP("127.0.0.1"),
-			Port: 18555,
-		},
-	}
-	cmgr.Connect(cr)
-
-	// Allow for the first retry timeout to elapse.
-	time.Sleep(2 * retryTimeout)
-
-	// Connection be marked as failed, even after reattempting to
-	// connect.
-	if cr.State() != ConnFailing {
-		t.Fatalf("failing request should have status failed, status: %v",
-			cr.State())
-	}
-
-	// Remove the connection, and then immediately allow the next connection
-	// to succeed.
-	cmgr.Remove(cr.ID())
-	close(connect)
-
-	// Allow the connection manager to process the removal.
-	time.Sleep(5 * time.Millisecond)
-
-	// Now examine the status of the connection request, it should read a
-	// status of canceled.
-	if cr.State() != ConnCanceled {
-		t.Fatalf("request wasn't canceled, status is: %v", cr.State())
-	}
-
-	// Finally, the connection manager should not signal the on-connection
-	// callback, since we explicitly canceled this request. We give a
-	// generous window to ensure the connection manager's lienar backoff is
-	// allowed to properly elapse.
-	select {
-	case <-connected:
-		t.Fatalf("on-connect should not be called for canceled req")
-	case <-time.After(5 * retryTimeout):
-	}
-
+	c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}, Permanent: true}
+	cm.Connect(c)
+	waitForConnEvent(t, retrying)
+	require.Equal(t, ConnFailing, c.State())
+	cm.Remove(c.ID())
+	release()
+	require.Eventually(t, func() bool {
+		return socket.closes.Load() > 0
+	}, time.Second, time.Millisecond)
+	require.Equal(t, ConnCanceled, c.State())
+	require.Equal(t, int32(2), attempts.Load())
+	require.Equal(t, int32(1), socket.closes.Load())
+	require.Empty(t, connected)
 }
 
 // mockListener implements the net.Listener interface and is used to test

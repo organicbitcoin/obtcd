@@ -133,3 +133,35 @@ func TestIneligiblePeerAndStallHeight(t *testing.T) {
 	require.False(t, p.Connected())
 	require.Nil(t, sm.syncPeer.Load())
 }
+
+// Missing parents can span several rounds. An announcement of the tip of
+// an orphan chain should look for its oldest missing link from the latest
+// local tip, even if the last parent request used a different locator.
+func TestOrphanRequestRangeTracksLocalTip(t *testing.T) {
+	sm, blocks := checkpointManager(t, false)
+	p, requests := observeSyncPeer(t, sm.chainParams, 6, syncServices)
+	sm.handleNewPeerMsg(p)
+	require.Equal(t, zeroHash, nextRequest(t, requests.blocks).HashStop)
+	deliver := func(i int) {
+		t.Helper()
+		announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[i].Hash()})
+		requireBlockRequests(t, requests, blocks[i])
+		sm.handleBlockMsg(&blockMsg{peer: p, block: blocks[i]})
+	}
+	for _, i := range []int{4, 3} {
+		deliver(i)
+		req := nextRequest(t, requests.blocks)
+		require.Equal(t, sm.chainParams.GenesisHash, req.BlockLocatorHashes[0])
+		require.Equal(t, *blocks[i].Hash(), req.HashStop)
+	}
+	deliver(0)
+	announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeWitnessBlock, Hash: *blocks[4].Hash()})
+	req := nextRequest(t, requests.blocks)
+	require.Equal(t, blocks[0].Hash(), req.BlockLocatorHashes[0])
+	require.Equal(t, *blocks[3].Hash(), req.HashStop)
+	require.Empty(t, sm.requestedBlocks)
+	deliver(1)
+	deliver(2)
+	require.Equal(t, *blocks[4].Hash(), sm.chain.BestSnapshot().Hash)
+	require.False(t, sm.chain.IsKnownOrphan(blocks[4].Hash()))
+}

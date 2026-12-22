@@ -66,12 +66,11 @@ This provides high flexibility for things such as connecting via proxies, acting
 as a proxy, creating bridge peers, choosing whether to listen for inbound peers,
 etc.
 
-NewOutboundPeer and NewInboundPeer functions must be followed by calling Connect
-with a net.Conn instance to the peer.  This will start all async I/O goroutines
-and initiate the protocol negotiation process.  Once finished with the peer call
-Disconnect to disconnect from the peer and clean up all resources.
-WaitForDisconnect can be used to block until peer disconnection and resource
-cleanup has completed.
+After creating a peer with NewOutboundPeer or NewInboundPeer, pass a net.Conn
+to AssociateConnection to begin protocol negotiation. Call Disconnect to
+close the connection. WaitForDisconnect blocks until disconnection, while
+DisconnectNotify allows selecting on the same event alongside other signals.
+Callbacks and output queue cleanup may still be running at that point.
 
 # Callbacks
 

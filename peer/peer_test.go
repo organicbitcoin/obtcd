@@ -706,9 +706,9 @@ func TestOutboundPeer(t *testing.T) {
 	}
 	p1.UpdateLastAnnouncedBlock(latestBlockHash)
 	p1.UpdateLastBlockHeight(234440)
-	if p1.LastAnnouncedBlock() != latestBlockHash {
-		t.Errorf("LastAnnouncedBlock: wrong block - got %v, want %v",
-			p1.LastAnnouncedBlock(), latestBlockHash)
+	if got := p1.LastAnnouncedBlock(); got == latestBlockHash || !latestBlockHash.IsEqual(got) {
+		t.Errorf("LastAnnouncedBlock: got %v, want an independent copy of %v",
+			got, latestBlockHash)
 		return
 	}
 

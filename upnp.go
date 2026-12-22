@@ -37,6 +37,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -59,6 +60,16 @@ type NAT interface {
 	DeletePortMapping(protocol string, externalPort, internalPort int) (err error)
 }
 
+// Both the device description and SOAP requests run on the node's
+// startup or shutdown path. Bound the full exchange, including the body.
+var upnpHTTPClient = &http.Client{Timeout: 5 * time.Second}
+
+func closeUPnPResource(c io.Closer) {
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		srvrLog.Debugf("Closing UPnP resource: %v", err)
+	}
+}
+
 type upnpNAT struct {
 	serviceURL string
 	ourIP      string
@@ -76,7 +87,7 @@ func Discover() (nat NAT, err error) {
 		return
 	}
 	socket := conn.(*net.UDPConn)
-	defer socket.Close()
+	defer closeUPnPResource(socket)
 
 	err = socket.SetDeadline(time.Now().Add(3 * time.Second))
 	if err != nil {
@@ -101,8 +112,6 @@ func Discover() (nat NAT, err error) {
 		n, _, err = socket.ReadFromUDP(answerBytes)
 		if err != nil {
 			continue
-			// socket.Close()
-			// return
 		}
 		answer := string(answerBytes[0:n])
 		if !strings.Contains(answer, "\r\n"+st) {
@@ -224,14 +233,13 @@ func getOurIP() (ip string, err error) {
 // getServiceURL parses the xml description at the given root url to find the
 // url for the WANIPConnection service to be used for port forwarding.
 func getServiceURL(rootURL string) (url string, err error) {
-	r, err := http.Get(rootURL)
+	r, err := upnpHTTPClient.Get(rootURL)
 	if err != nil {
 		return
 	}
-	defer r.Body.Close()
+	defer closeUPnPResource(r.Body)
 	if r.StatusCode >= 400 {
-		err = errors.New(fmt.Sprint(r.StatusCode))
-		return
+		return "", fmt.Errorf("UPnP device description: HTTP %d", r.StatusCode)
 	}
 	var root root
 	err = xml.NewDecoder(r.Body).Decode(&root)
@@ -271,24 +279,23 @@ func combineURL(rootURL, subURL string) string {
 	return rootURL[0:protoEndIndex+len(protocolEnd)+rootIndex] + subURL
 }
 
-// soapBody represents the <s:Body> element in a SOAP reply.
-// fields we don't care about are elided.
-type soapBody struct {
-	XMLName xml.Name `xml:"Body"`
-	Data    []byte   `xml:",innerxml"`
+// soapResult represents one action result. Only the address query has a
+// payload we use. Add and delete replies still identify the completed action.
+type soapResult struct {
+	XMLName           xml.Name
+	ExternalIPAddress string `xml:"NewExternalIPAddress"`
 }
 
-// soapEnvelope represents the <s:Envelope> element in a SOAP reply.
-// fields we don't care about are elided.
 type soapEnvelope struct {
 	XMLName xml.Name `xml:"Envelope"`
-	Body    soapBody `xml:"Body"`
+	Bodies  []struct {
+		Results []soapResult `xml:",any"`
+	} `xml:"Body"`
 }
 
-// soapRequests performs a soap request with the given parameters and returns
-// the xml replied stripped of the soap headers. in the case that the request is
-// unsuccessful the an error is returned.
-func soapRequest(url, function, message string) (replyXML []byte, err error) {
+// soapRequest verifies that the reply acknowledges the requested action.
+// An HTTP success code alone does not confirm a lease was acquired.
+func soapRequest(url, function, message string) (*soapResult, error) {
 	fullMessage := "<?xml version=\"1.0\" ?>" +
 		"<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\r\n" +
 		"<s:Body>" + message + "</s:Body></s:Envelope>"
@@ -304,49 +311,38 @@ func soapRequest(url, function, message string) (replyXML []byte, err error) {
 	req.Header.Set("Cache-Control", "no-cache")
 	req.Header.Set("Pragma", "no-cache")
 
-	r, err := http.DefaultClient.Do(req)
+	r, err := upnpHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	if r.Body != nil {
-		defer r.Body.Close()
-	}
+	defer closeUPnPResource(r.Body)
 
 	if r.StatusCode >= 400 {
-		err = errors.New("Error " + strconv.Itoa(r.StatusCode) + " for " + function)
-		r = nil
-		return
+		return nil, fmt.Errorf("UPnP %s: HTTP %d", function, r.StatusCode)
 	}
 	var reply soapEnvelope
 	err = xml.NewDecoder(r.Body).Decode(&reply)
 	if err != nil {
 		return nil, err
 	}
-	return reply.Body.Data, nil
-}
-
-// getExternalIPAddressResponse represents the XML response to a
-// GetExternalIPAddress SOAP request.
-type getExternalIPAddressResponse struct {
-	XMLName           xml.Name `xml:"GetExternalIPAddressResponse"`
-	ExternalIPAddress string   `xml:"NewExternalIPAddress"`
+	if len(reply.Bodies) != 1 || len(reply.Bodies[0].Results) != 1 {
+		return nil, fmt.Errorf("UPnP %s: expected one action result", function)
+	}
+	result := &reply.Bodies[0].Results[0]
+	if result.XMLName.Local != function+"Response" {
+		return nil, fmt.Errorf("UPnP %s: unexpected result %q", function, result.XMLName.Local)
+	}
+	return result, nil
 }
 
 // GetExternalAddress implements the NAT interface by fetching the external IP
 // from the UPnP router.
 func (n *upnpNAT) GetExternalAddress() (addr net.IP, err error) {
 	message := "<u:GetExternalIPAddress xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/>\r\n"
-	response, err := soapRequest(n.serviceURL, "GetExternalIPAddress", message)
+	reply, err := soapRequest(n.serviceURL, "GetExternalIPAddress", message)
 	if err != nil {
 		return nil, err
 	}
-
-	var reply getExternalIPAddressResponse
-	err = xml.Unmarshal(response, &reply)
-	if err != nil {
-		return nil, err
-	}
-
 	addr = net.ParseIP(reply.ExternalIPAddress)
 	if addr == nil {
 		return nil, errors.New("unable to parse ip address")
@@ -368,36 +364,19 @@ func (n *upnpNAT) AddPortMapping(protocol string, externalPort, internalPort int
 		"</NewPortMappingDescription><NewLeaseDuration>" + strconv.Itoa(timeout) +
 		"</NewLeaseDuration></u:AddPortMapping>"
 
-	response, err := soapRequest(n.serviceURL, "AddPortMapping", message)
-	if err != nil {
-		return
+	if _, err := soapRequest(n.serviceURL, "AddPortMapping", message); err != nil {
+		return 0, err
 	}
-
-	// TODO: check response to see if the port was forwarded
-	// If the port was not wildcard we don't get an reply with the port in
-	// it. Not sure about wildcard yet. miniupnpc just checks for error
-	// codes here.
-	mappedExternalPort = externalPort
-	_ = response
-	return
+	return externalPort, nil
 }
 
-// DeletePortMapping implements the NAT interface by removing up a port forwarding
-// from the UPnP router to the local machine with the given ports and.
-func (n *upnpNAT) DeletePortMapping(protocol string, externalPort, internalPort int) (err error) {
-
+// DeletePortMapping removes a port mapping from the gateway.
+func (n *upnpNAT) DeletePortMapping(protocol string, externalPort, internalPort int) error {
 	message := "<u:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">\r\n" +
 		"<NewRemoteHost></NewRemoteHost><NewExternalPort>" + strconv.Itoa(externalPort) +
 		"</NewExternalPort><NewProtocol>" + strings.ToUpper(protocol) + "</NewProtocol>" +
 		"</u:DeletePortMapping>"
 
-	response, err := soapRequest(n.serviceURL, "DeletePortMapping", message)
-	if err != nil {
-		return
-	}
-
-	// TODO: check response to see if the port was deleted
-	// log.Println(message, response)
-	_ = response
-	return
+	_, err := soapRequest(n.serviceURL, "DeletePortMapping", message)
+	return err
 }
