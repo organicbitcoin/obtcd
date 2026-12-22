@@ -31,7 +31,9 @@ func TestTxIndexMissingBuckets(t *testing.T) {
 			require.NoError(t, db.Update(func(tx database.Tx) error {
 				return tx.Metadata().DeleteBucket(name)
 			}))
-			require.NoError(t, db.Update(manager.maybeCreateIndexes))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return manager.maybeCreateIndexes(tx, nil)
+			}))
 			checkCorruption := func(err error) {
 				t.Helper()
 				var bad database.Error

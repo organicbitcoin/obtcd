@@ -81,7 +81,13 @@ func TestManagerRequiresActiveTipAtStoredHeight(t *testing.T) {
 	source := &testTipSourceIndexer{hash: params.GenesisHash, height: 1}
 	manager := NewManager(db, []Indexer{source})
 	require.Error(t, manager.Init(chain, nil))
+	assertIndexerTip(t, db, source, &chainhash.Hash{}, -1)
 	source.height = 0
 	require.NoError(t, manager.Init(chain, nil))
+	assertIndexerTip(t, db, source, source.hash, 0)
+	source.height = 2
+	var dbErr database.Error
+	require.ErrorAs(t, manager.Init(chain, nil), &dbErr)
+	require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
 	assertIndexerTip(t, db, source, source.hash, 0)
 }

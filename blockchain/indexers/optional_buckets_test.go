@@ -49,7 +49,9 @@ func TestMissingOptionalIndexBuckets(t *testing.T) {
 				}
 				return parent.DeleteBucket(test.key)
 			}))
-			require.NoError(t, db.Update(manager.maybeCreateIndexes))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return manager.maybeCreateIndexes(tx, nil)
+			}))
 			check := func(action string, fn func() error) {
 				t.Helper()
 				t.Run(action, func(t *testing.T) {
