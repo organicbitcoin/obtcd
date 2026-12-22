@@ -106,7 +106,9 @@ class RunnerTests(unittest.TestCase):
         for package in ("./integration/...", "./cmd/devnetsim", "./cmd/obtc-status"):
             self.assertIn(package, rpc_test.split())
         workflow = self.root / ".github" / "workflows" / "main.yml"
-        self.assertIn("run: " + rpc_test, workflow.read_text(encoding="utf-8"))
+        workflow_text = workflow.read_text(encoding="utf-8")
+        self.assertIn("run: " + rpc_test, workflow_text)
+        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", workflow_text)
         self.assertNotIn("docker", calls)
 
     def test_group_failures_survive_later_success(self):
@@ -202,13 +204,14 @@ class RunnerTests(unittest.TestCase):
 
 
 class GoTestReport(unittest.TestCase):
-    def invoke(self, lines, *args):
+    def invoke(self, lines, *args, cwd=None):
         with tempfile.TemporaryDirectory() as temp:
             summary = Path(temp, "summary.md")
             summary.write_text("existing output\n", encoding="utf-8")
             result = subprocess.run(
                 ["python3", str(ROOT / "scripts" / "ci_go_test.py"), *args],
-                env=dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)),
+                cwd=cwd,
+                env=dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), GOWORK="off"),
                 input="".join(line + "\n" for line in lines), text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
             )
@@ -217,8 +220,8 @@ class GoTestReport(unittest.TestCase):
             return result, text
 
     @staticmethod
-    def event(action, name=None):
-        data = {"Action": action, "Package": "example"}
+    def event(action, name=None, package="example"):
+        data = {"Action": action, "Package": package}
         if name:
             data["Test"] = name
         return json.dumps(data)
@@ -250,6 +253,9 @@ class GoTestReport(unittest.TestCase):
             ("package failed", [passed, self.event("fail")]),
             ("build failed", [self.event("build-fail"), passed]),
             ("incomplete json", [passed, '{"Action":']),
+            ("missing package result", [self.event("start"), passed]),
+            ("missing test result", [self.event("run", "TestB"), passed]),
+            ("missing subtest result", [self.event("run", "TestA/part"), passed]),
         ):
             with self.subTest(reason=reason):
                 run, _ = self.invoke(lines)
@@ -258,6 +264,47 @@ class GoTestReport(unittest.TestCase):
         run, _ = self.invoke([passed], "--require", "TestB")
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("Missing required tests TestB", run.stdout)
+
+    def test_running_tests_with_the_same_name_in_two_packages(self):
+        events = []
+        for action, name in (("start", None), ("run", "TestA"),
+                             ("pass", "TestA"), ("pass", None)):
+            for package in ("a", "b"):
+                events.append(self.event(action, name, package))
+        run, _ = self.invoke(events)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        for missing in (4, 5, 6, 7):
+            with self.subTest(missing=missing):
+                run, _ = self.invoke(events[:missing] + events[missing+1:])
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+
+    def test_tagged_package_coverage(self):
+        # Ask the Go tool to select files. Include an external test package,
+        # an entirely tagged package and tests for a different build tag.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module example\n\ngo 1.24.0\n")
+            for directory, package, tag in [
+                ("a", "a", ""), ("a", "a_test", "rpctest"),
+                ("b", "b", "rpctest"), ("c", "c", "other"),
+                ("d", "d", "!rpctest"), ("e", "e", ""),
+            ]:
+                path = root / directory / (package + "_case_test.go")
+                path.parent.mkdir(exist_ok=True)
+                constraint = f"//go:build {tag}\n\n" if tag else ""
+                path.write_text(constraint + f"package {package}\n")
+            passed = [self.event("pass", "TestRead", "example/" + p) for p in "ab"]
+            options = ("--check-tag", "rpctest")
+            run, _ = self.invoke(passed, *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            for extra in ([], [self.event("pass", package="example/b")],
+                          [self.event("pass", "TestRead/sub", "example/b")]):
+                run, _ = self.invoke(passed[:1] + extra, *options, cwd=temp)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("example/b", run.stdout)
+            run, _ = self.invoke(passed, "--check-tag", "absent", cwd=temp)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertIn("No test packages", run.stdout)
 
 
 if __name__ == "__main__":

@@ -146,7 +146,7 @@ unit-cover:
 #? unit-race: Run unit race tests
 unit-race:
 	@$(call print, "Running unit race tests.")
-	$(EACH_MODULE) env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOTEST) -race -count=1 -test.timeout=20m ./...
+	$(EACH_MODULE) env CGO_ENABLED=1 GORACE="history_size=7 halt_on_error=1" $(GOTEST) -race -count=1 -test.timeout=20m ./...
 
 # =========
 # UTILITIES
