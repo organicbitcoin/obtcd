@@ -1709,7 +1709,7 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 			Code: btcjson.ErrRPCOutOfRange,
 			Message: fmt.Sprintf("The template time is after the "+
 				"maximum allowed time for a block - template "+
-				"time %v, maximum time %v", adjustedTime,
+				"time %v, maximum time %v", header.Timestamp,
 				maxTime),
 		}
 	}

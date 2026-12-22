@@ -20,6 +20,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type fixedGBTClock struct {
+	blockchain.MedianTimeSource
+	now time.Time
+}
+
+func (c fixedGBTClock) AdjustedTime() time.Time { return c.now }
+
+func TestGBTClockBoundary(t *testing.T) {
+	s := newPreviewRPC(t, 1, 0)
+	now := s.cfg.TimeSource.AdjustedTime()
+	state := newGbtWorkState(fixedGBTClock{s.cfg.TimeSource, now})
+	state.Lock()
+	defer state.Unlock()
+	require.NoError(t, state.updateBlockTemplate(s, true))
+	header := &state.template.Block.Header
+	limit := now.Add(time.Second * blockchain.MaxTimeOffsetSeconds)
+	header.Timestamp = limit
+	reply, err := state.blockTemplateResult(true, nil)
+	require.NoError(t, err)
+	require.Equal(t, limit.Unix(), reply.CurTime)
+	require.Equal(t, reply.CurTime, reply.MaxTime)
+
+	// Report the time of the cached work when the node clock moves back.
+	header.Timestamp = limit.Add(time.Second)
+	reply, err = state.blockTemplateResult(true, nil)
+	require.Nil(t, reply)
+	requireQueryCode(t, err, btcjson.ErrRPCOutOfRange)
+	require.ErrorContains(t, err, header.Timestamp.String())
+	require.ErrorContains(t, err, limit.String())
+}
+
 func templateScript(t *testing.T, reply *btcjson.GetBlockTemplateResult) []byte {
 	t.Helper()
 	raw, err := json.Marshal(reply)
