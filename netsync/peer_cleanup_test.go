@@ -26,6 +26,11 @@ func TestQueuedOrphanCleanup(t *testing.T) {
 	_, err := sm.txMemPool.ProcessTransaction(keep, true, false, 0)
 	require.NoError(t, err)
 	drop := reorgSpend(wire.OutPoint{Index: 2}, 50000)
+	// This child was already waiting for its parent from an independent
+	// source. Disconnecting the parent supplier must not discard it.
+	child := reorgSpend(wire.OutPoint{Hash: *drop.Hash()}, 40000)
+	_, err = sm.txMemPool.ProcessTransaction(child, true, false, 0)
+	require.NoError(t, err)
 	done := make(chan struct{}, 1)
 	sm.QueueTx(drop, peer, done)
 	peer.Disconnect()
@@ -42,6 +47,7 @@ func TestQueuedOrphanCleanup(t *testing.T) {
 	require.Empty(t, sm.peerStates)
 	require.Zero(t, len(sm.rejectedTxns))
 	require.True(t, sm.txMemPool.IsOrphanInPool(keep.Hash()))
+	require.True(t, sm.txMemPool.IsOrphanInPool(child.Hash()))
 	require.False(t, sm.txMemPool.HaveTransaction(drop.Hash()))
 }
 

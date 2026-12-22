@@ -264,7 +264,8 @@ func (mp *TxPool) RemoveOrphan(tx *btcutil.Tx) {
 }
 
 // RemoveOrphansByTag removes all orphan transactions tagged with the provided
-// identifier.
+// identifier and returns the number removed. Transactions from other
+// sources can still be resolved if the parent arrives from another peer.
 //
 // This function is safe for concurrent access.
 func (mp *TxPool) RemoveOrphansByTag(tag Tag) uint64 {
@@ -272,7 +273,7 @@ func (mp *TxPool) RemoveOrphansByTag(tag Tag) uint64 {
 	mp.mtx.Lock()
 	for _, otx := range mp.orphans {
 		if otx.tag == tag {
-			mp.removeOrphan(otx.tx, true)
+			mp.removeOrphan(otx.tx, false)
 			numEvicted++
 		}
 	}
