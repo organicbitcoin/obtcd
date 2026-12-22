@@ -451,15 +451,13 @@ type Peer struct {
 	connected     int32
 	disconnect    int32
 
-	conn net.Conn
-
-	// These fields are set at creation time and never modified, so they are
-	// safe to read from concurrently without a mutex.
-	addr    string
+	// Configuration and direction are fixed at creation.
 	cfg     Config
 	inbound bool
 
-	flagsMtx             sync.Mutex // protects the peer flags below
+	flagsMtx             sync.Mutex // protects connection setup and the peer flags below
+	conn                 net.Conn   // immutable once connected is set
+	addr                 string
 	na                   *wire.NetAddressV2
 	id                   int32
 	userAgent            string
@@ -510,7 +508,7 @@ type Peer struct {
 //
 // This function is safe for concurrent access.
 func (p *Peer) String() string {
-	return fmt.Sprintf("%s (%s)", p.addr, directionString(p.inbound))
+	return fmt.Sprintf("%s (%s)", p.Addr(), directionString(p.inbound))
 }
 
 // UpdateLastBlockHeight updates the last known block for the peer.
@@ -523,7 +521,7 @@ func (p *Peer) UpdateLastBlockHeight(newHeight int32) {
 		return
 	}
 	log.Tracef("Updating last block height of peer %v from %v to %v",
-		p.addr, p.lastBlock, newHeight)
+		p.Addr(), p.lastBlock, newHeight)
 	p.lastBlock = newHeight
 	p.statsMtx.Unlock()
 }
@@ -533,7 +531,7 @@ func (p *Peer) UpdateLastBlockHeight(newHeight int32) {
 //
 // This function is safe for concurrent access.
 func (p *Peer) UpdateLastAnnouncedBlock(blkHash *chainhash.Hash) {
-	log.Tracef("Updating last blk for peer %v, %v", p.addr, blkHash)
+	log.Tracef("Updating last blk for peer %v, %v", p.Addr(), blkHash)
 
 	p.statsMtx.Lock()
 	p.lastAnnouncedBlock = blkHash
@@ -622,9 +620,10 @@ func (p *Peer) NA() *wire.NetAddressV2 {
 //
 // This function is safe for concurrent access.
 func (p *Peer) Addr() string {
-	// The address doesn't change after initialization, therefore it is not
-	// protected by a mutex.
-	return p.addr
+	p.flagsMtx.Lock()
+	addr := p.addr
+	p.flagsMtx.Unlock()
+	return addr
 }
 
 // Inbound returns whether the peer is inbound.
@@ -2017,13 +2016,19 @@ func (p *Peer) Connected() bool {
 // function when the peer is already disconnected or in the process of
 // disconnecting will have no effect.
 func (p *Peer) Disconnect() {
-	if atomic.AddInt32(&p.disconnect, 1) != 1 {
+	p.flagsMtx.Lock()
+	if !atomic.CompareAndSwapInt32(&p.disconnect, 0, 1) {
+		p.flagsMtx.Unlock()
 		return
 	}
+	conn := p.conn
+	p.flagsMtx.Unlock()
 
 	log.Tracef("Disconnecting %s", p)
-	if atomic.LoadInt32(&p.connected) != 0 {
-		p.conn.Close()
+	if conn != nil {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Debugf("Closing peer connection: %v", err)
+		}
 	}
 	close(p.quit)
 }
@@ -2455,42 +2460,67 @@ func (p *Peer) start() error {
 	return nil
 }
 
-// AssociateConnection associates the given conn to the peer.   Calling this
-// function when the peer is already connected will have no effect.
+// AssociateConnection associates the given conn to the peer. Repeated
+// calls on an associated peer have no effect. If Disconnect wins before
+// the first handoff, the supplied socket is closed without negotiation.
 func (p *Peer) AssociateConnection(conn net.Conn) {
-	// Already connected?
-	if !atomic.CompareAndSwapInt32(&p.connected, 0, 1) {
+	if conn == nil {
 		return
 	}
 
-	p.conn = conn
-	p.timeConnected = time.Now()
-
-	if p.cfg.UsingV2Conn {
-		p.V2Transport.UseReadWriter(conn)
+	// Reserve the socket before calling its methods. Disconnect can
+	// interrupt initialization even if a connection method blocks.
+	p.flagsMtx.Lock()
+	if p.conn != nil {
+		p.flagsMtx.Unlock()
+		return
 	}
+	if atomic.LoadInt32(&p.disconnect) != 0 {
+		p.flagsMtx.Unlock()
+		_ = conn.Close()
+		return
+	}
+	p.conn = conn
+	p.flagsMtx.Unlock()
 
+	var addr string
+	var na *wire.NetAddressV2
 	if p.inbound {
 		remote := conn.RemoteAddr()
-
-		// Set up a NetAddress for the peer to be used with AddrManager.  We
-		// only do this inbound because outbound set this up at connection time
-		// and no point recomputing.
-		na, err := newNetAddress(remote, p.services)
+		legacy, err := newNetAddress(remote, p.Services())
 		if err != nil {
 			log.Errorf("Cannot create remote net address: %v", err)
 			p.Disconnect()
 			go p.drainOutput()
 			return
 		}
-
-		// Convert the NetAddress created above into NetAddressV2.
-		currentNa := wire.NetAddressV2FromBytes(
-			na.Timestamp, na.Services, na.IP, na.Port,
+		addr = remote.String()
+		na = wire.NetAddressV2FromBytes(
+			legacy.Timestamp, legacy.Services, legacy.IP, legacy.Port,
 		)
-		p.addr = remote.String()
-		p.na = currentNa
 	}
+
+	if p.cfg.UsingV2Conn {
+		p.V2Transport.UseReadWriter(conn)
+	}
+
+	// Publish one complete snapshot, using the same lock order as
+	// StatsSnapshot. No callbacks or socket operations run under either lock.
+	p.statsMtx.Lock()
+	p.flagsMtx.Lock()
+	if atomic.LoadInt32(&p.disconnect) != 0 {
+		p.flagsMtx.Unlock()
+		p.statsMtx.Unlock()
+		go p.drainOutput()
+		return
+	}
+	if p.inbound {
+		p.addr, p.na = addr, na
+	}
+	p.timeConnected = time.Now()
+	atomic.StoreInt32(&p.connected, 1)
+	p.flagsMtx.Unlock()
+	p.statsMtx.Unlock()
 
 	go func() {
 		if err := p.start(); err != nil {
