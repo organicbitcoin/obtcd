@@ -215,7 +215,7 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 
 	// Create the buckets for the expiry index
 	if err := createExpiryIndexBuckets(dbTx); err != nil {
-		return fmt.Errorf("failed to create expiry index buckets: %v", err)
+		return fmt.Errorf("failed to create expiry index buckets: %w", err)
 	}
 
 	// The manager's tip can be absent while the expiry database already
@@ -226,7 +226,7 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 	}
 	if version == 0 {
 		if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
-			return fmt.Errorf("failed to store index version: %v", err)
+			return fmt.Errorf("failed to store index version: %w", err)
 		}
 	} else if version != CurrentIndexVersion {
 		return nil
@@ -237,7 +237,7 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("failed to inspect index stats: %v", err)
+		return fmt.Errorf("failed to inspect index stats: %w", err)
 	}
 	if !statsInitialized {
 		if err := migrateIndexStats(dbTx); err != nil {
@@ -269,14 +269,14 @@ func (idx *ExpiryIndex) Init() error {
 		// Check index version compatibility
 		version, err := dbGetIndexVersion(dbTx)
 		if err != nil {
-			return fmt.Errorf("failed to get index version: %v", err)
+			return fmt.Errorf("failed to get index version: %w", err)
 		}
 		storedVersion = version
 
 		// Get the current tip height
 		indexTipHeight, err = checkedTipHeight(dbTx)
 		if err != nil {
-			return fmt.Errorf("failed to get tip height: %v", err)
+			return fmt.Errorf("failed to get tip height: %w", err)
 		}
 		if storedVersion == CurrentIndexVersion && indexTipHeight >= 0 {
 			return checkPublishedState(dbTx)
@@ -300,19 +300,19 @@ func (idx *ExpiryIndex) Init() error {
 			storedVersion, CurrentIndexVersion)
 		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
 		if err != nil {
-			return fmt.Errorf("failed to reset index for version upgrade: %v", err)
+			return fmt.Errorf("failed to reset index for version upgrade: %w", err)
 		}
 		err = idx.db.Update(func(dbTx database.Tx) error {
 			return dbPutIndexVersion(dbTx, CurrentIndexVersion)
 		})
 		if err != nil {
-			return fmt.Errorf("failed to store upgraded index version: %v", err)
+			return fmt.Errorf("failed to store upgraded index version: %w", err)
 		}
 		indexTipHeight = -1
 	}
 
 	if err := idx.ensurePersistedStats(); err != nil {
-		return fmt.Errorf("failed to initialize persisted index stats: %v", err)
+		return fmt.Errorf("failed to initialize persisted index stats: %w", err)
 	}
 
 	if err := idx.checkBIP30State(indexTipHeight); err != nil {
@@ -364,7 +364,7 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	// Load current accumulator state (represents Root_{n-1}).
 	mh, err := dbGetAccumulatorState(dbTx)
 	if err != nil {
-		return fmt.Errorf("failed to load accumulator: %v", err)
+		return fmt.Errorf("failed to load accumulator: %w", err)
 	}
 
 	// Validate the expiry commitment before processing (pre-state commitment).
@@ -395,7 +395,7 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 				op := &txIn.PreviousOutPoint
 
 				if err := idx.removeIndexedOutput(dbTx, op, mh, nil, nil); err != nil {
-					return fmt.Errorf("failed to disconnect txout %v: %v",
+					return fmt.Errorf("failed to disconnect txout %v: %w",
 						txIn.PreviousOutPoint, err)
 				}
 				spentCount++
@@ -423,7 +423,7 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 			mh.Add(computeEntryData(outpoint, expiryKey))
 
 			if err := idx.connectTxOut(dbTx, outpoint, blockHeight, txOut.Value); err != nil {
-				return fmt.Errorf("failed to connect txout %v: %v", outpoint, err)
+				return fmt.Errorf("failed to connect txout %v: %w", outpoint, err)
 			}
 			addedCount++
 		}
@@ -437,15 +437,15 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 
 	// Store updated accumulator (now represents Root_n).
 	if err := dbPutAccumulatorState(dbTx, mh); err != nil {
-		return fmt.Errorf("failed to store accumulator: %v", err)
+		return fmt.Errorf("failed to store accumulator: %w", err)
 	}
 	if err := dbPutAccumulatorTipHash(dbTx, block.Hash()); err != nil {
-		return fmt.Errorf("failed to store accumulator tip hash: %v", err)
+		return fmt.Errorf("failed to store accumulator tip hash: %w", err)
 	}
 
 	// Update the tip height
 	if err := dbPutTipHeightIndexed(dbTx, blockHeight); err != nil {
-		return fmt.Errorf("failed to update tip height: %v", err)
+		return fmt.Errorf("failed to update tip height: %w", err)
 	}
 
 	// Update our internal state
@@ -484,7 +484,7 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	// Load current accumulator state.
 	mh, err := dbGetAccumulatorState(dbTx)
 	if err != nil {
-		return fmt.Errorf("failed to load accumulator: %v", err)
+		return fmt.Errorf("failed to load accumulator: %w", err)
 	}
 
 	if idx.params.Net == wire.ObtcMainNet {
@@ -531,7 +531,7 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 			}
 
 			if err := idx.removeIndexedOutput(dbTx, outpoint, mh, block, msgTx.TxOut[voutIdx]); err != nil {
-				return fmt.Errorf("failed to disconnect txout %v: %v", outpoint, err)
+				return fmt.Errorf("failed to disconnect txout %v: %w", outpoint, err)
 			}
 		}
 
@@ -555,7 +555,7 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 				mh.Add(computeEntryData(op, expiryKey))
 
 				if err := idx.connectTxOut(dbTx, op, stxo.Height, stxo.Amount); err != nil {
-					return fmt.Errorf("failed to reconnect txout %v: %v",
+					return fmt.Errorf("failed to reconnect txout %v: %w",
 						txIn.PreviousOutPoint, err)
 				}
 			}
@@ -564,16 +564,16 @@ func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 
 	// Store rolled-back accumulator (now represents Root_{n-1}).
 	if err := dbPutAccumulatorState(dbTx, mh); err != nil {
-		return fmt.Errorf("failed to store accumulator: %v", err)
+		return fmt.Errorf("failed to store accumulator: %w", err)
 	}
 	prevHash := &block.MsgBlock().Header.PrevBlock
 	if err := dbPutAccumulatorTipHash(dbTx, prevHash); err != nil {
-		return fmt.Errorf("failed to store accumulator tip hash: %v", err)
+		return fmt.Errorf("failed to store accumulator tip hash: %w", err)
 	}
 
 	// Update the tip height
 	if err := dbPutTipHeightIndexed(dbTx, blockHeight-1); err != nil {
-		return fmt.Errorf("failed to update tip height: %v", err)
+		return fmt.Errorf("failed to update tip height: %w", err)
 	}
 
 	// Update our internal state
@@ -634,7 +634,7 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		var initialized bool
 		stats, initialized, err = dbGetIndexStats(dbTx)
 		if err != nil {
-			return fmt.Errorf("failed to load index stats: %v", err)
+			return fmt.Errorf("failed to load index stats: %w", err)
 		}
 		if !initialized {
 			return fmt.Errorf("persisted expiry index stats are not initialized")
@@ -647,7 +647,7 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		}
 		oldExpiryKey, err := decodeExpiryKey(existing)
 		if err != nil {
-			return fmt.Errorf("inconsistent index: invalid expiry mapping for outpoint %s: %v",
+			return fmt.Errorf("inconsistent index: invalid expiry mapping for outpoint %s: %w",
 				outpoint, err)
 		}
 		oldCompositeKey := encodeExpiryOutpointCompositeKey(oldExpiryKey, outpoint)
@@ -674,16 +674,16 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 			return fmt.Errorf("inconsistent index stats: cannot replace UTXO from zero count")
 		}
 		if err := outpointBucket.Delete(encodedOutpoint); err != nil {
-			return fmt.Errorf("failed to replace outpoint mapping: %v", err)
+			return fmt.Errorf("failed to replace outpoint mapping: %w", err)
 		}
 		if err := expiryBucket.Delete(oldCompositeKey); err != nil {
-			return fmt.Errorf("failed to replace expiry mapping: %v", err)
+			return fmt.Errorf("failed to replace expiry mapping: %w", err)
 		}
 		if err := reapOutpointBucket.Delete(encodedOutpoint); err != nil {
-			return fmt.Errorf("failed to replace outpoint REAP mapping: %v", err)
+			return fmt.Errorf("failed to replace outpoint REAP mapping: %w", err)
 		}
 		if err := reapBucket.Delete(existingReapKey); err != nil {
-			return fmt.Errorf("failed to replace REAP mapping: %v", err)
+			return fmt.Errorf("failed to replace REAP mapping: %w", err)
 		}
 		stats.totalUTXOs--
 		if !expiryPrefixExists(expiryBucket, oldExpiryKey) {
@@ -697,18 +697,18 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 	newExpiryKey := updateStats && !expiryPrefixExists(expiryBucket, expiryKey)
 
 	if err := outpointBucket.Put(encodedOutpoint, encodedExpiryKey); err != nil {
-		return fmt.Errorf("failed to store outpoint mapping: %v", err)
+		return fmt.Errorf("failed to store outpoint mapping: %w", err)
 	}
 
 	if err := expiryBucket.Put(compositeKey, emptyIndexValue); err != nil {
-		return fmt.Errorf("failed to store expiry mapping: %v", err)
+		return fmt.Errorf("failed to store expiry mapping: %w", err)
 	}
 
 	if err := reapBucket.Put(reapKey, emptyIndexValue); err != nil {
-		return fmt.Errorf("failed to store REAP strict mapping: %v", err)
+		return fmt.Errorf("failed to store REAP strict mapping: %w", err)
 	}
 	if err := reapOutpointBucket.Put(encodedOutpoint, reapKey); err != nil {
-		return fmt.Errorf("failed to store outpoint REAP strict mapping: %v", err)
+		return fmt.Errorf("failed to store outpoint REAP strict mapping: %w", err)
 	}
 
 	if updateStats {
@@ -717,7 +717,7 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 			stats.totalExpiryKeys++
 		}
 		if err := dbPutIndexStats(dbTx, stats); err != nil {
-			return fmt.Errorf("failed to update index stats: %v", err)
+			return fmt.Errorf("failed to update index stats: %w", err)
 		}
 	}
 
@@ -780,7 +780,7 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 
 	expiryKey, err := decodeExpiryKey(encodedExpiryKey)
 	if err != nil {
-		return fmt.Errorf("failed to decode expiry key: %v", err)
+		return fmt.Errorf("failed to decode expiry key: %w", err)
 	}
 	if createdIn != nil {
 		expected := idx.expiryParams.CalculateExpiryKey(createdIn.Height())
@@ -828,7 +828,7 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 
 	stats, initialized, err := dbGetIndexStats(dbTx)
 	if err != nil {
-		return fmt.Errorf("failed to load index stats: %v", err)
+		return fmt.Errorf("failed to load index stats: %w", err)
 	}
 	if !initialized {
 		return fmt.Errorf("persisted expiry index stats are not initialized")
@@ -838,16 +838,16 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 	}
 
 	if err := outpointBucket.Delete(encodedOutpoint); err != nil {
-		return fmt.Errorf("failed to delete outpoint mapping: %v", err)
+		return fmt.Errorf("failed to delete outpoint mapping: %w", err)
 	}
 	if err := expiryBucket.Delete(compositeKey); err != nil {
-		return fmt.Errorf("failed to delete expiry mapping: %v", err)
+		return fmt.Errorf("failed to delete expiry mapping: %w", err)
 	}
 	if err := reapOutpointBucket.Delete(encodedOutpoint); err != nil {
-		return fmt.Errorf("failed to delete outpoint REAP strict mapping: %v", err)
+		return fmt.Errorf("failed to delete outpoint REAP strict mapping: %w", err)
 	}
 	if err := reapBucket.Delete(reapKey); err != nil {
-		return fmt.Errorf("failed to delete REAP strict mapping: %v", err)
+		return fmt.Errorf("failed to delete REAP strict mapping: %w", err)
 	}
 
 	stats.totalUTXOs--
@@ -858,7 +858,7 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 		stats.totalExpiryKeys--
 	}
 	if err := dbPutIndexStats(dbTx, stats); err != nil {
-		return fmt.Errorf("failed to update index stats: %v", err)
+		return fmt.Errorf("failed to update index stats: %w", err)
 	}
 
 	if mh != nil {
@@ -1143,7 +1143,7 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 
 			expiryKey, outpoint, err := decodeExpiryOutpointCompositeKey(key)
 			if err != nil {
-				return fmt.Errorf("failed to decode expiry composite key: %v", err)
+				return fmt.Errorf("failed to decode expiry composite key: %w", err)
 			}
 			if expiryKey > toKey {
 				break
@@ -1335,7 +1335,7 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 		}
 		expiryKey, err := decodeExpiryKey(key[:expiryKeyEncodedSize])
 		if err != nil {
-			return stats, fmt.Errorf("failed to decode expiry key prefix: %v", err)
+			return stats, fmt.Errorf("failed to decode expiry key prefix: %w", err)
 		}
 		if !haveExpiry || expiryKey != lastExpiry {
 			stats.totalExpiryKeys++

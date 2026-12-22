@@ -191,12 +191,12 @@ func dbPutIndexStats(dbTx database.Tx, stats persistedIndexStats) error {
 	if err := dbPutIndexMeta(dbTx, keyStatsTotalUTXOs,
 		encodeStatsCounter(stats.totalUTXOs)); err != nil {
 
-		return fmt.Errorf("failed to store total UTXO count: %v", err)
+		return fmt.Errorf("failed to store total UTXO count: %w", err)
 	}
 	if err := dbPutIndexMeta(dbTx, keyStatsTotalExpiryKeys,
 		encodeStatsCounter(stats.totalExpiryKeys)); err != nil {
 
-		return fmt.Errorf("failed to store total expiry key count: %v", err)
+		return fmt.Errorf("failed to store total expiry key count: %w", err)
 	}
 	return nil
 }
@@ -254,31 +254,31 @@ func createExpiryIndexBuckets(dbTx database.Tx) error {
 	// Create meta bucket
 	_, err := meta.CreateBucketIfNotExists(bktExpiryMeta)
 	if err != nil {
-		return fmt.Errorf("failed to create expiry meta bucket: %v", err)
+		return fmt.Errorf("failed to create expiry meta bucket: %w", err)
 	}
 
 	// Create outpoint-to-expiry bucket
 	_, err = meta.CreateBucketIfNotExists(bktOutpoint2Expiry)
 	if err != nil {
-		return fmt.Errorf("failed to create outpoint-to-expiry bucket: %v", err)
+		return fmt.Errorf("failed to create outpoint-to-expiry bucket: %w", err)
 	}
 
 	// Create expiry-to-outpoints bucket
 	_, err = meta.CreateBucketIfNotExists(bktExpiry2Outpoints)
 	if err != nil {
-		return fmt.Errorf("failed to create expiry-to-outpoints bucket: %v", err)
+		return fmt.Errorf("failed to create expiry-to-outpoints bucket: %w", err)
 	}
 
 	// Create REAP strict candidate bucket.
 	_, err = meta.CreateBucketIfNotExists(bktReapStrictCandidates)
 	if err != nil {
-		return fmt.Errorf("failed to create REAP strict candidate bucket: %v", err)
+		return fmt.Errorf("failed to create REAP strict candidate bucket: %w", err)
 	}
 
 	// Create outpoint-to-REAP-strict bucket.
 	_, err = meta.CreateBucketIfNotExists(bktOutpoint2ReapStrict)
 	if err != nil {
-		return fmt.Errorf("failed to create outpoint-to-REAP-strict bucket: %v", err)
+		return fmt.Errorf("failed to create outpoint-to-REAP-strict bucket: %w", err)
 	}
 
 	return nil
@@ -291,23 +291,23 @@ func dropExpiryIndexBuckets(dbTx database.Tx) error {
 
 	// Drop all buckets in reverse order of creation
 	if err := meta.DeleteBucket(bktOutpoint2ReapStrict); err != nil {
-		return fmt.Errorf("failed to drop outpoint-to-REAP-strict bucket: %v", err)
+		return fmt.Errorf("failed to drop outpoint-to-REAP-strict bucket: %w", err)
 	}
 
 	if err := meta.DeleteBucket(bktReapStrictCandidates); err != nil {
-		return fmt.Errorf("failed to drop REAP strict candidate bucket: %v", err)
+		return fmt.Errorf("failed to drop REAP strict candidate bucket: %w", err)
 	}
 
 	if err := meta.DeleteBucket(bktExpiry2Outpoints); err != nil {
-		return fmt.Errorf("failed to drop expiry-to-outpoints bucket: %v", err)
+		return fmt.Errorf("failed to drop expiry-to-outpoints bucket: %w", err)
 	}
 
 	if err := meta.DeleteBucket(bktOutpoint2Expiry); err != nil {
-		return fmt.Errorf("failed to drop outpoint-to-expiry bucket: %v", err)
+		return fmt.Errorf("failed to drop outpoint-to-expiry bucket: %w", err)
 	}
 
 	if err := meta.DeleteBucket(bktExpiryMeta); err != nil {
-		return fmt.Errorf("failed to drop expiry meta bucket: %v", err)
+		return fmt.Errorf("failed to drop expiry meta bucket: %w", err)
 	}
 
 	return nil
