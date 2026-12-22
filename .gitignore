@@ -38,6 +38,7 @@ profile.tmp
 profile.cov
 coverage.txt
 btcec/coverage.txt
+btcec/coveralls.txt
 btcutil/coverage.txt
 btcutil/psbt/coverage.txt
 

@@ -11,10 +11,60 @@ import subprocess
 import tempfile
 import unittest
 
+from ci_coverage import report, statements
 from ci_go_test import module_directories
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class CoverageProfiles(unittest.TestCase):
+    def test_summarize_all_modules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for package, base in (("app", root), ("appcmd", root / "cmd")):
+                base.mkdir(exist_ok=True)
+                (base / "go.mod").write_text(f"module {package}\n\ngo 1.24.0\n")
+                (base / "a.go").write_text(f"package {package}\n")
+                (base / "coverage.txt").write_text(
+                    f"mode: atomic\n{package}/a.go:1.1,2.2 3 0\n"
+                    f"{package}/a.go:1.1,2.2 3 2\n{package}/a.go:3.1,4.2 1 0\n"
+                )
+            text = report(root)
+            self.assertIn("| `cmd` | 3 | 4 | 75.00% |", text)
+            self.assertIn("| **Total** | 6 | 8 | **75.00%** |", text)
+            (root / "cmd/coverage.txt").unlink()
+            with self.assertRaises(FileNotFoundError):
+                report(root)
+
+    def test_source_file_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="module with spaces ") as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "a.go").write_text("package sample\nfunc A() int { return 1 }\n")
+            (root / "types.go").write_text("package sample\ntype T struct{}\n")
+            (root / "tag.go").write_text("//go:build rpctest\n\npackage sample\nfunc T1() {}\n")
+            profile = root / "coverage.txt"
+            row = "mode: atomic\nsample/a.go:2.14,2.26 1 1\n"
+            profile.write_text(row)
+            self.assertIn("100.00%", report(root))
+            profile.write_text(row + "sample/old.go:1.1,2.1 1 1\n")
+            with self.assertRaisesRegex(ValueError, "unexpected source sample/old.go"):
+                report(root)
+            profile.write_text(row)
+            (root / "b.go").write_text("package sample\nfunc B() int { return 2 }\n")
+            with self.assertRaisesRegex(ValueError, "missing coverage for sample/b.go"):
+                report(root)
+
+    def test_reject_incomplete_or_unrelated_profiles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "coverage.txt"
+            for row in ("", "mode: set", "pkg/x.go:1.1,2.1 1",
+                        "dependency/x.go:1.1,2.1 1 1",
+                        "pkg/x.go:1.1,2.1 1 1\npkg/x.go:1.1,2.1 2 0"):
+                with self.subTest(row=row), self.assertRaises(ValueError):
+                    path.write_text("mode: atomic\n" + row)
+                    statements(path, {"pkg/x.go": "x.go"})
 
 
 class ModuleCommands(unittest.TestCase):
@@ -28,14 +78,30 @@ class ModuleCommands(unittest.TestCase):
             (self.root / path).mkdir(parents=True, exist_ok=True)
             (self.root / path / "go.mod").touch()
         shutil.copy(ROOT / "Makefile", self.root)
-        for script in ("tidy_modules.sh", "for_each_go_module.sh"):
+        for script in ("tidy_modules.sh", "for_each_go_module.sh", "ci_go_test.py"):
             shutil.copy(ROOT / "scripts" / script, self.root / "scripts")
         go = self.root / "go"
         go.write_text("""#!/bin/bash
 if [[ $1 == env ]]; then exit 0; fi
+if [[ $1 == list ]]; then
+    if [[ $PWD == "$TEST_ROOT" && " $* " == *" -tags=rpctest "* ]]; then
+        echo 'sample node_test.go'
+    fi
+    exit 0
+fi
+if [[ " $* " == *" -list "* ]]; then
+    echo '{"Action":"output","Output":"TestOBTCChainSnapshotRPC","Package":"sample"}'
+    exit 0
+fi
+if [[ " $* " == *" -tags=rpctest "* ]]; then
+    echo '{"Action":"pass","Test":"TestOBTCChainSnapshotRPC","Package":"sample"}'
+    echo "$*" >> "$TEST_ROOT/tagged"
+    exit 0
+fi
 echo "$PWD" >> "$TEST_LOG"
 if [[ $PWD == "$FAIL_AT" ]]; then exit 23; fi
 if [[ " $* " == *" -coverprofile=coverage.txt "* ]]; then
+    [[ " $* " == *" -coverpkg=./... "* ]] || exit 24
     echo 'github.com/btcsuite/btcd/btcec/v2/example.go:1.1,2.1 1 1' > coverage.txt
 fi
 """, encoding="utf-8")
@@ -45,7 +111,7 @@ fi
         self.log.write_text("", encoding="utf-8")
         env = dict(
             os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
-            TEST_LOG=str(self.log), FAIL_AT=fail,
+            TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
         )
         result = subprocess.run(
             command, cwd=self.root, env=env, text=True, stdout=subprocess.PIPE,
@@ -69,16 +135,32 @@ fi
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(visits[-1], "btcutil/psbt")
 
+    def test_unit_includes_default_and_tagged_tests(self):
+        result, visits = self.invoke(["make", "unit"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertCountEqual(visits, self.modules)
+        tagged = (self.root / "tagged").read_text().splitlines()
+        self.assertEqual(len(tagged), 1)
+        self.assertIn("-p 1 -tags=rpctest", tagged[0])
+        self.assertIn("Verified 1 top-level tests", result.stdout)
+        (self.root / "tagged").unlink()
+        result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "tagged").exists())
+
     def test_coverage_paths_and_cleanup(self):
         result, _ = self.invoke(["make", "unit-cover"])
         self.assertEqual(result.returncode, 0, result.stdout)
         for module in self.modules:
             profile = (self.root / module / "coverage.txt").read_text()
-            self.assertEqual("/btcec/v2/" in profile, module != "btcec")
-            self.assertIn("/btcec/", profile)
+            self.assertIn("/btcec/v2/", profile)
+        upload = self.root / "btcec/coveralls.txt"
+        self.assertIn("/btcec/example.go", upload.read_text())
+        self.assertNotIn("/btcec/v2/", upload.read_text())
         result, _ = self.invoke(["make", "clean"])
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(any(self.root.rglob("coverage.txt*")))
+        self.assertFalse(upload.exists())
 
     def test_missing_manifest(self):
         (self.root / "scripts/validation/go.mod").unlink()

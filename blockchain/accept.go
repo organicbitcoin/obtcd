@@ -17,11 +17,12 @@ import (
 // before adding it.  The block is expected to have already gone through
 // ProcessBlock before calling this function with it.
 //
+// The node is non-nil only when resuming a previously stored block.
 // The flags are also passed to checkBlockContext and connectBestChain.  See
 // their documentation for how the flags modify their behavior.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags) (bool, error) {
+func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags, node *blockNode) (bool, error) {
 	// The height of this block is one more than the referenced previous
 	// block.
 	prevHash := &block.MsgBlock().Header.PrevBlock
@@ -44,41 +45,42 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags)
 		return false, err
 	}
 
-	// Insert the block into the database if it's not already there.  Even
-	// though it is possible the block will ultimately fail to connect, it
-	// has already passed all proof-of-work and validity tests which means
-	// it would be prohibitively expensive for an attacker to fill up the
-	// disk with a bunch of blocks that fail to connect.  This is necessary
-	// since it allows block download to be decoupled from the much more
-	// expensive connection logic.  It also has some other nice properties
-	// such as making blocks that never become part of the main chain or
-	// blocks that fail to connect available for further analysis.
-	err = b.db.Update(func(dbTx database.Tx) error {
-		return dbStoreBlock(dbTx, block)
-	})
-	if err != nil {
-		return false, err
-	}
-
-	// Create a new block node for the block and add it to the node index. Even
-	// if the block ultimately gets connected to the main chain, it starts out
-	// on a side chain.
-	blockHeader := &block.MsgBlock().Header
-	newNode := newBlockNode(blockHeader, prevNode)
-	newNode.status = statusDataStored
-
-	b.index.AddNode(newNode)
-	err = b.index.flushToDB()
-	if err != nil {
-		return false, err
+	// Reuse a pending node on retry. Descendants can already point to it.
+	if node == nil {
+		// Persist the data and its index row together. Publish the node only
+		// after commit, so a failed write cannot suppress a later retry as
+		// a duplicate. The block may still end up on a side chain.
+		node = newBlockNode(&block.MsgBlock().Header, prevNode)
+		node.status = statusDataStored
+		err = b.db.Update(func(dbTx database.Tx) error {
+			if err := dbStoreBlock(dbTx, block); err != nil {
+				return err
+			}
+			return dbStoreBlockNode(dbTx, node)
+		})
+		if err != nil {
+			return false, err
+		}
+		b.index.Lock()
+		b.index.addNode(node)
+		b.index.Unlock()
 	}
 
 	// Connect the passed block to the chain while respecting proper chain
 	// selection according to the chain with the most proof of work.  This
 	// also handles validation of the transaction scripts.
-	isMainChain, err := b.connectBestChain(newNode, block, flags)
+	isMainChain, err := b.connectBestChain(node, block, flags)
 	if err != nil {
-		return false, err
+		if !b.bestChain.Contains(node) {
+			return false, err
+		}
+		// The separate UTXO cache flush failed after the chain commit.
+		// Publish the acceptance exactly once, but stop further writes.
+		// The parent is now a duplicate, so release its immediate
+		// children for redelivery. Their own descendants stay queued.
+		for len(b.prevOrphans[node.hash]) > 0 {
+			b.removeOrphanBlock(b.prevOrphans[node.hash][0])
+		}
 	}
 
 	// Notify the caller that the new block was accepted into the block
@@ -90,5 +92,5 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags)
 		b.sendNotification(NTBlockAccepted, block)
 	}()
 
-	return isMainChain, nil
+	return isMainChain, err
 }

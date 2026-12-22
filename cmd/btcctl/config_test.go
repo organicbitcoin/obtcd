@@ -5,8 +5,11 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg"
@@ -146,7 +149,7 @@ func TestNetworkConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			flags := append([]string{"--configfile=" + path}, tc.flags...)
-			cfg, args, err := loadConfig(append(flags, "getblockhash", "1"))
+			cfg, args, err := loadConfig(append(flags, "getblockhash", "1"), io.Discard, io.Discard)
 			if tc.want == "" {
 				require.Error(t, err)
 				return
@@ -157,4 +160,111 @@ func TestNetworkConfig(t *testing.T) {
 			require.Equal(t, filepath.Join(dir, "ca.cert"), cfg.RPCCert)
 		})
 	}
+}
+
+func TestInformationalCommands(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "no-config")
+	for _, flag := range []string{"-h", "--help", "-V", "--version", "-l", "--listcommands"} {
+		t.Run(flag, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+			status := run([]string{"--configfile=" + path, flag}, nil, &out, &diagnostics)
+			require.Zero(t, status)
+			require.Empty(t, diagnostics.String())
+			require.NoFileExists(t, path)
+			text := out.String()
+			switch flag {
+			case "-h", "--help":
+				require.Equal(t, 1, strings.Count(text, "Usage:"))
+				require.Contains(t, text, "--obtcregtest")
+				require.Contains(t, text, "standard input")
+			case "-V", "--version":
+				require.Contains(t, text, "version "+version())
+			default:
+				chain, wallet, found := strings.Cut(text, "Wallet Server Commands (--wallet):")
+				require.True(t, found)
+				require.Contains(t, chain, "getblockhash")
+				require.Contains(t, wallet, "getbalance")
+				require.NotContains(t, chain, "getbalance")
+				require.NotContains(t, text, "notifyblocks")
+			}
+		})
+	}
+}
+
+func TestExplicitConfigReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bad.conf")
+	require.NoError(t, os.WriteFile(path, []byte("unknown-option=yes\n"), 0600))
+	missing := filepath.Join(dir, "missing.conf")
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"directory", dir, "is a directory"},
+		{"missing", missing, missing},
+		{"parent file", filepath.Join(path, "child"), "child"},
+		{"unknown setting", path, "unknown-option"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+			code := run([]string{"-C", tc.path, "getblockcount"}, nil, &out, &diagnostics)
+			require.Equal(t, 1, code)
+			require.Empty(t, out.String())
+			require.Contains(t, diagnostics.String(), tc.want)
+			require.Equal(t, 1, strings.Count(diagnostics.String(), "Failed to load config"))
+			require.NoFileExists(t, missing)
+		})
+	}
+}
+
+func TestConfigPathAndOverrides(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BTCCTL_TEST_DIR", dir)
+	original := btcctlHomeDir
+	btcctlHomeDir = filepath.Join(dir, "cli")
+	t.Cleanup(func() { btcctlHomeDir = original })
+	path := filepath.Join(dir, "node.conf")
+	require.NoError(t, os.WriteFile(path, []byte("obtcregtest=1\nrpcserver=localhost\n"), 0600))
+	for _, name := range []string{"~/node.conf", "$BTCCTL_TEST_DIR/node.conf"} {
+		c, args, err := loadConfig([]string{"--configfile=" + name, "--rpcserver=[::1]", "getblockcount"},
+			io.Discard, io.Discard)
+		require.NoError(t, err)
+		require.Equal(t, path, c.ConfigFile)
+		require.Equal(t, "[::1]:29528", c.RPCServer)
+		require.Equal(t, []string{"getblockcount"}, args)
+	}
+	var out, diagnostics bytes.Buffer
+	require.Equal(t, 1, run([]string{"-C", path, "--bad-option"}, nil, &out, &diagnostics))
+	require.Empty(t, out.String())
+	require.Contains(t, diagnostics.String(), "bad-option")
+}
+
+func TestInformationalOutputFailure(t *testing.T) {
+	for _, flag := range []string{"-h", "-l", "-V"} {
+		var diagnostics bytes.Buffer
+		code := run([]string{flag}, nil, failedOutput{}, &diagnostics)
+		require.Equal(t, 1, code)
+		require.Contains(t, diagnostics.String(), io.ErrClosedPipe.Error())
+		require.NotContains(t, diagnostics.String(), "load config")
+	}
+	var out, diagnostics bytes.Buffer
+	path := filepath.Join(t.TempDir(), "missing")
+	code := run([]string{"--unknown-option", "-C", path, "--version"}, nil, &out, &diagnostics)
+	require.Equal(t, 1, code)
+	require.Contains(t, diagnostics.String(), "unknown-option")
+	require.Empty(t, out.String())
+	require.NoFileExists(t, path)
+}
+
+func TestRunConfiguredNode(t *testing.T) {
+	node, requests := rpcFixture(t, 200, `{"id":1,"result":"block-at-seven"}`)
+	path := filepath.Join(t.TempDir(), "client.conf")
+	require.NoError(t, os.WriteFile(path, []byte("obtcregtest=1\nnotls=1\nrpcserver=localhost\n"), 0600))
+	var out, diagnostics bytes.Buffer
+	code := run([]string{"-C", path, "--rpcserver=" + node.RPCServer, "getblockhash", "-"},
+		strings.NewReader("7\n"), &out, &diagnostics)
+	require.Zero(t, code, diagnostics.String())
+	require.Empty(t, diagnostics.String())
+	require.Equal(t, "block-at-seven\n", out.String())
+	require.Len(t, requests, 1)
+	require.JSONEq(t, `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[7]}`, <-requests)
 }

@@ -6,8 +6,13 @@
 package blockchain
 
 import (
+	"errors"
 	"fmt"
 )
+
+// ErrReorganizationChanged reports that a notification allowed a concurrent
+// chain update to supersede the verified detach or attach sequence.
+var ErrReorganizationChanged = errors.New("chain changed during reorganization")
 
 // DeploymentError identifies an error that indicates a deployment ID was
 // specified that does not exist.

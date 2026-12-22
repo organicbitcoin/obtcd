@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The OBTC developers
 # Use of this source code is governed by an ISC license.
 
-"""Render go test -json output and require actual test execution on Linux CI."""
+"""Run tagged suites and verify go test -json results against Go's inventory."""
 
 import argparse
 from collections import Counter
@@ -14,22 +14,26 @@ import subprocess
 import sys
 
 
-def test_files(tag):
+def test_files(module, tag):
     """Map import paths to the test files selected by the Go build rules."""
     template = '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}'
     listing = subprocess.check_output(
         ["go", "list", "-mod=readonly", "-tags=" + tag, "-f", template, "./..."],
-        text=True,
+        cwd=module, text=True,
     )
     return {path: set(files) for path, *files in map(str.split, listing.splitlines())}
 
 
 def tagged_packages(tag):
-    default = test_files("")
-    return {
-        path for path, files in test_files(tag).items()
-        if files - default.get(path, set())
-    }
+    """Include nested modules even when they have no default test files."""
+    for module in sorted(module_directories(Path.cwd())):
+        default = test_files(module, "")
+        packages = sorted(
+            path for path, files in test_files(module, tag).items()
+            if files - default.get(path, set())
+        )
+        if packages:
+            yield module, packages
 
 
 def module_directories(root):
@@ -44,6 +48,23 @@ def module_directories(root):
     return {
         str(p.parent) for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
     }
+
+
+def run_tagged(tag):
+    """Run node harness packages serially and stream a module-labelled report."""
+    found = False
+    for module, packages in tagged_packages(tag):
+        found = True
+        print("Go module", module, flush=True)
+        command = ["go", "test", "-mod=readonly", "-p", "1", "-tags=" + tag,
+                   "-count=1", "-timeout=20m", "-json", *packages]
+        result = subprocess.run(command, cwd=module)
+        if result.returncode:
+            return result.returncode
+    if not found:
+        print("No test packages found for tag", tag, file=sys.stderr)
+        return 1
+    return 0
 
 
 def listed_tests(module, packages, *flags):
@@ -73,7 +94,13 @@ def main():
                        help="verify every selected top-level test in every Go module")
     scope.add_argument("--check-tag", metavar="TAG",
                        help="require tests in every package that gains tests under TAG")
+    scope.add_argument("--run-tag", metavar="TAG",
+                       help="emit go test -json for all packages that gain tests under TAG")
     args = parser.parse_args()
+    if args.run_tag:
+        if args.require:
+            parser.error("--require belongs on the report checker")
+        return run_tagged(args.run_tag)
     missing = set(args.require)
     observed = Counter()
     running = set()
@@ -86,6 +113,9 @@ def main():
             sys.stdout.write(line)
             if line.startswith("Go module "):
                 module = line.strip().removeprefix("Go module ")
+                if module in modules:
+                    print("Repeated Go module", module, file=sys.stderr)
+                    failed += 1
                 modules[module] = 0
             continue
 
@@ -95,10 +125,11 @@ def main():
         action = event.get("Action")
         name = event.get("Test")
         package = event.get("Package")
+        key = (module or ".", package, name)
         if action in ("start", "run"):
-            running.add((package, name))
+            running.add(key)
         elif action in ("pass", "fail", "skip"):
-            running.discard((package, name))
+            running.discard(key)
         if action in ("fail", "build-fail"):
             failed += 1
         # The Go tool also reports a skip for packages with no test files.
@@ -112,7 +143,7 @@ def main():
                 subtests += 1
             else:
                 passed += 1
-                # Go suffixes duplicate names in internal and external tests.
+                # Count internal and external tests even when names coincide.
                 observed[(module or ".", package, name.split("#", 1)[0])] += 1
                 missing.discard(name)
                 if module:
@@ -134,17 +165,22 @@ def main():
                 empty.append(directory)
             expected.update(tests)
     if args.check_tag:
-        packages = tagged_packages(args.check_tag)
-        if not packages:
+        selected = dict(tagged_packages(args.check_tag))
+        if not selected:
             print("No test packages found for tag", args.check_tag, file=sys.stderr)
             return 1
-        expected = listed_tests(".", sorted(packages), "-tags=" + args.check_tag)
-        empty.extend(sorted(packages - {pkg for _, pkg, _ in observed}))
+        for directory, packages in selected.items():
+            expected.update(listed_tests(directory, packages, "-tags=" + args.check_tag))
+            seen = {pkg for mod, pkg, _ in observed if mod == directory}
+            empty.extend(sorted(set(packages) - seen))
 
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
-    if expected and not omitted:
+    unexpected = observed - expected if args.check_modules or args.check_tag else Counter()
+    for directory, package, name in sorted(unexpected):
+        print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
+    if expected and not omitted and not unexpected:
         report += f" Verified {sum(expected.values())} top-level tests against go test -list."
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -152,15 +188,16 @@ def main():
         with open(summary, "a", encoding="utf-8") as output:
             print(report, file=output)
 
-    for package, name in sorted(running, key=str):
-        print("Missing result for", package, name or "(package)", file=sys.stderr)
+    for directory, package, name in sorted(running, key=str):
+        print("Missing result for", package, name or "(package)", "in module", directory, file=sys.stderr)
     if empty:
         print("No tests passed in", *empty, file=sys.stderr)
     if missing:
         print("Missing required tests", *sorted(missing), file=sys.stderr)
     if not passed:
         print("No top-level Go tests passed", file=sys.stderr)
-    return 1 if failed or skipped or missing or omitted or empty or running or not passed else 0
+    incomplete = failed or skipped or missing or omitted or unexpected or empty or running
+    return 1 if incomplete or not passed else 0
 
 
 if __name__ == "__main__":

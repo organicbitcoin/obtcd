@@ -64,6 +64,7 @@ type devnetOutputMeta struct {
 	TxID         string
 	Vout         uint32
 	IsCoinbase   bool
+	Spent        bool
 }
 
 type devnetReapHistoryData struct {
@@ -189,6 +190,9 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 		}
 
 		for i, tx := range block.Txs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if block.Height < int64(expiryParams.EnableAtHeight) {
 				break
 			}
@@ -324,6 +328,10 @@ func previewExpiryPage(ctx context.Context, candidates []blockchain.ReapPrefixCa
 	p reap.REAPParams, tip, activationHeight int32) (expiryPreview, error) {
 
 	var result expiryPreview
+	// Even before activation a preview sorts the page in place.
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	byOutPoint := make(map[wire.OutPoint]int, len(candidates))
 	for i, c := range candidates {
 		byOutPoint[c.OutPoint] = i
@@ -334,6 +342,9 @@ func previewExpiryPage(ctx context.Context, candidates []blockchain.ReapPrefixCa
 		result.order[i] = byOutPoint[c.OutPoint]
 	}
 	next := int64(tip) + 1
+	if err := ctx.Err(); err != nil {
+		return expiryPreview{}, err
+	}
 	if next > math.MaxInt32 || next < int64(activationHeight) {
 		return result, nil
 	}
@@ -429,10 +440,16 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 		return nil, err
 	}
 	for i, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		meta, ok := state.Outputs[c.OutPoint]
 		r := result.ExpiringUTXOs[i]
 		if !ok || meta.Amount != c.Amount || uint64(meta.CreateHeight) != r.CreateHeight {
 			return nil, fmt.Errorf("expiry row does not match source output %s", c.OutPoint)
+		}
+		if meta.Spent {
+			return nil, fmt.Errorf("expiry row refers to an already spent output %s", c.OutPoint)
 		}
 		report.ScanRows = append(report.ScanRows, &devnetExpiryIndexRow{
 			ScanRank: i + 1, OutPoint: c.OutPoint.String(), TxID: r.TxID, Vout: r.Vout,
@@ -480,6 +497,9 @@ func (s *rpcDevnetDiagnosticsSource) stateAtTip(ctx context.Context, caller *jso
 	s.mu.RLock()
 	cached := s.cache[key]
 	s.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if cached != nil && cached.BestHash == tip.hash && cached.BestHeight == tip.height {
 		return cached, nil
 	}
@@ -498,10 +518,13 @@ func (s *rpcDevnetDiagnosticsSource) stateAtTip(ctx context.Context, caller *jso
 
 	// Do not replace a snapshot published by another reader during the scan.
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.cache[key] == cached {
 		s.cache[key] = state
 	}
-	s.mu.Unlock()
 	return state, nil
 }
 
@@ -553,6 +576,17 @@ func buildChainState(ctx context.Context, caller rpcCaller, tip diagnosticTip, p
 		for txIndex, tx := range block.Txs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			// REAP history needs spent output details. Only unspent
+			// entries may appear on the current expiry page.
+			if txIndex != 0 {
+				for _, input := range tx.TxIn {
+					op := input.PreviousOutPoint
+					if meta, ok := state.Outputs[op]; ok {
+						meta.Spent = true
+						state.Outputs[op] = meta
+					}
+				}
 			}
 			id := tx.TxHash()
 			txID := id.String()
@@ -785,6 +819,25 @@ func parseExpiryLimit(raw string) (int, error) {
 	return value, nil
 }
 
+// A negative height denotes an omitted parameter. The two dashboards
+// supply different defaults once the selected node is known.
+func parseExpiryQuery(startRaw, endRaw, limitRaw string) (start, end int32, limit int, err error) {
+	start, err = parseExpiryHeight(startRaw, -1)
+	if err != nil {
+		return
+	}
+	end, err = parseExpiryHeight(endRaw, -1)
+	if err != nil {
+		return
+	}
+	if end >= 0 && end < start {
+		err = fmt.Errorf("end height must be greater than or equal to start height")
+		return
+	}
+	limit, err = parseExpiryLimit(limitRaw)
+	return
+}
+
 func (s *devnetServer) handleReapHTML(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/reap" {
 		http.NotFound(w, r)
@@ -870,9 +923,8 @@ func (s *devnetServer) handleExpiryIndexHTML(w http.ResponseWriter, r *http.Requ
 		selectedNode = manifest.Nodes[0].Name
 	}
 
-	startHeight, startErr := parseExpiryHeight(startRaw, 0)
-	endHeight, endErr := parseExpiryHeight(endRaw, -1)
-	limit, limitErr := parseExpiryLimit(limitRaw)
+	startHeight, endHeight, limit, queryErr := parseExpiryQuery(startRaw, endRaw, limitRaw)
+	startHeight = max(startHeight, 0)
 
 	view := struct {
 		RefreshSeconds int
@@ -895,12 +947,8 @@ func (s *devnetServer) handleExpiryIndexHTML(w http.ResponseWriter, r *http.Requ
 	}
 
 	switch {
-	case startErr != nil:
-		view.Error = startErr.Error()
-	case endErr != nil:
-		view.Error = endErr.Error()
-	case limitErr != nil:
-		view.Error = limitErr.Error()
+	case queryErr != nil:
+		view.Error = queryErr.Error()
 	case len(manifest.Nodes) > 0 && selectedNode != "":
 		node, err := findDevnetNode(manifest.Nodes, selectedNode)
 		if err != nil {
@@ -919,7 +967,7 @@ func (s *devnetServer) handleExpiryIndexHTML(w http.ResponseWriter, r *http.Requ
 	if view.EndValue == "" && view.Result != nil {
 		view.EndValue = strconv.FormatInt(int64(view.Result.EndHeight), 10)
 	}
-	if view.LimitValue == "" {
+	if view.LimitValue == "" && limit > 0 {
 		view.LimitValue = strconv.Itoa(limit)
 	}
 

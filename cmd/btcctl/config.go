@@ -40,7 +40,7 @@ var (
 
 // listCommands categorizes and lists all of the usable commands along with
 // their one-line usage.
-func listCommands() {
+func listCommands(out io.Writer) error {
 	const (
 		categoryChain uint8 = iota
 		categoryWallet
@@ -83,12 +83,19 @@ func listCommands() {
 	categoryTitles[categoryChain] = "Chain Server Commands:"
 	categoryTitles[categoryWallet] = "Wallet Server Commands (--wallet):"
 	for category := uint8(0); category < numCategories; category++ {
-		fmt.Println(categoryTitles[category])
-		for _, usage := range categorized[category] {
-			fmt.Println(usage)
+		if _, err := fmt.Fprintln(out, categoryTitles[category]); err != nil {
+			return err
 		}
-		fmt.Println()
+		for _, usage := range categorized[category] {
+			if _, err := fmt.Fprintln(out, usage); err != nil {
+				return err
+			}
+		}
+		if _, err := fmt.Fprintln(out); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // config defines the configuration options for btcctl.
@@ -243,7 +250,7 @@ func cleanAndExpandPath(path string) string {
 // The above results in functioning properly without any config settings
 // while still allowing the user to override settings with config files and
 // command line options.  Command line options always take precedence.
-func loadConfig(args []string) (*config, []string, error) {
+func loadConfig(args []string, out, stderr io.Writer) (*config, []string, error) {
 	// Default config.
 	cfg := config{
 		ConfigFile: defaultConfigFile,
@@ -252,22 +259,20 @@ func loadConfig(args []string) (*config, []string, error) {
 	}
 
 	// Pre-parse the command line options to see if an alternative config
-	// file, the version flag, or the list commands flag was specified.  Any
-	// errors aside from the help message error can be ignored here since
-	// they will be caught by the final parse below.
+	// file, the version flag, or the list commands flag was specified.
+	// Stop on an option error before touching any configuration file.
 	preCfg := cfg
-	preParser := flags.NewParser(&preCfg, flags.HelpFlag)
+	preParser := flags.NewParser(&preCfg, flags.Default&^flags.PrintErrors)
 	_, err := preParser.ParseArgs(args)
 	if err != nil {
 		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			fmt.Fprintln(os.Stderr, err)
-			fmt.Fprintln(os.Stderr, "")
-			fmt.Fprintln(os.Stderr, "The special parameter `-` "+
+			_, writeErr := fmt.Fprintf(out, "%s\n\nThe special parameter `-` "+
 				"indicates that a parameter should be read "+
 				"from the\nnext unread line from standard "+
-				"input.")
-			return nil, nil, err
+				"input.\n", err)
+			return nil, nil, commandResult(writeErr)
 		}
+		return nil, nil, err
 	}
 
 	// Show the version and exit if the version flag was specified.
@@ -275,18 +280,24 @@ func loadConfig(args []string) (*config, []string, error) {
 	appName = strings.TrimSuffix(appName, filepath.Ext(appName))
 	usageMessage := fmt.Sprintf("Use %s -h to show options", appName)
 	if preCfg.ShowVersion {
-		fmt.Println(appName, "version", version())
-		os.Exit(0)
+		_, err := fmt.Fprintln(out, appName, "version", version())
+		return nil, nil, commandResult(err)
 	}
 
 	// Show the available commands and exit if the associated flag was
 	// specified.
 	if preCfg.ListCommands {
-		listCommands()
-		os.Exit(0)
+		return nil, nil, commandResult(listCommands(out))
 	}
 
-	if _, err := os.Stat(preCfg.ConfigFile); os.IsNotExist(err) {
+	explicit := preParser.FindOptionByLongName("configfile").IsSet()
+	path := preCfg.ConfigFile
+	if explicit {
+		path = cleanAndExpandPath(path)
+	}
+	info, statErr := os.Stat(path)
+	switch {
+	case !explicit && os.IsNotExist(statErr):
 		// Use config file for RPC server to create default btcctl config
 		var serverConfigPath string
 		if preCfg.Wallet {
@@ -295,32 +306,32 @@ func loadConfig(args []string) (*config, []string, error) {
 			serverConfigPath = filepath.Join(btcdHomeDir, "btcd.conf")
 		}
 
-		err := createDefaultConfigFile(preCfg.ConfigFile, serverConfigPath)
+		err := createDefaultConfigFile(path, serverConfigPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating a default config file: %v\n", err)
+			fmt.Fprintf(stderr, "Error creating a default config file: %v\n", err)
 		}
+	case statErr != nil:
+		return nil, nil, statErr
+	case info.IsDir():
+		return nil, nil, fmt.Errorf("config file %s is a directory", path)
 	}
 
 	// Load additional config from file.
-	parser := flags.NewParser(&cfg, flags.Default)
-	err = flags.NewIniParser(parser).ParseFile(preCfg.ConfigFile)
+	parser := flags.NewParser(&cfg, flags.Default&^flags.PrintErrors)
+	err = flags.NewIniParser(parser).ParseFile(path)
 	if err != nil {
-		if _, ok := err.(*os.PathError); !ok {
-			fmt.Fprintf(os.Stderr, "Error parsing config file: %v\n",
-				err)
-			fmt.Fprintln(os.Stderr, usageMessage)
-			return nil, nil, err
+		// Only the optional, initially absent default can be skipped.
+		if explicit || !os.IsNotExist(statErr) || !os.IsNotExist(err) {
+			return nil, nil, fmt.Errorf("error parsing config file: %w\n%s", err, usageMessage)
 		}
 	}
 
 	// Parse command line options again to ensure they take precedence.
 	remainingArgs, err := parser.ParseArgs(args)
 	if err != nil {
-		if e, ok := err.(*flags.Error); !ok || e.Type != flags.ErrHelp {
-			fmt.Fprintln(os.Stderr, usageMessage)
-		}
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w\n%s", err, usageMessage)
 	}
+	cfg.ConfigFile = path
 
 	// default network is mainnet
 	network := &chaincfg.MainNetParams
@@ -368,7 +379,6 @@ func loadConfig(args []string) (*config, []string, error) {
 		str := "%s: Multiple network params can't be used " +
 			"together -- choose one"
 		err := fmt.Errorf(str, "loadConfig")
-		fmt.Fprintln(os.Stderr, err)
 		return nil, nil, err
 	}
 

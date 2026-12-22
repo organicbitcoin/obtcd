@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
@@ -22,7 +23,7 @@ func reloadChainIndex(chain *BlockChain, db database.DB) (*BlockChain, error) {
 		index:       newBlockIndex(db, chain.chainParams),
 		bestChain:   newChainView(nil),
 	}
-	return b, b.initChainState()
+	return b, b.initChainState(nil)
 }
 
 type failMigrationDB struct{ database.DB }
@@ -42,7 +43,7 @@ func TestStartupReportsFailedMigration(t *testing.T) {
 }
 
 func TestStartupLegacyBlockIndex(t *testing.T) {
-	for _, fault := range []string{"none", "short location", "wrong key", "missing tip", "incomplete header"} {
+	for _, fault := range []string{"none", "short location", "wrong key", "missing tip", "incomplete header", "other network", "wrong mapping"} {
 		t.Run(fault, func(t *testing.T) {
 			chain, p, done := utxoCacheTestChain(t.Name())
 			defer done()
@@ -88,9 +89,37 @@ func TestStartupLegacyBlockIndex(t *testing.T) {
 						return err
 					}
 				}
+				if fault == "wrong mapping" {
+					if err := meta.Bucket(hashIndexBucketName).Put(blocks[4].Hash()[:], []byte{4, 0, 0, 0}); err != nil {
+						return err
+					}
+				}
 				return meta.DeleteBucket(blockIndexBucketName)
 			}))
 
+			if fault == "none" {
+				// Stop during the scan, at the end of the scan, and after
+				// partial and complete rewrites. Every legacy row must survive.
+				for _, after := range []int{2, len(all), len(all) + 2, 2 * len(all)} {
+					db := &startupStopDB{DB: chain.db, stop: make(chan struct{}), stopAt: after}
+					_, err := New(&Config{DB: db, ChainParams: p, TimeSource: NewMedianTime(),
+						Interrupt: db.stop, UtxoCacheMaxSize: 1 << 20})
+					require.ErrorIs(t, err, errInterruptRequested)
+					require.Equal(t, after, db.count)
+					require.NoError(t, chain.db.View(func(tx database.Tx) error {
+						require.Nil(t, tx.Metadata().Bucket(blockIndexBucketName))
+						legacy := tx.Metadata().Bucket(legacyName)
+						for _, b := range all {
+							require.Len(t, legacy.Get(b.Hash()[:]), blockHdrOffset+blockHdrSize)
+						}
+						return nil
+					}))
+				}
+			}
+
+			if fault == "other network" {
+				chain.chainParams = &chaincfg.SimNetParams
+			}
 			var reloaded *BlockChain
 			var err error
 			require.NotPanics(t, func() {
@@ -123,6 +152,44 @@ func TestStartupLegacyBlockIndex(t *testing.T) {
 	}
 }
 
+func TestStartupStatusRepairRetry(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+	side := branchBlocks(t, chain, active[0], 2, 2)
+	// Older shutdowns could persist the active tip before flushing all
+	// the status bits. The inactive branch has never been validated.
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		headers := tx.Metadata().Bucket(blockIndexBucketName)
+		for _, block := range active {
+			key := blockIndexKey(block.Hash(), uint32(block.Height()))
+			row := bytes.Clone(headers.Get(key))
+			row[blockHdrSize] &^= byte(statusValid)
+			if err := headers.Put(key, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	_, err := reloadChainIndex(chain, abortCacheDB{chain.db})
+	require.ErrorIs(t, err, errTestIndexAbort)
+	for _, block := range active {
+		require.False(t, diskBranchStatus(t, chain, block).KnownValid())
+	}
+	reloaded, err := reloadChainIndex(chain, chain.db)
+	require.NoError(t, err)
+	require.Equal(t, chain.BestSnapshot(), reloaded.BestSnapshot())
+	for _, block := range active {
+		require.True(t, diskBranchStatus(t, reloaded, block).KnownValid())
+	}
+	for _, block := range side {
+		require.False(t, diskBranchStatus(t, reloaded, block).KnownValid())
+	}
+	// A second startup should need no writes.
+	_, err = reloadChainIndex(chain, abortCacheDB{chain.db})
+	require.NoError(t, err)
+}
+
 func TestStartupBestRecordConsistency(t *testing.T) {
 	for _, fault := range []string{
 		"wrong height", "wrong index height", "mismatched header key",
@@ -130,6 +197,8 @@ func TestStartupBestRecordConsistency(t *testing.T) {
 		"wrong indexed hash", "wrong reverse height",
 		"trailing header data", "missing height bucket", "missing hash bucket",
 		"invalid active block", "wrong work", "unexplained work",
+		"missing state", "missing genesis", "missing parent", "missing tip",
+		"missing best hash", "missing best height",
 	} {
 		t.Run(fault, func(t *testing.T) {
 			chain, p, done := utxoCacheTestChain(t.Name())
@@ -151,6 +220,18 @@ func TestStartupBestRecordConsistency(t *testing.T) {
 				var h [4]byte
 				byteOrder.PutUint32(h[:], uint32(tip.Height()))
 				switch fault {
+				case "missing state":
+					return meta.Delete(chainStateKeyName)
+				case "missing genesis":
+					return headers.Delete(blockIndexKey(p.GenesisHash, 0))
+				case "missing parent":
+					return headers.Delete(blockIndexKey(blocks[2].Hash(), 3))
+				case "missing tip":
+					return headers.Delete(key)
+				case "missing best hash":
+					return heights.Delete(h[:])
+				case "missing best height":
+					return hashes.Delete(hash[:])
 				case "wrong height", "wrong work", "unexplained work":
 					state, err := deserializeBestChainState(meta.Get(chainStateKeyName))
 					if err != nil {
@@ -215,7 +296,9 @@ func TestStartupBestRecordConsistency(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.Error(t, err)
+			var dbErr database.Error
+			require.ErrorAs(t, err, &dbErr)
+			require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
 		})
 	}
 }

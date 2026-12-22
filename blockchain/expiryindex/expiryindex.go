@@ -25,7 +25,9 @@ const (
 	indexName = "expiry index"
 )
 
-var errRebuildInterrupted = errors.New("expiry index rebuild interrupted")
+// ErrRebuildInterrupted indicates that shutdown interrupted an expiry
+// index maintenance operation.
+var ErrRebuildInterrupted = errors.New("expiry index rebuild interrupted")
 var errRebuildReset = errors.New("failed to clear expiry index for rebuild")
 var errRebuildSnapshot = errors.New("inconsistent expiry rebuild snapshot")
 var errIndexClearing = errors.New("expiry index stats unavailable during batched clear")
@@ -240,7 +242,7 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 		return fmt.Errorf("failed to inspect index stats: %w", err)
 	}
 	if !statsInitialized {
-		if err := migrateIndexStats(dbTx); err != nil {
+		if err := migrateIndexStats(dbTx, idx.interrupt); err != nil {
 			return fmt.Errorf("failed to initialize index stats: %w", err)
 		}
 	}
@@ -974,11 +976,12 @@ func (idx *ExpiryIndex) GetAccumulatorSnapshot() (AccumulatorSnapshot, error) {
 		}
 		return nil
 	})
-	if err == nil {
-		idx.devLogf("ExpiryIndex snapshot tipHeight=%d tipHash=%s root=%x",
-			snapshot.TipHeight, snapshot.TipHash, snapshot.Root)
+	if err != nil {
+		return AccumulatorSnapshot{}, err
 	}
-	return snapshot, err
+	idx.devLogf("ExpiryIndex snapshot tipHeight=%d tipHash=%s root=%x",
+		snapshot.TipHeight, snapshot.TipHash, snapshot.Root)
+	return snapshot, nil
 }
 
 // GetAccumulatorDigest returns the current MuHash digest (Root at current tip).
@@ -1003,7 +1006,10 @@ func (idx *ExpiryIndex) ReapPrefixTipHeight() (int32, error) {
 		tipHeight, err = checkedTipHeight(dbTx)
 		return err
 	})
-	return tipHeight, err
+	if err != nil {
+		return -1, err
+	}
+	return tipHeight, nil
 }
 
 // ReapPrefixCandidates returns the canonical prefix of globally expired live
@@ -1025,11 +1031,12 @@ func (idx *ExpiryIndex) ReapPrefixCandidates(blockHeight int32,
 		results, err = reapPrefixCandidates(dbTx, blockHeight, limit)
 		return err
 	})
-	if err == nil {
-		idx.devLogf("ExpiryIndex REAP prefix height=%d limit=%d results=%d",
-			blockHeight, limit, len(results))
+	if err != nil {
+		return nil, err
 	}
-	return results, err
+	idx.devLogf("ExpiryIndex REAP prefix height=%d limit=%d results=%d",
+		blockHeight, limit, len(results))
+	return results, nil
 }
 
 // Read through the caller's transaction so a reorg can check the global
@@ -1084,7 +1091,10 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 			results = append(results, &row)
 			return nil
 		})
-	return results, hasMore, err
+	if err != nil {
+		return nil, false, err
+	}
+	return results, hasMore, nil
 }
 
 // scanExpiringUTXOs keeps both scan variants on the same exclusive cursor and
@@ -1236,7 +1246,10 @@ func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
 		return err
 	})
 
-	return &stats, err
+	if err != nil {
+		return nil, err
+	}
+	return &stats, nil
 }
 
 // AuditStats performs a full scan of the index and verifies that the persisted
@@ -1260,7 +1273,7 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 		if !initialized {
 			return fmt.Errorf("persisted expiry index stats are not initialized")
 		}
-		scanned, err := scanIndexStats(dbTx)
+		scanned, err := scanIndexStats(dbTx, nil)
 		if err != nil {
 			return err
 		}
@@ -1269,13 +1282,16 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 				persisted.totalUTXOs, persisted.totalExpiryKeys,
 				scanned.totalUTXOs, scanned.totalExpiryKeys)
 		}
-		if err := auditStrictMappings(dbTx, scanned.totalUTXOs); err != nil {
+		if err := auditStrictMappings(dbTx, scanned.totalUTXOs, nil); err != nil {
 			return err
 		}
 		audited, err = makeExpiryIndexStats(tipHeight, scanned)
 		return err
 	})
-	return &audited, err
+	if err != nil {
+		return nil, err
+	}
+	return &audited, nil
 }
 
 func makeExpiryIndexStats(tipHeight int32,
@@ -1292,7 +1308,7 @@ func makeExpiryIndexStats(tipHeight int32,
 	}, nil
 }
 
-func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
+func scanIndexStats(dbTx database.Tx, interrupt <-chan struct{}) (persistedIndexStats, error) {
 	const progressInterval = uint64(10_000_000)
 	started := time.Now()
 	var stats persistedIndexStats
@@ -1302,6 +1318,9 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 	}
 	cursor := outpointBucket.Cursor()
 	for found := cursor.First(); found; found = cursor.Next() {
+		if isInterruptRequested(interrupt) {
+			return stats, ErrRebuildInterrupted
+		}
 		if len(cursor.Key()) != outPointEncodedSize {
 			return stats, fmt.Errorf("invalid outpoint key length: got %d, expected %d",
 				len(cursor.Key()), outPointEncodedSize)
@@ -1328,6 +1347,9 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 	)
 	cursor = expiryBucket.Cursor()
 	for found := cursor.First(); found; found = cursor.Next() {
+		if isInterruptRequested(interrupt) {
+			return stats, ErrRebuildInterrupted
+		}
 		key := cursor.Key()
 		if len(key) != expiryOutpointCompositeKeySize {
 			return stats, fmt.Errorf("invalid expiry composite key length: got %d, expected %d",
@@ -1359,15 +1381,27 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 // count in the two expiry buckets does not establish that the ordered REAP
 // candidates and reverse mappings agree. Verify them in the same transaction
 // before publishing the counters that mark migration complete.
-func migrateIndexStats(dbTx database.Tx) error {
-	stats, err := scanIndexStats(dbTx)
+func migrateIndexStats(dbTx database.Tx, interrupt <-chan struct{}) error {
+	if isInterruptRequested(interrupt) {
+		return ErrRebuildInterrupted
+	}
+	stats, err := scanIndexStats(dbTx, interrupt)
 	if err != nil {
 		return err
 	}
-	if err := auditStrictMappings(dbTx, stats.totalUTXOs); err != nil {
+	if err := auditStrictMappings(dbTx, stats.totalUTXOs, interrupt); err != nil {
 		return err
 	}
-	return dbPutIndexStats(dbTx, stats)
+	if isInterruptRequested(interrupt) {
+		return ErrRebuildInterrupted
+	}
+	if err := dbPutIndexStats(dbTx, stats); err != nil {
+		return err
+	}
+	if isInterruptRequested(interrupt) {
+		return ErrRebuildInterrupted
+	}
+	return nil
 }
 
 func (idx *ExpiryIndex) ensurePersistedStats() error {
@@ -1396,7 +1430,7 @@ func (idx *ExpiryIndex) ensurePersistedStats() error {
 		if found {
 			return nil
 		}
-		return migrateIndexStats(dbTx)
+		return migrateIndexStats(dbTx, idx.interrupt)
 	})
 	if err != nil {
 		return err
@@ -1475,14 +1509,13 @@ func (idx *ExpiryIndex) tryFastRebuildOrFallback(chainTipHeight int32) error {
 	}
 	// A tip of -1 can coexist with committed batches from a partial build.
 	// Never replay over those mappings if clearing the index failed.
-	if errors.Is(err, errRebuildInterrupted) || errors.Is(err, errRebuildReset) || errors.Is(err, errRebuildSnapshot) {
+	if errors.Is(err, ErrRebuildInterrupted) || errors.Is(err, errRebuildReset) || errors.Is(err, errRebuildSnapshot) {
 		return err
 	}
 
 	// Replaying history would mask a broken source database and leave
 	// the node serving inconsistent local data.
-	var dbErr database.Error
-	if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrCorruption {
+	if database.IsCorruption(err) {
 		return err
 	}
 
@@ -1520,7 +1553,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		return err
 	}
 	if idx.interruptRequested() {
-		return errRebuildInterrupted
+		return ErrRebuildInterrupted
 	}
 
 	startTime := time.Now()
@@ -1551,7 +1584,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	resetToEmpty := func(logPrefix string, cause error) error {
 		log.Warnf("%s: %v", logPrefix, cause)
 		var clearErr error
-		if errors.Is(cause, errRebuildInterrupted) {
+		if errors.Is(cause, ErrRebuildInterrupted) {
 			clearErr = idx.db.Update(resetExpiryIndexMetadata)
 		} else {
 			clearErr = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
@@ -1586,7 +1619,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			return nil
 		}
 		if idx.interruptRequested() {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 
 		if err := idx.db.Update(func(dbTx database.Tx) error {
@@ -1611,7 +1644,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 
 	processUTXO := func(outpoint wire.OutPoint, createHeight int32, amount int64) error {
 		if idx.interruptRequested() {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 		if err := checkSnapshotUTXO(createHeight, chainTipHeight, amount); err != nil {
 			return err
@@ -1667,7 +1700,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		return fmt.Errorf("fast expiry rebuild requires UTXO amounts")
 	}
 	if populateErr == nil && idx.interruptRequested() {
-		populateErr = errRebuildInterrupted
+		populateErr = ErrRebuildInterrupted
 	}
 	if populateErr == nil {
 		populateErr = flushBatch()
@@ -1699,7 +1732,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// Mark index as complete and store the accumulator.
 	err = idx.db.Update(func(dbTx database.Tx) error {
 		if idx.interruptRequested() {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 		// A node index shares its DB with the UTXO source. Check
 		// again in this write transaction to cover the time between
@@ -1744,7 +1777,7 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 		return nil
 	}
 	if idx.interruptRequested() {
-		return errRebuildInterrupted
+		return ErrRebuildInterrupted
 	}
 
 	if err := idx.requireChain(); err != nil {
@@ -1764,7 +1797,7 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 	for height := fromHeight; height < toHeight; {
 		height++
 		if idx.interruptRequested() {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 		// Get block at height
 		block, err := idx.getBlockByHeight(height)
@@ -1788,7 +1821,7 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 		}
 		err = idx.db.Update(func(dbTx database.Tx) error {
 			if idx.interruptRequested() {
-				return errRebuildInterrupted
+				return ErrRebuildInterrupted
 			}
 			// Block and journal reads can outlive the tip we started
 			// from. Verify the parent again in the committing transaction.

@@ -56,7 +56,7 @@ class RunnerTests(unittest.TestCase):
         self.tmp.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("make", "git", "go", "gofmt", "docker"):
+        for name in ("make", "git", "go", "gofmt", "docker", "python3"):
             self.install(self.bin / name, TOOL)
         for name in SCRIPT_PATHS:
             self.install(self.scripts / name, "#!/usr/bin/env bash\nexit 0\n")
@@ -97,14 +97,16 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assertIn("All selected local workflow simulations passed", run.stdout)
         calls = self.calls.read_text(encoding="utf-8")
-        self.assertIn("make unit-cover", calls)
-        self.assertIn("make unit-race", calls)
-        self.assertIn("make check-chain-recovery", calls)
+        for target in ("unit-cover", "unit-race", "check-chain-recovery"):
+            self.assertIn(f"make {target} GOTEST=go test -json", calls)
+        for mode in ("cover", "race"):
+            self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
+        self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
+        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", calls)
         self.assertIn("make check-operator-tests", calls)
-        rpc_test = next(line for line in calls.splitlines() if "-tags=rpctest" in line)
-        self.assertIn("go test -p 1 -tags=rpctest", rpc_test)
-        for package in ("./integration/...", "./cmd/devnetsim", "./cmd/obtc-status"):
-            self.assertIn(package, rpc_test.split())
+        self.assertIn("python3 scripts/ci_coverage.py", calls)
+        rpc_test = "python3 -u scripts/ci_go_test.py --run-tag rpctest"
+        self.assertIn(rpc_test, calls)
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: " + rpc_test, workflow_text)
@@ -116,17 +118,36 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(calls.count(f"/{binary}-{target} "), 1, calls)
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
+        checks = "TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure"
+        self.assertIn(checks, calls)
+        self.assertIn(checks, workflow_text)
+        required = " ".join("--require " + name for name in checks.split("|"))
+        self.assertIn(required, calls)
+        self.assertIn(required, workflow_text)
         self.assertNotIn("docker", calls)
+
+    def test_native_storage_checks_are_required(self):
+        for fail in ("go test -json -count=1 -timeout=5m -run",
+                     "python3 -u scripts/ci_go_test.py --require TestStorageCapacityErrors"):
+            with self.subTest(fail=fail):
+                run = self.invoke(fail)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("  - Build matrix", run.stdout)
 
     def test_group_failures_survive_later_success(self):
         for command, group in (
             ("make unit-cover", "Unit coverage"),
+            ("python3 scripts/ci_coverage.py", "Unit coverage"),
             ("make unit-race", "Unit race"),
             ("make check-chain-recovery", "Chain recovery"),
+            ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
+            ("python3 -u scripts/ci_go_test.py --check-modules race", "Unit race"),
+            ("python3 -u scripts/ci_go_test.py --require TestFullBlocks", "Chain recovery"),
+            ("python3 -u scripts/ci_go_test.py --check-tag", "RPC integration (rpctest)"),
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
-            ("go test -p 1 -tags=rpctest", "RPC integration (rpctest)"),
+            ("python3 -u scripts/ci_go_test.py --run-tag", "RPC integration (rpctest)"),
             ("go vet", "Code quality"),
             ("gofmt", "Code quality"),
         ):
@@ -263,6 +284,11 @@ class GoTestReport(unittest.TestCase):
             ("missing package result", [self.event("start"), passed]),
             ("missing test result", [self.event("run", "TestB"), passed]),
             ("missing subtest result", [self.event("run", "TestA/part"), passed]),
+            ("repeated module", ["Go module .", passed, "Go module .", passed]),
+            ("other module's unfinished package", [
+                "Go module .", self.event("start"), passed,
+                "Go module child", passed, self.event("pass"),
+            ]),
         ):
             with self.subTest(reason=reason):
                 run, _ = self.invoke(lines)
@@ -324,6 +350,13 @@ func TestB(t *testing.T) {}
             run, summary = self.invoke(lines + extra, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 5 top-level tests", summary)
+            for name in ("TestA", "TestA#01", "TestUnlisted"):
+                with self.subTest(unexpected=name):
+                    events = lines + [self.event("pass", name, "sample")] + extra
+                    run, summary = self.invoke(events, *options, cwd=temp)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("Unexpected or repeated result", run.stdout)
+                    self.assertNotIn("Verified", summary)
             for name in ("TestB", "FuzzC", "Example"):
                 partial = [line for line in lines if line != self.event("pass", name, "sample")]
                 run, _ = self.invoke(partial + extra, *options, cwd=temp)
@@ -336,6 +369,65 @@ func TestB(t *testing.T) {}
             run, _ = self.invoke(lines, *options, cwd=temp)
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("extra", run.stdout)
+
+    def test_matching_internal_and_external_test_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            for package in ("sample", "sample_test"):
+                (root / f"{package}_test.go").write_text(
+                    f'package {package}\nimport "testing"\nfunc TestA(t *testing.T) {{}}\n'
+                )
+            events = subprocess.check_output(
+                ["go", "test", "-cover", "-json", "./..."], cwd=temp, text=True,
+                env=dict(os.environ, GOWORK="off"), timeout=90,
+            )
+            run, summary = self.invoke(["Go module .", *events.splitlines()],
+                                       "--check-modules", "cover", cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 2 top-level tests", summary)
+
+    def test_tagged_nested_module(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            child = root / "child"
+            child.mkdir()
+            (child / "go.mod").write_text("module nested\n\ngo 1.24.0\n")
+            for path, package in ((root, "sample"), (child, "nested")):
+                (path / "only_test.go").write_text(
+                    f'//go:build rpctest\n\npackage {package}\nimport "testing"\n'
+                    'func TestNode(t *testing.T) {}\n'
+                )
+            parent = self.event("pass", "TestNode", "sample")
+            nested = self.event("pass", "TestNode", "nested")
+            options = ("--check-tag", "rpctest")
+            for events in ([parent], [parent, nested]):
+                run, _ = self.invoke(events, *options, cwd=temp)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("nested.TestNode in module child", run.stdout)
+            run, summary = self.invoke([parent, "Go module child", nested], *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 2 top-level tests", summary)
+
+            run, _ = self.invoke([parent, "Go module child", nested, nested], *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("nested.TestNode in module child", run.stdout)
+
+            # Run the actual tagged binaries, including the nested one.
+            events = subprocess.run(
+                ["python3", str(ROOT / "scripts" / "ci_go_test.py"), "--run-tag", "rpctest"],
+                cwd=temp, env=dict(os.environ, GOWORK="off"), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
+            )
+            self.assertEqual(events.returncode, 0, events.stderr)
+            self.assertIn("Go module child", events.stdout)
+            run, summary = self.invoke(events.stdout.splitlines(), *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 2 top-level tests", summary)
+            run, _ = self.invoke([], "--run-tag", "absent", cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("No test packages", run.stdout)
 
     def test_tagged_package_coverage(self):
         # Ask the Go tool to select files. Include an external test package,

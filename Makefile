@@ -18,12 +18,11 @@ GOIMPORTS_COMMIT := a24facf9e5586c95743d2f4ad15d148c7a8cf00b
 
 GOBUILD := go build -v
 GOINSTALL := go install -v 
-DEV_TAGS := rpctest
-GOTEST_DEV = go test -v -tags=$(DEV_TAGS)
 GOTEST := go test -v
 EACH_MODULE := bash scripts/for_each_go_module.sh
-# Include the current module as validation-tools has a separate import path.
-COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=$(PKG)/...,./...
+# Measure the checked-out sources in each module. Matching the whole import
+# prefix also instruments released dependency versions from the module cache.
+COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=./...
 
 # Linting uses a lot of memory, so keep it under control by limiting the number
 # of workers if requested.
@@ -128,20 +127,23 @@ check-obtc-parameters-tests:
 	@$(call print, "Running OBTC parameter checker tests.")
 	python3 -m unittest discover -s scripts -p '*parameter*test*.py'
 
-#? unit: Run unit tests
+#? unit: Run default tests in every module followed by the tagged integration tests
 unit:
 	@$(call print, "Running unit tests.")
-	$(EACH_MODULE) $(GOTEST_DEV) ./... -test.timeout=20m
+	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m ./...
+	$(MAKE) unit-rpctest
+
+#? unit-rpctest: Run and verify all packages with additional rpctest files
+unit-rpctest:
+	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC'
 
 #? unit-cover: Run unit coverage tests
 unit-cover:
 	@$(call print, "Running unit coverage tests.")
 	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m $(COVER_FLAGS) ./...
 
-	# We need to remove the /v2 pathing from the module to have it work
-	# nicely with the CI tool we use to render live code coverage.
-	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/profile.tmp
-	mv btcec/profile.tmp btcec/coverage.txt
+	# Only the Coveralls upload needs a repository-relative v2 path.
+	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/coveralls.txt
 
 #? unit-race: Run unit race tests
 unit-race:
@@ -168,6 +170,7 @@ lint: $(LINT_BIN)
 clean:
 	@$(call print, "Cleaning source.$(NC)")
 	$(EACH_MODULE) rm -f coverage.txt
+	rm -f btcec/coveralls.txt
 
 #? tidy-module: Run 'go mod tidy' for all modules
 tidy-module:
@@ -186,6 +189,7 @@ tidy-module:
 	check-obtc-parameters \
 	check-obtc-parameters-tests \
 	unit \
+	unit-rpctest \
 	unit-cover \
 	unit-race \
 	fmt \

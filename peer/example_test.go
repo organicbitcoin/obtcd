@@ -15,10 +15,8 @@ import (
 	"github.com/btcsuite/btcd/wire"
 )
 
-// mockRemotePeer creates a basic inbound peer listening on the simnet port for
-// use with Example_peerConnection.  It does not return until the listener is
-// active.
-func mockRemotePeer() error {
+// mockRemotePeer accepts a single connection for Example_newOutboundPeer.
+func mockRemotePeer(listener net.Listener) {
 	// Configure peer to act as a simnet node that offers no services.
 	peerCfg := &peer.Config{
 		UserAgentName:    "peer",  // User agent name to advertise.
@@ -28,24 +26,13 @@ func mockRemotePeer() error {
 		AllowSelfConns:   true,
 	}
 
-	// Accept connections on the simnet port.
-	listener, err := net.Listen("tcp", "127.0.0.1:18555")
+	conn, err := listener.Accept()
 	if err != nil {
-		return err
+		return // The example closed its listener before connecting.
 	}
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			fmt.Printf("Accept: error %v\n", err)
-			return
-		}
-
-		// Create and start the inbound peer.
-		p := peer.NewInboundPeer(peerCfg)
-		p.AssociateConnection(conn)
-	}()
-
-	return nil
+	p := peer.NewInboundPeer(peerCfg)
+	p.AssociateConnection(conn)
+	p.WaitForDisconnect()
 }
 
 // This example demonstrates the basic process for initializing and creating an
@@ -57,16 +44,26 @@ func Example_newOutboundPeer() {
 	// connecting to a remote peer, however, since this example is executed
 	// and tested, a mock remote peer is needed to listen for the outbound
 	// peer.
-	if err := mockRemotePeer(); err != nil {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
 		fmt.Printf("mockRemotePeer: unexpected error %v\n", err)
 		return
 	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mockRemotePeer(listener)
+	}()
+	defer func() {
+		listener.Close()
+		<-done
+	}()
 
 	// Create an outbound peer that is configured to act as a simnet node
 	// that offers no services and has listeners for the version and verack
 	// messages.  The verack listener is used here to signal the code below
 	// when the handshake has been finished by signalling a channel.
-	verack := make(chan struct{})
+	verack := make(chan struct{}, 1)
 	peerCfg := &peer.Config{
 		UserAgentName:    "peer",  // User agent name to advertise.
 		UserAgentVersion: "1.0.0", // User agent version to advertise.
@@ -84,14 +81,14 @@ func Example_newOutboundPeer() {
 		},
 		AllowSelfConns: true,
 	}
-	p, err := peer.NewOutboundPeer(peerCfg, "127.0.0.1:18555")
+	p, err := peer.NewOutboundPeer(peerCfg, listener.Addr().String())
 	if err != nil {
 		fmt.Printf("NewOutboundPeer: error %v\n", err)
 		return
 	}
 
 	// Establish the connection to the peer address and mark it connected.
-	conn, err := net.Dial("tcp", p.Addr())
+	conn, err := net.DialTimeout("tcp", p.Addr(), 5*time.Second)
 	if err != nil {
 		fmt.Printf("net.Dial: error %v\n", err)
 		return
@@ -101,7 +98,7 @@ func Example_newOutboundPeer() {
 	// Wait for the verack message or timeout in case of failure.
 	select {
 	case <-verack:
-	case <-time.After(time.Second * 1):
+	case <-time.After(5 * time.Second):
 		fmt.Printf("Example_peerConnection: verack timeout")
 	}
 

@@ -5,14 +5,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/netsync"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -35,7 +38,8 @@ func newRescanClientOnServer(t *testing.T, s *rpcServer) (*wsClient, *btcjson.Re
 	t.Helper()
 	s.ntfnMgr = newWsNotificationManager(s)
 	s.ntfnMgr.queueNotification = make(chan interface{}, 4)
-	client := &wsClient{server: s, quit: make(chan struct{}), ntfnChan: make(chan []byte, 4)}
+	client := &wsClient{server: s, quit: make(chan struct{}), ntfnChan: make(chan []byte, 4),
+		ntfnMgrQuit: s.ntfnMgr.quit}
 	first, err := s.cfg.Chain.BlockHashByHeight(1)
 	require.NoError(t, err)
 	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), s.cfg.ChainParams)
@@ -346,6 +350,122 @@ func TestRescanActiveBlockReadFailure(t *testing.T) {
 	}
 }
 
+// Stop notification delivery immediately after the first block read.
+// Neither rescan API should read another block or publish partial results.
+func TestRescanNotificationManagerShutdown(t *testing.T) {
+	for _, mode := range []string{"range", "blocks", "last block", "no lookups"} {
+		t.Run(mode, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 3)
+			client, cmd := newRescanClientOnServer(t, s)
+			checkRescanPauses(t, client, 0, nil)
+			second, err := s.cfg.Chain.BlockHashByHeight(2)
+			require.NoError(t, err)
+			after := errors.New("unexpected read after shutdown")
+			db.after = func() {
+				s.ntfnMgr.Shutdown()
+				db.fail = after
+			}
+			switch mode {
+			case "range", "no lookups":
+				if mode == "no lookups" {
+					cmd.Addresses = nil
+					s.ntfnMgr.Shutdown()
+					db.fail = after
+				}
+				result, err := handleRescan(client, cmd)
+				require.NoError(t, err)
+				require.Nil(t, result)
+			default:
+				blocks := []string{cmd.BeginBlock, second.String()}
+				if mode == "last block" {
+					blocks = blocks[:1]
+				}
+				client.filterData = newWSClientFilter(nil, nil)
+				result, err := handleRescanBlocks(client, btcjson.NewRescanBlocksCmd(blocks))
+				require.ErrorIs(t, err, ErrClientQuit)
+				require.Nil(t, result)
+				require.Empty(t, client.filterData.unspent)
+			}
+			require.ErrorIs(t, db.fail, after)
+			require.Empty(t, client.ntfnChan)
+			require.Empty(t, s.ntfnMgr.queueNotification)
+			require.ErrorIs(t, client.QueueNotification([]byte("event")), ErrClientQuit)
+			require.Empty(t, client.ntfnChan)
+		})
+	}
+}
+
+func TestRescanOutpointHandoff(t *testing.T) {
+	s, _ := newMempoolRPC(t, 3)
+	chain := s.cfg.Chain
+	first, err := chain.BlockByHeight(1)
+	require.NoError(t, err)
+	funding := *first.Transactions()[0].Hash()
+	template, err := s.cfg.Generator.NewBlockTemplate(nil)
+	require.NoError(t, err)
+	spend := wire.NewMsgTx(1)
+	spend.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: funding}, nil, nil))
+	spend.AddTxOut(wire.NewTxOut(900, []byte{txscript.OP_TRUE}))
+	spend.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
+	require.NoError(t, template.Block.AddTransaction(spend))
+	require.Nil(t, proposeExpiryBlock(t, s, template.Block))
+	processExpiryBlock(t, s, template.Block, true)
+	tip, err := chain.BlockByHeight(template.Height)
+	require.NoError(t, err)
+
+	client, cmd := newRescanClientOnServer(t, s)
+	checkRescanPauses(t, client, 1, nil)
+	cmd.Addresses = nil
+	spent := btcjson.OutPoint{Hash: funding.String()}
+	live := btcjson.OutPoint{Hash: funding.String(), Index: 1}
+	cmd.OutPoints = []btcjson.OutPoint{spent, live, spent, live}
+	end := tip.Hash().String()
+	cmd.EndBlock = &end
+	_, err = handleRescan(client, cmd)
+	require.NoError(t, err)
+	marker := nextRescanNotification(t, client).(*btcjson.RescanFinishedNtfn)
+	require.Equal(t, tip.Height()-1, marker.Height)
+	require.Empty(t, client.ntfnChan)
+	require.Empty(t, s.ntfnMgr.queueNotification)
+
+	// Resume at the excluded block. The spent input is reported once.
+	// Only the other output should be registered for future updates.
+	cmd.BeginBlock, cmd.EndBlock = end, nil
+	_, err = handleRescan(client, cmd)
+	require.NoError(t, err)
+	require.Equal(t, btcjson.NewRedeemingTxNtfn(txHexString(spend), blockDetails(tip, 1)),
+		nextRescanNotification(t, client))
+	marker = nextRescanNotification(t, client).(*btcjson.RescanFinishedNtfn)
+	require.Equal(t, end, marker.Hash)
+	require.Empty(t, client.ntfnChan)
+	require.Len(t, s.ntfnMgr.queueNotification, 2)
+	watch := (<-s.ntfnMgr.queueNotification).(*notificationRegisterSpent)
+	require.Equal(t, []*wire.OutPoint{{Hash: funding, Index: 1}}, watch.ops)
+	require.Empty(t, (<-s.ntfnMgr.queueNotification).(*notificationRegisterAddr).addrs)
+}
+
+func TestRescanUnknownBlockBounds(t *testing.T) {
+	client, cmd := newRescanClient(t)
+	checkRescanPauses(t, client, 0, nil)
+	begin := cmd.BeginBlock
+	for _, test := range []struct {
+		hash string
+		code btcjson.RPCErrorCode
+	}{
+		{"unknown", btcjson.ErrRPCDecodeHexString},
+		{chainhash.Hash{}.String(), btcjson.ErrRPCBlockNotFound},
+	} {
+		cmd.BeginBlock, cmd.EndBlock = test.hash, nil
+		_, err := handleRescan(client, cmd)
+		requireQueryCode(t, err, test.code)
+		cmd.BeginBlock, cmd.EndBlock = begin, &test.hash
+		_, err = handleRescan(client, cmd)
+		requireQueryCode(t, err, test.code)
+	}
+	require.Empty(t, client.ntfnChan)
+	require.Empty(t, client.server.ntfnMgr.queueNotification)
+}
+
 func TestRescanFixedRangeInputs(t *testing.T) {
 	client, cmd := newRescanClient(t)
 	checkRescanPauses(t, client, 0, nil)
@@ -380,6 +500,35 @@ func TestRescanFixedRangeInputs(t *testing.T) {
 	require.Equal(t, end, marker.Hash)
 	require.Empty(t, client.ntfnChan)
 	require.Empty(t, client.server.ntfnMgr.queueNotification)
+}
+
+// An empty watch set only needs the indexed header for the completion
+// marker. A pruned block body is irrelevant even for a historical endpoint.
+func TestRescanCompletionWithoutBlockBodies(t *testing.T) {
+	s, db := newRescanViewRPC(t, 3)
+	client, cmd := newRescanClientOnServer(t, s)
+	cmd.Addresses = nil
+	checkRescanPauses(t, client, 0, nil)
+	tip := s.cfg.Chain.BestSnapshot()
+	pruned := database.Error{ErrorCode: database.ErrBlockNotFound, Description: "pruned body"}
+	db.fail = pruned
+	for _, height := range []int32{3, 2} {
+		if height == 2 {
+			end := tip.Hash.String()
+			cmd.EndBlock = &end
+		}
+		hash, err := s.cfg.Chain.BlockHashByHeight(height)
+		require.NoError(t, err)
+		header, err := s.cfg.Chain.HeaderByHash(hash)
+		require.NoError(t, err)
+		_, err = handleRescan(client, cmd)
+		require.NoError(t, err)
+		require.Equal(t, btcjson.NewRescanFinishedNtfn(hash.String(), height, header.Timestamp.Unix()),
+			nextRescanNotification(t, client))
+		require.ErrorIs(t, db.fail, pruned)
+		require.Empty(t, client.ntfnChan)
+	}
+	require.Empty(t, s.ntfnMgr.queueNotification)
 }
 
 func TestRescanFixedRangeRemoved(t *testing.T) {

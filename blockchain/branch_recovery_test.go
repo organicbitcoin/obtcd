@@ -361,3 +361,107 @@ func TestInvalidateBlockNewDescendantWhileDetaching(t *testing.T) {
 		assertBranchStatus(t, chain, block, true)
 	}
 }
+
+// Notifications temporarily release the chain lock. An operator can
+// invalidate a previously verified branch during either half of a reorg.
+func TestReorganizationRespectsConcurrentInvalidation(t *testing.T) {
+	for _, event := range []NotificationType{NTBlockDisconnected, NTBlockConnected} {
+		t.Run(event.String(), func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 5, 1)
+			side := branchBlocks(t, chain, active[0], 4, 2)
+			candidate, _, err := newBlock(chain, side[3], nil)
+			require.NoError(t, err)
+			changed := false
+			chain.Subscribe(func(n *Notification) {
+				if n.Type == event && !changed {
+					changed = true
+					require.NoError(t, chain.InvalidateBlock(side[1].Hash()))
+				}
+			})
+			_, _, err = chain.ProcessBlock(candidate, BFNone)
+			require.True(t, changed)
+			require.ErrorIs(t, err, ErrReorganizationChanged)
+			require.Equal(t, *active[4].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			for _, block := range append(side[1:], candidate) {
+				require.False(t, chain.MainChainHasBlock(block.Hash()))
+				assertBranchStatus(t, chain, block, true)
+				need, err := chain.NeedsBlock(block.Hash())
+				require.NoError(t, err)
+				require.False(t, need)
+			}
+			require.NoError(t, chain.InvalidateBlock(side[1].Hash()))
+			require.Equal(t, *active[4].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+		})
+	}
+}
+
+func TestReorganizationRetryAfterConcurrentExtension(t *testing.T) {
+	for _, event := range []NotificationType{NTBlockDisconnected, NTBlockConnected} {
+		t.Run(event.String(), func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 5, 1)
+			side := branchBlocks(t, chain, active[0], 4, 2)
+			candidate, _, err := newBlock(chain, side[3], nil)
+			require.NoError(t, err)
+			var extension *btcutil.Block
+			changed := false
+			chain.Subscribe(func(n *Notification) {
+				if n.Type == event && !changed {
+					changed = true
+					parent, err := chain.BlockByHeight(chain.BestSnapshot().Height)
+					require.NoError(t, err)
+					extension = branchBlocks(t, chain, parent, 1, 3)[0]
+				}
+			})
+			_, _, err = chain.ProcessBlock(candidate, BFNone)
+			require.ErrorIs(t, err, ErrReorganizationChanged)
+			require.NotNil(t, extension)
+			require.Equal(t, *extension.Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			need, err := chain.NeedsBlock(candidate.Hash())
+			require.NoError(t, err)
+			require.True(t, need)
+			main, orphan, err := chain.ProcessBlock(candidate, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.False(t, orphan)
+			require.Equal(t, *candidate.Hash(), chain.BestSnapshot().Hash)
+			require.False(t, chain.MainChainHasBlock(extension.Hash()))
+			assertBestRecord(t, chain)
+		})
+	}
+}
+
+// A previously selected alternative can be withdrawn by an independent
+// operator action while the first block of the branch is being connected.
+func TestInvalidateBlockReselectsAlternative(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 7, 1)
+	preferred := branchBlocks(t, chain, active[0], 5, 2)
+	other := branchBlocks(t, chain, active[0], 4, 3)
+	changed := false
+	chain.Subscribe(func(n *Notification) {
+		if !changed && n.Type == NTBlockConnected {
+			changed = true
+			require.Equal(t, *preferred[0].Hash(), chain.BestSnapshot().Hash)
+			require.NoError(t, chain.InvalidateBlock(preferred[1].Hash()))
+		}
+	})
+	require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
+	require.True(t, changed)
+	require.Equal(t, *other[3].Hash(), chain.BestSnapshot().Hash)
+	assertBestRecord(t, chain)
+	for _, branch := range [][]*btcutil.Block{active[1:], preferred[1:]} {
+		for _, block := range branch {
+			assertBranchStatus(t, chain, block, true)
+		}
+	}
+	require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
+	require.Equal(t, *other[3].Hash(), chain.BestSnapshot().Hash)
+}

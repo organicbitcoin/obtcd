@@ -440,6 +440,16 @@ func serializeSpendJournalEntry(stxos []SpentTxOut) []byte {
 	return serialized
 }
 
+// A block with no spends has an empty journal entry. The table itself is
+// mandatory even on a pruned node.
+func dbSpendJournalBucket(dbTx database.Tx) (database.Bucket, error) {
+	bucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	if bucket == nil {
+		return nil, corruptBlockIndex("missing spend journal bucket")
+	}
+	return bucket, nil
+}
+
 // dbFetchSpendJournalEntry fetches the spend journal entry for the passed block
 // and deserializes it into a slice of spent txout entries.
 //
@@ -447,8 +457,14 @@ func serializeSpendJournalEntry(stxos []SpentTxOut) []byte {
 // was the final output spend in the containing transaction.  It is up to the
 // caller to handle this properly by looking the information up in the utxo set.
 func dbFetchSpendJournalEntry(dbTx database.Tx, block *btcutil.Block) ([]SpentTxOut, error) {
+	if block == nil || block.MsgBlock() == nil || len(block.MsgBlock().Transactions) == 0 {
+		return nil, fmt.Errorf("spend journal lookup requires a block with transactions")
+	}
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return nil, err
+	}
 	// Exclude the coinbase transaction since it can't spend anything.
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
 	serialized := spendBucket.Get(block.Hash()[:])
 	blockTxns := block.MsgBlock().Transactions[1:]
 	stxos, err := deserializeSpendJournalEntry(serialized, blockTxns)
@@ -475,7 +491,10 @@ func dbFetchSpendJournalEntry(dbTx database.Tx, block *btcutil.Block) ([]SpentTx
 // spent txouts.   The spent txouts slice must contain an entry for every txout
 // the transactions in the block spend in the order they are spent.
 func dbPutSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash, stxos []SpentTxOut) error {
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	serialized := serializeSpendJournalEntry(stxos)
 	return spendBucket.Put(blockHash[:], serialized)
 }
@@ -483,14 +502,20 @@ func dbPutSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash, stxos [
 // dbRemoveSpendJournalEntry uses an existing database transaction to remove the
 // spend journal entry for the passed block hash.
 func dbRemoveSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash) error {
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	return spendBucket.Delete(blockHash[:])
 }
 
 // dbPruneSpendJournalEntry uses an existing database transaction to remove all
 // the spend journal entries for the pruned blocks.
 func dbPruneSpendJournalEntry(dbTx database.Tx, blockHashes []chainhash.Hash) error {
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return err
+	}
 
 	for _, blockHash := range blockHashes {
 		err := spendBucket.Delete(blockHash[:])
@@ -732,6 +757,16 @@ func decodeUTXORow(key, value []byte) (wire.OutPoint, *UtxoEntry, error) {
 	return op, entry, nil
 }
 
+// dbUtxoBucket distinguishes an unavailable table from an absent output.
+// A flush must never advance its checkpoint without the table it describes.
+func dbUtxoBucket(dbTx database.Tx) (database.Bucket, error) {
+	bucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	if bucket == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
+	}
+	return bucket, nil
+}
+
 // dbFetchUtxoEntryByHash attempts to find and fetch a utxo for the given hash.
 // It uses a cursor and seek to try and do this as efficiently as possible.
 //
@@ -741,9 +776,9 @@ func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry,
 	// index.  Due to the fact the keys are serialized as <hash><index>,
 	// where the index uses an MSB encoding, if there are any entries for
 	// the hash at all, one will be found.
-	bucket := dbTx.Metadata().Bucket(utxoSetBucketName)
-	if bucket == nil {
-		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
+	bucket, err := dbUtxoBucket(dbTx)
+	if err != nil {
+		return nil, err
 	}
 	cursor := bucket.Cursor()
 	key := outpointKey(wire.OutPoint{Hash: *hash, Index: 0})
@@ -818,7 +853,10 @@ func dbPutUtxoView(dbTx database.Tx, view *UtxoViewpoint) error {
 		return nil
 	}
 
-	utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	utxoBucket, err := dbUtxoBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	for outpoint, entry := range view.entries {
 		// No need to update the database if the entry was not modified.
 		if entry == nil || !entry.isModified() {
@@ -896,6 +934,20 @@ func dbPutUtxoEntry(utxoBucket database.Bucket, outpoint wire.OutPoint,
 //   hash       chainhash.Hash   chainhash.HashSize
 // -----------------------------------------------------------------------------
 
+// Check both directions before changing either mapping.
+func blockMappingBuckets(dbTx database.Tx) (database.Bucket, database.Bucket, error) {
+	meta := dbTx.Metadata()
+	hashes := meta.Bucket(hashIndexBucketName)
+	if hashes == nil {
+		return nil, nil, corruptBlockIndex("missing block hash index")
+	}
+	heights := meta.Bucket(heightIndexBucketName)
+	if heights == nil {
+		return nil, nil, corruptBlockIndex("missing block height index")
+	}
+	return hashes, heights, nil
+}
+
 // dbPutBlockIndex uses an existing database transaction to update or add the
 // block index entries for the hash to height and height to hash mappings for
 // the provided values.
@@ -905,14 +957,15 @@ func dbPutBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) error
 	byteOrder.PutUint32(serializedHeight[:], uint32(height))
 
 	// Add the block hash to height mapping to the index.
-	meta := dbTx.Metadata()
-	hashIndex := meta.Bucket(hashIndexBucketName)
+	hashIndex, heightIndex, err := blockMappingBuckets(dbTx)
+	if err != nil {
+		return err
+	}
 	if err := hashIndex.Put(hash[:], serializedHeight[:]); err != nil {
 		return err
 	}
 
 	// Add the block height to hash mapping to the index.
-	heightIndex := meta.Bucket(heightIndexBucketName)
 	return heightIndex.Put(serializedHeight[:], hash[:])
 }
 
@@ -921,8 +974,10 @@ func dbPutBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) error
 // values.
 func dbRemoveBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) error {
 	// Remove the block hash to height mapping.
-	meta := dbTx.Metadata()
-	hashIndex := meta.Bucket(hashIndexBucketName)
+	hashIndex, heightIndex, err := blockMappingBuckets(dbTx)
+	if err != nil {
+		return err
+	}
 	if err := hashIndex.Delete(hash[:]); err != nil {
 		return err
 	}
@@ -930,7 +985,6 @@ func dbRemoveBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) er
 	// Remove the block height to hash mapping.
 	var serializedHeight [4]byte
 	byteOrder.PutUint32(serializedHeight[:], uint32(height))
-	heightIndex := meta.Bucket(heightIndexBucketName)
 	return heightIndex.Delete(serializedHeight[:])
 }
 
@@ -1113,26 +1167,22 @@ func dbFetchUtxoStateConsistency(dbTx database.Tx) []byte {
 // genesis block.  This includes creating the necessary buckets and inserting
 // the genesis block, so it must only be called on an uninitialized database.
 func (b *BlockChain) createChainState() error {
-	// Create a new node from the genesis block and set it as the best node.
+	// Prepare genesis state privately until its database transaction commits.
 	genesisBlock := btcutil.NewBlock(b.chainParams.GenesisBlock)
 	genesisBlock.SetHeight(0)
 	header := &genesisBlock.MsgBlock().Header
 	node := newBlockNode(header, nil)
 	node.status = statusDataStored | statusValid
-	b.bestChain.SetTip(node)
-
-	// Add the new node to the index which is used for faster lookups.
-	b.index.addNode(node)
 
 	// Initialize the state related to the best block.  Since it is the
 	// genesis block, use its timestamp for the median time.
 	numTxns := uint64(len(genesisBlock.MsgBlock().Transactions))
 	blockSize := uint64(genesisBlock.MsgBlock().SerializeSize())
 	blockWeight := uint64(GetBlockWeight(genesisBlock))
-	b.stateSnapshot = newBestState(node, blockSize, blockWeight, numTxns,
+	snapshot := newBestState(node, blockSize, blockWeight, numTxns,
 		numTxns, time.Unix(node.timestamp, 0))
 
-	// Create the initial the database chain state including creating the
+	// Create the initial database chain state including creating the
 	// necessary index buckets and inserting the genesis block.
 	err := b.db.Update(func(dbTx database.Tx) error {
 		meta := dbTx.Metadata()
@@ -1163,8 +1213,8 @@ func (b *BlockChain) createChainState() error {
 		if err != nil {
 			return err
 		}
-		err = dbPutVersion(dbTx, utxoSetVersionKeyName,
-			latestUtxoSetBucketVersion)
+		err = dbPutVersion(dbTx, spendJournalVersionKeyName,
+			latestSpendJournalBucketVersion)
 		if err != nil {
 			return err
 		}
@@ -1177,8 +1227,8 @@ func (b *BlockChain) createChainState() error {
 		if err != nil {
 			return err
 		}
-		err = dbPutVersion(dbTx, spendJournalVersionKeyName,
-			latestSpendJournalBucketVersion)
+		err = dbPutVersion(dbTx, utxoSetVersionKeyName,
+			latestUtxoSetBucketVersion)
 		if err != nil {
 			return err
 		}
@@ -1197,7 +1247,7 @@ func (b *BlockChain) createChainState() error {
 		}
 
 		// Store the current best chain state into the database.
-		err = dbPutBestState(dbTx, b.stateSnapshot, node.workSum)
+		err = dbPutBestState(dbTx, snapshot, node.workSum)
 		if err != nil {
 			return err
 		}
@@ -1205,25 +1255,67 @@ func (b *BlockChain) createChainState() error {
 		// Store the genesis block into the database.
 		return dbStoreBlock(dbTx, genesisBlock)
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	b.index.addNode(node)
+	b.bestChain.SetTip(node)
+	b.stateSnapshot = snapshot
+	return nil
+}
+
+// checkBestMappings verifies the two directions of the main chain index
+// before startup publishes the tip or converts legacy block locations.
+func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
+	indexedHeight, err := dbFetchHeightByHash(dbTx, &hash)
+	if isNotInMainChainErr(err) {
+		return corruptBlockIndex("missing height for best block %s", hash)
+	}
+	if err != nil {
+		return fmt.Errorf("read best block height: %w", err)
+	}
+	indexedHash, err := dbFetchHashByHeight(dbTx, height)
+	if isNotInMainChainErr(err) {
+		return corruptBlockIndex("missing hash for best block at height %d", height)
+	}
+	if err != nil {
+		return fmt.Errorf("read best block hash: %w", err)
+	}
+	if indexedHeight != height || *indexedHash != hash {
+		return corruptBlockIndex("best block mappings disagree at height %d", height)
+	}
+	return nil
 }
 
 // initChainState attempts to load and initialize the chain state from the
 // database.  When the db does not yet contain any chain state, both it and the
 // chain state are initialized to the genesis block.
-func (b *BlockChain) initChainState() error {
+func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
 	// Determine the state of the chain database. We may need to initialize
 	// everything from scratch or upgrade certain buckets.
 	var initialized, hasBlockIndex bool
 	err := b.db.View(func(dbTx database.Tx) error {
 		initialized = dbTx.Metadata().Get(chainStateKeyName) != nil
 		hasBlockIndex = dbTx.Metadata().Bucket(blockIndexBucketName) != nil
+		if !initialized && hasBlockIndex {
+			return corruptBlockIndex("missing best chain record for existing block index")
+		}
+		if initialized {
+			_, err := dbSpendJournalBucket(dbTx)
+			return err
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
 	if !initialized {
 		// At this point the database has not already been initialized, so
 		// initialize both it and the chain state to the genesis block.
@@ -1231,7 +1323,7 @@ func (b *BlockChain) initChainState() error {
 	}
 
 	if !hasBlockIndex {
-		err := migrateBlockIndex(b.db)
+		err := migrateBlockIndex(b.db, b.chainParams.GenesisHash, interrupt)
 		if err != nil {
 			return fmt.Errorf("migrate block index: %w", err)
 		}
@@ -1262,6 +1354,9 @@ func (b *BlockChain) initChainState() error {
 		var lastNode *blockNode
 		cursor := blockIndexBucket.Cursor()
 		for ok := cursor.First(); ok; ok = cursor.Next() {
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			header, status, err := deserializeBlockRow(cursor.Value())
 			if err != nil {
 				return err
@@ -1274,9 +1369,8 @@ func (b *BlockChain) initChainState() error {
 			if lastNode == nil {
 				blockHash := header.BlockHash()
 				if !blockHash.IsEqual(b.chainParams.GenesisHash) {
-					return AssertError(fmt.Sprintf("initChainState: Expected "+
-						"first entry in block index to be genesis block, "+
-						"found %s", blockHash))
+					return corruptBlockIndex("expected genesis %s as first header, found %s",
+						b.chainParams.GenesisHash, blockHash)
 				}
 			} else if header.PrevBlock == lastNode.hash {
 				// Since we iterate block headers in order of height, if the
@@ -1286,8 +1380,8 @@ func (b *BlockChain) initChainState() error {
 			} else {
 				parent = b.index.LookupNode(&header.PrevBlock)
 				if parent == nil {
-					return AssertError(fmt.Sprintf("initChainState: Could "+
-						"not find parent for block %s", header.BlockHash()))
+					return corruptBlockIndex("missing parent %s for indexed block %s",
+						header.PrevBlock, header.BlockHash())
 				}
 			}
 
@@ -1310,27 +1404,21 @@ func (b *BlockChain) initChainState() error {
 		// Set the best chain view to the stored best state.
 		tip := b.index.LookupNode(&state.hash)
 		if tip == nil {
-			return AssertError(fmt.Sprintf("initChainState: cannot find "+
-				"chain tip %s in block index", state.hash))
+			return corruptBlockIndex("missing chain tip %s in block index", state.hash)
 		}
 		if state.height != uint32(tip.height) || state.totalTxns < uint64(tip.height)+1 {
 			return corruptBlockIndex("best chain record disagrees with indexed tip %s", tip.hash)
 		}
-		indexedHeight, err := dbFetchHeightByHash(dbTx, &tip.hash)
-		if err != nil {
-			return fmt.Errorf("read best block height: %w", err)
-		}
-		indexedHash, err := dbFetchHashByHeight(dbTx, tip.height)
-		if err != nil {
-			return fmt.Errorf("read best block hash: %w", err)
-		}
-		if indexedHeight != tip.height || *indexedHash != tip.hash {
-			return corruptBlockIndex("best block mappings disagree at height %d", tip.height)
+		if err := checkBestMappings(dbTx, tip.hash, tip.height); err != nil {
+			return err
 		}
 		if state.workSum.Cmp(tip.workSum) != 0 {
 			// Earlier versions stored the work of the child being
 			// disconnected. Only repair that specific legacy record.
 			for _, child := range b.index.index {
+				if interruptRequested(interrupt) {
+					return errInterruptRequested
+				}
 				if child.parent == tip && child.workSum.Cmp(state.workSum) == 0 {
 					repairWork = true
 					break
@@ -1341,18 +1429,9 @@ func (b *BlockChain) initChainState() error {
 			}
 		}
 
-		// Load the raw block bytes for the best block.
-		blockBytes, err := dbTx.FetchBlock(&state.hash)
+		block, err := dbFetchBlockByNode(dbTx, tip)
 		if err != nil {
 			return err
-		}
-		var block wire.MsgBlock
-		err = block.Deserialize(bytes.NewReader(blockBytes))
-		if err != nil {
-			return err
-		}
-		if block.BlockHash() != tip.hash {
-			return corruptBlockIndex("best block header disagrees with stored tip %s", tip.hash)
 		}
 		b.bestChain.SetTip(tip)
 
@@ -1362,6 +1441,9 @@ func (b *BlockChain) initChainState() error {
 		// is a safe assumption as all the block before the current tip
 		// are valid by definition.
 		for iterNode := tip; iterNode != nil; iterNode = iterNode.parent {
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			if iterNode.status.KnownInvalid() {
 				return corruptBlockIndex("active block %s at height %d is marked invalid", iterNode.hash, iterNode.height)
 			}
@@ -1379,9 +1461,9 @@ func (b *BlockChain) initChainState() error {
 		}
 
 		// Initialize the state related to the best block.
-		blockSize := uint64(len(blockBytes))
-		blockWeight := uint64(GetBlockWeight(btcutil.NewBlock(&block)))
-		numTxns := uint64(len(block.Transactions))
+		blockSize := uint64(block.MsgBlock().SerializeSize())
+		blockWeight := uint64(GetBlockWeight(block))
+		numTxns := uint64(len(block.MsgBlock().Transactions))
 		b.stateSnapshot = newBestState(tip, blockSize, blockWeight,
 			numTxns, state.totalTxns, CalcPastMedianTime(tip))
 
@@ -1391,6 +1473,9 @@ func (b *BlockChain) initChainState() error {
 		return err
 	}
 
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
 	if repairWork {
 		err := b.db.Update(func(tx database.Tx) error {
 			return dbPutBestState(tx, b.stateSnapshot, b.bestChain.Tip().workSum)
@@ -1488,9 +1573,25 @@ func dbFetchBlockByNode(dbTx database.Tx, node *blockNode) (*btcutil.Block, erro
 
 	// The bytes are borrowed until the transaction ends. The reader
 	// constructor does not cache them on the block or its transactions.
-	block, err := btcutil.NewBlockFromReader(bytes.NewReader(blockBytes))
+	r := bytes.NewReader(blockBytes)
+	block, err := btcutil.NewBlockFromReader(r)
 	if err != nil {
-		return nil, err
+		return nil, database.Error{
+			ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("cannot decode stored block %s at height %d: %v",
+				node.hash, node.height, err),
+			Err: err,
+		}
+	}
+	if *block.Hash() != node.hash {
+		return nil, corruptBlockIndex("stored block hash mismatch at height %d: got %s, expected %s",
+			node.height, block.Hash(), node.hash)
+	}
+	if r.Len() != 0 {
+		return nil, corruptBlockIndex("trailing data in block %s at height %d", node.hash, node.height)
+	}
+	if len(block.MsgBlock().Transactions) == 0 {
+		return nil, corruptBlockIndex("stored block %s at height %d has no transactions", node.hash, node.height)
 	}
 	block.SetHeight(node.height)
 
@@ -1515,6 +1616,9 @@ func dbStoreBlockNode(dbTx database.Tx, node *blockNode) error {
 
 	// Write block header data to block index bucket.
 	blockIndexBucket := dbTx.Metadata().Bucket(blockIndexBucketName)
+	if blockIndexBucket == nil {
+		return corruptBlockIndex("missing block header index")
+	}
 	key := blockIndexKey(&node.hash, uint32(node.height))
 	return blockIndexBucket.Put(key, value)
 }

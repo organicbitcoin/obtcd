@@ -353,6 +353,15 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		return err
 	}
 
+	// Create can also migrate an existing index whose manager tip is
+	// missing. Give it the current shutdown signal before starting work,
+	// including on a retry after an interrupted initialization.
+	for _, indexer := range m.enabledIndexes {
+		if interruptible, ok := indexer.(InterruptibleIndexer); ok {
+			interruptible.SetInterrupt(interrupt)
+		}
+	}
+
 	// Create the initial state for the indexes as needed.
 	err := m.db.Update(func(dbTx database.Tx) error {
 		// Create the bucket for the current tips as needed.
@@ -372,9 +381,6 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	for _, indexer := range m.enabledIndexes {
 		if interruptRequested(interrupt) {
 			return errInterruptRequested
-		}
-		if interruptible, ok := indexer.(InterruptibleIndexer); ok {
-			interruptible.SetInterrupt(interrupt)
 		}
 		if err := indexer.Init(); err != nil {
 			return err

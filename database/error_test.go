@@ -11,6 +11,23 @@ import (
 	"github.com/btcsuite/btcd/database"
 )
 
+func TestIsCorruption(t *testing.T) {
+	bad := database.Error{ErrorCode: database.ErrCorruption}
+	other := database.Error{ErrorCode: database.ErrDriverSpecific}
+	combined := errors.Join(other, errors.New("rollback"))
+	for _, err := range []error{nil, other, &other, combined, (*database.Error)(nil)} {
+		if database.IsCorruption(err) {
+			t.Errorf("unexpected corruption for %#v", err)
+		}
+	}
+	other.Err = errors.Join(combined, &bad)
+	for _, err := range []error{bad, &bad, other, &other, errors.Join(other, bad)} {
+		if !database.IsCorruption(err) {
+			t.Errorf("missed corruption for %#v", err)
+		}
+	}
+}
+
 // TestErrorCodeStringer tests the stringized output for the ErrorCode type.
 func TestErrorCodeStringer(t *testing.T) {
 	tests := []struct {

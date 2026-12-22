@@ -208,6 +208,10 @@ type rpcDevnetBlockFetcher struct {
 }
 
 func (f *rpcDevnetBlockFetcher) FetchBlock(ctx context.Context, node devnetNode, height, hash string, mode devnetBlockViewMode) (*devnetBlockResult, error) {
+	params, err := diagnosticsNetworkParams(f.cfg)
+	if err != nil {
+		return nil, err
+	}
 	caller, err := newJSONRPCCallerForEndpoint(f.cfg, node.RPCServer)
 	if err != nil {
 		return nil, err
@@ -221,6 +225,26 @@ func (f *rpcDevnetBlockFetcher) FetchBlock(ctx context.Context, node devnetNode,
 	payload, _, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
 	if err != nil {
 		return nil, err
+	}
+
+	// Always verify the network. A named block may be on a detached
+	// branch, but "latest" and height queries describe the active chain.
+	tip, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(hash) == "" {
+		active := tip.hash
+		if ref.height >= 0 && ref.height < tip.height {
+			after, err := resolveBlock(ctx, caller, height, "")
+			if err != nil {
+				return nil, err
+			}
+			active = after.hash
+		}
+		if ref.height > tip.height || active != ref.hash {
+			return nil, fmt.Errorf("active chain changed while loading block %s", ref.hash)
+		}
 	}
 
 	return &devnetBlockResult{

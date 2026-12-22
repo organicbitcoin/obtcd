@@ -1038,9 +1038,11 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 				missing, txD, err := mp.maybeAcceptTransaction(
 					tx, true, true, false)
 				if err != nil {
-					// Remove this branch. Other candidates
-					// spending the parent output may be valid.
-					mp.removeOrphan(tx, true)
+					// A rule rejection invalidates the branch. A local
+					// read failure only needs this transaction to be
+					// delivered again. Keep its descendants queued.
+					_, rejected := extractRejectCode(err)
+					mp.removeOrphan(tx, rejected)
 					continue
 				}
 

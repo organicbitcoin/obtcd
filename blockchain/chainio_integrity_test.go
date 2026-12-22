@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -51,6 +52,73 @@ func TestUTXOValueIntegrity(t *testing.T) {
 			require.Zero(t, rows)
 		})
 	}
+}
+
+func TestMissingBlockIndexOnWrite(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	tip := chain.bestChain.Tip()
+	for _, name := range [][]byte{blockIndexBucketName, hashIndexBucketName, heightIndexBucketName} {
+		t.Run(string(name), func(t *testing.T) {
+			tx, err := chain.db.Begin(true)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			require.NoError(t, tx.Metadata().DeleteBucket(name))
+			check := func(err error) {
+				t.Helper()
+				var dbErr database.Error
+				require.ErrorAs(t, err, &dbErr)
+				require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+			}
+			if bytes.Equal(name, blockIndexBucketName) {
+				check(dbStoreBlockNode(tx, tip))
+				return
+			}
+			check(dbPutBlockIndex(tx, p.GenesisHash, 1))
+			check(dbRemoveBlockIndex(tx, p.GenesisHash, 0))
+			if bytes.Equal(name, heightIndexBucketName) {
+				h, err := dbFetchHeightByHash(tx, p.GenesisHash)
+				require.NoError(t, err)
+				require.Zero(t, h)
+			} else {
+				hash, err := dbFetchHashByHeight(tx, 0)
+				require.NoError(t, err)
+				require.Equal(t, p.GenesisHash, hash)
+			}
+		})
+	}
+	assertBestRecord(t, chain)
+}
+
+func TestMissingSpendJournalBucket(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	block := btcutil.NewBlock(p.GenesisBlock)
+	spent, err := chain.FetchSpendJournal(block)
+	require.NoError(t, err)
+	require.Empty(t, spent)
+	for _, missing := range []*btcutil.Block{nil, btcutil.NewBlock(&wire.MsgBlock{})} {
+		_, err = chain.FetchSpendJournal(missing)
+		require.ErrorContains(t, err, "requires a block")
+	}
+	check := func(err error) {
+		t.Helper()
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		require.ErrorContains(t, err, "spend journal")
+	}
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		require.NoError(t, tx.Metadata().DeleteBucket(spendJournalBucketName))
+		check(dbPutSpendJournalEntry(tx, block.Hash(), nil))
+		check(dbRemoveSpendJournalEntry(tx, block.Hash()))
+		check(dbPruneSpendJournalEntry(tx, []chainhash.Hash{*block.Hash()}))
+		return nil
+	}))
+	_, err = chain.FetchSpendJournal(block)
+	check(err)
+	_, err = reloadChainIndex(chain, chain.db)
+	check(err)
 }
 
 func TestJournalValueIntegrity(t *testing.T) {
@@ -146,4 +214,61 @@ func TestLegacyUTXOValueIntegrity(t *testing.T) {
 		_, err := deserializeUtxoEntryV0(data)
 		require.Error(t, err)
 	}
+}
+
+type blockRecordTx struct {
+	database.Tx
+	data []byte
+}
+
+func (tx blockRecordTx) FetchBlock(*chainhash.Hash) ([]byte, error) {
+	return tx.data, nil
+}
+
+// A stale file mapping must not get a different block assigned the requested
+// height, even when both branches have a complete record at that height.
+func TestBlockReadMatchesIndex(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+	side := branchBlocks(t, chain, active[0], 3, 2)
+	tip := active[3]
+	db := chain.db
+	chain.db = &replayBlockDB{DB: db, at: *tip.Hash(), replacement: *side[2].Hash()}
+	check := func(block *btcutil.Block, err error) {
+		t.Helper()
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		require.Nil(t, block)
+	}
+	check(chain.BlockByHeight(tip.Height()))
+	check(chain.BlockByHash(tip.Hash()))
+	raw, err := tip.Bytes()
+	require.NoError(t, err)
+	for _, data := range [][]byte{
+		append(bytes.Clone(raw), 0),
+		raw[:len(raw)-1],
+		raw[:blockHdrSize],
+		append(bytes.Clone(raw[:blockHdrSize]), 0),
+	} {
+		check(dbFetchBlockByNode(blockRecordTx{data: data}, chain.bestChain.Tip()))
+	}
+	_, err = reloadChainIndex(chain, chain.db)
+	require.Error(t, err)
+
+	// Fail on the attachment side, before disconnecting any active blocks.
+	next, _, err := newBlock(chain, side[2], nil)
+	require.NoError(t, err)
+	chain.db = &replayBlockDB{DB: db, at: *side[2].Hash(), replacement: *tip.Hash()}
+	_, _, err = chain.ProcessBlock(next, BFNone)
+	check(nil, err)
+	require.Equal(t, *tip.Hash(), chain.BestSnapshot().Hash)
+	for _, b := range side {
+		assertBranchStatus(t, chain, b, false)
+	}
+	chain.db = db
+	require.NoError(t, chain.ReconsiderBlock(next.Hash()))
+	require.Equal(t, *next.Hash(), chain.BestSnapshot().Hash)
+	assertBestRecord(t, chain)
 }

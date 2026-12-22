@@ -134,7 +134,7 @@ func (idx *ExpiryIndex) auditBIP30Accumulator(tx database.Tx, height int32, acti
 	var total uint64
 	for valid := cursor.First(); valid; valid = cursor.Next() {
 		if idx.interruptRequested() {
-			return errRebuildInterrupted
+			return ErrRebuildInterrupted
 		}
 		op, err := decodeOutPoint(cursor.Key())
 		if err != nil {
@@ -151,7 +151,7 @@ func (idx *ExpiryIndex) auditBIP30Accumulator(tx database.Tx, height int32, acti
 		}
 	}
 	if idx.interruptRequested() {
-		return errRebuildInterrupted
+		return ErrRebuildInterrupted
 	}
 	if total != stats.totalUTXOs {
 		return fmt.Errorf("scanned %d outpoints, expected %d", total, stats.totalUTXOs)

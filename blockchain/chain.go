@@ -208,6 +208,20 @@ func (b *BlockChain) HaveBlock(hash *chainhash.Hash) (bool, error) {
 	return exists || b.IsKnownOrphan(hash), nil
 }
 
+// NeedsBlock reports whether a download or import should submit this block
+// to ProcessBlock. Unlike HaveBlock, it accounts for interrupted connections
+// whose data is already on disk. This function is safe for concurrent access.
+func (b *BlockChain) NeedsBlock(hash *chainhash.Hash) (bool, error) {
+	b.chainLock.RLock()
+	defer b.chainLock.RUnlock()
+
+	have, err := b.HaveBlock(hash)
+	if err != nil {
+		return false, err
+	}
+	return !have || b.pendingBlock(hash) != nil, nil
+}
+
 // IsKnownOrphan returns whether the passed hash is currently a known orphan.
 // Keep in mind that only a limited number of orphans are held onto for a
 // limited amount of time, so this function must not be used as an absolute
@@ -915,6 +929,20 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 	oldBest := tip
 	newBest := tip
 
+	// Each successful step can drop the chain lock to notify subscribers.
+	// A callback may extend the active chain or invalidate the verified
+	// candidate. Check before using the next precomputed journal or view.
+	current := func() bool {
+		if b.bestChain.Tip() != newBest {
+			return false
+		}
+		if last := attachNodes.Back(); last != nil {
+			status := b.index.NodeStatus(last.Value.(*blockNode))
+			return status.KnownValid() && !status.KnownInvalid()
+		}
+		return true
+	}
+
 	// Reset the view for the actual connection code below.  This is
 	// required because the view was previously modified when checking if
 	// the reorg would be successful and the connection code requires the
@@ -924,6 +952,9 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 
 	// Disconnect blocks from the main chain.
 	for i, e := 0, detachNodes.Front(); e != nil; i, e = i+1, e.Next() {
+		if !current() {
+			return ErrReorganizationChanged
+		}
 		n := e.Value.(*blockNode)
 		block := detachBlocks[i]
 
@@ -966,6 +997,9 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 
 	// Apply the verified attachments one block at a time.
 	for i, e := 0, attachNodes.Front(); e != nil; i, e = i+1, e.Next() {
+		if !current() {
+			return ErrReorganizationChanged
+		}
 		n := e.Value.(*blockNode)
 		block := attachBlocks[i]
 
@@ -1067,12 +1101,6 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		})
 		if err != nil {
 			return nil, nil, nil, err
-		}
-		if n.hash != *block.Hash() {
-			return nil, nil, nil, AssertError(
-				fmt.Sprintf("detach block node hash %v (height "+
-					"%v) does not match previous parent block hash %v",
-					&n.hash, n.height, block.Hash()))
 		}
 
 		// Load all of the utxos referenced by the block that aren't
@@ -1278,6 +1306,13 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 	// Reorganize the chain.
 	log.Infof("REORGANIZE: Block %v is causing a reorganize.", node.hash)
 	err := b.reorganizeChain(detachNodes, attachNodes, nil)
+	if err == ErrReorganizationChanged && b.index.NodeStatus(node).KnownInvalid() {
+		// Invalidation of a still-inactive candidate does not itself
+		// restore the original tip. Select the best remaining branch.
+		if selectErr := b.activateBestBranch(b.index.InactiveTips(b.bestChain)); selectErr != nil {
+			return false, selectErr
+		}
+	}
 
 	// Either getReorganizeNodes or reorganizeChain could have made unsaved
 	// changes to the block index, so flush regardless of whether there was an
@@ -2068,7 +2103,7 @@ func New(config *Config) (*BlockChain, error) {
 	// Initialize the chain state from the passed database.  When the db
 	// does not yet contain any chain state, both it and the chain state
 	// will be initialized to contain only the genesis block.
-	if err := b.initChainState(); err != nil {
+	if err := b.initChainState(config.Interrupt); err != nil {
 		return nil, err
 	}
 
@@ -2102,9 +2137,15 @@ func New(config *Config) (*BlockChain, error) {
 		}
 	}
 
+	if interruptRequested(config.Interrupt) {
+		return nil, errInterruptRequested
+	}
 	if config.IndexManagerSetup != nil {
 		if err := config.IndexManagerSetup(&b); err != nil {
 			return nil, err
+		}
+		if interruptRequested(config.Interrupt) {
+			return nil, errInterruptRequested
 		}
 	}
 
@@ -2117,6 +2158,9 @@ func New(config *Config) (*BlockChain, error) {
 		}
 	}
 
+	if interruptRequested(config.Interrupt) {
+		return nil, errInterruptRequested
+	}
 	// Initialize rule change threshold state caches.
 	if err := b.initThresholdCaches(); err != nil {
 		return nil, err
@@ -2137,7 +2181,7 @@ func New(config *Config) (*BlockChain, error) {
 // CachedStateSize returns the total size of the cached state of the blockchain
 // in bytes.
 func (b *BlockChain) CachedStateSize() uint64 {
-	b.chainLock.Lock()
-	defer b.chainLock.Unlock()
+	b.chainLock.RLock()
+	defer b.chainLock.RUnlock()
 	return b.utxoCache.totalMemoryUsage()
 }

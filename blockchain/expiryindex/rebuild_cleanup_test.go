@@ -111,6 +111,7 @@ func TestRebuildRejectsFailedCleanup(t *testing.T) {
 }
 
 func TestRebuildRejectsInvalidTip(t *testing.T) {
+	corruption := database.Error{ErrorCode: database.ErrCorruption, Description: "corrupt tip"}
 	for _, tc := range []struct {
 		name  string
 		block *btcutil.Block
@@ -118,7 +119,9 @@ func TestRebuildRejectsInvalidTip(t *testing.T) {
 	}{
 		{name: "missing block"},
 		{name: "wrong height", block: createTestBlock(t, 0)},
-		{name: "corrupt block", err: database.Error{ErrorCode: database.ErrCorruption, Description: "corrupt tip"}},
+		{name: "corrupt block", err: corruption},
+		{name: "corrupt block and failed cleanup", err: errors.Join(
+			database.Error{ErrorCode: database.ErrDriverSpecific}, &corruption)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, done, err := createRebuildTestDB()
@@ -136,9 +139,8 @@ func TestRebuildRejectsInvalidTip(t *testing.T) {
 			if tc.err != nil {
 				mock.blockErrors = map[int32]error{1: tc.err}
 				err = idx.tryFastRebuildOrFallback(1)
-				var dbErr database.Error
-				require.ErrorAs(t, err, &dbErr)
-				require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+				require.ErrorIs(t, err, tc.err)
+				require.True(t, database.IsCorruption(err))
 			} else {
 				require.ErrorContains(t, idx.fastRebuildFromUTXO(1), "unexpected expiry rebuild block")
 			}

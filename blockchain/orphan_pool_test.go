@@ -130,3 +130,126 @@ func TestOrphanBranchRecovery(t *testing.T) {
 	*b.GetOrphanRoot(&tip) = chainhash.Hash{}
 	require.Equal(t, *blocks[5].Hash(), tip)
 }
+
+// Two ordinary branches arrive out of order. An interrupted write for
+// one child must not strand its sibling or the sibling's queued descendants.
+func TestOrphanSiblingWriteRetry(t *testing.T) {
+	for _, failedFirst := range []bool{false, true} {
+		name := "after sibling"
+		if failedFirst {
+			name = "before sibling"
+		}
+		t.Run(name, func(t *testing.T) {
+			chain, _, done := utxoCacheTestChain(t.Name())
+			defer done()
+			genesis, err := chain.BlockByHeight(0)
+			require.NoError(t, err)
+			next := func(parent *btcutil.Block) *btcutil.Block {
+				block, _, err := newBlock(chain, parent, nil)
+				require.NoError(t, err)
+				return block
+			}
+			parent := next(genesis)
+			child := next(parent)
+			msg := child.MsgBlock().Copy()
+			msg.Header.Timestamp = msg.Header.Timestamp.Add(time.Second)
+			sibling := btcutil.NewBlock(msg)
+			sibling.SetHeight(child.Height())
+			waiting, ready := next(child), next(sibling)
+			order := []*btcutil.Block{ready, waiting, sibling, child}
+			if failedFirst {
+				order[2], order[3] = order[3], order[2]
+			}
+			for _, block := range order {
+				_, orphan, err := chain.ProcessBlock(block, BFNoPoWCheck)
+				require.NoError(t, err)
+				require.True(t, orphan)
+			}
+			db := chain.db
+			failed := abortHeaderDB{db, blockIndexKey(child.Hash(), 2)}
+			chain.db, chain.index.db = failed, failed
+			_, _, err = chain.ProcessBlock(parent, BFNoPoWCheck)
+			chain.db, chain.index.db = db, db
+			require.ErrorIs(t, err, errTestIndexAbort)
+			require.Equal(t, *ready.Hash(), chain.BestSnapshot().Hash)
+			require.Len(t, chain.orphans, 1)
+			require.True(t, chain.IsKnownOrphan(waiting.Hash()))
+			need, err := chain.NeedsBlock(child.Hash())
+			require.NoError(t, err)
+			require.True(t, need)
+			_, orphan, err := chain.ProcessBlock(child, BFNoPoWCheck)
+			require.NoError(t, err)
+			require.False(t, orphan)
+			require.Empty(t, chain.orphans)
+			require.Empty(t, chain.prevOrphans)
+			require.True(t, chain.index.HaveBlock(waiting.Hash()))
+			assertBestRecord(t, chain)
+		})
+	}
+}
+
+// A UTXO cache flush follows the chain commit. A failed flush must leave
+// the immediate child eligible for delivery without replaying the parent.
+func TestOrphanRetryAfterCommittedFlushFailure(t *testing.T) {
+	for _, orphanParent := range []bool{false, true} {
+		name := "direct"
+		if orphanParent {
+			name = "queued"
+		}
+		t.Run(name, func(t *testing.T) {
+			chain, _, done := utxoCacheTestChain(t.Name())
+			defer done()
+			genesis, err := chain.BlockByHeight(0)
+			require.NoError(t, err)
+			blocks := []*btcutil.Block{genesis}
+			for i := 1; i <= 4; i++ {
+				b, _, err := newBlock(chain, blocks[i-1], nil)
+				require.NoError(t, err)
+				blocks = append(blocks, b)
+			}
+			for i := 4; i >= 2; i-- {
+				_, orphan, err := chain.ProcessBlock(blocks[i], BFNone)
+				require.NoError(t, err)
+				require.True(t, orphan)
+			}
+			height := int32(1)
+			if orphanParent {
+				height++
+			}
+			cache := chain.utxoCache
+			limit := cache.maxTotalMemoryUsage
+			var accepted []int32
+			chain.Subscribe(func(n *Notification) {
+				block := n.Data.(*btcutil.Block)
+				switch n.Type {
+				case NTBlockConnected:
+					if block.Height() == height {
+						cache.maxTotalMemoryUsage = 1
+						cache.db = abortCacheDB{chain.db}
+					}
+				case NTBlockAccepted:
+					accepted = append(accepted, block.Height())
+				}
+			})
+			_, _, err = chain.ProcessBlock(blocks[1], BFNone)
+			cache.db = chain.db
+			cache.maxTotalMemoryUsage = limit
+			require.ErrorIs(t, err, errTestIndexAbort)
+			require.Equal(t, *blocks[height].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			child := blocks[height+1]
+			need, err := chain.NeedsBlock(child.Hash())
+			require.NoError(t, err)
+			require.True(t, need)
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			main, orphan, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.False(t, orphan)
+			require.Equal(t, []int32{1, 2, 3, 4}, accepted)
+			require.Empty(t, chain.orphans)
+			require.Equal(t, *blocks[4].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+		})
+	}
+}

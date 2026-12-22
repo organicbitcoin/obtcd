@@ -188,3 +188,40 @@ func TestImportBlockBoundaries(t *testing.T) {
 		})
 	}
 }
+
+type interruptedImportIndex struct{ blockchain.IndexManager }
+
+func (interruptedImportIndex) Init(*blockchain.BlockChain, <-chan struct{}) error {
+	return nil
+}
+
+func (interruptedImportIndex) ConnectBlock(database.Tx, *btcutil.Block, []blockchain.SpentTxOut) error {
+	return io.ErrShortWrite
+}
+
+func TestImportResumesStoredBlock(t *testing.T) {
+	addBlockTestConfig(t)
+	db := importDB(t)
+	chain, err := blockchain.New(&blockchain.Config{
+		DB: db, ChainParams: activeNetParams, TimeSource: blockchain.NewMedianTime(),
+		IndexManager: interruptedImportIndex{}, UtxoCacheMaxSize: 1 << 20,
+	})
+	require.NoError(t, err)
+	block := decodeBlockHex(t, block1Hex)
+	_, _, err = chain.ProcessBlock(block, blockchain.BFNone)
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	require.Zero(t, chain.BestSnapshot().Height)
+	have, err := chain.HaveBlock(block.Hash())
+	require.NoError(t, err)
+	require.True(t, have)
+	records := append(importFrame(importBytes(t, block1Hex)), importFrame(importBytes(t, block2Hex))...)
+	for _, want := range []int64{2, 0} {
+		bi, err := newBlockImporter(db, bytes.NewReader(records))
+		require.NoError(t, err)
+		result := waitForImport(t, bi.Import())
+		require.NoError(t, result.err)
+		require.EqualValues(t, want, result.blocksImported)
+		require.EqualValues(t, 2, result.blocksProcessed)
+		require.Equal(t, *decodeBlockHex(t, block2Hex).Hash(), bi.chain.BestSnapshot().Hash)
+	}
+}

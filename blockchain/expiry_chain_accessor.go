@@ -74,13 +74,16 @@ func (a *ExpiryChainAccessor) ForEachUTXOAtTip(height int32,
 	if best.Height != height {
 		return chainhash.Hash{}, fmt.Errorf("active height %d does not match requested UTXO snapshot %d", best.Height, height)
 	}
-	if err := b.db.View(func(tx database.Tx) error {
-		return VerifyUTXOCheckpoint(tx, height, best.Hash)
-	}); err != nil {
+	err := b.db.View(func(tx database.Tx) error {
+		if err := VerifyUTXOCheckpoint(tx, height, best.Hash); err != nil {
+			return err
+		}
+		return walkUTXOSetInTx(tx, func(op wire.OutPoint, entry *UtxoEntry) error {
+			return fn(op, entry.BlockHeight(), entry.Amount())
+		})
+	})
+	if err != nil {
 		return chainhash.Hash{}, err
 	}
-	err := walkUTXOSet(b.db, func(op wire.OutPoint, entry *UtxoEntry) error {
-		return fn(op, entry.BlockHeight(), entry.Amount())
-	})
-	return best.Hash, err
+	return best.Hash, nil
 }

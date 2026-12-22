@@ -125,6 +125,9 @@ fi
 require_command go
 require_command make
 require_command bash
+if [[ "${run_main_workflow}" -eq 1 ]]; then
+    require_command python3
+fi
 
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/obtc-ci.XXXXXX")"
 go_cache_root="${OBTC_GO_CACHE_ROOT:-${TMPDIR:-/tmp}/obtc-go-cache}"
@@ -163,16 +166,23 @@ job_build() {
 }
 
 job_unit_cover() {
-    run_cmd "Running make unit-cover" make unit-cover || return 1
+    print_status "Running make unit-cover"
+    make unit-cover GOTEST='go test -json' |
+        python3 -u scripts/ci_go_test.py --check-modules cover || return 1
+    python3 scripts/ci_coverage.py || return 1
     print_warn "Coveralls upload is a GitHub-hosted step; local runner only produces coverage artifacts."
 }
 
 job_unit_race() {
-    run_cmd "Running make unit-race" make unit-race || return 1
+    print_status "Running make unit-race"
+    make unit-race GOTEST='go test -json' |
+        python3 -u scripts/ci_go_test.py --check-modules race || return 1
 }
 
 job_recovery() {
-    run_cmd "Running full chain reorganization and expiry rollback" make check-chain-recovery || return 1
+    print_status "Running full chain reorganization and expiry rollback"
+    make check-chain-recovery GOTEST='go test -json' |
+        python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure || return 1
 }
 
 job_obtc_tests() {
@@ -233,7 +243,9 @@ EOF
 job_rpctest() {
     run_cmd "Building btcd for rpctest harness" go build -o btcd . || return 1
 
-    run_cmd "Running rpctest integration suite" go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -v || return 1
+    print_status "Running rpctest integration suite"
+    python3 -u scripts/ci_go_test.py --run-tag rpctest |
+        python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC || return 1
 }
 
 job_quality() {
@@ -254,6 +266,10 @@ job_build_matrix() {
     local build_dir target os arch suffix
     build_dir="${tmp_root}/build-matrix"
     mkdir -p "${build_dir}" || return 1
+
+    print_status "Checking disk errors and storage recovery on this host"
+    go test -json -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb |
+        python3 -u scripts/ci_go_test.py --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan --require TestCacheFlushRetriesAfterSyncFailure || return 1
 
     for target in linux/amd64 windows/amd64 darwin/amd64 darwin/arm64; do
         os="${target%/*}"

@@ -229,20 +229,26 @@ func ForEachUTXOInDB(db database.DB, fn func(entry UTXOSnapshotEntry) error) err
 // must never be reported as a successful snapshot.
 func walkUTXOSet(db database.DB, fn func(wire.OutPoint, *UtxoEntry) error) error {
 	return db.View(func(tx database.Tx) error {
-		b := tx.Metadata().Bucket(utxoSetBucketName)
-		if b == nil {
-			return database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
-		}
-		c := b.Cursor()
-		for ok := c.First(); ok; ok = c.Next() {
-			op, entry, err := decodeUTXORow(c.Key(), c.Value())
-			if err != nil {
-				return err
-			}
-			if err := fn(op, entry); err != nil {
-				return err
-			}
-		}
-		return nil
+		return walkUTXOSetInTx(tx, fn)
 	})
+}
+
+// walkUTXOSetInTx lets callers verify the checkpoint and read every row
+// from the same database snapshot.
+func walkUTXOSetInTx(tx database.Tx, fn func(wire.OutPoint, *UtxoEntry) error) error {
+	b, err := dbUtxoBucket(tx)
+	if err != nil {
+		return err
+	}
+	c := b.Cursor()
+	for ok := c.First(); ok; ok = c.Next() {
+		op, entry, err := decodeUTXORow(c.Key(), c.Value())
+		if err != nil {
+			return err
+		}
+		if err := fn(op, entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }

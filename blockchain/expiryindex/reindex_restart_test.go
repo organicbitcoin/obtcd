@@ -14,6 +14,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestReindexExpiryIndexInterrupt(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	before := readExpiryRecords(t, db)
+	stop := make(chan struct{})
+	close(stop)
+	require.ErrorIs(t, ReindexExpiryIndexWithInterrupt(db, stop), ErrRebuildInterrupted)
+	require.Equal(t, before, readExpiryRecords(t, db))
+
+	// Interrupt after the reset has started. The commit records that
+	// the stale rows must be cleared on restart.
+	stop = make(chan struct{})
+	wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+		return meta
+	}}
+	require.ErrorIs(t, ReindexExpiryIndexWithInterrupt(wrapped, stop), ErrRebuildInterrupted)
+	_, err := idx.GetStats()
+	require.ErrorIs(t, err, errIndexClearing)
+	after := readExpiryRecords(t, db)
+	for _, name := range expiryDataBuckets {
+		require.Equal(t, before[string(name)], after[string(name)])
+	}
+	require.NoError(t, idx.Init())
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+}
+
 func failReindexPut(db database.DB, key []byte, failure error) database.DB {
 	return reindexInterceptDB{
 		DB: db,

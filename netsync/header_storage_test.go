@@ -21,8 +21,26 @@ import (
 // Chain construction, header linkage and all other DB operations are real.
 type headerReadDB struct {
 	database.DB
-	hash      chainhash.Hash
-	remaining int
+	hash           chainhash.Hash
+	remaining      int
+	failure        error
+	failAfterStore *chainhash.Hash
+}
+
+func (db *headerReadDB) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		if db.failAfterStore != nil {
+			stored, err := tx.HasBlock(db.failAfterStore)
+			if err != nil {
+				return err
+			}
+			if stored {
+				db.failAfterStore = nil
+				return errors.New("temporary chain write failure")
+			}
+		}
+		return fn(tx)
+	})
 }
 
 type headerReadTx struct {
@@ -37,6 +55,9 @@ func (db *headerReadDB) View(fn func(database.Tx) error) error {
 func (tx *headerReadTx) HasBlock(hash *chainhash.Hash) (bool, error) {
 	if tx.db.remaining > 0 && tx.db.hash == *hash {
 		tx.db.remaining--
+		if tx.db.failure != nil {
+			return false, tx.db.failure
+		}
 		return false, errors.New("temporary block index read failure")
 	}
 	return tx.Tx.HasBlock(hash)
@@ -53,10 +74,34 @@ func headerLookupManager(t *testing.T) (*SyncManager, *headerReadDB, []*btcutil.
 	chain := testChainWithDB(t, db, params, chaincfg.Checkpoint{Height: 3, Hash: blocks[2].Hash()})
 	sm, err := New(&Config{Chain: chain, ChainParams: params, MaxPeers: 1})
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, sm.Stop()) })
+	t.Cleanup(func() { require.ErrorIs(t, sm.Stop(), db.failure) })
 	_, notifier := newReorgPool(sm, func() int32 { return chain.BestSnapshot().Height })
 	sm.peerNotifier = &headerNotifier{notifier}
 	return sm, db, blocks
+}
+
+func TestHeaderLookupStorageFailure(t *testing.T) {
+	sm, db, blocks := headerLookupManager(t)
+	p, r := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(p)
+	requireHeaderRequest(t, r, sm.chainParams.GenesisHash, blocks[2].Hash())
+	db.hash, db.remaining = *blocks[0].Hash(), 1
+	db.failure = database.Error{ErrorCode: database.ErrCorruption, Description: "missing block index"}
+	msg := wire.NewMsgHeaders()
+	for _, block := range blocks {
+		require.NoError(t, msg.AddBlockHeader(&block.MsgBlock().Header))
+	}
+	sm.Start()
+	sm.QueueHeaders(msg, p)
+	select {
+	case <-sm.StorageFailed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("index failure did not interrupt the header download")
+	}
+	require.ErrorIs(t, sm.Stop(), db.failure)
+	require.Empty(t, r.rejects)
+	require.Empty(t, r.data)
+	require.Zero(t, sm.chain.BestSnapshot().Height)
 }
 
 func TestHeaderLookupRecovery(t *testing.T) {
@@ -142,4 +187,34 @@ func TestHeaderLookupPeerChange(t *testing.T) {
 	requireHeaderRequest(t, requests, sm.chainParams.GenesisHash, blocks[2].Hash())
 	sendSyncHeaders(t, sm, other, blocks...)
 	requireBlockRequests(t, requests, blocks...)
+}
+
+// A successful body write followed by a failed chain update must not leave
+// the checkpoint queue waiting forever for a block it no longer requests.
+func TestHeaderSyncRetriesStoredCandidate(t *testing.T) {
+	sm, db, blocks := headerLookupManager(t)
+	p, r := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(p)
+	requireHeaderRequest(t, r, sm.chainParams.GenesisHash, blocks[2].Hash())
+	sendSyncHeaders(t, sm, p, blocks...)
+	requireBlockRequests(t, r, blocks...)
+	db.failAfterStore = blocks[0].Hash()
+	sm.handleBlockMsg(&blockMsg{peer: p, block: blocks[0]})
+	require.Nil(t, db.failAfterStore)
+	require.Zero(t, sm.chain.BestSnapshot().Height)
+	require.Equal(t, syncByInv, sm.phase)
+	req := nextRequest(t, r.blocks)
+	// The retry request is sent after the handling of the failed write,
+	// so it also establishes that earlier messages have been delivered.
+	require.Empty(t, r.rejects)
+	require.Equal(t, sm.chainParams.GenesisHash, req.BlockLocatorHashes[0])
+	announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[0].Hash()})
+	requireBlockRequests(t, r, blocks[0])
+	for _, block := range blocks {
+		sm.handleBlockMsg(&blockMsg{peer: p, block: block})
+	}
+	require.Equal(t, *blocks[2].Hash(), sm.chain.BestSnapshot().Hash)
+	require.Empty(t, sm.requestedBlocks)
+	require.Empty(t, sm.peerStates[p].requestedBlocks)
+	require.True(t, p.Connected())
 }

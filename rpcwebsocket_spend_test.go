@@ -184,3 +184,67 @@ func TestWebsocketWatchedOutputs(t *testing.T) {
 	m.notifyForTx(watches, addresses, parent, nil)
 	require.Empty(t, c.ntfnChan)
 }
+
+// Match two inputs, two payments and a same-block spend. The client gets
+// one event per direction per transaction, and only live watches survive
+// the handoff from the historical scan.
+func TestRescanSpendAndReceiveOrdering(t *testing.T) {
+	c := watchClient(t)
+	redeem := []byte{txscript.OP_TRUE}
+	addr, err := btcutil.NewAddressScriptHash(redeem, c.server.cfg.ChainParams)
+	require.NoError(t, err)
+	payment, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	unlock, err := txscript.NewScriptBuilder().AddData(redeem).Script()
+	require.NoError(t, err)
+	first := wire.OutPoint{Hash: chainhash.Hash{1}}
+	second := wire.OutPoint{Hash: chainhash.Hash{2}}
+	other := wire.OutPoint{Hash: chainhash.Hash{3}}
+	parent := wire.NewMsgTx(1)
+	parent.AddTxIn(wire.NewTxIn(&first, unlock, nil))
+	parent.AddTxIn(wire.NewTxIn(&second, unlock, nil))
+	parent.AddTxOut(wire.NewTxOut(200, payment))
+	parent.AddTxOut(wire.NewTxOut(300, payment))
+	child := wire.NewMsgTx(1)
+	child.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: parent.TxHash()}, unlock, nil))
+	child.AddTxOut(wire.NewTxOut(150, redeem))
+	block := btcutil.NewBlock(&wire.MsgBlock{
+		Header:       wire.BlockHeader{Timestamp: time.Unix(12345, 0)},
+		Transactions: []*wire.MsgTx{parent, child},
+	})
+	block.SetHeight(42)
+	for _, mode := range []string{"address", "address and inputs", "inputs"} {
+		t.Run(mode, func(t *testing.T) {
+			keys := &rescanKeys{
+				addrs:   make(map[string]struct{}),
+				unspent: map[wire.OutPoint]struct{}{other: {}},
+			}
+			if mode != "inputs" {
+				keys.addrs[addr.EncodeAddress()] = struct{}{}
+			}
+			if mode != "address" {
+				keys.unspent[first] = struct{}{}
+				keys.unspent[second] = struct{}{}
+			}
+			rescanBlock(c, keys, block)
+			require.Equal(t, btcjson.NewRedeemingTxNtfn(txHexString(parent), blockDetails(block, 0)),
+				nextRescanNotification(t, c))
+			want := map[wire.OutPoint]struct{}{other: {}}
+			if mode != "inputs" {
+				require.Equal(t, btcjson.NewRecvTxNtfn(txHexString(parent), blockDetails(block, 0)),
+					nextRescanNotification(t, c))
+				require.Equal(t, btcjson.NewRedeemingTxNtfn(txHexString(child), blockDetails(block, 1)),
+					nextRescanNotification(t, c))
+				want[wire.OutPoint{Hash: parent.TxHash(), Index: 1}] = struct{}{}
+			}
+			require.Empty(t, c.ntfnChan)
+			require.Equal(t, want, keys.unspent)
+			follow := keys.unspentSlice()
+			for _, op := range follow {
+				require.Contains(t, want, *op)
+				*op = wire.OutPoint{}
+			}
+			require.Equal(t, want, keys.unspent)
+		})
+	}
+}

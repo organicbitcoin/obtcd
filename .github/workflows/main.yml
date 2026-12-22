@@ -48,6 +48,17 @@ jobs:
         shell: bash
         run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 
+      - name: Verify profiles and report statement coverage
+        run: python3 scripts/ci_coverage.py
+
+      - name: Save Go profiles for all tested modules
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-coverage-${{ github.sha }}
+          path: '**/coverage.txt'
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Send top-level coverage
         uses: coverallsapp/github-action@v2
         continue-on-error: true
@@ -61,7 +72,7 @@ jobs:
         uses: coverallsapp/github-action@v2
         continue-on-error: true
         with:
-          file: btcec/coverage.txt
+          file: btcec/coveralls.txt
           flag-name: btcec
           format: 'golang'
           parallel: true
@@ -233,7 +244,7 @@ jobs:
 
       - name: Run rpctest integration
         shell: bash
-        run: go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -v -json | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC
+        run: python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC
 
   vet:
     name: Code Quality
@@ -289,6 +300,14 @@ jobs:
         run: |
           cd cmd/btcctl
           go build
+
+      - name: Check native disk errors and storage recovery
+        shell: bash
+        run: |
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          go test -json -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb |
+            "$python" -u scripts/ci_go_test.py --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan --require TestCacheFlushRetriesAfterSyncFailure
 
       - name: Build for Apple Silicon and check both macOS architectures
         if: runner.os == 'macOS'

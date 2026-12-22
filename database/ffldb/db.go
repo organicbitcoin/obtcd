@@ -71,6 +71,7 @@ var (
 	// blockIdxBucketName is the bucket used internally to track block
 	// metadata.
 	blockIdxBucketName = []byte("ffldb-blockidx")
+	blockIdxBucketKey  = bucketIndexKey(metadataBucketID, blockIdxBucketName)
 
 	// writeLocKeyName is the key used to store the current write file
 	// location.
@@ -179,17 +180,53 @@ type cursor struct {
 	dbIter      iterator.Iterator
 	pendingIter iterator.Iterator
 	currentIter iterator.Iterator
+	forwards    bool
 }
 
 // Enforce cursor implements the database.Cursor interface.
 var _ database.Cursor = (*cursor)(nil)
+
+// Value rows and child buckets live in separate key ranges. Compare
+// their names as exposed by Cursor.Key, keeping the original encoded keys
+// for pending updates, deletes, and bucket identification.
+func cursorName(key []byte) []byte {
+	if bytes.HasPrefix(key, bucketIndexPrefix) {
+		key = key[len(bucketIndexPrefix):]
+	}
+	return key[len(metadataBucketID):]
+}
+
+type cursorComparer struct{ comparer.Comparer }
+
+func (cursorComparer) Compare(a, b []byte) int {
+	return bytes.Compare(cursorName(a), cursorName(b))
+}
+
+var cursorOrder = cursorComparer{comparer.DefaultComparer}
+
+// A merged iterator passes the same seek key to both inputs, including
+// when changing direction. Translate it to each input's physical range.
+type cursorRange struct {
+	iterator.Iterator
+	prefix []byte
+}
+
+func (r cursorRange) Seek(key []byte) bool {
+	if !bytes.HasPrefix(key, r.prefix) {
+		name := cursorName(key)
+		key = make([]byte, len(r.prefix)+len(name))
+		copy(key, r.prefix)
+		copy(key[len(r.prefix):], name)
+	}
+	return r.Iterator.Seek(key)
+}
 
 // Bucket returns the bucket the cursor was created for.
 //
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Bucket() database.Bucket {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return nil
 	}
 
@@ -208,8 +245,12 @@ func (c *cursor) Bucket() database.Bucket {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Delete() error {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return err
+	}
+	if !c.bucket.tx.writable {
+		return makeDbErr(database.ErrTxNotWritable,
+			"cursor deletion requires a writable database transaction", nil)
 	}
 
 	// Error if the cursor is exhausted.
@@ -260,9 +301,15 @@ func (c *cursor) skipPendingUpdates(forwards bool) {
 // moved forwards and both iterators are valid, the iterator with the smaller
 // key is chosen and vice versa when the cursor is being moved backwards.
 func (c *cursor) chooseIterator(forwards bool) bool {
+	c.forwards = forwards
 	// Skip any keys at the current database iterator position that are
 	// being updated by the transaction.
 	c.skipPendingUpdates(forwards)
+	// A failed scan cannot be completed from the pending keys alone.
+	if c.dbIter.Error() != nil {
+		c.currentIter = nil
+		return false
+	}
 
 	// When both iterators are exhausted, the cursor is exhausted too.
 	if !c.dbIter.Valid() && !c.pendingIter.Valid() {
@@ -286,7 +333,7 @@ func (c *cursor) chooseIterator(forwards bool) bool {
 
 	// Both iterators are valid, so choose the iterator with either the
 	// smaller or larger key depending on the forwards flag.
-	compare := bytes.Compare(c.dbIter.Key(), c.pendingIter.Key())
+	compare := cursorOrder.Compare(c.dbIter.Key(), c.pendingIter.Key())
 	if (forwards && compare > 0) || (!forwards && compare < 0) {
 		c.currentIter = c.pendingIter
 	} else {
@@ -301,7 +348,7 @@ func (c *cursor) chooseIterator(forwards bool) bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) First() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -318,7 +365,7 @@ func (c *cursor) First() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Last() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -335,7 +382,7 @@ func (c *cursor) Last() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Next() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -346,7 +393,11 @@ func (c *cursor) Next() bool {
 
 	// Move the current iterator to the next entry and choose the iterator
 	// that is both valid and has the smaller key.
-	c.currentIter.Next()
+	if c.forwards {
+		c.currentIter.Next()
+	} else {
+		turnIterators(c.currentIter, c.dbIter, c.pendingIter, true)
+	}
 	return c.chooseIterator(true)
 }
 
@@ -356,7 +407,7 @@ func (c *cursor) Next() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Prev() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -367,7 +418,11 @@ func (c *cursor) Prev() bool {
 
 	// Move the current iterator to the previous entry and choose the
 	// iterator that is both valid and has the larger key.
-	c.currentIter.Prev()
+	if c.forwards {
+		turnIterators(c.currentIter, c.dbIter, c.pendingIter, false)
+	} else {
+		c.currentIter.Prev()
+	}
 	return c.chooseIterator(false)
 }
 
@@ -377,12 +432,12 @@ func (c *cursor) Prev() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Seek(seek []byte) bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
 	// Seek to the provided key in both the database and pending iterators
-	// then choose the iterator that is both valid and has the larger key.
+	// then choose the first visible name at or after the seek key.
 	seekKey := bucketizedKey(c.bucket.id, seek)
 	c.dbIter.Seek(seekKey)
 	c.pendingIter.Seek(seekKey)
@@ -405,7 +460,7 @@ func (c *cursor) rawKey() []byte {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Key() []byte {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return nil
 	}
 
@@ -414,21 +469,8 @@ func (c *cursor) Key() []byte {
 		return nil
 	}
 
-	// Slice out the actual key name and make a copy since it is no longer
-	// valid after iterating to the next item.
-	//
-	// The key is after the bucket index prefix and parent ID when the
-	// cursor is pointing to a nested bucket.
-	key := c.currentIter.Key()
-	if bytes.HasPrefix(key, bucketIndexPrefix) {
-		key = key[len(bucketIndexPrefix)+4:]
-		return copySlice(key)
-	}
-
-	// The key is after the bucket ID when the cursor is pointing to a
-	// normal entry.
-	key = key[len(c.bucket.id):]
-	return copySlice(key)
+	// The underlying key is only valid until the iterator moves.
+	return copySlice(cursorName(c.currentIter.Key()))
 }
 
 // rawValue returns the current value the cursor is pointing to without
@@ -448,7 +490,7 @@ func (c *cursor) rawValue() []byte {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Value() []byte {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return nil
 	}
 
@@ -536,18 +578,20 @@ func newCursor(b *bucket, bucketID []byte, cursorTyp cursorType) *cursor {
 		// a merged iterator from them.
 		dbKeyIter := b.tx.snapshot.NewIterator(keyRange)
 		dbBucketIter := b.tx.snapshot.NewIterator(bucketRange)
-		iters := []iterator.Iterator{dbKeyIter, dbBucketIter}
-		dbIter = iterator.NewMergedIterator(iters,
-			comparer.DefaultComparer, true)
+		merge := func(values, buckets iterator.Iterator) iterator.Iterator {
+			return iterator.NewMergedIterator([]iterator.Iterator{
+				cursorRange{values, keyRange.Start},
+				cursorRange{buckets, bucketRange.Start},
+			}, cursorOrder, true)
+		}
+		dbIter = merge(dbKeyIter, dbBucketIter)
 
 		// Since both keys and buckets are needed from the pending keys,
 		// create an individual iterator for each prefix and then create
 		// a merged iterator from them.
 		pendingKeyIter := newLdbTreapIter(b.tx, keyRange)
 		pendingBucketIter := newLdbTreapIter(b.tx, bucketRange)
-		iters = []iterator.Iterator{pendingKeyIter, pendingBucketIter}
-		pendingIter = iterator.NewMergedIterator(iters,
-			comparer.DefaultComparer, true)
+		pendingIter = merge(pendingKeyIter, pendingBucketIter)
 	}
 
 	// Create the cursor using the iterators.
@@ -559,6 +603,20 @@ func newCursor(b *bucket, bucketID []byte, cursorTyp cursorType) *cursor {
 type bucket struct {
 	tx *transaction
 	id [4]byte
+}
+
+// All handles to a bucket and its descendants expire on deletion. Using
+// the old ID after recreation would write data no bucket can reach.
+func (b *bucket) checkActive() error {
+	if err := b.tx.checkClosed(); err != nil {
+		return err
+	}
+	if b.tx.deletedBuckets != nil {
+		if _, deleted := b.tx.deletedBuckets[b.id]; deleted {
+			return makeDbErr(database.ErrBucketNotFound, "bucket was deleted", nil)
+		}
+	}
+	return nil
 }
 
 // Enforce bucket implements the database.Bucket interface.
@@ -595,13 +653,13 @@ func bucketizedKey(bucketID [4]byte, key []byte) []byte {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Bucket(key []byte) database.Bucket {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil
 	}
 
 	// Attempt to fetch the ID for the child bucket.  The bucket does not
 	// exist if the bucket index entry does not exist.
-	childID := b.tx.fetchKey(bucketIndexKey(b.id, key))
+	childID := b.tx.fetchBucketID(bucketIndexKey(b.id, key))
 	if childID == nil {
 		return nil
 	}
@@ -624,7 +682,7 @@ func (b *bucket) Bucket(key []byte) database.Bucket {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil, err
 	}
 
@@ -646,12 +704,22 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 		str := "bucket already exists"
 		return nil, makeDbErr(database.ErrBucketExists, str, nil)
 	}
+	if b.tx.hasKey(bucketizedKey(b.id, key)) {
+		return nil, makeDbErr(database.ErrIncompatibleValue,
+			"bucket name is already in use by a value", nil)
+	}
+	if err := b.tx.snapshot.err(); err != nil {
+		return nil, err
+	}
 
 	// Find the appropriate next bucket ID to use for the new bucket.  In
 	// the case of the special internal block index, keep the fixed ID.
 	var childID [4]byte
 	if b.id == metadataBucketID && bytes.Equal(key, blockIdxBucketName) {
 		childID = blockIdxBucketID
+		// A full metadata reset recreates this fixed ID in the same
+		// transaction. Ordinary buckets always receive a new ID.
+		delete(b.tx.deletedBuckets, childID)
 	} else {
 		var err error
 		childID, err = b.tx.nextBucketID()
@@ -664,6 +732,9 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 	if err := b.tx.putKey(bidxKey, childID[:]); err != nil {
 		str := fmt.Sprintf("failed to create bucket with key %q", key)
 		return nil, convertErr(str, err)
+	}
+	if b.tx.leafBuckets != nil {
+		b.tx.leafBuckets[b.id] = false
 	}
 	return &bucket{tx: b.tx, id: childID}, nil
 }
@@ -681,7 +752,7 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) CreateBucketIfNotExists(key []byte) (database.Bucket, error) {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil, err
 	}
 
@@ -708,7 +779,7 @@ func (b *bucket) CreateBucketIfNotExists(key []byte) (database.Bucket, error) {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) DeleteBucket(key []byte) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -722,7 +793,10 @@ func (b *bucket) DeleteBucket(key []byte) error {
 	// exist if the bucket index entry does not exist.  In the case of the
 	// special internal block index, keep the fixed ID.
 	bidxKey := bucketIndexKey(b.id, key)
-	childID := b.tx.fetchKey(bidxKey)
+	childID := b.tx.fetchBucketID(bidxKey)
+	if err := b.tx.snapshot.err(); err != nil {
+		return err
+	}
 	if childID == nil {
 		str := fmt.Sprintf("bucket %q does not exist", key)
 		return makeDbErr(database.ErrBucketNotFound, str, nil)
@@ -730,16 +804,24 @@ func (b *bucket) DeleteBucket(key []byte) error {
 
 	// Remove all nested buckets and their keys.
 	childIDs := [][]byte{childID}
+	if b.tx.deletedBuckets == nil {
+		b.tx.deletedBuckets = make(map[[4]byte]struct{})
+	}
 	for len(childIDs) > 0 {
 		childID = childIDs[len(childIDs)-1]
 		childIDs = childIDs[:len(childIDs)-1]
+		b.tx.deletedBuckets[[4]byte(childID)] = struct{}{}
 
-		// Delete all keys in the nested bucket.
+		// Removing a pending key can rotate the tree under the cursor.
+		// Reseek after each removal, including for the child index below.
 		keyCursor := newCursor(b, childID, ctKeys)
 		for ok := keyCursor.First(); ok; ok = keyCursor.Next() {
-			b.tx.deleteKey(keyCursor.rawKey(), false)
+			b.tx.deleteKey(keyCursor.rawKey(), true)
 		}
 		cursorFinalizer(keyCursor)
+		if err := b.tx.snapshot.err(); err != nil {
+			return err
+		}
 
 		// Iterate through all nested buckets.
 		bucketCursor := newCursor(b, childID, ctBuckets)
@@ -747,12 +829,19 @@ func (b *bucket) DeleteBucket(key []byte) error {
 			// Push the id of the nested bucket onto the stack for
 			// the next iteration.
 			childID := bucketCursor.rawValue()
+			indexKey := bucketCursor.rawKey()
+			if !b.tx.validChildID(indexKey, childID) {
+				break
+			}
 			childIDs = append(childIDs, childID)
 
 			// Remove the nested bucket from the bucket index.
-			b.tx.deleteKey(bucketCursor.rawKey(), false)
+			b.tx.deleteKey(indexKey, true)
 		}
 		cursorFinalizer(bucketCursor)
+		if err := b.tx.snapshot.err(); err != nil {
+			return err
+		}
 	}
 
 	// Remove the nested bucket from the bucket index.  Any buckets nested
@@ -772,7 +861,7 @@ func (b *bucket) DeleteBucket(key []byte) error {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Cursor() database.Cursor {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return &cursor{bucket: b}
 	}
 
@@ -801,7 +890,7 @@ func (b *bucket) Cursor() database.Cursor {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -816,7 +905,11 @@ func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 		}
 	}
 
-	return nil
+	// A callback may have ended a manually managed transaction.
+	if err := b.checkActive(); err != nil {
+		return err
+	}
+	return b.tx.snapshot.err()
 }
 
 // ForEachBucket invokes the passed function with the key of every nested bucket
@@ -837,7 +930,7 @@ func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) ForEachBucket(fn func(k []byte) error) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -852,14 +945,17 @@ func (b *bucket) ForEachBucket(fn func(k []byte) error) error {
 		}
 	}
 
-	return nil
+	if err := b.checkActive(); err != nil {
+		return err
+	}
+	return b.tx.snapshot.err()
 }
 
 // Writable returns whether or not the bucket is writable.
 //
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Writable() bool {
-	return b.tx.writable
+	return b.tx.writable && b.checkActive() == nil
 }
 
 // Put saves the specified key/value pair to the bucket.  Keys that do not
@@ -874,7 +970,7 @@ func (b *bucket) Writable() bool {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Put(key, value []byte) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -890,7 +986,39 @@ func (b *bucket) Put(key, value []byte) error {
 		return makeDbErr(database.ErrKeyRequired, str, nil)
 	}
 
+	if err := b.checkValueKey(key); err != nil {
+		return err
+	}
 	return b.tx.putKey(bucketizedKey(b.id, key), value)
+}
+
+// checkValueKey keeps the separate bucket and value indexes in the
+// single namespace promised by database.Bucket.
+func (b *bucket) checkValueKey(key []byte) error {
+	// UTXO and index writes often touch thousands of rows in a single
+	// leaf. One prefix check per transaction avoids a database lookup
+	// per row. All handles to the same bucket share the result.
+	leaf, known := b.tx.leafBuckets[b.id]
+	if !known {
+		c := newCursor(b, b.id[:], ctBuckets)
+		leaf = !c.First()
+		cursorFinalizer(c)
+		if err := b.tx.snapshot.err(); err != nil {
+			return err
+		}
+		if b.tx.leafBuckets == nil {
+			b.tx.leafBuckets = make(map[[4]byte]bool)
+		}
+		b.tx.leafBuckets[b.id] = leaf
+	}
+	if leaf {
+		return nil
+	}
+	if b.tx.hasKey(bucketIndexKey(b.id, key)) {
+		return makeDbErr(database.ErrIncompatibleValue,
+			"key is already in use by a bucket", nil)
+	}
+	return b.tx.snapshot.err()
 }
 
 // Get returns the value for the given key.  Returns nil if the key does not
@@ -904,7 +1032,7 @@ func (b *bucket) Put(key, value []byte) error {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Get(key []byte) []byte {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil
 	}
 
@@ -928,7 +1056,7 @@ func (b *bucket) Get(key []byte) []byte {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Delete(key []byte) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -938,9 +1066,11 @@ func (b *bucket) Delete(key []byte) error {
 		return makeDbErr(database.ErrTxNotWritable, str, nil)
 	}
 
-	// Nothing to do if there is no key.
 	if len(key) == 0 {
-		return nil
+		return makeDbErr(database.ErrKeyRequired, "delete requires a key", nil)
+	}
+	if err := b.checkValueKey(key); err != nil {
+		return err
 	}
 
 	b.tx.deleteKey(bucketizedKey(b.id, key), true)
@@ -977,8 +1107,10 @@ type transaction struct {
 	readers              *pruneReaders
 
 	// Keys that need to be stored or deleted on commit.
-	pendingKeys   *treap.Mutable
-	pendingRemove *treap.Mutable
+	pendingKeys    *treap.Mutable
+	pendingRemove  *treap.Mutable
+	leafBuckets    map[[4]byte]bool
+	deletedBuckets map[[4]byte]struct{}
 
 	// Active iterators that need to be notified when the pending keys have
 	// been updated so the cursors can properly handle updates to the
@@ -1109,6 +1241,40 @@ func (tx *transaction) deleteKey(key []byte, notifyIterators bool) {
 	}
 }
 
+// validBucketID prevents an incomplete bucket index row from becoming a
+// shorter key prefix or an alias of the root bucket.
+func (tx *transaction) validBucketID(id []byte) bool {
+	if len(id) != len(metadataBucketID) || bytes.Equal(id, metadataBucketID[:]) ||
+		bytes.Equal(id, bucketIndexPrefix) {
+		tx.snapshot.recordError(makeDbErr(database.ErrCorruption,
+			"invalid bucket identifier", nil))
+		return false
+	}
+	return true
+}
+
+// The block index has a fixed ID. No user bucket, including a nested
+// bucket being dropped, may share its storage.
+func (tx *transaction) validChildID(key, id []byte) bool {
+	if !tx.validBucketID(id) {
+		return false
+	}
+	if bytes.Equal(id, blockIdxBucketID[:]) != bytes.Equal(key, blockIdxBucketKey) {
+		tx.snapshot.recordError(makeDbErr(database.ErrCorruption,
+			"inconsistent block index bucket identifier", nil))
+		return false
+	}
+	return true
+}
+
+func (tx *transaction) fetchBucketID(key []byte) []byte {
+	id := tx.fetchKey(key)
+	if id == nil || !tx.validChildID(key, id) {
+		return nil
+	}
+	return id
+}
+
 // nextBucketID returns the next bucket ID to use for creating a new bucket.
 //
 // NOTE: This function must only be called on a writable transaction.  Since it
@@ -1116,11 +1282,21 @@ func (tx *transaction) deleteKey(key []byte, notifyIterators bool) {
 func (tx *transaction) nextBucketID() ([4]byte, error) {
 	// Load the currently highest used bucket ID.
 	curIDBytes := tx.fetchKey(curBucketIDKeyName)
+	if err := tx.snapshot.err(); err != nil {
+		return [4]byte{}, err
+	}
+	if !tx.validBucketID(curIDBytes) {
+		return [4]byte{}, tx.snapshot.err()
+	}
 	curBucketNum := binary.BigEndian.Uint32(curIDBytes)
 
 	// Increment and update the current bucket ID and return it.
 	var nextBucketID [4]byte
 	binary.BigEndian.PutUint32(nextBucketID[:], curBucketNum+1)
+	if nextBucketID == metadataBucketID || bytes.Equal(nextBucketID[:], bucketIndexPrefix) {
+		return [4]byte{}, makeDbErr(database.ErrDriverSpecific,
+			"bucket identifier space exhausted", nil)
+	}
 	if err := tx.putKey(curBucketIDKeyName, nextBucketID[:]); err != nil {
 		return [4]byte{}, err
 	}
@@ -1170,7 +1346,11 @@ func (tx *transaction) StoreBlock(block *btcutil.Block) error {
 
 	// Reject the block if it already exists.
 	blockHash := block.Hash()
-	if tx.hasBlock(blockHash) {
+	exists, err := tx.HasBlock(blockHash)
+	if err != nil {
+		return err
+	}
+	if exists {
 		str := fmt.Sprintf("block %s already exists", blockHash)
 		return makeDbErr(database.ErrBlockExists, str, nil)
 	}
@@ -1212,7 +1392,8 @@ func (tx *transaction) HasBlock(hash *chainhash.Hash) (bool, error) {
 		return false, err
 	}
 
-	return tx.hasBlock(hash), nil
+	found := tx.hasBlock(hash)
+	return found, tx.snapshot.err()
 }
 
 // HasBlocks returns whether or not the blocks with the provided hashes
@@ -1231,6 +1412,9 @@ func (tx *transaction) HasBlocks(hashes []chainhash.Hash) ([]bool, error) {
 	results := make([]bool, len(hashes))
 	for i := range hashes {
 		results[i] = tx.hasBlock(&hashes[i])
+		if err := tx.snapshot.err(); err != nil {
+			return nil, err
+		}
 	}
 
 	return results, nil
@@ -1239,6 +1423,9 @@ func (tx *transaction) HasBlocks(hashes []chainhash.Hash) ([]bool, error) {
 // fetchBlockLocation loads the location prefix from the block index.
 func (tx *transaction) fetchBlockLocation(hash *chainhash.Hash) (blockLocation, error) {
 	row := tx.blockIdxBucket.Get(hash[:])
+	if err := tx.snapshot.err(); err != nil {
+		return blockLocation{}, err
+	}
 	if row == nil {
 		str := fmt.Sprintf("block %s does not exist", hash)
 		return blockLocation{}, makeDbErr(database.ErrBlockNotFound, str, nil)
@@ -1598,6 +1785,8 @@ func (tx *transaction) close() {
 	// Clear pending keys that would have been written or deleted on commit.
 	tx.pendingKeys = nil
 	tx.pendingRemove = nil
+	tx.leafBuckets = nil
+	tx.deletedBuckets = nil
 
 	// Release the snapshot.
 	if tx.snapshot != nil {
@@ -1752,13 +1941,15 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 	if end <= tx.pruneEnd || tx.db.prune.covers(end) {
 		return nil, nil
 	}
-	tx.pruneStart, tx.pruneEnd = start, end
-
-	// Remove the locations in the same transaction as the chain state.
+	// Finish validating the index before staging any deletions. A caller
+	// can continue a manual transaction after a failed prune, and must
+	// never commit a partial list of locations or an unverified file range.
 	var deletedBlockHashes []chainhash.Hash
-	cursor := tx.blockIdxBucket.Cursor()
+	cursor := newCursor(tx.blockIdxBucket, blockIdxBucketID[:], ctFull)
+	defer cursorFinalizer(cursor)
 	for ok := cursor.First(); ok; ok = cursor.Next() {
-		if len(cursor.Key()) != chainhash.HashSize {
+		key := cursor.Key()
+		if len(key) != chainhash.HashSize {
 			return nil, makeDbErr(database.ErrCorruption, "invalid block hash length in block index", nil)
 		}
 		loc, err := deserializeBlockLoc(cursor.Value())
@@ -1767,14 +1958,20 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 		}
 
 		if loc.blockFileNum >= start && loc.blockFileNum < end {
-			deletedBlockHashes = append(deletedBlockHashes, *(*chainhash.Hash)(cursor.Key()))
-			err := cursor.Delete()
-			if err != nil {
-				return nil, err
-			}
+			deletedBlockHashes = append(deletedBlockHashes, chainhash.Hash(key))
 		}
 	}
 
+	if err := tx.snapshot.err(); err != nil {
+		return nil, err
+	}
+	for i := range deletedBlockHashes {
+		tx.deleteKey(bucketizedKey(blockIdxBucketID, deletedBlockHashes[i][:]), false)
+	}
+	if len(deletedBlockHashes) > 0 {
+		tx.notifyActiveIters()
+	}
+	tx.pruneStart, tx.pruneEnd = start, end
 	log.Tracef("Staged prune to approximately %d bytes", totalSize)
 
 	return deletedBlockHashes, nil
@@ -1789,6 +1986,9 @@ func (tx *transaction) BeenPruned() (bool, error) {
 	}
 	if tx.metaBucket.Get(prunedKeyName) != nil {
 		return true, nil
+	}
+	if err := tx.snapshot.err(); err != nil {
+		return false, err
 	}
 	// Older databases have no marker. One retained file is sufficient
 	// evidence when its number is greater than zero.
@@ -1826,6 +2026,15 @@ func (tx *transaction) Commit() error {
 		return makeDbErr(database.ErrTxNotWritable, str, nil)
 	}
 
+	if err := tx.snapshot.err(); err != nil {
+		return err
+	}
+
+	if _, removed := tx.deletedBuckets[blockIdxBucketID]; removed {
+		return makeDbErr(database.ErrIncompatibleValue,
+			"cannot commit without the internal block index", nil)
+	}
+
 	// Write pending data.  The function will rollback if any errors occur.
 	return tx.writePendingAndCommit()
 }
@@ -1846,8 +2055,9 @@ func (tx *transaction) Rollback() error {
 		return err
 	}
 
+	err := tx.snapshot.err()
 	tx.close()
-	return nil
+	return err
 }
 
 // db represents a collection of namespaces which are persisted and implements
@@ -1961,6 +2171,19 @@ func (tx *transaction) rollbackIfOpen() {
 	}
 }
 
+// rollbackWithError preserves a callback error alongside any read failure
+// that the bucket interface could not return directly.
+func (tx *transaction) rollbackWithError(cause error) error {
+	err := tx.Rollback()
+	if err == nil || errors.Is(cause, err) {
+		return cause
+	}
+	if cause == nil {
+		return err
+	}
+	return errors.Join(err, cause)
+}
+
 // View invokes the passed function in the context of a managed read-only
 // transaction with the root bucket for the namespace.  Any errors returned from
 // the user-supplied function are returned from this function.
@@ -1978,15 +2201,7 @@ func (db *db) View(fn func(database.Tx) error) error {
 	tx.managed = true
 	err = fn(tx)
 	tx.managed = false
-	if err != nil {
-		// The error is ignored here because nothing was written yet
-		// and regardless of a rollback failure, the tx is closed now
-		// anyways.
-		_ = tx.Rollback()
-		return err
-	}
-
-	return tx.Rollback()
+	return tx.rollbackWithError(err)
 }
 
 // Update invokes the passed function in the context of a managed read-write
@@ -2009,11 +2224,7 @@ func (db *db) Update(fn func(database.Tx) error) error {
 	err = fn(tx)
 	tx.managed = false
 	if err != nil {
-		// The error is ignored here because nothing was written yet
-		// and regardless of a rollback failure, the tx is closed now
-		// anyways.
-		_ = tx.Rollback()
-		return err
+		return tx.rollbackWithError(err)
 	}
 
 	return tx.Commit()
@@ -2103,8 +2314,7 @@ func initDB(ldb *leveldb.DB) error {
 	// there is no need to store the bucket index data for the metadata
 	// bucket in the database.  However, the first bucket ID to use does
 	// need to account for it to ensure there are no key collisions.
-	batch.Put(bucketIndexKey(metadataBucketID, blockIdxBucketName),
-		blockIdxBucketID[:])
+	batch.Put(blockIdxBucketKey, blockIdxBucketID[:])
 	batch.Put(curBucketIDKeyName, blockIdxBucketID[:])
 
 	// Write everything as a single batch.

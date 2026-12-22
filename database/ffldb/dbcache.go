@@ -8,11 +8,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/database/internal/treap"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/iterator"
@@ -87,6 +87,7 @@ type dbCacheIterator struct {
 	dbIter        iterator.Iterator
 	cacheIter     iterator.Iterator
 	currentIter   iterator.Iterator
+	forwards      bool
 	released      bool
 }
 
@@ -124,9 +125,15 @@ func (iter *dbCacheIterator) skipPendingUpdates(forwards bool) {
 // and both iterators are valid, the iterator with the smaller key is chosen and
 // vice versa when the iterator is being moved backwards.
 func (iter *dbCacheIterator) chooseIterator(forwards bool) bool {
+	iter.forwards = forwards
 	// Skip any keys at the current database iterator position that are
 	// being updated by the cache.
 	iter.skipPendingUpdates(forwards)
+	if err := iter.dbIter.Error(); err != nil {
+		iter.cacheSnapshot.recordError(convertErr("failed to scan metadata", err))
+		iter.currentIter = nil
+		return false
+	}
 
 	// When both iterators are exhausted, the iterator is exhausted too.
 	if !iter.dbIter.Valid() && !iter.cacheIter.Valid() {
@@ -181,6 +188,24 @@ func (iter *dbCacheIterator) Last() bool {
 	return iter.chooseIterator(false)
 }
 
+// turnIterators positions both inputs strictly beyond the current key in
+// the new direction. The unselected input may be exhausted or still ahead
+// of the selected one in the old direction. Seek can reuse its key buffer.
+func turnIterators(current, first, second iterator.Iterator, forwards bool) {
+	key := bytes.Clone(current.Key())
+	for _, input := range []iterator.Iterator{first, second} {
+		found := input.Seek(key)
+		switch {
+		case forwards && found && bytes.Equal(input.Key(), key):
+			input.Next()
+		case !forwards && found:
+			input.Prev()
+		case !forwards && input.Error() == nil:
+			input.Last()
+		}
+	}
+}
+
 // Next moves the iterator one key/value pair forward and returns whether or not
 // the pair exists.
 //
@@ -193,7 +218,11 @@ func (iter *dbCacheIterator) Next() bool {
 
 	// Move the current iterator to the next entry and choose the iterator
 	// that is both valid and has the smaller key.
-	iter.currentIter.Next()
+	if iter.forwards {
+		iter.currentIter.Next()
+	} else {
+		turnIterators(iter.currentIter, iter.dbIter, iter.cacheIter, true)
+	}
 	return iter.chooseIterator(true)
 }
 
@@ -209,7 +238,11 @@ func (iter *dbCacheIterator) Prev() bool {
 
 	// Move the current iterator to the previous entry and choose the
 	// iterator that is both valid and has the larger key.
-	iter.currentIter.Prev()
+	if iter.forwards {
+		turnIterators(iter.currentIter, iter.dbIter, iter.cacheIter, false)
+	} else {
+		iter.currentIter.Prev()
+	}
 	return iter.chooseIterator(false)
 }
 
@@ -277,12 +310,9 @@ func (iter *dbCacheIterator) Release() {
 	}
 }
 
-// Error is only provided to satisfy the iterator interface as there are no
-// errors for this memory-only structure.
-//
-// This is part of the leveldb iterator.Iterator interface implementation.
+// Error propagates a disk scan failure to merged bucket iterators.
 func (iter *dbCacheIterator) Error() error {
-	return nil
+	return iter.dbIter.Error()
 }
 
 // dbCacheSnapshot defines a snapshot of the database cache and underlying
@@ -291,6 +321,21 @@ type dbCacheSnapshot struct {
 	dbSnapshot    *leveldb.Snapshot
 	pendingKeys   *treap.Immutable
 	pendingRemove *treap.Immutable
+	readErr       atomic.Pointer[database.Error]
+}
+
+// Bucket.Get and cursor movement have no error return. Keep the first
+// failure on the transaction's snapshot so a failed read can never result
+// in committing changes based on an incomplete view.
+func (snap *dbCacheSnapshot) recordError(err database.Error) {
+	snap.readErr.CompareAndSwap(nil, &err)
+}
+
+func (snap *dbCacheSnapshot) err() error {
+	if err := snap.readErr.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 // Has returns whether or not the passed key exists.
@@ -304,7 +349,11 @@ func (snap *dbCacheSnapshot) Has(key []byte) bool {
 	}
 
 	// Consult the database.
-	hasKey, _ := snap.dbSnapshot.Has(key, nil)
+	hasKey, err := snap.dbSnapshot.Has(key, nil)
+	if err != nil {
+		snap.recordError(convertErr("failed to check metadata key", err))
+		return false
+	}
 	return hasKey
 }
 
@@ -322,6 +371,9 @@ func (snap *dbCacheSnapshot) Get(key []byte) []byte {
 	// Consult the database.
 	value, err := snap.dbSnapshot.Get(key, nil)
 	if err != nil {
+		if !errors.Is(err, leveldb.ErrNotFound) {
+			snap.recordError(convertErr("failed to read metadata", err))
+		}
 		return nil
 	}
 	return value
@@ -486,14 +538,12 @@ func (c *dbCache) commitTreaps(pendingKeys, pendingRemove TreapForEacher) error 
 	})
 }
 
-// flush flushes the database cache to persistent storage.  This involes syncing
+// flush writes the database cache to persistent storage. This involves syncing
 // the block store and replaying all transactions that have been applied to the
 // cache to the underlying database.
 //
 // This function MUST be called with the database write lock held.
 func (c *dbCache) flush() error {
-	c.lastFlush = time.Now()
-
 	// Sync the current write file associated with the block store.  This is
 	// necessary before writing the metadata to prevent the case where the
 	// metadata contains information about a block which actually hasn't
@@ -512,17 +562,12 @@ func (c *dbCache) flush() error {
 
 	// Nothing to do if there is no data to flush.
 	if cachedKeys.Len() == 0 && cachedRemove.Len() == 0 {
+		c.lastFlush = time.Now()
 		return nil
 	}
 
 	// Perform all leveldb updates using an atomic transaction.
 	if err := c.commitTreaps(cachedKeys, cachedRemove); err != nil {
-		if errors.Is(err, syscall.ENOSPC) {
-			log.Errorf("%v. Cannot save any more blocks "+
-				"due to the disk being full "+
-				"-- exiting", err)
-			os.Exit(1)
-		}
 		return err
 	}
 
@@ -532,6 +577,8 @@ func (c *dbCache) flush() error {
 	c.cachedRemove = treap.NewImmutable()
 	c.cacheLock.Unlock()
 
+	// A failed flush must remain due on the next writer's attempt.
+	c.lastFlush = time.Now()
 	return nil
 }
 
@@ -556,8 +603,10 @@ func (c *dbCache) needsFlush(tx *transaction) bool {
 	// referenced by the snapshot used by the transaction.
 	snap := tx.snapshot
 	totalSize := snap.pendingKeys.Size() + snap.pendingRemove.Size()
-	totalSize = uint64(float64(totalSize) * 1.5)
-	return totalSize > c.maxSize
+	// Include the incoming transaction. Its updated rows can be live at
+	// the same time as the old rows held by the snapshot.
+	totalSize += tx.pendingKeys.Size() + tx.pendingRemove.Size()
+	return totalSize+totalSize/2 > c.maxSize
 }
 
 // commitTx atomically adds all of the pending keys to add and remove into the
@@ -583,12 +632,6 @@ func (c *dbCache) commitTx(tx *transaction) error {
 	// flat file can disappear, even on a newly opened, nearly empty cache.
 	if tx.pruneEnd != 0 || c.needsFlush(tx) {
 		if err := c.flush(); err != nil {
-			if errors.Is(err, syscall.ENOSPC) {
-				log.Errorf("%v. Cannot save any more blocks "+
-					"due to the disk being full "+
-					"-- exiting", err)
-				os.Exit(1)
-			}
 			return err
 		}
 

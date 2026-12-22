@@ -57,7 +57,7 @@ type blockChainContext struct {
 // to the v2 bucket. The v1 bucket stores all block entries keyed by block hash,
 // whereas the v2 bucket stores the exact same values, but keyed instead by
 // block height + hash.
-func migrateBlockIndex(db database.DB) error {
+func migrateBlockIndex(db database.DB, genesis *chainhash.Hash, interrupt <-chan struct{}) error {
 	// Hardcoded bucket names so updates to the global values do not affect
 	// old upgrades.
 	v1BucketName := []byte("ffldb-blockidx")
@@ -84,22 +84,29 @@ func migrateBlockIndex(db database.DB) error {
 			return err
 		}
 		tip := &state.hash
+		if err := checkBestMappings(dbTx, *tip, int32(state.height)); err != nil {
+			return err
+		}
 
 		// Scan the old block index bucket and construct a mapping of each block
 		// to parent block and all child blocks.
-		blocksMap, err := readBlockTree(v1BlockIdxBucket)
+		blocksMap, err := readBlockTree(v1BlockIdxBucket, interrupt)
 		if err != nil {
 			return err
 		}
 
 		// Use the block graph to calculate the height of each block.
-		err = determineBlockHeights(blocksMap)
+		err = determineBlockHeights(blocksMap, interrupt)
 		if err != nil {
 			return err
 		}
 
+		if root := blocksMap[*genesis]; root == nil || root.height != 0 {
+			return fmt.Errorf("legacy block index does not start with expected genesis %s", genesis)
+		}
+
 		// Find blocks on the main chain with the block graph and current tip.
-		if err := determineMainChainBlocks(blocksMap, tip); err != nil {
+		if err := determineMainChainBlocks(blocksMap, tip, interrupt); err != nil {
 			return err
 		}
 		if blocksMap[*tip].height != int32(state.height) {
@@ -108,7 +115,10 @@ func migrateBlockIndex(db database.DB) error {
 
 		// Now that we have heights for all blocks, scan the old block index
 		// bucket and insert all rows into the new one.
-		return v1BlockIdxBucket.ForEach(func(hashBytes, blockRow []byte) error {
+		err = v1BlockIdxBucket.ForEach(func(hashBytes, blockRow []byte) error {
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			endOffset := blockHdrOffset + blockHdrSize
 			headerBytes := blockRow[blockHdrOffset:endOffset:endOffset]
 
@@ -142,6 +152,13 @@ func migrateBlockIndex(db database.DB) error {
 			truncatedRow := blockRow[0:blockHdrOffset:blockHdrOffset]
 			return v1BlockIdxBucket.Put(hashBytes, truncatedRow)
 		})
+		if err != nil {
+			return err
+		}
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -155,9 +172,12 @@ func migrateBlockIndex(db database.DB) error {
 // each block to its parent block and all child blocks. This mapping represents
 // the full tree of blocks. This function does not populate the height or
 // mainChain fields of the returned blockChainContext values.
-func readBlockTree(v1BlockIdxBucket database.Bucket) (map[chainhash.Hash]*blockChainContext, error) {
+func readBlockTree(v1BlockIdxBucket database.Bucket, interrupt <-chan struct{}) (map[chainhash.Hash]*blockChainContext, error) {
 	blocksMap := make(map[chainhash.Hash]*blockChainContext)
 	err := v1BlockIdxBucket.ForEach(func(key, blockRow []byte) error {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 		var header wire.BlockHeader
 		endOffset := blockHdrOffset + blockHdrSize
 		if len(key) != chainhash.HashSize || len(blockRow) != endOffset {
@@ -196,7 +216,7 @@ func readBlockTree(v1BlockIdxBucket database.Bucket) (map[chainhash.Hash]*blockC
 // breadth-first, assigning a height to every block with a path back to the
 // genesis block. This function modifies the height field on the blocksMap
 // entries.
-func determineBlockHeights(blocksMap map[chainhash.Hash]*blockChainContext) error {
+func determineBlockHeights(blocksMap map[chainhash.Hash]*blockChainContext, interrupt <-chan struct{}) error {
 	queue := list.New()
 
 	// The genesis block is included in blocksMap as a child of the zero hash
@@ -212,6 +232,9 @@ func determineBlockHeights(blocksMap map[chainhash.Hash]*blockChainContext) erro
 	}
 
 	for e := queue.Front(); e != nil; e = queue.Front() {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 		queue.Remove(e)
 		hash := e.Value.(*chainhash.Hash)
 		height := blocksMap[*hash].height
@@ -230,11 +253,14 @@ func determineBlockHeights(blocksMap map[chainhash.Hash]*blockChainContext) erro
 // determineMainChainBlocks traverses the block graph down from the tip to
 // determine which block hashes that are part of the main chain. This function
 // modifies the mainChain field on the blocksMap entries.
-func determineMainChainBlocks(blocksMap map[chainhash.Hash]*blockChainContext, tip *chainhash.Hash) error {
+func determineMainChainBlocks(blocksMap map[chainhash.Hash]*blockChainContext, tip *chainhash.Hash, interrupt <-chan struct{}) error {
 	if tip == nil || *tip == zeroHash {
 		return corruptBlockIndex("missing legacy chain tip")
 	}
 	for nextHash := tip; *nextHash != zeroHash; nextHash = blocksMap[*nextHash].parent {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 		node := blocksMap[*nextHash]
 		if node == nil || node.parent == nil || node.height < 0 || node.mainChain {
 			return corruptBlockIndex("incomplete legacy chain at %s", nextHash)

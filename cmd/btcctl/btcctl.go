@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -47,13 +48,34 @@ func usage(w io.Writer, errorMessage string) {
 	fmt.Fprintln(w, listCmdMessage)
 }
 
-func main() {
-	cfg, args, err := loadConfig(os.Args[1:])
+var errCommandComplete = errors.New("informational command completed")
+var errCommandOutput = errors.New("failed to write command output")
+
+func commandResult(err error) error {
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Failed to load config:", err)
-		os.Exit(1)
+		return fmt.Errorf("%w: %w", errCommandOutput, err)
 	}
-	os.Exit(runCommand(cfg, args, os.Stdin, os.Stdout, os.Stderr))
+	return errCommandComplete
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(args []string, in io.Reader, out, stderr io.Writer) int {
+	cfg, args, err := loadConfig(args, out, stderr)
+	if errors.Is(err, errCommandComplete) {
+		return 0
+	}
+	if errors.Is(err, errCommandOutput) {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "Failed to load config:", err)
+		return 1
+	}
+	return runCommand(cfg, args, in, out, stderr)
 }
 
 // runCommand returns a process exit code. Keep diagnostics off stdout so a

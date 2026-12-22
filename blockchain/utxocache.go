@@ -29,7 +29,8 @@ type mapSlice struct {
 	// maps are the underlying maps in the slice of maps.
 	maps []map[wire.OutPoint]*UtxoEntry
 
-	// maxEntries is the maximum amount of elements that the map is allocated for.
+	// maxEntries holds the capacity budget of each map. A zero limit
+	// identifies the last, growable map used until the next flush.
 	maxEntries []int
 
 	// maxTotalMemoryUsage is the maximum memory usage in bytes that the state
@@ -58,10 +59,13 @@ func (ms *mapSlice) length() int {
 func (ms *mapSlice) size() int {
 	ms.mtx.Lock()
 	defer ms.mtx.Unlock()
+	return ms.sizeLocked()
+}
 
+func (ms *mapSlice) sizeLocked() int {
 	var size int
-	for _, num := range ms.maxEntries {
-		size += calculateRoughMapSize(num, bucketSize)
+	for i, num := range ms.maxEntries {
+		size += calculateRoughMapSize(max(num, len(ms.maps[i])), bucketSize)
 	}
 
 	return size
@@ -119,7 +123,7 @@ func (ms *mapSlice) storeLocked(op wire.OutPoint, entry *UtxoEntry, totalEntryMe
 
 	for i, maxNum := range ms.maxEntries {
 		m := ms.maps[i]
-		if len(m) >= maxNum {
+		if (maxNum == 0 && !replace) || (maxNum > 0 && len(m) >= maxNum) {
 			// Don't try to insert if the map already at max since
 			// that'll force the map to allocate double the memory it's
 			// currently taking up.
@@ -128,6 +132,12 @@ func (ms *mapSlice) storeLocked(op wire.OutPoint, entry *UtxoEntry, totalEntryMe
 
 		m[op] = entry
 		return entry, true
+	}
+
+	// Database reads may fill existing slots but must not grow the cache.
+	// Pending writes still have to be retained until a successful flush.
+	if !replace {
+		return entry, false
 	}
 
 	// We only reach this code if we've failed to insert into the map above as
@@ -157,17 +167,18 @@ func (ms *mapSlice) delete(op wire.OutPoint) {
 // lock held.
 func (ms *mapSlice) makeNewMap(totalEntryMemory uint64) map[wire.OutPoint]*UtxoEntry {
 	// Get the size of the leftover memory.
-	memSize := ms.maxTotalMemoryUsage - totalEntryMemory
+	memSize := ms.maxTotalMemoryUsage - min(ms.maxTotalMemoryUsage, totalEntryMemory)
 	for _, maxNum := range ms.maxEntries {
-		memSize -= uint64(calculateRoughMapSize(maxNum, bucketSize))
+		memSize -= min(memSize, uint64(calculateRoughMapSize(maxNum, bucketSize)))
 	}
 
 	// Get a new map that's sized to house inside the leftover memory.
 	// -1 on the returned value will make the map allocate half as much total
 	// bytes.  This is done to make sure there's still room left for utxo
 	// entries to take up.
-	numMaxElements := calculateMinEntries(int(memSize), bucketSize+avgEntrySize)
-	numMaxElements -= 1
+	// We must still finish the current block when it exceeds the budget.
+	// Keep the excess in a single map that is discarded on flush.
+	numMaxElements := max(0, calculateMinEntries(int(memSize), bucketSize+avgEntrySize)-1)
 	ms.maxEntries = append(ms.maxEntries, numMaxElements)
 	ms.maps = append(ms.maps, make(map[wire.OutPoint]*UtxoEntry, numMaxElements))
 
@@ -240,10 +251,10 @@ type utxoCache struct {
 func newUtxoCache(db database.DB, maxTotalMemoryUsage uint64) *utxoCache {
 	// While the entry isn't included in the map size, add the average size to the
 	// bucket size so we get some leftover space for entries to take up.
-	numMaxElements := calculateMinEntries(int(maxTotalMemoryUsage), bucketSize+avgEntrySize)
-	numMaxElements -= 1
+	// Retain only the initial allocation on flush, even for a zero budget.
+	numMaxElements := max(bucketCnt, calculateMinEntries(int(maxTotalMemoryUsage), bucketSize+avgEntrySize)-1)
 
-	log.Infof("Pre-alloacting for %d MiB", maxTotalMemoryUsage/(1024*1024)+1)
+	log.Infof("UTXO cache budget: %d MiB", cacheMiB(maxTotalMemoryUsage))
 
 	m := make(map[wire.OutPoint]*UtxoEntry, numMaxElements)
 
@@ -258,14 +269,20 @@ func newUtxoCache(db database.DB, maxTotalMemoryUsage uint64) *utxoCache {
 	}
 }
 
-// totalMemoryUsage returns the total memory usage in bytes of the UTXO cache.
-func (s *utxoCache) totalMemoryUsage() uint64 {
-	// Total memory is the map size + the size that the utxo entries are
-	// taking up.
-	size := uint64(s.cachedEntries.size())
-	size += s.totalEntryMemory
+// cacheMiB rounds a nonzero byte count up to the nearest MiB.
+func cacheMiB(size uint64) uint64 {
+	if size == 0 {
+		return 0
+	}
+	return 1 + (size-1)/(1024*1024)
+}
 
-	return size
+// totalMemoryUsage samples both counters under the lock used by concurrent
+// read-through fills. The chain lock excludes spend and flush operations.
+func (s *utxoCache) totalMemoryUsage() uint64 {
+	s.cachedEntries.mtx.Lock()
+	defer s.cachedEntries.mtx.Unlock()
+	return uint64(s.cachedEntries.sizeLocked()) + s.totalEntryMemory
 }
 
 // fetchEntries returns the UTXO entries for the given outpoints.  The function always
@@ -306,7 +323,10 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	// Fetch the missing outpoints in the cache from the database.
 	dbEntries := make([]*UtxoEntry, len(missingOps))
 	err := s.db.View(func(dbTx database.Tx) error {
-		utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+		utxoBucket, err := dbUtxoBucket(dbTx)
+		if err != nil {
+			return err
+		}
 
 		for i := range missingOps {
 			entry, err := dbFetchUtxoEntry(dbTx, utxoBucket, missingOps[i])
@@ -326,16 +346,21 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	// Add each of the entries to the UTXO cache and update their memory
 	// usage.
 	//
-	// NOTE: When the fetched entry is nil, it is still added to the cache
-	// as a miss; this prevents future lookups to perform the same database
-	// fetch.
+	// Cache misses as well as hits while there is space. Pure reads have
+	// no corresponding flush at the end of a block.
 	// Several readers can miss the same key before any finishes the DB read.
 	// The chain's read lock excludes spend/flush operations, but not other fills.
 	s.cachedEntries.mtx.Lock()
+	used := uint64(s.cachedEntries.sizeLocked()) + s.totalEntryMemory
 	for i, op := range missingOps {
+		if used >= s.maxTotalMemoryUsage || dbEntries[i].memoryUsage() > s.maxTotalMemoryUsage-used {
+			entries[missingOpsIdx[i]] = dbEntries[i]
+			continue
+		}
 		resident, inserted := s.cachedEntries.storeLocked(op, dbEntries[i], s.totalEntryMemory, false)
 		if inserted {
 			s.totalEntryMemory += resident.memoryUsage()
+			used += resident.memoryUsage()
 		}
 		entries[missingOpsIdx[i]] = resident
 	}
@@ -407,22 +432,23 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 	// Update commits and flushes the cache to the database.
 	// NOTE: The database has its own cache which gets atomically written
 	// to leveldb.
-	utxoBucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	utxoBucket, err := dbUtxoBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	for i := range s.cachedEntries.maps {
 		for outpoint, entry := range s.cachedEntries.maps[i] {
 			switch {
-			// If the entry is nil or spent, remove the entry from the database
-			// and the cache.
-			case entry == nil || entry.IsSpent():
+			// A cached miss has no corresponding row to delete.
+			case entry == nil || !entry.isModified():
+				continue
+			case entry.IsSpent():
 				err := dbDeleteUtxoEntry(utxoBucket, outpoint)
 				if err != nil {
 					return err
 				}
-
-			// No need to update the cache if the entry was not modified.
-			case !entry.isModified():
 			default:
-				// Entry is fresh and needs to be put into the database.
+				// Persist a new or updated output.
 				err := dbPutUtxoEntry(utxoBucket, outpoint, entry)
 				if err != nil {
 					return err
@@ -467,9 +493,8 @@ func (s *utxoCache) flush(mode FlushMode, bestState *BestState) error {
 		}
 	}
 
-	if s.totalMemoryUsage() >= threshold {
-		// Add one to round up the integer division.
-		totalMiB := s.totalMemoryUsage() / ((1024 * 1024) + 1)
+	if size := s.totalMemoryUsage(); size >= threshold {
+		totalMiB := cacheMiB(size)
 		log.Infof("Flushing UTXO cache of %d MiB with %d entries to disk. For large sizes, "+
 			"this can take up to several minutes...", totalMiB, s.cachedEntries.length())
 
@@ -597,9 +622,6 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		})
 		if err != nil {
 			return err
-		}
-		if *block.Hash() != node.hash {
-			return corruptBlockIndex("UTXO recovery block hash mismatch at height %d", node.height)
 		}
 		if interruptRequested(interrupt) {
 			return errInterruptRequested

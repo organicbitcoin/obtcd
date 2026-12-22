@@ -10,9 +10,12 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -124,6 +127,100 @@ func (db *failNextUpdateDB) Update(f func(database.Tx) error) error {
 		return db.err
 	}
 	return db.DB.Update(f)
+}
+
+// The node must deliver the block result and finish shutdown without a
+// second interrupt, even if nobody is receiving the service notification.
+func TestNodeStorageFailureLifecycle(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		failure      error
+		flushFailure error
+		blockReady   bool
+		transient    bool
+	}{
+		{name: "disk full before handoff", failure: &os.PathError{Op: "write", Path: "blocks", Err: syscall.ENOSPC}, blockReady: true},
+		{name: "quota after handoff", failure: syscall.EDQUOT},
+		{name: "database error", failure: database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable record"}},
+		{name: "block and final flush", failure: syscall.ENOSPC, flushFailure: errors.New("checkpoint write failed")},
+		{name: "temporary write failure", failure: errors.New("temporary write failure"), transient: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := &failNextUpdateDB{DB: startupDB(t), err: test.failure}
+			if test.flushFailure != nil {
+				flush := &failNextUpdateDB{DB: db.DB, err: test.flushFailure}
+				db.DB = flush
+				db.beforeFail = func() { flush.fail.Store(true) }
+			}
+			cfg.DisableListen = true
+			cfg.BlockMaxWeight = defaultBlockMaxWeight
+			s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+			require.NoError(t, err)
+			stop := make(chan struct{})
+			interrupt := sync.OnceFunc(func() { close(stop) })
+			ready := make(chan *server)
+			done := make(chan struct{})
+			var result error
+			go func() {
+				result = runNodeServer(s, ready, stop)
+				close(done)
+			}()
+			t.Cleanup(func() {
+				interrupt()
+				<-done
+			})
+			if !test.blockReady {
+				select {
+				case started := <-ready:
+					require.Same(t, s, started)
+				case <-time.After(5 * time.Second):
+					t.Fatal("waiting for service handoff")
+				}
+			}
+			// A handled query confirms the server workers have started.
+			require.Zero(t, s.ConnectedCount())
+			template, err := s.rpcServer.cfg.Generator.NewBlockTemplate(nil)
+			require.NoError(t, err)
+			block := btcutil.NewBlock(template.Block)
+			submit := func(node *server) error {
+				_, err := node.rpcServer.cfg.SyncMgr.SubmitBlock(block, blockchain.BFNoPoWCheck)
+				return err
+			}
+			db.fail.Store(true)
+			require.ErrorIs(t, submit(s), test.failure)
+			require.False(t, db.fail.Load())
+			require.Equal(t, *activeNetParams.GenesisHash, s.chain.BestSnapshot().Hash)
+			if test.transient {
+				require.NoError(t, submit(s))
+				require.Equal(t, *block.Hash(), s.chain.BestSnapshot().Hash)
+				interrupt()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("storage failure left the node running")
+			}
+			require.NotEmpty(t, storedEstimate(t, db))
+			if test.transient {
+				require.NoError(t, result)
+				return
+			}
+			require.ErrorIs(t, result, test.failure)
+			require.ErrorIs(t, s.Stop(), test.failure)
+			if test.flushFailure != nil {
+				require.ErrorIs(t, result, test.flushFailure)
+				require.ErrorContains(t, result, "flush UTXO cache")
+			}
+
+			// A restart with working storage can accept the same block.
+			next, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+			require.NoError(t, err)
+			next.Start()
+			t.Cleanup(func() { require.NoError(t, next.Stop()) })
+			require.NoError(t, submit(next))
+			require.Equal(t, *block.Hash(), next.chain.BestSnapshot().Hash)
+		})
+	}
 }
 
 // Fail the final UTXO cache update once. Saving the estimator still needs

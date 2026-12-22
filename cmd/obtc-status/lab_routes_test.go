@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -171,6 +172,43 @@ func TestLabActionResponses(t *testing.T) {
 				t.Errorf("unexpected last action %+v", r)
 			}
 		})
+	}
+}
+
+func TestExpiryQueryValidationBeforeRPC(t *testing.T) {
+	var calls atomic.Int32
+	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer rpc.Close()
+	host := strings.TrimPrefix(rpc.URL, "http://")
+	lab := labServerForManifest(t, `{"nodes":[{"name":"only","rpc_server":"`+host+`"}]}`).routes()
+	diagnostics := &fakeDevnetDiagnosticsSource{}
+	dev := (&devnetServer{diagnostics: diagnostics,
+		cfg: &config{Devnet: true, DevnetNodes: 1, NetworkName: "obtcregtest"}}).routes()
+	for query, want := range map[string]string{
+		"start=-1": "height parameter", "end=2147483648": "height parameter",
+		"start=x": "height parameter", "start=2&end=1": "end height",
+		"limit=0": "limit must be", "limit=5001": "limit must be", "limit=x": "limit must be",
+	} {
+		t.Run(query, func(t *testing.T) {
+			w := readDashboard(lab, "/expiryindex.json?"+query)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), want) {
+				t.Errorf("query %s returned %d %q", query, w.Code, w.Body.String())
+			}
+			for _, h := range []http.Handler{lab, dev} {
+				checkDashboardHTML(t, h, "/expiryindex?"+query, []string{want}, nil)
+			}
+		})
+	}
+	if calls.Load() != 0 || diagnostics.lastExpiryNode.Name != "" {
+		t.Fatal("invalid range reached the node")
+	}
+	// A valid request against the offline fixture is a service failure.
+	w := readDashboard(lab, "/expiryindex.json?start=0&end=0&limit=5000")
+	if w.Code != http.StatusServiceUnavailable || calls.Load() == 0 {
+		t.Fatalf("unavailable status %d, RPCs %d", w.Code, calls.Load())
 	}
 }
 

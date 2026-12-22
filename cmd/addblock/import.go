@@ -110,13 +110,13 @@ func (bi *blockImporter) processBlock(serializedBlock []byte) (bool, error) {
 	bi.lastBlockTime = block.MsgBlock().Header.Timestamp
 	bi.receivedLogTx += int64(len(block.MsgBlock().Transactions))
 
-	// Skip blocks that already exist.
+	// Resume a stored block whose previous chain update did not finish.
 	blockHash := block.Hash()
-	exists, err := bi.chain.HaveBlock(blockHash)
+	needed, err := bi.chain.NeedsBlock(blockHash)
 	if err != nil {
 		return false, err
 	}
-	if exists {
+	if !needed {
 		return false, nil
 	}
 

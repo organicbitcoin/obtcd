@@ -242,7 +242,7 @@ func TestIncrementalCatchUpInterruptAtJournal(t *testing.T) {
 	idx.SetInterrupt(stop)
 	mock := &rebuildMockChain{bestHeight: 2, blocks: map[int32]*btcutil.Block{2: b}}
 	idx.chain = interruptAtJournal{mock, stop}
-	require.ErrorIs(t, idx.Init(), errRebuildInterrupted)
+	require.ErrorIs(t, idx.Init(), ErrRebuildInterrupted)
 	hash, height, err := idx.IndexTip()
 	require.NoError(t, err)
 	require.Equal(t, parent, *hash)

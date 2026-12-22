@@ -8,9 +8,51 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/stretchr/testify/require"
 )
+
+func TestHeightRangesAcrossReorganization(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	old := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+	for _, bounds := range [][2]int32{{-1, 0}, {3, 2}} {
+		got, err := chain.HeightRange(bounds[0], bounds[1])
+		require.Error(t, err)
+		require.Empty(t, got)
+	}
+	for _, bounds := range [][2]int32{{2, 2}, {5, 6}} {
+		got, err := chain.HeightRange(bounds[0], bounds[1])
+		require.NoError(t, err)
+		require.Empty(t, got)
+	}
+	unknown := &chainhash.Hash{}
+	_, err := chain.HeightToHashRange(0, unknown, 10)
+	require.Error(t, err)
+	_, err = chain.IntervalBlockHashes(unknown, 2)
+	require.Error(t, err)
+
+	fork := branchBlocks(t, chain, old[0], 4, 2)
+	got, err := chain.HeightRange(1, 5)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*old[0].Hash(), *fork[0].Hash(),
+		*fork[1].Hash(), *fork[2].Hash()}, got)
+	// A validated but detached anchor still refers to its own branch.
+	got, err = chain.HeightToHashRange(2, old[3].Hash(), 3)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*old[1].Hash(), *old[2].Hash(), *old[3].Hash()}, got)
+	got, err = chain.IntervalBlockHashes(old[3].Hash(), 2)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*old[1].Hash(), *old[3].Hash()}, got)
+	require.NoError(t, chain.InvalidateBlock(fork[0].Hash()))
+	got, err = chain.HeightRange(2, 5)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{*old[1].Hash(), *old[2].Hash(), *old[3].Hash()}, got)
+	_, err = chain.HeightToHashRange(2, fork[3].Hash(), 4)
+	require.Error(t, err)
+}
 
 func TestChainRequestLimits(t *testing.T) {
 	chain := newFakeChain(&chaincfg.MainNetParams)

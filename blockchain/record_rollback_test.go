@@ -1,0 +1,324 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package blockchain
+
+import (
+	"testing"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/database/ffldb"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+// Fail one named operation inside an otherwise real ffldb transaction.
+// The same wrapper is used for retries with the fault disabled.
+type recordFaultDB struct {
+	database.DB
+	fail string
+}
+
+type recordFaultTx struct {
+	database.Tx
+	db *recordFaultDB
+}
+
+type recordBucket = database.Bucket
+
+type recordFaultBucket struct {
+	recordBucket
+	db   *recordFaultDB
+	name string
+}
+
+func (db *recordFaultDB) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		return fn(recordFaultTx{tx, db})
+	})
+}
+
+func (tx recordFaultTx) StoreBlock(block *btcutil.Block) error {
+	if tx.db.fail == "store block" {
+		return errTestIndexAbort
+	}
+	return tx.Tx.StoreBlock(block)
+}
+
+func (tx recordFaultTx) Metadata() database.Bucket {
+	return recordFaultBucket{recordBucket: tx.Tx.Metadata(), db: tx.db}
+}
+
+func (b recordFaultBucket) CreateBucket(key []byte) (database.Bucket, error) {
+	if b.db.fail == "create "+string(key) {
+		return nil, errTestIndexAbort
+	}
+	return b.recordBucket.CreateBucket(key)
+}
+
+func (b recordFaultBucket) Bucket(key []byte) database.Bucket {
+	child := b.recordBucket.Bucket(key)
+	if child == nil {
+		return nil
+	}
+	return recordFaultBucket{child, b.db, string(key)}
+}
+
+func (b recordFaultBucket) Put(key, value []byte) error {
+	name := b.name
+	if name == "" {
+		name = string(key)
+	}
+	if b.db.fail == "put "+name {
+		return errTestIndexAbort
+	}
+	return b.recordBucket.Put(key, value)
+}
+
+func (b recordFaultBucket) Delete(key []byte) error {
+	if b.db.fail == "delete "+b.name {
+		return errTestIndexAbort
+	}
+	return b.recordBucket.Delete(key)
+}
+
+func TestGenesisRecordRollback(t *testing.T) {
+	buckets := [][]byte{blockIndexBucketName, hashIndexBucketName, heightIndexBucketName,
+		spendJournalBucketName, utxoSetBucketName}
+	failures := []string{"store block"}
+	for _, k := range buckets {
+		failures = append(failures, "create "+string(k))
+	}
+	for _, k := range [][]byte{blockIndexBucketName, hashIndexBucketName, heightIndexBucketName,
+		utxoSetVersionKeyName, spendJournalVersionKeyName, chainStateKeyName} {
+		failures = append(failures, "put "+string(k))
+	}
+	for _, failure := range failures {
+		t.Run(failure, func(t *testing.T) {
+			p := chaincfg.ObtcRegTestParams
+			db := &recordFaultDB{deploymentTestDB(t, &p), failure}
+			chain := &BlockChain{db: db, chainParams: &p,
+				bestChain: newChainView(nil), index: newBlockIndex(db, &p)}
+			require.ErrorIs(t, chain.initChainState(nil), errTestIndexAbort)
+			require.Nil(t, chain.bestChain.Tip())
+			require.Nil(t, chain.stateSnapshot)
+			require.False(t, chain.index.HaveBlock(p.GenesisHash))
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.False(t, HasChainState(tx))
+				for _, k := range buckets {
+					require.Nil(t, tx.Metadata().Bucket(k))
+				}
+				stored, err := tx.HasBlock(p.GenesisHash)
+				require.False(t, stored)
+				return err
+			}))
+
+			db.fail = ""
+			require.NoError(t, chain.initChainState(nil))
+			assertBestRecord(t, chain)
+			loaded, err := New(&Config{DB: db, ChainParams: &p,
+				TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+			require.NoError(t, err)
+			require.Equal(t, *p.GenesisHash, loaded.BestSnapshot().Hash)
+			assertBestRecord(t, loaded)
+		})
+	}
+}
+
+// Use a real spend so both the spend journal and the UTXO entries change.
+func recordRollbackChain(t *testing.T) (*recordFaultDB, func() *BlockChain, *BlockChain, *btcutil.Block, *btcutil.Block) {
+	t.Helper()
+	params := chaincfg.RegressionNetParams
+	params.CoinbaseMaturity = 1
+	raw, reopen := restartableUTXODB(t, params.Net)
+	db := &recordFaultDB{DB: raw}
+	start := func() *BlockChain {
+		t.Helper()
+		chain, err := New(&Config{DB: db, ChainParams: &params,
+			TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+		require.NoError(t, err)
+		return chain
+	}
+	chain := start()
+	genesis, err := chain.BlockByHeight(0)
+	require.NoError(t, err)
+	parent, spend, err := newBlock(chain, genesis, nil)
+	require.NoError(t, err)
+	main, _, err := chain.ProcessBlock(parent, BFNone)
+	require.NoError(t, err)
+	require.True(t, main)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	child, _, err := newBlock(chain, parent, spend)
+	require.NoError(t, err)
+	restart := func() *BlockChain {
+		t.Helper()
+		db.DB = reopen()
+		return start()
+	}
+	return db, restart, chain, parent, child
+}
+
+func checkSpendRecords(t *testing.T, chain *BlockChain, parent, child *btcutil.Block, attached bool) {
+	t.Helper()
+	want := parent
+	if attached {
+		want = child
+	}
+	assertBestRecord(t, chain)
+	require.Equal(t, *want.Hash(), chain.BestSnapshot().Hash)
+	require.NoError(t, chain.db.View(func(tx database.Tx) error {
+		require.NoError(t, checkBestMappings(tx, *want.Hash(), want.Height()))
+		journal := tx.Metadata().Bucket(spendJournalBucketName).Get(child.Hash()[:])
+		require.Equal(t, attached, len(journal) > 0)
+		if !attached {
+			_, err := dbFetchHeightByHash(tx, child.Hash())
+			require.True(t, isNotInMainChainErr(err))
+			_, err = dbFetchHashByHeight(tx, child.Height())
+			require.True(t, isNotInMainChainErr(err))
+		}
+		return nil
+	}))
+	for _, coin := range []struct {
+		tx   *btcutil.Tx
+		live bool
+	}{
+		{parent.Transactions()[0], !attached},
+		{child.Transactions()[1], attached},
+	} {
+		entry, err := chain.FetchUtxoEntry(wire.OutPoint{Hash: *coin.tx.Hash()})
+		require.NoError(t, err)
+		require.Equal(t, coin.live, entry != nil && !entry.IsSpent(), "tx %v", coin.tx.Hash())
+	}
+}
+
+func TestConnectRecordRollback(t *testing.T) {
+	for _, k := range [][]byte{chainStateKeyName, hashIndexBucketName, heightIndexBucketName, spendJournalBucketName} {
+		t.Run(string(k), func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			db.fail = "put " + string(k)
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			_, _, err := chain.ProcessBlock(child, BFNone)
+			require.ErrorIs(t, err, errTestIndexAbort)
+			require.Empty(t, events)
+			checkSpendRecords(t, chain, parent, child, false)
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+			db.fail = ""
+			chain = restart()
+			checkSpendRecords(t, chain, parent, child, false)
+			main, orphan, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.False(t, orphan)
+			checkSpendRecords(t, chain, parent, child, true)
+			checkSpendRecords(t, restart(), parent, child, true)
+		})
+	}
+}
+
+func TestDisconnectRecordRollback(t *testing.T) {
+	for _, step := range []string{
+		"put " + string(chainStateKeyName),
+		"delete " + string(hashIndexBucketName),
+		"delete " + string(heightIndexBucketName),
+		"put " + string(utxoStateConsistencyKeyName),
+		"put " + string(utxoSetBucketName),
+		"delete " + string(utxoSetBucketName),
+		"delete " + string(spendJournalBucketName),
+		"put " + string(blockIndexBucketName),
+	} {
+		t.Run(step, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			main, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			db.fail = step
+			require.ErrorIs(t, chain.InvalidateBlock(child.Hash()), errTestIndexAbort)
+			require.Empty(t, events)
+			checkSpendRecords(t, chain, parent, child, true)
+			assertBranchStatus(t, chain, child, false)
+			require.NoError(t, assertConsistencyState(chain, child.Hash()))
+
+			// A cold retry must still find the journal and the original
+			// active chain, even if the last write of the detach failed.
+			db.fail = ""
+			chain = restart()
+			checkSpendRecords(t, chain, parent, child, true)
+			require.NoError(t, chain.InvalidateBlock(child.Hash()))
+			checkSpendRecords(t, chain, parent, child, false)
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+			chain = restart()
+			assertBranchStatus(t, chain, child, true)
+			checkSpendRecords(t, chain, parent, child, false)
+			require.NoError(t, chain.ReconsiderBlock(child.Hash()))
+			checkSpendRecords(t, chain, parent, child, true)
+		})
+	}
+}
+
+// Put the parent and child in different files. Pruning the parent's file
+// must commit together with a checkpoint that no longer needs it.
+func TestPruneRecordRollback(t *testing.T) {
+	const fileSize = 512
+	for _, step := range []string{
+		"delete " + string(spendJournalBucketName),
+		"put " + string(utxoStateConsistencyKeyName),
+		"delete " + string(utxoSetBucketName),
+		"put " + string(utxoSetBucketName),
+		"put " + string(chainStateKeyName),
+	} {
+		t.Run(step, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			connect := func() error {
+				t.Helper()
+				var err error
+				chain.pruneTarget = fileSize
+				ffldb.TstRunWithMaxBlockFileSize(db.DB, fileSize, func() {
+					_, _, err = chain.ProcessBlock(child, BFNone)
+				})
+				return err
+			}
+			check := func(pruned bool) {
+				t.Helper()
+				checkSpendRecords(t, chain, parent, child, pruned)
+				checkpoint := parent.Hash()
+				if pruned {
+					checkpoint = child.Hash()
+				}
+				require.Equal(t, *checkpoint, chain.utxoCache.lastFlushHash)
+				require.NoError(t, assertConsistencyState(chain, checkpoint))
+				require.NoError(t, db.View(func(tx database.Tx) error {
+					got, err := tx.BeenPruned()
+					require.NoError(t, err)
+					require.Equal(t, pruned, got)
+					have, err := tx.HasBlock(parent.Hash())
+					require.NoError(t, err)
+					require.Equal(t, !pruned, have)
+					if have {
+						raw, err := tx.FetchBlock(parent.Hash())
+						require.NoError(t, err)
+						want, err := parent.Bytes()
+						require.NoError(t, err)
+						require.Equal(t, want, raw)
+					}
+					return nil
+				}))
+			}
+			db.fail = step
+			require.ErrorIs(t, connect(), errTestIndexAbort)
+			check(false)
+			db.fail = ""
+			chain = restart()
+			check(false)
+			require.NoError(t, connect())
+			check(true)
+			chain = restart()
+			check(true)
+		})
+	}
+}

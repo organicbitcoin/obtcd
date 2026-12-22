@@ -117,6 +117,56 @@ func TestWSAddressRegistrationUsesCanonicalKeys(t *testing.T) {
 	}
 }
 
+// Exact bare-key watches and watches for the corresponding payment
+// address can coexist. Removing one must preserve the other.
+func TestWSFilterAddressLifetimes(t *testing.T) {
+	client := watchClient(t)
+	params := client.server.cfg.ChainParams
+	bare := chaincfg.MainNetParams.GenesisBlock.Transactions[0].TxOut[0].PkScript
+	_, keys, _, err := txscript.ExtractPkScriptAddrs(bare, params)
+	require.NoError(t, err)
+	full := keys[0].(*btcutil.AddressPubKey)
+	short, err := btcutil.NewAddressPubKey(full.ScriptAddress(), params)
+	require.NoError(t, err)
+	short.SetFormat(btcutil.PKFCompressed)
+	script, err := btcutil.NewAddressScriptHash([]byte{txscript.OP_TRUE}, params)
+	require.NoError(t, err)
+	witness := witnessWatch(t, params)
+	watched := []string{full.String(), short.String(), script.String(), witness.String()}
+	op := wire.OutPoint{Hash: chainhash.Hash{10}, Index: 3}
+	points := []btcjson.OutPoint{{Hash: op.Hash.String(), Index: op.Index}}
+	_, err = handleLoadTxFilter(client, btcjson.NewLoadTxFilterCmd(true, watched, points))
+	require.NoError(t, err)
+	filter := client.filterData
+	for _, addr := range []btcutil.Address{short, full, script, witness} {
+		require.True(t, filter.existsAddress(addr))
+	}
+	for _, key := range []*btcutil.AddressPubKey{full, short} {
+		hash := key.AddressPubKeyHash()
+		require.False(t, filter.existsAddress(hash))
+		_, err := handleLoadTxFilter(client, btcjson.NewLoadTxFilterCmd(false, []string{hash.String()}, nil))
+		require.NoError(t, err)
+		filter.removeAddressStr(key.String(), params)
+		require.True(t, filter.existsAddress(key))
+		require.True(t, filter.existsAddress(hash))
+		filter.removeAddressStr(hash.String(), params)
+		require.False(t, filter.existsAddress(key))
+		require.False(t, filter.existsAddress(hash))
+	}
+	filter.removeAddressStr(script.String(), params)
+	filter.removeAddressStr(strings.ToUpper(witness.String()), params)
+	require.False(t, filter.existsAddress(script))
+	require.False(t, filter.existsAddress(witness))
+	require.True(t, filter.existsUnspentOutPoint(&op))
+	filter.removeUnspentOutPoint(&op)
+	require.False(t, filter.existsUnspentOutPoint(&op))
+	_, err = handleLoadTxFilter(client, btcjson.NewLoadTxFilterCmd(true, watched, points))
+	require.NoError(t, err)
+	require.NotSame(t, filter, client.filterData)
+	require.True(t, client.filterData.existsUnspentOutPoint(&op))
+	require.Empty(t, filter.unspent)
+}
+
 func TestWSRescanWatchHandoff(t *testing.T) {
 	for _, kind := range []string{"witness", "pubkey", "pubkey hash"} {
 		t.Run(kind, func(t *testing.T) {

@@ -19,6 +19,7 @@ type syncRequests struct {
 	data    chan *wire.MsgGetData
 	blocks  chan *wire.MsgGetBlocks
 	headers chan *wire.MsgGetHeaders
+	rejects chan *wire.MsgReject
 }
 
 func observeSyncPeer(t *testing.T, params *chaincfg.Params, height int32,
@@ -29,12 +30,19 @@ func observeSyncPeer(t *testing.T, params *chaincfg.Params, height int32,
 		data:    make(chan *wire.MsgGetData, 8),
 		blocks:  make(chan *wire.MsgGetBlocks, 8),
 		headers: make(chan *wire.MsgGetHeaders, 8),
+		rejects: make(chan *wire.MsgReject, 8),
 	}
 	p, _ := createSyncPeerWithListeners(t, params, height, services,
 		"127.0.0.1:18576", peerpkg.MessageListeners{
 			OnGetData:    func(_ *peerpkg.Peer, m *wire.MsgGetData) { r.data <- m },
 			OnGetBlocks:  func(_ *peerpkg.Peer, m *wire.MsgGetBlocks) { r.blocks <- m },
 			OnGetHeaders: func(_ *peerpkg.Peer, m *wire.MsgGetHeaders) { r.headers <- m },
+			OnReject: func(_ *peerpkg.Peer, m *wire.MsgReject) {
+				select {
+				case r.rejects <- m:
+				default:
+				}
+			},
 		})
 	return p, r
 }

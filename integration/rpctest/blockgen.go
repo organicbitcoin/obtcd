@@ -5,6 +5,7 @@
 package rpctest
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"math/big"
@@ -100,12 +101,6 @@ func createCoinbaseTx(coinbaseScript []byte, nextBlockHeight int32,
 	addr btcutil.Address, mineTo []wire.TxOut,
 	net *chaincfg.Params) (*btcutil.Tx, error) {
 
-	// Create the script to pay to the provided payment address.
-	pkScript, err := txscript.PayToAddrScript(addr)
-	if err != nil {
-		return nil, err
-	}
-
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(&wire.TxIn{
 		// Coinbase transactions have no inputs, so previous outpoint is
@@ -116,23 +111,24 @@ func createCoinbaseTx(coinbaseScript []byte, nextBlockHeight int32,
 		Sequence:        wire.MaxTxInSequenceNum,
 	})
 	if len(mineTo) == 0 {
+		pkScript, err := txscript.PayToAddrScript(addr)
+		if err != nil {
+			return nil, err
+		}
 		tx.AddTxOut(&wire.TxOut{
 			Value:    blockchain.CalcBlockSubsidy(nextBlockHeight, net),
 			PkScript: pkScript,
 		})
 	} else {
-		for i := range mineTo {
-			tx.AddTxOut(&mineTo[i])
+		for _, out := range mineTo {
+			tx.AddTxOut(wire.NewTxOut(out.Value, bytes.Clone(out.PkScript)))
 		}
 	}
 	return btcutil.NewTx(tx), nil
 }
 
-// CreateBlock creates a new block building from the previous block with a
-// specified blockversion and timestamp. If the timestamp passed is zero (not
-// initialized), then the timestamp of the previous block will be used plus 1
-// second is used. Passing nil for the previous block results in a block that
-// builds off of the genesis block for the specified chain.
+// CreateBlock builds on prevBlock, or on the network genesis block when
+// prevBlock is nil. A zero blockTime selects one second after the parent.
 func CreateBlock(prevBlock *btcutil.Block, inclusionTxs []*btcutil.Tx,
 	blockVersion int32, blockTime time.Time, miningAddr btcutil.Address,
 	mineTo []wire.TxOut, net *chaincfg.Params) (*btcutil.Block, error) {
@@ -148,22 +144,15 @@ func CreateBlock(prevBlock *btcutil.Block, inclusionTxs []*btcutil.Tx,
 	if prevBlock == nil {
 		prevHash = net.GenesisHash
 		blockHeight = 1
-		prevBlockTime = net.GenesisBlock.Header.Timestamp.Add(time.Minute)
+		prevBlockTime = net.GenesisBlock.Header.Timestamp
 	} else {
 		prevHash = prevBlock.Hash()
 		blockHeight = prevBlock.Height() + 1
 		prevBlockTime = prevBlock.MsgBlock().Header.Timestamp
 	}
 
-	// If a target block time was specified, then use that as the header's
-	// timestamp. Otherwise, add one second to the previous block unless
-	// it's the genesis block in which case use the current time.
-	var ts time.Time
-	switch {
-	case !blockTime.IsZero():
-		ts = blockTime
-	default:
-		ts = prevBlockTime.Add(time.Second)
+	if blockTime.IsZero() {
+		blockTime = prevBlockTime.Add(time.Second)
 	}
 
 	extraNonce := uint64(0)
@@ -179,8 +168,13 @@ func CreateBlock(prevBlock *btcutil.Block, inclusionTxs []*btcutil.Tx,
 
 	// Create a new block ready to be solved.
 	blockTxns := []*btcutil.Tx{coinbaseTx}
-	if inclusionTxs != nil {
-		blockTxns = append(blockTxns, inclusionTxs...)
+	for _, tx := range inclusionTxs {
+		if tx == nil || tx.MsgTx() == nil {
+			return nil, errors.New("missing transaction for block")
+		}
+		// The caller can reuse its transactions when constructing another
+		// branch without changing the block under an existing header.
+		blockTxns = append(blockTxns, btcutil.NewTx(tx.MsgTx().Copy()))
 	}
 
 	// We must add the witness commitment to the coinbase if any
@@ -203,7 +197,7 @@ func CreateBlock(prevBlock *btcutil.Block, inclusionTxs []*btcutil.Tx,
 		Version:    blockVersion,
 		PrevBlock:  *prevHash,
 		MerkleRoot: merkleRoot,
-		Timestamp:  ts,
+		Timestamp:  blockTime,
 		Bits:       net.PowLimitBits,
 	}
 	for _, tx := range blockTxns {

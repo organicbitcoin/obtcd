@@ -178,9 +178,16 @@ func btcdMain(serverChan chan<- *server) (result error) {
 
 	if cfg.ReindexExpiry {
 		btcdLog.Warnf("Resetting ExpiryIndex state due to --reindex-expiry")
-		if err := expiryindex.ReindexExpiryIndex(db); err != nil {
+		err := expiryindex.ReindexExpiryIndexWithInterrupt(db, interrupt)
+		if errors.Is(err, expiryindex.ErrRebuildInterrupted) {
+			return nil
+		}
+		if err != nil {
 			btcdLog.Errorf("%v", err)
 			return err
+		}
+		if interruptRequested(interrupt) {
+			return nil
 		}
 	}
 
@@ -209,29 +216,36 @@ func btcdMain(serverChan chan<- *server) (result error) {
 			cfg.Listeners, err)
 		return err
 	}
+	return runNodeServer(server, serverChan, interrupt)
+}
+
+// runNodeServer keeps shutdown responsive even when the optional service
+// consumer has not yet received the startup notification. Stop returns the
+// original storage failure as well as errors from the final flush.
+func runNodeServer(s *server, ready chan<- *server, interrupt <-chan struct{}) (result error) {
 	defer func() {
 		btcdLog.Infof("Gracefully shutting down the server...")
-		if err := server.Stop(); err != nil {
+		if err := s.Stop(); err != nil {
 			srvrLog.Errorf("Stopping server: %v", err)
-			result = errors.Join(result, err)
+			result = err
 		}
-		server.WaitForShutdown()
+		s.WaitForShutdown()
 		srvrLog.Infof("Server shutdown complete")
 	}()
-	server.Start()
-	if serverChan != nil {
+	s.Start()
+	for {
 		select {
-		case serverChan <- server:
+		case ready <- s:
+			ready = nil // Notify the service exactly once.
 		case <-interrupt:
+			return nil
+		case <-s.quit:
+			// Scheduled and direct shutdown both close quit.
+			return nil
+		case <-s.syncManager.StorageFailed():
 			return nil
 		}
 	}
-
-	// Wait until the interrupt signal is received from an OS signal or
-	// shutdown is requested through one of the subsystems such as the RPC
-	// server.
-	<-interrupt
-	return nil
 }
 
 // checkPruning reads the pruning flag and the existing indexes in a single
