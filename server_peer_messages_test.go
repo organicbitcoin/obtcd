@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -67,13 +68,9 @@ func TestActivePeerFilterPrerequisites(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := startupDB(t)
-			cfg.DisableListen, cfg.DisableRPC = true, true
 			cfg.NoPeerBloomFilters, cfg.DisableBanning = tc.disabled, tc.noBan
 			cfg.BanThreshold = 100
-			s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
-			require.NoError(t, err)
-			s.Start()
-			t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+			s := startHandoffServer(t, db)
 			c := openPeerPipe(t, s, true)
 			sp := c.livePeer(t)
 			c.write(t, tc.msg)
@@ -123,4 +120,38 @@ func TestFilterInstalledBeforeRelay(t *testing.T) {
 	}()
 	c.ping(t, 8)
 	require.False(t, sp.relayTxDisabled())
+}
+
+func TestPeerTransactionDelivery(t *testing.T) {
+	for _, mode := range []string{"disconnect", "shutdown", "blocks only"} {
+		t.Run(mode, func(t *testing.T) {
+			db := startupDB(t)
+			cfg.BlocksOnly = mode == "blocks only"
+			cfg.RelayNonStd, cfg.MaxOrphanTxs = true, 3
+			s := startHandoffServer(t, db)
+			c := openPeerPipe(t, s, false)
+			sp := c.livePeer(t)
+			// A well-formed transaction whose parent is not available.
+			msg := wire.NewMsgTx(1)
+			msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: 2}, nil, nil))
+			msg.AddTxOut(wire.NewTxOut(50000, []byte{txscript.OP_TRUE}))
+			msg.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
+			hash := msg.TxHash()
+			c.write(t, msg)
+			c.ping(t, 17)
+			require.Equal(t, !cfg.BlocksOnly, s.txMemPool.IsOrphanInPool(&hash))
+			require.Zero(t, s.txMemPool.Count())
+			if mode == "shutdown" {
+				require.NoError(t, s.Stop())
+				s.WaitForShutdown()
+				require.False(t, s.txMemPool.HaveTransaction(&hash))
+			} else {
+				require.NoError(t, c.remote.Close())
+				c.waitClosed(t)
+				require.Eventually(t, func() bool {
+					return !sp.Connected() && !s.txMemPool.HaveTransaction(&hash)
+				}, 3*time.Second, time.Millisecond)
+			}
+		})
+	}
 }

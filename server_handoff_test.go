@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/connmgr"
+	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,7 +42,11 @@ func newHandoffConn(t *testing.T) *handoffConn {
 
 func newHandoffServer(t *testing.T) *server {
 	t.Helper()
-	db := startupDB(t)
+	return startHandoffServer(t, startupDB(t))
+}
+
+func startHandoffServer(t *testing.T, db database.DB) *server {
+	t.Helper()
 	cfg.DisableListen, cfg.DisableRPC = true, true
 	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
 	require.NoError(t, err)
