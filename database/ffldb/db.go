@@ -691,6 +691,9 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 		str := fmt.Sprintf("failed to create bucket with key %q", key)
 		return nil, convertErr(str, err)
 	}
+	if b.tx.leafBuckets != nil {
+		b.tx.leafBuckets[b.id] = false
+	}
 	return &bucket{tx: b.tx, id: childID}, nil
 }
 
@@ -945,6 +948,25 @@ func (b *bucket) Put(key, value []byte) error {
 // checkValueKey keeps the separate bucket and value indexes in the
 // single namespace promised by database.Bucket.
 func (b *bucket) checkValueKey(key []byte) error {
+	// UTXO and index writes often touch thousands of rows in a single
+	// leaf. One prefix check per transaction avoids a database lookup
+	// per row. All handles to the same bucket share the result.
+	leaf, known := b.tx.leafBuckets[b.id]
+	if !known {
+		c := newCursor(b, b.id[:], ctBuckets)
+		leaf = !c.First()
+		cursorFinalizer(c)
+		if err := b.tx.snapshot.err(); err != nil {
+			return err
+		}
+		if b.tx.leafBuckets == nil {
+			b.tx.leafBuckets = make(map[[4]byte]bool)
+		}
+		b.tx.leafBuckets[b.id] = leaf
+	}
+	if leaf {
+		return nil
+	}
 	if b.tx.hasKey(bucketIndexKey(b.id, key)) {
 		return makeDbErr(database.ErrIncompatibleValue,
 			"key is already in use by a bucket", nil)
@@ -1040,6 +1062,7 @@ type transaction struct {
 	// Keys that need to be stored or deleted on commit.
 	pendingKeys   *treap.Mutable
 	pendingRemove *treap.Mutable
+	leafBuckets   map[[4]byte]bool
 
 	// Active iterators that need to be notified when the pending keys have
 	// been updated so the cursors can properly handle updates to the
@@ -1699,6 +1722,7 @@ func (tx *transaction) close() {
 	// Clear pending keys that would have been written or deleted on commit.
 	tx.pendingKeys = nil
 	tx.pendingRemove = nil
+	tx.leafBuckets = nil
 
 	// Release the snapshot.
 	if tx.snapshot != nil {

@@ -4,11 +4,45 @@
 package ffldb
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
+
+func BenchmarkBucketBatchPut(b *testing.B) {
+	db := cursorStore(b)
+	name := []byte("coins")
+	require.NoError(b, db.Update(func(tx database.Tx) error {
+		_, err := tx.Metadata().CreateBucket(name)
+		return err
+	}))
+	require.NoError(b, db.cache.flush())
+	var keys [1024][36]byte
+	for i := range keys {
+		binary.BigEndian.PutUint32(keys[i][32:], uint32(i))
+	}
+	value := make([]byte, 32)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := db.Begin(true)
+		if err != nil {
+			b.Fatal(err)
+		}
+		bucket := tx.Metadata().Bucket(name)
+		for j := range keys {
+			if err := bucket.Put(keys[j][:], value); err != nil {
+				_ = tx.Rollback()
+				b.Fatal(err)
+			}
+		}
+		if err := tx.Rollback(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
 func TestBucketKeyNamespace(t *testing.T) {
 	db := cursorStore(t)
@@ -34,9 +68,10 @@ func TestBucketKeyNamespace(t *testing.T) {
 		require.NoError(t, err)
 		requireRegionError(t, b.Delete(nil), database.ErrKeyRequired)
 		require.NoError(t, b.Delete(key))
-		_, err = b.CreateBucket(key)
+		// Invalidate the cached leaf status on a different handle.
+		_, err = tx.Metadata().Bucket(parent).CreateBucket(key)
 		require.NoError(t, err)
-		checkBucket(tx.Metadata().Bucket(parent))
+		checkBucket(b)
 		return nil
 	}))
 	require.NoError(t, db.Update(func(tx database.Tx) error {

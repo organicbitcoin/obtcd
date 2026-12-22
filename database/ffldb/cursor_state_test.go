@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func cursorStore(t *testing.T) *db {
+func cursorStore(t testing.TB) *db {
 	t.Helper()
 	raw, err := database.Create(dbType, filepath.Join(t.TempDir(), "index"), chaincfg.ObtcRegTestParams.Net)
 	require.NoError(t, err)
