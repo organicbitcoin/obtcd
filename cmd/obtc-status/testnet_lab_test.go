@@ -339,8 +339,9 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 				"confirmations": 1,
 				"time":          time.Now().Unix(),
 				"rawtx": []map[string]interface{}{{
-					"txid":   "reap-tx",
-					"weight": 700,
+					"txid":    "reap-tx",
+					"version": 3,
+					"weight":  700,
 					"vin": []map[string]interface{}{{
 						"txid": "expired-utxo",
 						"vout": 0,

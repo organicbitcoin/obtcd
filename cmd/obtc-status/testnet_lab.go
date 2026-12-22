@@ -1127,26 +1127,17 @@ func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node lab
 func labReapTxsFromBlock(txs []btcjson.TxRawResult) []labReapTx {
 	var results []labReapTx
 	for _, tx := range txs {
-		payload, markerIndex, ok := labReapMarkerPayload(tx)
-		if !ok || !strings.HasPrefix(payload, "REAP:") {
+		payload, ok := labReapMarkerPayload(tx)
+		if !ok {
 			continue
 		}
-		refundTotal := int64(0)
-		for idx, out := range tx.Vout {
-			if idx == markerIndex {
-				continue
-			}
+		var refundTotal int64
+		for _, out := range tx.Vout[:len(tx.Vout)-1] {
 			refundTotal += btcToSat(out.Value)
-		}
-		inputs := 0
-		for _, in := range tx.Vin {
-			if !in.IsCoinBase() {
-				inputs++
-			}
 		}
 		results = append(results, labReapTx{
 			TxID:                 tx.Txid,
-			Inputs:               inputs,
+			Inputs:               len(tx.Vin),
 			Outputs:              len(tx.Vout),
 			Weight:               tx.Weight,
 			MarkerPayload:        payload,
@@ -1156,18 +1147,22 @@ func labReapTxsFromBlock(txs []btcjson.TxRawResult) []labReapTx {
 	return results
 }
 
-func labReapMarkerPayload(tx btcjson.TxRawResult) (string, int, bool) {
-	for idx, out := range tx.Vout {
-		rawScript, err := hex.DecodeString(out.ScriptPubKey.Hex)
-		if err != nil {
-			continue
-		}
-		payload, ok := reap.ExtractMarkerPayload(rawScript)
-		if ok {
-			return payload, idx, true
-		}
+// Match the version and final marker output used by reap.IsLikelyREAPTx
+// directly from verbose RPC data. Coinbase transactions never spend UTXOs.
+func labReapMarkerPayload(tx btcjson.TxRawResult) (string, bool) {
+	if tx.Version != reap.REAPTxVersion || len(tx.Vin) == 0 || tx.Vin[0].IsCoinBase() || len(tx.Vout) == 0 {
+		return "", false
 	}
-	return "", -1, false
+	marker := tx.Vout[len(tx.Vout)-1]
+	if marker.Value != 0 {
+		return "", false
+	}
+	script, err := hex.DecodeString(marker.ScriptPubKey.Hex)
+	if err != nil {
+		return "", false
+	}
+	payload, ok := reap.ExtractMarkerPayload(script)
+	return payload, ok && strings.HasPrefix(payload, "REAP:")
 }
 
 func btcToSat(value float64) int64 {
