@@ -331,6 +331,25 @@ func internalRPCError(errStr, context string) *btcjson.RPCError {
 	return btcjson.NewRPCError(btcjson.ErrRPCInternal.Code, errStr)
 }
 
+// rpcBlockMissing identifies a missing record through ordinary wrappers.
+// A joined read or cleanup failure is not a definitive lookup result.
+func rpcBlockMissing(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch e := err.(type) {
+		case database.Error:
+			return e.ErrorCode == database.ErrBlockNotFound && e.Err == nil
+		case *database.Error:
+			return e != nil && e.ErrorCode == database.ErrBlockNotFound && e.Err == nil
+		}
+	}
+	return false
+}
+
+func rpcDatabaseError(err error, context string) *btcjson.RPCError {
+	rpcsLog.Errorf("%s: %v", context, err)
+	return btcjson.NewRPCError(btcjson.ErrRPCDatabase, context)
+}
+
 // rpcDecodeHexError is a convenience function for returning a nicely formatted
 // RPC error which indicates the provided hex string failed to decode.
 func rpcDecodeHexError(gotHex string) *btcjson.RPCError {
@@ -1145,10 +1164,10 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		return nil
 	})
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCBlockNotFound,
-			Message: "Block not found",
+		if rpcBlockMissing(err) {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCBlockNotFound, "Block not found")
 		}
+		return nil, rpcDatabaseError(err, "Could not read block")
 	}
 	if raw {
 		return serialized, nil
