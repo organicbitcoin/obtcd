@@ -1167,26 +1167,22 @@ func dbFetchUtxoStateConsistency(dbTx database.Tx) []byte {
 // genesis block.  This includes creating the necessary buckets and inserting
 // the genesis block, so it must only be called on an uninitialized database.
 func (b *BlockChain) createChainState() error {
-	// Create a new node from the genesis block and set it as the best node.
+	// Prepare genesis state privately until its database transaction commits.
 	genesisBlock := btcutil.NewBlock(b.chainParams.GenesisBlock)
 	genesisBlock.SetHeight(0)
 	header := &genesisBlock.MsgBlock().Header
 	node := newBlockNode(header, nil)
 	node.status = statusDataStored | statusValid
-	b.bestChain.SetTip(node)
-
-	// Add the new node to the index which is used for faster lookups.
-	b.index.addNode(node)
 
 	// Initialize the state related to the best block.  Since it is the
 	// genesis block, use its timestamp for the median time.
 	numTxns := uint64(len(genesisBlock.MsgBlock().Transactions))
 	blockSize := uint64(genesisBlock.MsgBlock().SerializeSize())
 	blockWeight := uint64(GetBlockWeight(genesisBlock))
-	b.stateSnapshot = newBestState(node, blockSize, blockWeight, numTxns,
+	snapshot := newBestState(node, blockSize, blockWeight, numTxns,
 		numTxns, time.Unix(node.timestamp, 0))
 
-	// Create the initial the database chain state including creating the
+	// Create the initial database chain state including creating the
 	// necessary index buckets and inserting the genesis block.
 	err := b.db.Update(func(dbTx database.Tx) error {
 		meta := dbTx.Metadata()
@@ -1217,8 +1213,8 @@ func (b *BlockChain) createChainState() error {
 		if err != nil {
 			return err
 		}
-		err = dbPutVersion(dbTx, utxoSetVersionKeyName,
-			latestUtxoSetBucketVersion)
+		err = dbPutVersion(dbTx, spendJournalVersionKeyName,
+			latestSpendJournalBucketVersion)
 		if err != nil {
 			return err
 		}
@@ -1231,8 +1227,8 @@ func (b *BlockChain) createChainState() error {
 		if err != nil {
 			return err
 		}
-		err = dbPutVersion(dbTx, spendJournalVersionKeyName,
-			latestSpendJournalBucketVersion)
+		err = dbPutVersion(dbTx, utxoSetVersionKeyName,
+			latestUtxoSetBucketVersion)
 		if err != nil {
 			return err
 		}
@@ -1251,7 +1247,7 @@ func (b *BlockChain) createChainState() error {
 		}
 
 		// Store the current best chain state into the database.
-		err = dbPutBestState(dbTx, b.stateSnapshot, node.workSum)
+		err = dbPutBestState(dbTx, snapshot, node.workSum)
 		if err != nil {
 			return err
 		}
@@ -1259,7 +1255,13 @@ func (b *BlockChain) createChainState() error {
 		// Store the genesis block into the database.
 		return dbStoreBlock(dbTx, genesisBlock)
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	b.index.addNode(node)
+	b.bestChain.SetTip(node)
+	b.stateSnapshot = snapshot
+	return nil
 }
 
 // checkBestMappings verifies the two directions of the main chain index
