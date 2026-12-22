@@ -1,470 +1,208 @@
-# OBTC UTXO Expiry Index Validation Tools
+# OBTC expiry validation and block replay
 
-This directory contains validation tools for testing OBTC expiry, REAP, replay,
-and observability behavior across OBTC mainnet, testnet, regtest, and local
-devnet runs.
+Run the examples from the repository root with Go 1.24 or newer. The Go
+commands read node data. They write reports, cached blocks and checkpoints
+only when asked. Use a fresh directory for each independent run.
 
-## 🎯 Purpose
-
-These tools validate that the current OBTC implementation works correctly by:
-
-1. **Testing RPC Connectivity** - Ensuring basic RPC communication works
-2. **Validating Index Availability** - Confirming the expiry index RPC surface is enabled and functional
-3. **Testing Core Functionality** - Verifying expiry, REAP, and commitment observability commands
-4. **Parameter Validation** - Testing edge cases and invalid parameters
-5. **Performance Testing** - Benchmarking query performance across different scenarios
-6. **Stress Testing** - Validating stability under load
-7. **Replay Auditing** - Replaying blocks and checking expiry commitments plus REAP consensus rules
-
-## 📁 Files
-
-- **`utxo_expiry_validator.go`** - Expiry index RPC validation tool
-- **`replay_block_audit/`** - Deterministic block replay auditor for block-by-block consensus checks
-- **`devnet_replay_audit.sh`** - DevNet wrapper that runs the replay auditor against node1 with strong REAP checks enabled
-- **`quick_validate.sh`** - Bash script for easy validation across networks
-- **`config_examples.conf`** - Sample configurations for different networks
-- **`README.md`** - This documentation
-
-## 🚀 Quick Start
-
-### 1. Prepare OBTCD
-
-First, build and start OBTCD with the expiry index enabled:
+## Start with an isolated check
 
 ```bash
-# Build OBTCD
-cd /path/to/obtcd
-go build -o obtcd .
-
-# Start with expiry index enabled (choose one):
-
-# For OBTC regtest (local testing)
-./obtcd --obtcregtest --expiryindex --rpcuser=test --rpcpass=test
-
-# For OBTC testnet
-./obtcd --obtctestnet --expiryindex --rpcuser=your_user --rpcpass=your_pass
-
-# For OBTC mainnet (read-only validation)
-./obtcd --obtcmainnet --expiryindex --rpcuser=your_user --rpcpass=your_pass
-
-# For private 72h REAP-active rehearsal
-./obtcd --obtcmainnet72h --expiryindex --rpcuser=your_user --rpcpass=your_pass
+bash scripts/validation/demo.sh
 ```
 
-### 2. Wait for Sync and Index Build
+The demo builds the tools and uses temporary OBTC regtest nodes. It checks
+a real second page of expiry results, saves and reloads a checkpoint,
+disconnects and reconsiders a block, then compares online, offline and
+resumed reports. It also exercises the Bash wrappers from a directory with
+spaces. No existing node, wallet, RPC settings or DevNet directory is needed.
 
-Wait for OBTCD to sync and build the expiry index. You can monitor progress with:
+## Check an existing node
+
+For the index validator, enable `--expiryindex` on the node and wait for it
+to catch up. Use the actual network name, RPC endpoint and certificate.
+Set `RPC_USER`, `RPC_PASS` and `RPC_CERT` in your local shell. The commands
+take the resulting values as arguments. Keep credentials and full command
+lines out of shared logs.
 
 ```bash
-# Check sync status
-btcctl --obtcregtest --rpcuser=test --rpcpass=test getblockcount
-
-# Check index status
-btcctl --obtcregtest --rpcuser=test --rpcpass=test getexpiryindexstats
+work=$(mktemp -d)
+bash scripts/validation/quick_validate.sh obtcregtest \
+  --rpcuser="$RPC_USER" --rpcpass="$RPC_PASS" --rpccert="$RPC_CERT" \
+  --max=100 --verbose --output="$work/index.json"
 ```
 
-### 3. Run Validation
+Both Go commands use HTTP POST. Passing `-rpccert` enables TLS with the
+specified PEM file. Omitting it selects plaintext HTTP. Use that mode only
+with an isolated local endpoint explicitly configured for `--notls`.
+The wrappers preserve the caller's working directory for relative paths.
+Use `--option=value` for values that start with a dash.
 
-Use the quick validation script for easy testing:
+| Network | Default RPC port |
+| --- | ---: |
+| `obtcregtest` (default) | 29528 |
+| `obtctestnet` | 19528 |
+| `obtcmainnet` | 9528 |
+| `obtcmainnet72h` | 39528 |
+
+Set `--rpchost=host:port` for a custom endpoint. The standard Bitcoin names
+`regtest`, `testnet` and `mainnet` select separate chains. The validator
+requires the OBTC index RPCs to complete its checks. See
+[the flag examples](config_examples.conf) for the corresponding Go flags.
+Neither command loads that file.
+
+### What the validator checks
+
+1. Read the height and compare the reported chain with the requested network.
+2. Check index availability and counters. Re-read the chain height once if
+   the index tip differs. A failure in either of the first two checks stops
+   the suite.
+3. Validate a `listexpiring` page, including its range, count, numeric
+   fields, amounts, outpoints, scan order and consistent per-page height.
+4. Require the invalid-parameter RPC error for a negative start, reversed
+   range and zero limit. Transport errors fail these checks.
+5. Request one row, then follow the returned `next_height` and
+   `next_outpoint` together when present. A full page can be the last page.
+   This probes continuation and does not enumerate every page.
+6. Check the default horizon and a future query. The future probe is
+   skipped with a reason when the requested height cannot fit in an int32.
+
+Both ends of the interval are inclusive. With no flags, use the tip and
+up to 1,000 preceding heights. With `--end` alone, count back from that
+height. With `--start` alone, query through the earlier of the tip and
+`start + 1000`. A start above the tip selects that single height. Zero
+means height zero. Omission or `-1` selects an automatic bound.
+
+The optional `--stress` check repeats sequential queries, ten by default.
+Set `--stress-iterations` to change this. The optional `--bench` check
+averages three reads each for spans of 10, 100 and 1,000 blocks, clipped
+to the available range. Run extra queries on a dedicated local node.
+Durations depend on the machine, index, range and node activity.
+
+The JSON document contains `validation_summary`, `test_results` and
+`configuration`. The totals cover checks actually run. A failed check
+still produces a report when `--output` is writable. Configuration and
+client setup errors can occur before a report exists.
+
+## Replay a local chain
+
+For the default local DevNet, the wrapper selects `obtcregtest`, node 1
+at `127.0.0.1:18556` and the default miner selection comparison. Supply
+overrides for a customized DevNet. The same wrapper is available through
+`bash scripts/devnet-up.sh audit-replay`.
 
 ```bash
-# Basic OBTC regtest validation
-./scripts/validation/quick_validate.sh obtcregtest --rpcuser=test --rpcpass=test
-
-# OBTC testnet validation with stress testing
-./scripts/validation/quick_validate.sh obtctestnet --rpcuser=user --rpcpass=pass --stress --verbose
-
-# OBTC mainnet validation with performance benchmarking
-./scripts/validation/quick_validate.sh obtcmainnet --rpcuser=user --rpcpass=pass --bench -o mainnet_results.json
-
-# Private 72h REAP-active rehearsal validation
-./scripts/validation/quick_validate.sh obtcmainnet72h --rpcuser=user --rpcpass=pass --stress --bench -o mainnet72h_results.json
+bash scripts/validation/devnet_replay_audit.sh \
+  -json -output="$work/devnet.json"
 ```
 
-## ⚡ Testnet smoke check (Phase 6)
-
-For operator-focused Phase 6 checks (node health + optional expiry index availability), run:
+For an existing TLS endpoint, build the binary once and retain the cache.
+The first command below starts at genesis when the checkpoint is absent.
+Repeat the online command to continue from a saved height.
 
 ```bash
-scripts/validation/testnet_smoke.sh \
-  --rpcuser=<user> \
-  --rpcpass=<pass> \
-  --rpcserver=127.0.0.1:19528
+go build -mod=readonly -o "$work/replay" ./scripts/validation/replay_block_audit/main.go
+"$work/replay" -network=obtcregtest \
+  -rpcuser="$RPC_USER" -rpcpass="$RPC_PASS" -rpccert="$RPC_CERT" \
+  -check-reap-selection -block-cache-dir="$work/blocks" \
+  -checkpoint="$work/state.json" -resume -checkpoint-every=100 \
+  -output="$work/online.json" -verbose
 ```
 
-Use `--strict-expiryindex` if your role requires `getexpiryindexstats` to be available.
-
-## ⚡ DevNet replay audit
-
-For a stronger DevNet-specific audit that replays every block, rebuilds a local
-UTXO view, validates expiry commitments, checks REAP marker/tax rules, and can
-optionally enforce the current deterministic REAP selection policy, run:
+Rebuild independently from the cached blocks by leaving out the checkpoint.
+The offline command makes no RPC calls.
 
 ```bash
-scripts/validation/devnet_replay_audit.sh
+"$work/replay" -network=obtcregtest -offline \
+  -block-cache-dir="$work/blocks" -check-reap-selection \
+  -output="$work/offline.json" -json
 ```
 
-The wrapper targets the default local OBTC DevNet on `127.0.0.1:18556` and
-enables `-check-reap-selection` by default. To save a JSON report:
+When comparing complete reports, keep the same end height, selected
+network, start and selection setting. The reported tip may differ if the
+online node or cache has advanced.
+
+### Scope and interpretation
+
+Replay checks block linkage, block body consistency, transaction sanity,
+coinbase position and maturity, expiry commitments and spending of expired
+outputs. It uses the selected network's heights for activation. The genesis
+coinbase is excluded from the live output set. REAP checks include marker
+contents, inputs, tier and weight limits, tax and refunds. The auditor
+does not run full node validation, execute every input script or establish
+that an offline chain is the canonical one.
+
+Use `-check-reap-selection` to compare the observed inputs with the default
+miner's ordered selection before the block is applied. A shorter valid
+prefix may reflect a different miner weight budget. Inspect the `audit`
+category separately from `consensus` findings. A skipped higher-priority
+eligible input after prefix enforcement can produce a consensus finding.
+The comparison applies to blocks containing REAP in the report interval.
+
+| Flag | Behavior |
+| --- | --- |
+| `-start` | First height counted, default 0. Earlier blocks build the initial state. If that fails, use `-start=0` for details. |
+| `-end` | Last height counted, default the sampled tip. An explicit 0 audits genesis. |
+| `-max-issues` | Keep up to 20 issue examples by default. Zero hides samples and preserves counts and failure status. |
+| `-rpc-retries` | Additional attempts per failed read, default 5. Zero makes one attempt. |
+| `-verbose`, `-progress-every` | Progress goes to stderr every 100 heights by default. Zero leaves the initial and final progress events. |
+| `-json`, `-output` | Print JSON to stdout or save JSON to a file. Without `-json` stdout is text. |
+
+### Restart and cache behavior
+
+- Cache files live under `<block-cache-dir>/<network>/`. Names use heights
+  padded to at least nine digits, a hyphen, the lowercase block hash and
+  `.block`. Keep a single branch per cache. Online reads can refetch damaged
+  blocks. Offline replay indexes the directory once and rejects missing or
+  ambiguous blocks when needed, malformed cache entries and wrong genesis.
+- `-checkpoint` saves live outputs, accumulated state and report counters.
+  `-checkpoint-every=0` disables intermediate saves and keeps the final
+  save. Memory and checkpoint size grow with the live output set.
+- `-resume` requires a checkpoint path. Match the saved network, start and
+  selection setting. The requested end must include the last completed
+  block. The saved anchor must be present in the selected source. After a
+  reorg, preserve the old files for inspection and replay into a new
+  directory if the anchor no longer matches.
+- New version 1 checkpoints contain a CRC32C of the sorted live output rows.
+  Older compatible files can lack this field. The checksum detects accidental
+  damage and provides no authentication. Use trusted local files. A clean
+  replay from genesis gives an independent check of a resumed result.
+- Use distinct paths for the RPC certificate, reports, cache directory and
+  checkpoint. Create report directories first. Reports and checkpoints use
+  a private temporary file in the destination directory, file sync and
+  rename. Replaceable cache files skip per-block sync.
+
+## Testnet smoke check
+
+Build `btcctl` and use the explicit testnet endpoint. This script uses Bash
+and Python 3 to check the returned JSON.
 
 ```bash
-scripts/validation/devnet_replay_audit.sh \
-  -json \
-  -output /tmp/devnet_replay_audit.json
+go build -o "$work/btcctl" ./cmd/btcctl
+bash scripts/validation/testnet_smoke.sh --btcctl="$work/btcctl" \
+  --rpcserver=127.0.0.1:19528 --rpcuser="$RPC_USER" --rpcpass="$RPC_PASS" \
+  --rpccert="$RPC_CERT" --strict-expiryindex
 ```
 
-If you already have the local DevNet running, you can also invoke the same
-audit through the convenience wrapper in `scripts/devnet-up.sh`:
+The smoke check verifies the reported testnet name and height, the peer
+list, one active chain tip and nonnegative mempool counts. Unavailable,
+disabled or malformed index statistics produce a warning by default.
+`--strict-expiryindex` makes these cases fail. Use the validator for
+index alignment and pagination checks.
+
+## Exit status and development checks
+
+The validator and replay binaries return 0 for successful checks, 1 for
+failed checks, replay findings or operational failures. Validator flag
+parsing errors return 2. Wrapper usage errors can also return 2. Check
+the process exit status and read the report from the same run. A fatal
+replay error can leave a previous report at the destination.
+
+The validation tools have their own Go module. Run the unit and integration checks below.
 
 ```bash
-./scripts/devnet-up.sh audit-replay
+(cd scripts/validation && go test -mod=readonly -count=1 -race ./...)
+go test -mod=readonly -count=1 -race ./scripts/validationfile ./scripts/validationrpc
+go test -mod=readonly -count=1 -tags=rpctest -timeout=8m \
+  -run '^Test(ExpiryValidatorCLI|ReplayAuditCLI|OperatorWrappers|TestnetSmokeRejectsRegtestNode|StatusWithOBTCNode)$' \
+  ./integration ./cmd/obtc-status
 ```
-
-The replay auditor is intended to answer a stricter question than the web
-dashboard: not just "does the current node look healthy?", but "does every
-block on this chain satisfy the OBTC-specific consensus rules we expect?".
-
-In practice it checks:
-
-- block linkage and coinbase placement
-- coinbase maturity
-- expiry commitment consistency
-- REAP marker `height/count/digest`
-- REAP tax/refund output accounting
-- non-REAP spends of expired UTXOs
-- REAP spends of live UTXOs
-- deterministic REAP selection order when `-check-reap-selection` is enabled
-
-Two implementation notes from recent debugging are worth keeping in mind:
-
-1. A clean replay audit result means the chain satisfied consensus checks. It
-   does **not** automatically mean every local tool is constructing transactions
-   correctly.
-2. Local wallets also need OBTC-specific adaptations. In this repository, both
-   `cmd/devnetsim` and `integration/rpctest/memwallet` needed fixes so they
-   exclude expired UTXOs from spendable balance / coin selection and use
-   replay-protected sighash after activation.
-
-The replay model also includes the current genesis special-casing used by OBTC:
-
-- the genesis coinbase is excluded from the expiry-commitment accumulator model
-- the genesis coinbase is not treated as a live spend candidate or REAP input
-
-For long-running public testnet or mainnet-candidate audits, use a block cache
-and checkpoint so the run is resumable and can be repeated offline without
-holding live RPC open for the entire replay:
-
-```bash
-go run ./scripts/validation/replay_block_audit/main.go \
-  -network=obtctestnet \
-  -rpchost=127.0.0.1:19528 \
-  -rpcuser="$RPC_USER" \
-  -rpcpass="$RPC_PASS" \
-  -block-cache-dir=/tmp/obtc-replay-cache \
-  -checkpoint=/tmp/obtc-replay-cache/obtctestnet.checkpoint.json \
-  -resume \
-  -rpc-retries=5 \
-  -check-reap-selection \
-  -verbose \
-  -progress-every=25 \
-  -json \
-  -output=/tmp/obtc-replay-audit.json
-```
-
-After the cache is populated, the same chain can be replayed without RPC:
-
-```bash
-go run ./scripts/validation/replay_block_audit/main.go \
-  -network=obtctestnet \
-  -offline \
-  -block-cache-dir=/tmp/obtc-replay-cache \
-  -checkpoint=/tmp/obtc-replay-cache/obtctestnet.checkpoint.json \
-  -resume \
-  -check-reap-selection \
-  -verbose \
-  -json \
-  -output=/tmp/obtc-replay-audit-offline.json
-```
-
-The `-start` flag controls the reported range. The auditor may still replay
-earlier blocks to reconstruct the UTXO set, expiry accumulator, and deterministic
-REAP candidate set. Use `-checkpoint` and `-resume` when that reconstruction is
-expensive. Online mode retries transient RPC read failures by default; tune
-`-rpc-retries` upward for long audits over SSH tunnels or high-latency links.
-
-## 🔧 Advanced Usage
-
-### Direct Tool Usage
-
-For more control, use the Go tool directly:
-
-```bash
-cd scripts/validation
-
-# Basic validation
-go run utxo_expiry_validator.go \
-  -rpcuser=test -rpcpass=test \
-  -network=obtcregtest -verbose
-
-# Custom height range
-go run utxo_expiry_validator.go \
-  -rpcuser=test -rpcpass=test \
-  -network=obtctestnet \
-  -start=2800000 -end=2810000 \
-  -max=1000 -output=results.json
-
-# Comprehensive testing
-go run utxo_expiry_validator.go \
-  -rpcuser=test -rpcpass=test \
-  -network=obtcregtest \
-  -stress -stress-iterations=100 \
-  -bench -verbose \
-  -output=comprehensive_results.json
-
-# Block replay audit with generic RPC settings
-go run ./replay_block_audit \
-  -rpcuser=test -rpcpass=test \
-  -network=obtcregtest \
-  -check-reap-selection \
-  -json -output=replay_audit.json
-```
-
-### Command Line Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `-rpcuser` | RPC username | *Required* |
-| `-rpcpass` | RPC password | *Required* |
-| `-rpchost` | RPC host:port | Auto-detected |
-| `-rpccert` | TLS certificate path | Empty (no TLS) |
-| `-network` | Network (obtcregtest/obtctestnet/obtcmainnet/obtcmainnet72h or regtest/testnet/mainnet) | obtcregtest |
-| `-start` | Start height | Current tip - 1000 |
-| `-end` | End height | Current tip |
-| `-max` | Max results per query | 100 |
-| `-verbose` | Enable verbose output | false |
-| `-output` | JSON output file | None |
-| `-stress` | Enable stress testing | false |
-| `-stress-iterations` | Stress test iterations | 10 |
-| `-bench` | Enable performance benchmarking | false |
-
-## 📊 Expected Results
-
-### Successful Validation Output
-
-```
-🚀 Starting OBTC UTXO Expiry Index Validation
-Network: obtcregtest
-Height Range: 100 - 1000
-Max Results: 100
-
-🧪 Running test: connectivity... ✅ PASSED (15ms)
-🧪 Running test: index_availability... ✅ PASSED (8ms)
-   Index Stats: UTXOs=1234, Keys=56, TipHeight=1000
-🧪 Running test: basic_query... ✅ PASSED (45ms)
-   Found 78 expiring UTXOs between heights 100-1000
-🧪 Running test: parameter_validation... ✅ PASSED (120ms)
-🧪 Running test: pagination... ✅ PASSED (89ms)
-   Paginated through 234 results
-🧪 Running test: edge_cases... ✅ PASSED (25ms)
-🧪 Running test: stress_test... ✅ PASSED (2.1s)
-🧪 Running test: performance_benchmark... ✅ PASSED (1.8s)
-   small_range: avg 45ms
-   medium_range: avg 123ms  
-   large_range: avg 456ms
-
-📊 Validation Summary:
-   Total Tests: 8
-   Passed: 8 ✅
-   Failed: 0 ❌
-   Success Rate: 100.0%
-   Report saved to: validation_report.json
-
-✅ Validation completed successfully!
-```
-
-### JSON Report Structure
-
-```json
-{
-  "validation_summary": {
-    "total_tests": 8,
-    "passed": 8,
-    "failed": 0,
-  "network": "obtcregtest",
-    "timestamp": "2024-11-02T10:30:45Z"
-  },
-  "test_results": [
-    {
-      "test_name": "connectivity",
-  "network": "obtcregtest",
-      "success": true,
-      "execution_time": "15ms",
-      "timestamp": "2024-11-02T10:30:45Z"
-    }
-  ],
-  "configuration": {
-    "network": "regtest",
-    "rpc_host": "localhost:18334",
-    "start_height": 100,
-    "end_height": 1000,
-    "max_results": 100
-  }
-}
-```
-
-## 🔍 Test Descriptions
-
-### Core Tests
-
-1. **Connectivity Test**
-   - Verifies RPC connection to OBTCD
-   - Tests basic `getblockcount` command
-   - Ensures credentials are correct
-
-2. **Index Availability Test**
-   - Calls `getexpiryindexstats` command
-   - Verifies expiry index is enabled and functional
-   - Reports index statistics
-
-3. **Basic Query Test**
-   - Tests `listexpiring` command with basic parameters
-   - Validates response structure
-   - Reports result count
-
-4. **Parameter Validation Test**
-   - Tests various parameter combinations
-   - Validates error handling for invalid inputs
-   - Ensures proper parameter constraints
-
-5. **Pagination Test**
-   - Tests pagination functionality
-   - Verifies `next_height` + `next_outpoint` cursor works correctly
-   - Validates large result set handling
-
-6. **Edge Cases Test**
-   - Tests empty result sets
-   - Tests with nil/null parameters
-   - Validates boundary conditions
-
-### Optional Tests
-
-7. **Stress Test** (with `-stress` flag)
-   - Performs multiple rapid queries
-   - Tests system stability under load
-   - Validates concurrent request handling
-
-8. **Performance Benchmark** (with `-bench` flag)
-   - Measures query performance across different scenarios
-   - Tests small, medium, and large height ranges
-   - Reports average response times
-
-## ⚠️ Troubleshooting
-
-### Common Issues
-
-#### "RPC connectivity test failed"
-- **Cause**: OBTCD not running or wrong RPC settings
-- **Solution**: 
-  - Check if OBTCD is running: `ps aux | grep obtcd`
-  - Verify RPC credentials match OBTCD configuration
-  - Ensure correct host:port for network
-
-#### "expiry index not available"
-- **Cause**: ExpiryIndex not enabled or command not recognized
-- **Solution**:
-  - Ensure OBTCD started with `--expiryindex` flag
-  - Verify you're using an obtcd build that includes the OBTC expiry RPCs
-  - Check OBTCD version supports expiry index
-
-#### "expiry index is disabled"
-- **Cause**: Index still building or disabled due to error
-- **Solution**:
-  - Wait for initial index build to complete
-  - Check OBTCD logs for indexing progress
-  - Ensure sufficient disk space for index
-
-#### Performance Issues
-- **Cause**: Large height ranges or slow hardware
-- **Solution**:
-  - Reduce height range for testing
-  - Lower `max_results` parameter
-  - Use pagination for large datasets
-
-#### Parameter Validation Failures
-- **Cause**: Invalid height ranges or network-specific constraints
-- **Solution**:
-  - Ensure start_height < end_height
-  - Use realistic height values for network
-  - Check max_results is within limits (1-10000)
-
-### Network-Specific Notes
-
-#### OBTC Regtest
-- Fast sync and index build
-- Ideal for development testing
-- Can generate custom test scenarios
-
-#### OBTC Testnet
-- Longer sync time
-- Public OBTC test network conditions
-- Good for integration testing
-
-#### OBTC Mainnet
-- **READ-ONLY VALIDATION ONLY**
-- Long sync time (hours/days)
-- Mainnet-candidate network conditions
-- Use only for final validation
-
-## 📋 Testing Checklist
-
-Before considering expiry and REAP validation complete, ensure:
-
-- [ ] All core tests pass on regtest
-- [ ] All core tests pass on testnet
-- [ ] Basic validation passes on mainnet
-- [ ] Performance benchmarks show reasonable response times
-- [ ] Stress testing shows stability under load
-- [ ] Edge cases are handled properly
-- [ ] Error conditions are handled gracefully
-- [ ] JSON output format is correct
-- [ ] Pagination works for large result sets
-- [ ] Index statistics are reasonable
-
-## 🛠️ Development Notes
-
-### Extending the Tests
-
-To add new test cases:
-
-1. Add a new test function in `utxo_expiry_validator.go`
-2. Register it in the `RunAllTests()` method
-3. Update this README with test description
-
-### Performance Baselines
-
-Expected performance baselines (regtest):
-- Small range (100 blocks): < 50ms
-- Medium range (1000 blocks): < 200ms  
-- Large range (5000 blocks): < 1000ms
-
-### Memory Usage
-
-The validation tool should use minimal memory:
-- Basic validation: < 50MB
-- Stress testing: < 100MB
-- Large result pagination: < 200MB
-
-## 🎯 Success Criteria
-
-The OBTC validation implementation is considered successful if:
-
-1. **All core tests pass** on all three networks
-2. **Performance is acceptable** (< 1s for reasonable queries)
-3. **Memory usage is stable** during stress testing
-4. **Error handling is robust** for edge cases
-5. **Replay audits pass** for local devnet chains with REAP checks enabled
-6. **API is consistent** with btcd patterns
-7. **Documentation is complete** and accurate
-
-This validation suite provides coverage to ensure the OBTC expiry, commitment,
-and REAP implementation meets mainnet-candidate quality standards.
