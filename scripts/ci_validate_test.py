@@ -109,6 +109,11 @@ class RunnerTests(unittest.TestCase):
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: " + rpc_test, workflow_text)
         self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", workflow_text)
+        for binary in ("btcd", "btcctl"):
+            for target in ("linux-amd64", "windows-amd64.exe", "darwin-amd64", "darwin-arm64"):
+                self.assertEqual(calls.count(f"/{binary}-{target} "), 1, calls)
+        self.assertIn("GOARCH=arm64 go build", workflow_text)
+        self.assertIn("lipo -archs", workflow_text)
         self.assertNotIn("docker", calls)
 
     def test_group_failures_survive_later_success(self):
