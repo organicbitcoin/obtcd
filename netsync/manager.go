@@ -1046,8 +1046,9 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 				blockHash, err)
 			// A temporary write error can leave the block on disk
 			// without activating it. Recheck NeedsBlock on the next
-			// sample. Headers-first sync has its own recovery path.
-			if sm.phase == syncByInv && requested && peer.IsWitnessEnabled() {
+			// inventory sample, even if a checkpoint download started
+			// after this block was requested.
+			if requested && peer.IsWitnessEnabled() {
 				sm.deferInventory(state.id, wire.InvTypeBlock, *blockHash)
 				sm.deferInventory(alternate, wire.InvTypeBlock, *blockHash)
 			}
@@ -1070,7 +1071,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// Request the parents for the orphan block from the peer that sent it.
 	if isOrphan {
-		if sm.phase == syncByInv && requested && peer.IsWitnessEnabled() {
+		if requested && peer.IsWitnessEnabled() {
 			if sm.orphanSources == nil {
 				sm.orphanSources = make(map[chainhash.Hash]orphanSource)
 			}

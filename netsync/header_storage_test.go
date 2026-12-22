@@ -70,14 +70,18 @@ func (tx *headerReadTx) HasBlock(hash *chainhash.Hash) (bool, error) {
 
 func headerLookupManager(t *testing.T) (*SyncManager, *headerReadDB, []*btcutil.Block) {
 	t.Helper()
-	params := &chaincfg.ObtcRegTestParams
+	return headerLookupWithParams(t, &chaincfg.ObtcRegTestParams)
+}
+
+func headerLookupWithParams(t *testing.T, params *chaincfg.Params) (*SyncManager, *headerReadDB, []*btcutil.Block) {
+	t.Helper()
 	blocks := syncBlocks(t, params, 3)
 	store, err := database.Create("ffldb", filepath.Join(t.TempDir(), "blocks"), params.Net)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	db := &headerReadDB{DB: store}
 	chain := testChainWithDB(t, db, params, chaincfg.Checkpoint{Height: 3, Hash: blocks[2].Hash()})
-	sm, err := New(&Config{Chain: chain, ChainParams: params, MaxPeers: 1})
+	sm, err := New(&Config{Chain: chain, ChainParams: params, MaxPeers: 2})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.ErrorIs(t, sm.Stop(), db.failure) })
 	_, notifier := newReorgPool(sm, func() int32 { return chain.BestSnapshot().Height })
@@ -213,7 +217,8 @@ func TestHeaderSyncRetriesStoredCandidate(t *testing.T) {
 	// so it also establishes that earlier messages have been delivered.
 	require.Empty(t, r.rejects)
 	require.Equal(t, sm.chainParams.GenesisHash, req.BlockLocatorHashes[0])
-	announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[0].Hash()})
+	// A repeated getblocks request does not guarantee another announcement.
+	sm.handleStallSample()
 	requireBlockRequests(t, r, blocks[0])
 	for _, block := range blocks {
 		sm.handleBlockMsg(&blockMsg{peer: p, block: block})
@@ -246,4 +251,34 @@ func TestHeaderLookupMissingFatal(t *testing.T) {
 	require.Empty(t, r.rejects)
 	require.Empty(t, r.blocks)
 	require.Empty(t, r.data)
+}
+
+func TestInventoryChildDuringHeaderDownload(t *testing.T) {
+	sm, db, blocks := headerLookupWithParams(t, currentSyncParams())
+	p, a := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	sm.handleNewPeerMsg(p)
+	child := syncBlocks(t, sm.chainParams, 4)[3]
+	announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: *child.Hash()})
+	requireBlockRequests(t, a, child)
+	source, b := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(source)
+	requireHeaderRequest(t, b, sm.chainParams.GenesisHash, blocks[2].Hash())
+	sendSyncHeaders(t, sm, source, blocks...)
+	requireBlockRequests(t, b, blocks...)
+	sm.handleBlockMsg(&blockMsg{peer: p, block: child})
+	require.True(t, sm.chain.IsKnownOrphan(child.Hash()))
+	db.failAfterStore = child.Hash()
+	for _, block := range blocks {
+		sm.handleBlockMsg(&blockMsg{peer: source, block: block})
+	}
+	require.Nil(t, db.failAfterStore)
+	require.Equal(t, *blocks[2].Hash(), sm.chain.BestSnapshot().Hash)
+	require.Equal(t, syncByInv, sm.phase)
+	sm.handleStallSample()
+	require.Same(t, sm.peerStates[p], sm.requestedBlocks[*child.Hash()].owner)
+	requireBlockRequests(t, a, child)
+	sm.handleBlockMsg(&blockMsg{peer: p, block: child})
+	require.Equal(t, *child.Hash(), sm.chain.BestSnapshot().Hash)
+	require.Empty(t, sm.deferred)
+	require.Empty(t, sm.orphanSources)
 }
