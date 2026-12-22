@@ -657,7 +657,14 @@ func (sm *SyncManager) retryInventory(retries requestRetries) {
 					continue
 				}
 			}
-			if have, err := sm.haveInventory(iv); err == nil && !have {
+			have, err := sm.haveInventory(iv)
+			if err != nil {
+				if sm.recordStorageFailure(err) {
+					return
+				}
+				continue
+			}
+			if !have {
 				state.requestQueue = append(state.requestQueue, iv)
 			}
 		}
@@ -992,6 +999,9 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	}
 	needed, err := sm.chain.NeedsBlock(hash)
 	if err != nil {
+		if sm.recordStorageFailure(err) {
+			return
+		}
 		log.Warnf("Failed to check missing header block %s: %v", hash, err)
 		sm.retryHeaderLookup = true
 		return
@@ -1037,6 +1047,9 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 		iv := wire.NewInvVect(kind, node.hash)
 		haveInv, err := sm.haveInventory(iv)
 		if err != nil {
+			if sm.recordStorageFailure(err) {
+				return
+			}
 			log.Warnf("Failed to check inventory for block %s: %v",
 				node.hash, err)
 			sm.retryHeaderLookup = true
@@ -1336,6 +1349,9 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		// Request the inventory if we don't already have it.
 		haveInv, err := sm.haveInventory(iv)
 		if err != nil {
+			if sm.recordStorageFailure(err) {
+				return
+			}
 			log.Warnf("Unexpected failure when checking for "+
 				"existing inventory during inv message "+
 				"processing: %v", err)
@@ -1563,20 +1579,19 @@ out:
 				log.Warnf("Invalid message type in block "+
 					"handler: %T", msg)
 			}
-			if sm.stopErr != nil {
-				// Finish the caller's reply first. Stop drains other
-				// requests and waits for this goroutine, so run it
-				// separately even if the owner also calls Stop.
-				log.Errorf("Stopping sync manager: %v", sm.stopErr)
-				close(sm.storageFailed)
-				go sm.Stop()
-				break out
-			}
-
 		case <-stallTicker.C:
 			sm.handleStallSample()
 
 		case <-sm.quit:
+			break out
+		}
+		// Inventory reads on a stall tick can fail just like reads while
+		// handling a message. Finish any reply before notifying the owner.
+		// Stop waits for this goroutine, so it must run separately.
+		if sm.stopErr != nil {
+			log.Errorf("Stopping sync manager: %v", sm.stopErr)
+			close(sm.storageFailed)
+			go sm.Stop()
 			break out
 		}
 	}
