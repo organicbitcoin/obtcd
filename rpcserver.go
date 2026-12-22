@@ -3443,19 +3443,9 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	// Use 0 for the tag to represent local node.
 	acceptedTxs, err := s.cfg.TxMemPool.ProcessTransaction(tx, false, false, 0)
 	if err != nil {
-		// When the error is a rule error, it means the transaction was
-		// simply rejected as opposed to something actually going wrong,
-		// so log it as such. Otherwise, something really did go wrong,
-		// so log it as an actual error and return.
-		ruleErr, ok := err.(mempool.RuleError)
-		if !ok {
-			rpcsLog.Errorf("Failed to process transaction %v: %v",
-				tx.Hash(), err)
-
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCTxError,
-				Message: "TX rejected: " + err.Error(),
-			}
+		var ruleErr mempool.RuleError
+		if !errors.As(err, &ruleErr) {
+			return nil, rpcSubmissionError(err, "Could not process submitted transaction")
 		}
 
 		rpcsLog.Debugf("Rejected transaction %v: %v", tx.Hash(), err)

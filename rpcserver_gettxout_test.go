@@ -22,6 +22,10 @@ func newMempoolRPC(t *testing.T, outputs int) (*rpcServer, *mempool.TxPool) {
 	t.Helper()
 	height := int32(chaincfg.ObtcRegTestParams.CoinbaseMaturity)
 	s := newPreviewRPC(t, height, outputs)
+	return s, attachRPCPool(s)
+}
+
+func attachRPCPool(s *rpcServer) *mempool.TxPool {
 	chain := s.cfg.Chain
 	pool := mempool.New(&mempool.Config{
 		Policy: mempool.Policy{
@@ -41,7 +45,7 @@ func newMempoolRPC(t *testing.T, outputs int) (*rpcServer, *mempool.TxPool) {
 		HashCache:          txscript.NewHashCache(100),
 	})
 	s.cfg.TxMemPool = pool
-	return s, pool
+	return pool
 }
 
 func TestGetTxOutMempool(t *testing.T) {

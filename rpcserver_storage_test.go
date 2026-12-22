@@ -6,13 +6,17 @@ package main
 import (
 	"errors"
 	"fmt"
+	"syscall"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/indexers"
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -197,4 +201,51 @@ func TestSubmitBlockStorageRetry(t *testing.T) {
 	got, err = submit()
 	requireQueryCode(t, err, btcjson.ErrRPCVerify)
 	require.Nil(t, got)
+}
+
+func TestSendRawTransactionStorageRetry(t *testing.T) {
+	s, db := newRescanViewRPC(t, int32(chaincfg.ObtcRegTestParams.CoinbaseMaturity))
+	pool := attachRPCPool(s)
+	cm := &capturePoolRelay{}
+	s.cfg.ConnMgr = cm
+	notifications := make(chan interface{}, 8)
+	s.ntfnMgr = &wsNotificationManager{queueNotification: notifications}
+	s.gbtValueState = newGbtWorkState(s.cfg.TimeSource)
+	s.gbtTxnState = newGbtWorkState(s.cfg.TimeSource)
+	first, err := s.cfg.Chain.BlockByHeight(1)
+	require.NoError(t, err)
+	funding := first.Transactions()[0]
+	tx := wire.NewMsgTx(1)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *funding.Hash()}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(funding.MsgTx().TxOut[0].Value-1000, []byte{txscript.OP_TRUE}))
+	tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
+	raw, err := messageToHex(tx)
+	require.NoError(t, err)
+	cmd := &btcjson.SendRawTransactionCmd{HexTx: raw}
+	require.NoError(t, s.cfg.Chain.FlushUtxoCache(blockchain.FlushRequired))
+	for _, tc := range []struct {
+		cause error
+		code  btcjson.RPCErrorCode
+	}{
+		{fmt.Errorf("read output: %w", &database.Error{ErrorCode: database.ErrDriverSpecific, Description: "unavailable"}), btcjson.ErrRPCDatabase},
+		{fmt.Errorf("disk full: %w", syscall.ENOSPC), btcjson.ErrRPCDatabase},
+		{errors.New("temporary failure"), btcjson.ErrRPCVerify},
+	} {
+		db.fail = tc.cause
+		got, err := handleSendRawTransaction(s, cmd, nil)
+		require.Nil(t, db.fail)
+		require.Nil(t, got)
+		requireQueryCode(t, err, tc.code)
+		require.NotContains(t, err.Error(), "rejected")
+		require.True(t, pool.IsEmpty())
+		require.Empty(t, cm.sent)
+		require.Empty(t, cm.replay)
+		require.Empty(t, notifications)
+	}
+	got, err := handleSendRawTransaction(s, cmd, nil)
+	require.NoError(t, err)
+	require.Equal(t, tx.TxHash().String(), got)
+	require.Len(t, cm.sent, 1)
+	require.Len(t, cm.replay, 1)
+	require.Len(t, notifications, 1)
 }
