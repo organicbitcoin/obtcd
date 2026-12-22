@@ -854,6 +854,22 @@ func (p *Peer) WantsAddrV2() bool {
 	return wantsAddrV2
 }
 
+// sampleAddresses takes a partial Fisher-Yates shuffle of a private
+// slice. Keep the original order when the addresses fit in one message.
+func sampleAddresses[T any](addresses []T, limit int) []T {
+	sample := slices.Clone(addresses)
+	if len(sample) <= limit {
+		return sample
+	}
+	for i := range limit {
+		j := i + rand.Intn(len(sample)-i)
+		sample[i], sample[j] = sample[j], sample[i]
+	}
+	// Do not retain references to peers outside the message.
+	clear(sample[limit:])
+	return sample[:limit:limit]
+}
+
 // PushAddrMsg sends an addr message to the connected peer using the provided
 // addresses.  This function is useful over manually sending the message via
 // QueueMessage since it automatically limits the addresses to the maximum
@@ -863,29 +879,12 @@ func (p *Peer) WantsAddrV2() bool {
 //
 // This function is safe for concurrent access.
 func (p *Peer) PushAddrMsg(addresses []*wire.NetAddress) ([]*wire.NetAddress, error) {
-	addressCount := len(addresses)
-
-	// Nothing to send.
-	if addressCount == 0 {
+	if len(addresses) == 0 {
 		return nil, nil
 	}
 
 	msg := wire.NewMsgAddr()
-	msg.AddrList = make([]*wire.NetAddress, addressCount)
-	copy(msg.AddrList, addresses)
-
-	// Randomize the addresses sent if there are more than the maximum allowed.
-	if addressCount > wire.MaxAddrPerMsg {
-		// Shuffle the address list.
-		for i := 0; i < wire.MaxAddrPerMsg; i++ {
-			j := i + rand.Intn(addressCount-i)
-			msg.AddrList[i], msg.AddrList[j] = msg.AddrList[j], msg.AddrList[i]
-		}
-
-		// Truncate it to the maximum size.
-		msg.AddrList = msg.AddrList[:wire.MaxAddrPerMsg]
-	}
-
+	msg.AddrList = sampleAddresses(addresses, wire.MaxAddrPerMsg)
 	p.QueueMessage(msg, nil)
 	return msg.AddrList, nil
 }
@@ -896,28 +895,12 @@ func (p *Peer) PushAddrMsg(addresses []*wire.NetAddress) ([]*wire.NetAddress, er
 func (p *Peer) PushAddrV2Msg(addrs []*wire.NetAddressV2) (
 	[]*wire.NetAddressV2, error) {
 
-	count := len(addrs)
-
-	// Nothing to send.
-	if count == 0 {
+	if len(addrs) == 0 {
 		return nil, nil
 	}
 
 	m := wire.NewMsgAddrV2()
-	m.AddrList = make([]*wire.NetAddressV2, count)
-	copy(m.AddrList, addrs)
-
-	// Randomize the addresses sent if there are more than the maximum.
-	if count > wire.MaxV2AddrPerMsg {
-		rand.Shuffle(count, func(i, j int) {
-			m.AddrList[i] = m.AddrList[j]
-			m.AddrList[j] = m.AddrList[i]
-		})
-
-		// Truncate it to the maximum size.
-		m.AddrList = m.AddrList[:wire.MaxV2AddrPerMsg]
-	}
-
+	m.AddrList = sampleAddresses(addrs, wire.MaxV2AddrPerMsg)
 	p.QueueMessage(m, nil)
 	return m.AddrList, nil
 }
