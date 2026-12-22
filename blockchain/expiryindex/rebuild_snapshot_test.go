@@ -336,3 +336,73 @@ func TestRebuildPreservesIndexOnStaleNodeCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before, after)
 }
+
+// A block fetch and its journal read happen outside the write transaction.
+// Advance or replace the index tip just before the catch-up writer starts.
+type changeBeforeCatchUp struct {
+	*rebuildMockChain
+	change func() error
+}
+
+func (c changeBeforeCatchUp) FetchSpendJournal(b *btcutil.Block) ([]blockchain.SpentTxOut, error) {
+	if err := c.change(); err != nil {
+		return nil, err
+	}
+	return c.rebuildMockChain.FetchSpendJournal(b)
+}
+
+func TestIncrementalCatchUpRechecksIndex(t *testing.T) {
+	for _, kind := range []string{"same height", "other height"} {
+		t.Run(kind, func(t *testing.T) {
+			db, idx, done := setupSafetyIndex(t)
+			defer done()
+			parent, _, _ := buildSafetyBlock(t, 1, chainhash.Hash{}, true)
+			child, _, _ := buildSafetyBlock(t, 2, *parent.Hash(), true)
+			replacement, _, _ := buildSafetyBlock(t, 1, chainhash.Hash{}, false)
+			if kind == "other height" {
+				replacement, _, _ = buildSafetyBlock(t, 2, *parent.Hash(), false)
+			}
+			require.NoError(t, db.Update(func(tx database.Tx) error { return idx.ConnectBlock(tx, parent, nil) }))
+			base := &rebuildMockChain{bestHeight: 2, blocks: map[int32]*btcutil.Block{2: child}}
+			var expected AccumulatorSnapshot
+			idx.chain = changeBeforeCatchUp{base, func() error {
+				err := db.Update(func(tx database.Tx) error {
+					if replacement.Height() == 1 {
+						if err := idx.DisconnectBlock(tx, parent, nil); err != nil {
+							return err
+						}
+					}
+					return idx.ConnectBlock(tx, replacement, nil)
+				})
+				if err != nil {
+					return err
+				}
+				expected, err = idx.GetAccumulatorSnapshot()
+				return err
+			}}
+			err := idx.incrementalCatchUp(1, 2)
+			require.ErrorContains(t, err, "expiry index at")
+			require.Equal(t, []int32{2}, base.spendJournalRequests)
+			after, err := idx.GetAccumulatorSnapshot()
+			require.NoError(t, err)
+			require.Equal(t, expected, after)
+			require.Equal(t, *replacement.Hash(), after.TipHash)
+			_, err = idx.AuditStats()
+			require.NoError(t, err)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := idx.DisconnectBlock(tx, replacement, nil); err != nil {
+					return err
+				}
+				if replacement.Height() == 1 {
+					return idx.ConnectBlock(tx, parent, nil)
+				}
+				return nil
+			}))
+			idx.chain = base
+			require.NoError(t, idx.incrementalCatchUp(1, 2))
+			require.NoError(t, idx.CheckReapParent(*child.Hash(), 2))
+			_, err = idx.AuditStats()
+			require.NoError(t, err)
+		})
+	}
+}

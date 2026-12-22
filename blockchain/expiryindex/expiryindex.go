@@ -1502,6 +1502,18 @@ func (idx *ExpiryIndex) rebuildTip(height int32) (chainhash.Hash, error) {
 	return *block.Hash(), nil
 }
 
+// The iterator can lose a visitor error or replace it with a close error.
+// Keep both causes so a bad snapshot cannot look like a completed scan.
+func scanResult(visitErr, sourceErr error) error {
+	if visitErr == nil || errors.Is(sourceErr, visitErr) {
+		return sourceErr
+	}
+	if sourceErr == nil {
+		return visitErr
+	}
+	return errors.Join(visitErr, sourceErr)
+}
+
 // fastRebuildFromUTXO rebuilds from an amount-aware UTXO snapshot.
 func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	if err := idx.requireChain(); err != nil {
@@ -1632,15 +1644,23 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		return nil
 	}
 
-	var populateErr error
+	var visitErr, populateErr error
+	visit := func(op wire.OutPoint, height int32, amount int64) error {
+		if visitErr == nil {
+			visitErr = processUTXO(op, height, amount)
+		}
+		return visitErr
+	}
 	var snapshotHash chainhash.Hash
 	if pinned {
-		snapshotHash, populateErr = snapshot.ForEachUTXOAtTip(chainTipHeight, processUTXO)
+		snapshotHash, populateErr = snapshot.ForEachUTXOAtTip(chainTipHeight, visit)
+		populateErr = scanResult(visitErr, populateErr)
 		if populateErr != nil {
 			populateErr = fmt.Errorf("%w: %w", errRebuildSnapshot, populateErr)
 		}
 	} else if amounts, ok := idx.chain.(amountAwareChainAccessor); ok {
-		populateErr = amounts.ForEachUTXOWithAmount(processUTXO)
+		populateErr = amounts.ForEachUTXOWithAmount(visit)
+		populateErr = scanResult(visitErr, populateErr)
 	} else {
 		// The index has been cleared, so incremental replay can safely
 		// recover the amounts which determine the strict REAP order.
@@ -1770,6 +1790,11 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 			if idx.interruptRequested() {
 				return errRebuildInterrupted
 			}
+			// Block and journal reads can outlive the tip we started
+			// from. Verify the parent again in the committing transaction.
+			if err := idx.CheckIndexTip(dbTx, *parent, height-1); err != nil {
+				return err
+			}
 			return idx.ConnectBlock(dbTx, block, stxos)
 		})
 		if err != nil {
@@ -1791,7 +1816,7 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 	}
 
 	elapsed := time.Since(startTime)
-	blocksProcessed := toHeight - fromHeight
+	blocksProcessed := int64(toHeight) - int64(fromHeight)
 	log.Infof("ExpiryIndex: Incremental catch-up completed - %d blocks in %.2fs (%.1f blocks/s)",
 		blocksProcessed, elapsed.Seconds(), float64(blocksProcessed)/elapsed.Seconds())
 
