@@ -251,7 +251,7 @@ type statusChainInfo struct {
 
 // Both omitted and null heights leave the invalid initial value in place.
 func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*statusChainInfo, error) {
-	info := statusChainInfo{Blocks: -1}
+	info := statusChainInfo{Blocks: -1, Headers: -1}
 	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
 		return nil, err
 	}
@@ -625,8 +625,13 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
   <table>
     <tr><th>Network</th><td>{{.Snapshot.Chain.Name}}</td></tr>
     <tr><th>Blocks</th><td>{{.Snapshot.Chain.Blocks}}</td></tr>
+    {{if lt .Snapshot.Chain.Headers 0}}
+    <tr><th>Headers</th><td>Unavailable</td></tr>
+    <tr><th>Header Lag</th><td>Unavailable</td></tr>
+    {{else}}
     <tr><th>Headers</th><td>{{.Snapshot.Chain.Headers}}</td></tr>
     <tr><th>Header Lag</th><td>{{.Snapshot.Chain.HeaderLag}}</td></tr>
+    {{end}}
     <tr><th>Difficulty</th><td>{{printf "%.4f" .Snapshot.Chain.Difficulty}}</td></tr>
     <tr><th>IBD</th><td>{{.Snapshot.Chain.InitialBlockDownload}}</td></tr>
     <tr><th>Best Block</th><td><code>{{.Snapshot.Chain.BestBlockHash}}</code></td></tr>

@@ -90,3 +90,35 @@ func TestLabMissingPlanShownInHTML(t *testing.T) {
 	checkDashboardHTML(t, h, "/", []string{"fixture: getreapplan failed", "<td>n/a</td>"}, nil)
 	checkDashboardHTML(t, h, "/commitment", []string{"REAP Picked</th><td>Unavailable"}, []string{"REAP Picked</th><td>0"})
 }
+
+func TestHeaderLagNeedsAReportedHeight(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   any
+		headers int32
+	}{
+		{"missing", nil, -1}, {"null", nil, -1}, {"unknown", -1, -1}, {"reported zero", 0, 0},
+		{"synced", 144, 144}, {"ahead", 146, 146},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := statusFixture(labTipID)
+			reply := map[string]any{"blocks": 144, "chain": "obtcregtest", "bestblockhash": labTipID}
+			if tc.name != "missing" {
+				reply["headers"] = tc.value
+			}
+			f.results["getblockchaininfo"] = reply
+			c := &statusCollector{rpc: f}
+			st, err := c.Snapshot(context.Background())
+			if err != nil || st.Chain.Headers != tc.headers || st.Chain.HeaderLag != max(0, tc.headers-144) {
+				t.Errorf("header height %v: status=%+v err=%v", tc.value, st, err)
+			}
+			s := &statusServer{collector: c, timeout: time.Second}
+			unknown := []string{"Headers</th><td>Unavailable", "Header Lag</th><td>Unavailable"}
+			if tc.headers < 0 {
+				checkDashboardHTML(t, s.routes(), "/", unknown, nil)
+			} else {
+				checkDashboardHTML(t, s.routes(), "/", nil, unknown)
+			}
+		})
+	}
+}
