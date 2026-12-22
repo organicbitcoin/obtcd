@@ -6,8 +6,10 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestDashboardActionSnapshots(t *testing.T) {
@@ -52,5 +54,42 @@ func TestDashboardActionSnapshots(t *testing.T) {
 			}
 			wg.Wait()
 		})
+	}
+}
+
+func TestActionOutputUTF8(t *testing.T) {
+	for _, tc := range []struct {
+		name, in, want string
+	}{
+		{"empty", "", ""},
+		{"exact", strings.Repeat("x", 12000), strings.Repeat("x", 12000)},
+		{"over", strings.Repeat("x", 12000) + "y", "...\n" + strings.Repeat("x", 11995) + "y"},
+		{"across rune", strings.Repeat("a", 7) + "测" + strings.Repeat("z", 11995), "...\n" + strings.Repeat("z", 11995)},
+		{"whole rune", strings.Repeat("a", 7) + "试" + strings.Repeat("z", 11993), "...\n试" + strings.Repeat("z", 11993)},
+		{"invalid utf8", "x\xffy", "x\ufffdy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := trimActionOutput(tc.in)
+			if got != tc.want || !utf8.ValidString(got) || len(got) > 12000 {
+				t.Errorf("len %d, want %d, UTF-8=%v", len(got), len(tc.want), utf8.ValidString(got))
+			}
+		})
+	}
+}
+
+func TestScriptLabelWidth(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		width int
+		want  string
+	}{
+		{"abc", 0, "abc"}, {"abc", -2, "abc"}, {"abc", 3, "abc"},
+		{"abcdef", 1, "."}, {"abcdef", 2, ".."}, {"abcdef", 3, "..."},
+		{"abcdef", 4, "a..."}, {"abcdef", 5, "a...f"}, {"abcdefgh", 6, "ab...h"},
+		{"一二三四五六", 5, "一...六"}, {"一二三四", 4, "一二三四"},
+	} {
+		if got := trimMiddle(tc.input, tc.width); got != tc.want || !utf8.ValidString(got) {
+			t.Errorf("trim %q to %d got %q want %q", tc.input, tc.width, got, tc.want)
+		}
 	}
 }

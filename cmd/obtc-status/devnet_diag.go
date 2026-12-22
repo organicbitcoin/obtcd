@@ -726,16 +726,20 @@ func formatOutPoint(op wire.OutPoint) string {
 	return fmt.Sprintf("%s:%d", op.Hash.String(), op.Index)
 }
 
-func trimMiddle(s string, max int) string {
-	if max <= 0 || len(s) <= max {
+func trimMiddle(s string, width int) string {
+	if width <= 0 || len(s) <= width {
 		return s
 	}
-	head := max / 2
-	tail := max - head - 1
-	if tail < 0 {
-		tail = 0
+	chars := []rune(s)
+	if len(chars) <= width {
+		return s
 	}
-	return s[:head] + "..." + s[len(s)-tail:]
+	const ellipsis = "..."
+	if width <= len(ellipsis) {
+		return ellipsis[:width]
+	}
+	keep := width - len(ellipsis)
+	return string(chars[:(keep+1)/2]) + ellipsis + string(chars[len(chars)-keep/2:])
 }
 
 func maxInt64(a, b int64) int64 {

@@ -1142,12 +1142,19 @@ func plannedRole(idx int) string {
 	}
 }
 
+const maxActionOutput = 12000
+
 func trimActionOutput(output string) string {
-	const maxBytes = 12000
-	if len(output) <= maxBytes {
+	output = strings.ToValidUTF8(output, "\uFFFD")
+	if len(output) <= maxActionOutput {
 		return output
 	}
-	return "...\n" + output[len(output)-maxBytes:]
+	const prefix = "...\n"
+	start := len(output) - (maxActionOutput - len(prefix))
+	for !utf8.RuneStart(output[start]) {
+		start++
+	}
+	return prefix + output[start:]
 }
 
 func isLoopbackRequest(r *http.Request) bool {
