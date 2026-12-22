@@ -9,6 +9,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -256,6 +257,68 @@ func TestDisconnectRecordRollback(t *testing.T) {
 			checkSpendRecords(t, chain, parent, child, false)
 			require.NoError(t, chain.ReconsiderBlock(child.Hash()))
 			checkSpendRecords(t, chain, parent, child, true)
+		})
+	}
+}
+
+// Put the parent and child in different files. Pruning the parent's file
+// must commit together with a checkpoint that no longer needs it.
+func TestPruneRecordRollback(t *testing.T) {
+	const fileSize = 512
+	for _, step := range []string{
+		"delete " + string(spendJournalBucketName),
+		"put " + string(utxoStateConsistencyKeyName),
+		"delete " + string(utxoSetBucketName),
+		"put " + string(utxoSetBucketName),
+		"put " + string(chainStateKeyName),
+	} {
+		t.Run(step, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			connect := func() error {
+				t.Helper()
+				var err error
+				chain.pruneTarget = fileSize
+				ffldb.TstRunWithMaxBlockFileSize(db.DB, fileSize, func() {
+					_, _, err = chain.ProcessBlock(child, BFNone)
+				})
+				return err
+			}
+			check := func(pruned bool) {
+				t.Helper()
+				checkSpendRecords(t, chain, parent, child, pruned)
+				checkpoint := parent.Hash()
+				if pruned {
+					checkpoint = child.Hash()
+				}
+				require.Equal(t, *checkpoint, chain.utxoCache.lastFlushHash)
+				require.NoError(t, assertConsistencyState(chain, checkpoint))
+				require.NoError(t, db.View(func(tx database.Tx) error {
+					got, err := tx.BeenPruned()
+					require.NoError(t, err)
+					require.Equal(t, pruned, got)
+					have, err := tx.HasBlock(parent.Hash())
+					require.NoError(t, err)
+					require.Equal(t, !pruned, have)
+					if have {
+						raw, err := tx.FetchBlock(parent.Hash())
+						require.NoError(t, err)
+						want, err := parent.Bytes()
+						require.NoError(t, err)
+						require.Equal(t, want, raw)
+					}
+					return nil
+				}))
+			}
+			db.fail = step
+			require.ErrorIs(t, connect(), errTestIndexAbort)
+			check(false)
+			db.fail = ""
+			chain = restart()
+			check(false)
+			require.NoError(t, connect())
+			check(true)
+			chain = restart()
+			check(true)
 		})
 	}
 }
