@@ -2181,7 +2181,7 @@ func New(config *Config) (*BlockChain, error) {
 // CachedStateSize returns the total size of the cached state of the blockchain
 // in bytes.
 func (b *BlockChain) CachedStateSize() uint64 {
-	b.chainLock.Lock()
-	defer b.chainLock.Unlock()
+	b.chainLock.RLock()
+	defer b.chainLock.RUnlock()
 	return b.utxoCache.totalMemoryUsage()
 }

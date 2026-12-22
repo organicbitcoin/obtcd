@@ -4,13 +4,65 @@
 package blockchain
 
 import (
+	"math"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCacheMiB(t *testing.T) {
+	const mib = 1 << 20
+	for size, expected := range map[uint64]uint64{
+		0: 0, 1: 1, mib - 1: 1, mib: 1, mib + 1: 2,
+		8 * mib: 8, math.MaxUint64: 1 << 44,
+	} {
+		require.Equal(t, expected, cacheMiB(size), "bytes=%d", size)
+	}
+}
+
+func TestCachedStateSizeDuringReadFills(t *testing.T) {
+	chain, _, done := utxoCacheTestChain(t.Name())
+	defer done()
+	block := splitCoinbaseFixture(t, chain)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	initial := chain.CachedStateSize()
+	hash := block.MsgBlock().Transactions[0].TxHash()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			op := wire.OutPoint{Hash: hash, Index: uint32(i % 2)}
+			for range 25 {
+				if got := chain.CachedStateSize(); got < initial {
+					t.Errorf("cache shrank below initial allocation: %d", got)
+				}
+				if entry, err := chain.FetchUtxoEntry(op); err != nil || entry == nil {
+					t.Errorf("missing output %v: %v", op, err)
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	expected := initial
+	for i := range uint32(2) {
+		e, ok := chain.utxoCache.cachedEntries.get(wire.OutPoint{Hash: hash, Index: i})
+		require.True(t, ok)
+		expected += e.memoryUsage()
+	}
+	require.Greater(t, expected, initial)
+	require.Equal(t, expected, chain.CachedStateSize())
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	require.Equal(t, initial, chain.CachedStateSize())
+}
 
 // A zero or small limit flushes at the end of the block. The entire
 // in-progress batch must still fit without one map per output.

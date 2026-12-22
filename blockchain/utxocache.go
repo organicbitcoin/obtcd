@@ -254,7 +254,7 @@ func newUtxoCache(db database.DB, maxTotalMemoryUsage uint64) *utxoCache {
 	// Retain only the initial allocation on flush, even for a zero budget.
 	numMaxElements := max(bucketCnt, calculateMinEntries(int(maxTotalMemoryUsage), bucketSize+avgEntrySize)-1)
 
-	log.Infof("Pre-alloacting for %d MiB", maxTotalMemoryUsage/(1024*1024)+1)
+	log.Infof("UTXO cache budget: %d MiB", cacheMiB(maxTotalMemoryUsage))
 
 	m := make(map[wire.OutPoint]*UtxoEntry, numMaxElements)
 
@@ -269,14 +269,20 @@ func newUtxoCache(db database.DB, maxTotalMemoryUsage uint64) *utxoCache {
 	}
 }
 
-// totalMemoryUsage returns the total memory usage in bytes of the UTXO cache.
-func (s *utxoCache) totalMemoryUsage() uint64 {
-	// Total memory is the map size + the size that the utxo entries are
-	// taking up.
-	size := uint64(s.cachedEntries.size())
-	size += s.totalEntryMemory
+// cacheMiB rounds a nonzero byte count up to the nearest MiB.
+func cacheMiB(size uint64) uint64 {
+	if size == 0 {
+		return 0
+	}
+	return 1 + (size-1)/(1024*1024)
+}
 
-	return size
+// totalMemoryUsage samples both counters under the lock used by concurrent
+// read-through fills. The chain lock excludes spend and flush operations.
+func (s *utxoCache) totalMemoryUsage() uint64 {
+	s.cachedEntries.mtx.Lock()
+	defer s.cachedEntries.mtx.Unlock()
+	return uint64(s.cachedEntries.sizeLocked()) + s.totalEntryMemory
 }
 
 // fetchEntries returns the UTXO entries for the given outpoints.  The function always
@@ -487,9 +493,8 @@ func (s *utxoCache) flush(mode FlushMode, bestState *BestState) error {
 		}
 	}
 
-	if s.totalMemoryUsage() >= threshold {
-		// Add one to round up the integer division.
-		totalMiB := s.totalMemoryUsage() / ((1024 * 1024) + 1)
+	if size := s.totalMemoryUsage(); size >= threshold {
+		totalMiB := cacheMiB(size)
 		log.Infof("Flushing UTXO cache of %d MiB with %d entries to disk. For large sizes, "+
 			"this can take up to several minutes...", totalMiB, s.cachedEntries.length())
 
