@@ -63,6 +63,7 @@ func TestLabManifestChangesAffectAllReaders(t *testing.T) {
 		`{"network":"obtcregtest","nodes":[]}`,
 		`{"network":"obtctestnet","nodes":[{"name":"a"},{"name":"a"}]}`,
 		`{"network":"obtctestnet","nodes":[{"name":" "}]}`,
+		"null",
 		"{",
 	} {
 		if err := os.WriteFile(s.manifestPath, []byte(data), 0600); err != nil {
@@ -80,5 +81,29 @@ func TestLabManifestChangesAffectAllReaders(t *testing.T) {
 	}
 	if w := readDashboard(h, "/status"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "defaulting to obtctestnet") {
 		t.Error("did not recover from a corrected legacy manifest")
+	}
+}
+
+func TestLabWarningThresholdOutsideCriticalRange(t *testing.T) {
+	for _, tc := range []struct {
+		warn, critical int
+		unreachable    bool
+	}{
+		{60, 120, false}, {120, 60, true}, {0, 60, true}, {0, 0, false},
+	} {
+		data, err := json.Marshal(labManifest{Network: "obtctestnet",
+			NoBlockWarningSeconds: tc.warn, NoBlockCriticalSeconds: tc.critical})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := labServerForManifest(t, string(data))
+		w := readDashboard(s.routes(), "/status")
+		var report testnetLabSnapshot
+		if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body.String())
+		}
+		if strings.Contains(strings.Join(report.Warnings, " "), "no_block_warning_seconds") != tc.unreachable {
+			t.Errorf("thresholds %d/%d returned warnings %v", tc.warn, tc.critical, report.Warnings)
+		}
 	}
 }

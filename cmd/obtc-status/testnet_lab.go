@@ -1249,9 +1249,12 @@ func readLabManifest(path string) (*labManifest, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	var manifest labManifest
+	var manifest *labManifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, nil, err
+	}
+	if manifest == nil {
+		return nil, nil, fmt.Errorf("expected a lab manifest object, got null")
 	}
 	var warnings []string
 	if manifest.Network == "" {
@@ -1267,7 +1270,10 @@ func readLabManifest(path string) (*labManifest, []string, error) {
 	if manifest.NoBlockCriticalSeconds <= 0 {
 		manifest.NoBlockCriticalSeconds = int(defaultLabNoBlockCritical.Seconds())
 	}
-	return &manifest, warnings, nil
+	if manifest.NoBlockWarningSeconds >= manifest.NoBlockCriticalSeconds {
+		warnings = append(warnings, "no_block_warning_seconds must be lower than no_block_critical_seconds for a warning before a critical alert")
+	}
+	return manifest, warnings, nil
 }
 
 func labExpiryAlerts(name string, status *statusSnapshot, ep *chaincfg.ExpiryParams) []labAlert {
