@@ -6,8 +6,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -186,5 +189,32 @@ func TestActionTailMatchesCombinedOutput(t *testing.T) {
 		if got := w.String(); got != trimActionOutput(body) || !utf8.ValidString(got) {
 			t.Errorf("step %d changed the retained suffix", step)
 		}
+	}
+}
+
+// The script can exit while a helper still owns its output pipe. Keep
+// that pipe open deterministically until the test releases the helper.
+func TestActionWaitForInheritedPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires inherited file descriptors")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash unavailable")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close(); _ = w.Close() }()
+	// Avoid blocking the suite indefinitely on regression.
+	release := time.AfterFunc(4*time.Second, func() { _ = w.Close() })
+	defer release.Stop()
+
+	cmd := exec.CommandContext(context.Background(), bash, "-c", `(read -r line <&3) & printf 'done\n'`)
+	cmd.ExtraFiles = []*os.File{r}
+	output, err := runActionCommand(cmd)
+	if !errors.Is(err, exec.ErrWaitDelay) || output != "done\n" {
+		t.Errorf("unexpected inherited-pipe result %q, err=%v", output, err)
 	}
 }

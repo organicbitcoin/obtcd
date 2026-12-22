@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -86,6 +87,10 @@ func runActionCommand(cmd *exec.Cmd) (string, error) {
 	var output actionTail
 	cmd.Stdout = &output
 	cmd.Stderr = &output
+	// A background helper may inherit the pipe after the script exits.
+	// Bound the drain time after exit or cancellation and surface
+	// exec.ErrWaitDelay instead of claiming complete output.
+	cmd.WaitDelay = time.Second
 	err := cmd.Run()
 	return output.String(), err
 }
