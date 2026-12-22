@@ -1208,6 +1208,23 @@ func (b *BlockChain) createChainState() error {
 	return err
 }
 
+// checkBestMappings verifies the two directions of the main chain index
+// before startup publishes the tip or converts legacy block locations.
+func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
+	indexedHeight, err := dbFetchHeightByHash(dbTx, &hash)
+	if err != nil {
+		return fmt.Errorf("read best block height: %w", err)
+	}
+	indexedHash, err := dbFetchHashByHeight(dbTx, height)
+	if err != nil {
+		return fmt.Errorf("read best block hash: %w", err)
+	}
+	if indexedHeight != height || *indexedHash != hash {
+		return corruptBlockIndex("best block mappings disagree at height %d", height)
+	}
+	return nil
+}
+
 // initChainState attempts to load and initialize the chain state from the
 // database.  When the db does not yet contain any chain state, both it and the
 // chain state are initialized to the genesis block.
@@ -1237,7 +1254,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	}
 
 	if !hasBlockIndex {
-		err := migrateBlockIndex(b.db, interrupt)
+		err := migrateBlockIndex(b.db, b.chainParams.GenesisHash, interrupt)
 		if err != nil {
 			return fmt.Errorf("migrate block index: %w", err)
 		}
@@ -1325,16 +1342,8 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 		if state.height != uint32(tip.height) || state.totalTxns < uint64(tip.height)+1 {
 			return corruptBlockIndex("best chain record disagrees with indexed tip %s", tip.hash)
 		}
-		indexedHeight, err := dbFetchHeightByHash(dbTx, &tip.hash)
-		if err != nil {
-			return fmt.Errorf("read best block height: %w", err)
-		}
-		indexedHash, err := dbFetchHashByHeight(dbTx, tip.height)
-		if err != nil {
-			return fmt.Errorf("read best block hash: %w", err)
-		}
-		if indexedHeight != tip.height || *indexedHash != tip.hash {
-			return corruptBlockIndex("best block mappings disagree at height %d", tip.height)
+		if err := checkBestMappings(dbTx, tip.hash, tip.height); err != nil {
+			return err
 		}
 		if state.workSum.Cmp(tip.workSum) != 0 {
 			// Earlier versions stored the work of the child being

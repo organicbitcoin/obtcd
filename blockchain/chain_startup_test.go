@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
@@ -42,7 +43,7 @@ func TestStartupReportsFailedMigration(t *testing.T) {
 }
 
 func TestStartupLegacyBlockIndex(t *testing.T) {
-	for _, fault := range []string{"none", "short location", "wrong key", "missing tip", "incomplete header"} {
+	for _, fault := range []string{"none", "short location", "wrong key", "missing tip", "incomplete header", "other network", "wrong mapping"} {
 		t.Run(fault, func(t *testing.T) {
 			chain, p, done := utxoCacheTestChain(t.Name())
 			defer done()
@@ -88,6 +89,11 @@ func TestStartupLegacyBlockIndex(t *testing.T) {
 						return err
 					}
 				}
+				if fault == "wrong mapping" {
+					if err := meta.Bucket(hashIndexBucketName).Put(blocks[4].Hash()[:], []byte{4, 0, 0, 0}); err != nil {
+						return err
+					}
+				}
 				return meta.DeleteBucket(blockIndexBucketName)
 			}))
 
@@ -111,6 +117,9 @@ func TestStartupLegacyBlockIndex(t *testing.T) {
 				}
 			}
 
+			if fault == "other network" {
+				chain.chainParams = &chaincfg.SimNetParams
+			}
 			var reloaded *BlockChain
 			var err error
 			require.NotPanics(t, func() {

@@ -57,7 +57,7 @@ type blockChainContext struct {
 // to the v2 bucket. The v1 bucket stores all block entries keyed by block hash,
 // whereas the v2 bucket stores the exact same values, but keyed instead by
 // block height + hash.
-func migrateBlockIndex(db database.DB, interrupt <-chan struct{}) error {
+func migrateBlockIndex(db database.DB, genesis *chainhash.Hash, interrupt <-chan struct{}) error {
 	// Hardcoded bucket names so updates to the global values do not affect
 	// old upgrades.
 	v1BucketName := []byte("ffldb-blockidx")
@@ -84,6 +84,9 @@ func migrateBlockIndex(db database.DB, interrupt <-chan struct{}) error {
 			return err
 		}
 		tip := &state.hash
+		if err := checkBestMappings(dbTx, *tip, int32(state.height)); err != nil {
+			return err
+		}
 
 		// Scan the old block index bucket and construct a mapping of each block
 		// to parent block and all child blocks.
@@ -96,6 +99,10 @@ func migrateBlockIndex(db database.DB, interrupt <-chan struct{}) error {
 		err = determineBlockHeights(blocksMap, interrupt)
 		if err != nil {
 			return err
+		}
+
+		if root := blocksMap[*genesis]; root == nil || root.height != 0 {
+			return fmt.Errorf("legacy block index does not start with expected genesis %s", genesis)
 		}
 
 		// Find blocks on the main chain with the block graph and current tip.
