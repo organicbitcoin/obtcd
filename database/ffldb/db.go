@@ -225,7 +225,7 @@ func (r cursorRange) Seek(key []byte) bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Bucket() database.Bucket {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return nil
 	}
 
@@ -244,7 +244,7 @@ func (c *cursor) Bucket() database.Bucket {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Delete() error {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return err
 	}
 	if !c.bucket.tx.writable {
@@ -347,7 +347,7 @@ func (c *cursor) chooseIterator(forwards bool) bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) First() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -364,7 +364,7 @@ func (c *cursor) First() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Last() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -381,7 +381,7 @@ func (c *cursor) Last() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Next() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -406,7 +406,7 @@ func (c *cursor) Next() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Prev() bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -431,7 +431,7 @@ func (c *cursor) Prev() bool {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Seek(seek []byte) bool {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return false
 	}
 
@@ -459,7 +459,7 @@ func (c *cursor) rawKey() []byte {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Key() []byte {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return nil
 	}
 
@@ -489,7 +489,7 @@ func (c *cursor) rawValue() []byte {
 // This function is part of the database.Cursor interface implementation.
 func (c *cursor) Value() []byte {
 	// Ensure transaction state is valid.
-	if err := c.bucket.tx.checkClosed(); err != nil {
+	if err := c.bucket.checkActive(); err != nil {
 		return nil
 	}
 
@@ -604,6 +604,20 @@ type bucket struct {
 	id [4]byte
 }
 
+// All handles to a bucket and its descendants expire on deletion. Using
+// the old ID after recreation would write data no bucket can reach.
+func (b *bucket) checkActive() error {
+	if err := b.tx.checkClosed(); err != nil {
+		return err
+	}
+	if b.tx.deletedBuckets != nil {
+		if _, deleted := b.tx.deletedBuckets[b.id]; deleted {
+			return makeDbErr(database.ErrBucketNotFound, "bucket was deleted", nil)
+		}
+	}
+	return nil
+}
+
 // Enforce bucket implements the database.Bucket interface.
 var _ database.Bucket = (*bucket)(nil)
 
@@ -638,7 +652,7 @@ func bucketizedKey(bucketID [4]byte, key []byte) []byte {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Bucket(key []byte) database.Bucket {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil
 	}
 
@@ -667,7 +681,7 @@ func (b *bucket) Bucket(key []byte) database.Bucket {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil, err
 	}
 
@@ -734,7 +748,7 @@ func (b *bucket) CreateBucket(key []byte) (database.Bucket, error) {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) CreateBucketIfNotExists(key []byte) (database.Bucket, error) {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil, err
 	}
 
@@ -761,7 +775,7 @@ func (b *bucket) CreateBucketIfNotExists(key []byte) (database.Bucket, error) {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) DeleteBucket(key []byte) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -786,9 +800,13 @@ func (b *bucket) DeleteBucket(key []byte) error {
 
 	// Remove all nested buckets and their keys.
 	childIDs := [][]byte{childID}
+	if b.tx.deletedBuckets == nil {
+		b.tx.deletedBuckets = make(map[[4]byte]struct{})
+	}
 	for len(childIDs) > 0 {
 		childID = childIDs[len(childIDs)-1]
 		childIDs = childIDs[:len(childIDs)-1]
+		b.tx.deletedBuckets[[4]byte(childID)] = struct{}{}
 
 		// Removing a pending key can rotate the tree under the cursor.
 		// Reseek after each removal, including for the child index below.
@@ -838,7 +856,7 @@ func (b *bucket) DeleteBucket(key []byte) error {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Cursor() database.Cursor {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return &cursor{bucket: b}
 	}
 
@@ -867,7 +885,7 @@ func (b *bucket) Cursor() database.Cursor {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -883,7 +901,7 @@ func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 	}
 
 	// A callback may have ended a manually managed transaction.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 	return b.tx.snapshot.err()
@@ -907,7 +925,7 @@ func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) ForEachBucket(fn func(k []byte) error) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -922,7 +940,7 @@ func (b *bucket) ForEachBucket(fn func(k []byte) error) error {
 		}
 	}
 
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 	return b.tx.snapshot.err()
@@ -932,7 +950,7 @@ func (b *bucket) ForEachBucket(fn func(k []byte) error) error {
 //
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Writable() bool {
-	return b.tx.writable
+	return b.tx.writable && b.checkActive() == nil
 }
 
 // Put saves the specified key/value pair to the bucket.  Keys that do not
@@ -947,7 +965,7 @@ func (b *bucket) Writable() bool {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Put(key, value []byte) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -1009,7 +1027,7 @@ func (b *bucket) checkValueKey(key []byte) error {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Get(key []byte) []byte {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return nil
 	}
 
@@ -1033,7 +1051,7 @@ func (b *bucket) Get(key []byte) []byte {
 // This function is part of the database.Bucket interface implementation.
 func (b *bucket) Delete(key []byte) error {
 	// Ensure transaction state is valid.
-	if err := b.tx.checkClosed(); err != nil {
+	if err := b.checkActive(); err != nil {
 		return err
 	}
 
@@ -1084,9 +1102,10 @@ type transaction struct {
 	readers              *pruneReaders
 
 	// Keys that need to be stored or deleted on commit.
-	pendingKeys   *treap.Mutable
-	pendingRemove *treap.Mutable
-	leafBuckets   map[[4]byte]bool
+	pendingKeys    *treap.Mutable
+	pendingRemove  *treap.Mutable
+	leafBuckets    map[[4]byte]bool
+	deletedBuckets map[[4]byte]struct{}
 
 	// Active iterators that need to be notified when the pending keys have
 	// been updated so the cursors can properly handle updates to the
@@ -1747,6 +1766,7 @@ func (tx *transaction) close() {
 	tx.pendingKeys = nil
 	tx.pendingRemove = nil
 	tx.leafBuckets = nil
+	tx.deletedBuckets = nil
 
 	// Release the snapshot.
 	if tx.snapshot != nil {
