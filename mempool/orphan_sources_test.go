@@ -5,15 +5,59 @@
 package mempool
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOrphanPromotionReadRetry(t *testing.T) {
+	h, outputs, err := newPoolHarness(&chaincfg.ObtcRegTestParams)
+	require.NoError(t, err)
+	root := h.newGraphTx(t, 2, outputs...)
+	child := h.newGraphTx(t, 1, txOutToSpendableOut(root, 0))
+	leaf := h.newGraphTx(t, 1, txOutToSpendableOut(child, 0))
+	other := h.newGraphTx(t, 1, txOutToSpendableOut(root, 1))
+	for _, rule := range []bool{false, true} {
+		cfg := h.txPool.cfg
+		unavailable := false
+		cfg.FetchUtxoView = func(tx *btcutil.Tx) (*blockchain.UtxoViewpoint, error) {
+			if unavailable && tx == child {
+				if rule {
+					return nil, blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut}
+				}
+				return nil, errors.New("temporary view failure")
+			}
+			return h.chain.FetchUtxoView(tx)
+		}
+		pool := New(&cfg)
+		for _, tx := range []*btcutil.Tx{leaf, child, other} {
+			added, err := pool.ProcessTransaction(tx, true, false, 1)
+			require.NoError(t, err)
+			require.Empty(t, added)
+		}
+		unavailable = true
+		added, err := pool.ProcessTransaction(root, true, false, 1)
+		require.NoError(t, err)
+		require.Len(t, added, 2)
+		require.True(t, pool.IsTransactionInPool(other.Hash()))
+		require.False(t, pool.HaveTransaction(child.Hash()))
+		require.Equal(t, !rule, pool.IsOrphanInPool(leaf.Hash()))
+
+		unavailable = false
+		added, err = pool.ProcessTransaction(child, true, false, 2)
+		require.NoError(t, err)
+		require.Equal(t, !rule, pool.IsTransactionInPool(leaf.Hash()))
+		require.Empty(t, pool.orphansByPrev)
+		require.Empty(t, pool.orphans)
+	}
+}
 
 func TestRemoveOrphansByTagKeepsOtherSources(t *testing.T) {
 	h, outs, err := newPoolHarness(&chaincfg.ObtcRegTestParams)
