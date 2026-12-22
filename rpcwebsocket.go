@@ -155,9 +155,12 @@ type wsNotificationManager struct {
 	// Access channel for current number of connected clients.
 	numClients chan int
 
-	// Shutdown handling
-	wg   sync.WaitGroup
-	quit chan struct{}
+	// Serialize worker registration with shutdown. Exactly one
+	// queue handler owns the notificationMsgs channel.
+	lifecycleMu sync.Mutex
+	started     bool
+	wg          sync.WaitGroup
+	quit        chan struct{}
 }
 
 // queueHandler manages a queue of empty interfaces, reading from in and
@@ -1260,6 +1263,12 @@ func (m *wsNotificationManager) RemoveClient(wsc *wsClient) {
 // Start starts the goroutines required for the manager to queue and process
 // websocket client notifications.
 func (m *wsNotificationManager) Start() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if m.started || interruptRequested(m.quit) {
+		return
+	}
+	m.started = true
 	m.wg.Add(2)
 	go m.queueHandler()
 	go m.notificationHandler()
@@ -1274,7 +1283,11 @@ func (m *wsNotificationManager) WaitForShutdown() {
 // Shutdown shuts down the manager, stopping the notification queue and
 // notification handler goroutines.
 func (m *wsNotificationManager) Shutdown() {
-	close(m.quit)
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if !interruptRequested(m.quit) {
+		close(m.quit)
+	}
 }
 
 // newWsNotificationManager returns a new notification manager ready for use.
