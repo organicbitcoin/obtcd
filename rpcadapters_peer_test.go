@@ -8,12 +8,59 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/mempool"
+	"github.com/btcsuite/btcd/netsync"
 	"github.com/btcsuite/btcd/peer"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRPCSyncLifecycle(t *testing.T) {
+	db := startupDB(t)
+	cfg.DisableListen = true
+	cfg.BlockMaxWeight = defaultBlockMaxWeight
+	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	s.Start()
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+		s.WaitForShutdown()
+	})
+	rpc := s.rpcServer.cfg
+	mgr := rpc.SyncMgr
+	require.Zero(t, mgr.SyncPeerID())
+	require.Empty(t, rpc.ConnMgr.NodeAddresses())
+	require.Empty(t, rpc.ConnMgr.ConnectedPeers())
+	require.Empty(t, rpc.ConnMgr.PersistentPeers())
+	require.Zero(t, rpc.ConnMgr.ConnectedCount())
+
+	tmpl, err := rpc.Generator.NewBlockTemplate(nil)
+	require.NoError(t, err)
+	block := btcutil.NewBlock(tmpl.Block)
+	orphan, err := mgr.SubmitBlock(block, blockchain.BFNoPoWCheck)
+	require.NoError(t, err)
+	require.False(t, orphan)
+	require.Equal(t, *block.Hash(), s.chain.BestSnapshot().Hash)
+	require.True(t, mgr.IsCurrent())
+	locator := []*chainhash.Hash{activeNetParams.GenesisHash}
+	require.Equal(t, []wire.BlockHeader{tmpl.Block.Header}, mgr.LocateHeaders(locator, block.Hash()))
+	close(mgr.Pause())
+	_, err = mgr.SubmitBlock(block, blockchain.BFNoPoWCheck)
+	var rule blockchain.RuleError
+	require.ErrorAs(t, err, &rule)
+	require.Equal(t, blockchain.ErrDuplicateBlock, rule.ErrorCode)
+
+	require.NoError(t, s.Stop())
+	s.WaitForShutdown()
+	_, err = mgr.SubmitBlock(block, blockchain.BFNoPoWCheck)
+	require.ErrorIs(t, err, netsync.ErrShutdown)
+	require.False(t, mgr.IsCurrent())
+	require.Zero(t, mgr.SyncPeerID())
+	close(mgr.Pause())
+}
 
 func TestRPCRelayLifecycle(t *testing.T) {
 	s := &server{
