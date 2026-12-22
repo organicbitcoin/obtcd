@@ -54,6 +54,7 @@ func TestInventoryOrphanWriteRetry(t *testing.T) {
 					require.Equal(t, db.hash, nextRequest(t, b.blocks).HashStop)
 				}
 			}
+			sm.rejectedTxns[*sm.chainParams.GenesisHash] = struct{}{}
 			if mode == "local-parent" {
 				sm.Start()
 				orphan, err := sm.ProcessBlock(blocks[0], blockchain.BFNone)
@@ -69,6 +70,15 @@ func TestInventoryOrphanWriteRetry(t *testing.T) {
 				announceInventory(t, sm, source, wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[0].Hash()})
 				requireBlockRequests(t, listener, blocks[0])
 				sm.handleBlockMsg(&blockMsg{peer: source, block: blocks[0]})
+				if mode == "other-source" {
+					require.Equal(t, int32(1), source.LastBlock())
+				}
+			}
+			require.Empty(t, sm.rejectedTxns)
+			for _, batch := range sm.deferred {
+				for _, item := range batch.order {
+					require.NotEqual(t, *blocks[0].Hash(), item.Hash)
+				}
 			}
 			require.Nil(t, db.failAfterStore)
 			if mode != "success" {

@@ -938,20 +938,24 @@ type orphanSource struct {
 // submissions and peer deliveries. A parent's write can succeed while
 // the child's fails. The parent is then a duplicate and only the child
 // can restart the branch. NeedsBlock filters out successful siblings.
-func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (bool, error) {
+func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (orphan, connected bool, err error) {
 	before := sm.chain.BestSnapshot()
-	_, orphan, err := sm.chain.ProcessBlock(block, flags)
+	connected, orphan, err = sm.chain.ProcessBlock(block, flags)
 	// A transaction rejected at one tip can be valid at the next.
 	// Local submission and partial success (a parent committed before
 	// a child's write failed) can both change the tip.
 	if sm.chain.BestSnapshot() != before {
 		clear(sm.rejectedTxns)
+		if err != nil {
+			// ProcessBlock's first result is only defined on success.
+			connected = sm.chain.MainChainHasBlock(block.Hash())
+		}
 	}
 	if err != nil && sm.recordStorageFailure(err) {
-		return orphan, err
+		return orphan, connected, err
 	}
 	if sm.checkOrphanFailures() {
-		return orphan, err
+		return orphan, connected, err
 	}
 	_, ruleErr := err.(blockchain.RuleError)
 	for hash, source := range sm.orphanSources {
@@ -964,7 +968,7 @@ func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.Behav
 			sm.deferInventory(source.alternate, wire.InvTypeBlock, hash)
 		}
 	}
-	return orphan, err
+	return orphan, connected, err
 }
 
 // handleBlockMsg handles block messages from all peers.
@@ -1010,11 +1014,15 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
-	isOrphan, err := sm.processBlock(bmsg.block, behaviorFlags)
+	isOrphan, connected, err := sm.processBlock(bmsg.block, behaviorFlags)
 	if sm.stopErr != nil {
 		return
 	}
-	if err != nil {
+	if err != nil && connected {
+		// Record progress for the committed parent and leave retries
+		// for released children to processBlock.
+		log.Errorf("Error after connecting block %v: %v", blockHash, err)
+	} else if err != nil {
 		// Only a rule error rejects a block. Local storage failures and
 		// concurrent tip changes may require another download.
 		if _, ok := err.(blockchain.RuleError); ok {
@@ -1746,8 +1754,8 @@ out:
 				msg.reply <- peerID
 
 			case processBlockMsg:
-				isOrphan, err := sm.processBlock(msg.block, msg.flags)
-				if err == nil && !isOrphan && sm.stopErr == nil {
+				isOrphan, connected, err := sm.processBlock(msg.block, msg.flags)
+				if sm.stopErr == nil && (connected || (err == nil && !isOrphan)) {
 					sm.continueSync()
 				}
 				msg.reply <- processBlockResponse{
