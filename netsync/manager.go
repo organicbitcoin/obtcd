@@ -283,6 +283,7 @@ type SyncManager struct {
 	rejectedTxns     map[chainhash.Hash]struct{}
 	requestedTxns    requestOwners
 	requestedBlocks  requestOwners
+	orphanSources    map[chainhash.Hash]orphanSource
 	deferred         map[int32]*deferredBatch
 	deferredCount    int
 	peerStates       map[*peerpkg.Peer]*peerSyncState
@@ -896,6 +897,35 @@ func (sm *SyncManager) current() bool {
 	return peer == nil || sm.chain.BestSnapshot().Height >= peer.LastBlock()
 }
 
+// The chain owns the bounded orphan pool and the block bodies. Keep
+// only the IDs needed for another download if a child's write fails.
+type orphanSource struct {
+	peer, alternate int32
+}
+
+// processBlock reconciles releases from the orphan pool for both local
+// submissions and peer deliveries. A parent's write can succeed while
+// the child's fails. The parent is then a duplicate and only the child
+// can restart the branch. NeedsBlock filters out successful siblings.
+func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (bool, error) {
+	_, orphan, err := sm.chain.ProcessBlock(block, flags)
+	if err != nil && sm.recordStorageFailure(err) {
+		return orphan, err
+	}
+	_, ruleErr := err.(blockchain.RuleError)
+	for hash, source := range sm.orphanSources {
+		if sm.chain.IsKnownOrphan(&hash) {
+			continue
+		}
+		delete(sm.orphanSources, hash)
+		if err != nil && !ruleErr {
+			sm.deferInventory(source.peer, wire.InvTypeBlock, hash)
+			sm.deferInventory(source.alternate, wire.InvTypeBlock, hash)
+		}
+	}
+	return orphan, err
+}
+
 // handleBlockMsg handles block messages from all peers.
 func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	peer := bmsg.peer
@@ -939,7 +969,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
-	_, isOrphan, err := sm.chain.ProcessBlock(bmsg.block, behaviorFlags)
+	isOrphan, err := sm.processBlock(bmsg.block, behaviorFlags)
 	if err != nil {
 		// Only a rule error rejects a block. Local storage failures and
 		// concurrent tip changes may require another download.
@@ -951,7 +981,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		} else {
 			log.Errorf("Failed to process block %v: %v",
 				blockHash, err)
-			if sm.recordStorageFailure(err) {
+			if sm.stopErr != nil {
 				return
 			}
 			// A temporary write error can leave the block on disk
@@ -980,6 +1010,13 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// Request the parents for the orphan block from the peer that sent it.
 	if isOrphan {
+		if sm.phase == syncByInv && requested && peer.IsWitnessEnabled() {
+			if sm.orphanSources == nil {
+				sm.orphanSources = make(map[chainhash.Hash]orphanSource)
+			}
+			sm.orphanSources[*blockHash] = orphanSource{state.id, alternate}
+		}
+
 		// We've just received an orphan block from a peer. In order
 		// to update the height of the peer, we try to extract the
 		// block height from the scriptSig of the coinbase transaction.
@@ -1673,11 +1710,7 @@ out:
 				msg.reply <- peerID
 
 			case processBlockMsg:
-				_, isOrphan, err := sm.chain.ProcessBlock(
-					msg.block, msg.flags)
-				if err != nil {
-					sm.recordStorageFailure(err)
-				}
+				isOrphan, err := sm.processBlock(msg.block, msg.flags)
 				if err == nil && !isOrphan {
 					sm.continueSync()
 				}
@@ -1978,6 +2011,7 @@ func (sm *SyncManager) Stop() error {
 		sm.peerStates = nil
 		sm.requestedTxns = nil
 		sm.requestedBlocks = nil
+		sm.orphanSources = nil
 		sm.deferred, sm.deferredCount = nil, 0
 		sm.rejectedTxns = nil
 		sm.resetHeaderState()
