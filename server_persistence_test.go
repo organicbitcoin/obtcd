@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,4 +106,39 @@ func TestShutdownFailureSharedByWaiters(t *testing.T) {
 	fault.operation = ""
 	require.ErrorIs(t, s.Stop(), failure)
 	require.Empty(t, storedEstimate(t, db), "a repeated Stop retried the write")
+}
+
+type failNextUpdateDB struct {
+	database.DB
+	fail atomic.Bool
+	err  error
+}
+
+func (db *failNextUpdateDB) Update(f func(database.Tx) error) error {
+	if db.fail.CompareAndSwap(true, false) {
+		return db.err
+	}
+	return db.DB.Update(f)
+}
+
+// Fail the final UTXO cache update once. Saving the estimator still needs
+// to run, and its success must not hide the earlier database failure.
+func TestShutdownUTXOFlushFailure(t *testing.T) {
+	db := &failNextUpdateDB{DB: startupDB(t), err: errors.New("injected final flush error")}
+	cfg.DisableListen, cfg.DisableRPC = true, true
+	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	s.Start()
+	t.Cleanup(func() { _ = s.Stop(); s.WaitForShutdown() })
+	require.Zero(t, s.ConnectedCount())
+	require.Zero(t, s.syncManager.SyncPeerID())
+	db.fail.Store(true)
+	err = s.Stop()
+	s.WaitForShutdown()
+	require.False(t, db.fail.Load())
+	require.NotEmpty(t, storedEstimate(t, db))
+	require.ErrorIs(t, err, db.err)
+	require.ErrorContains(t, err, "flush UTXO cache")
+	require.ErrorIs(t, s.syncManager.Stop(), db.err)
+	require.ErrorIs(t, s.Stop(), db.err)
 }

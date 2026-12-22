@@ -7,6 +7,7 @@ package netsync
 import (
 	"container/list"
 	"errors"
+	"fmt"
 	"math/rand"
 	"net"
 	"sync"
@@ -261,6 +262,7 @@ type SyncManager struct {
 	msgChan        chan interface{}
 	sendMu         sync.RWMutex // serializes queue closure with sends and Start
 	stopOnce       sync.Once
+	stopErr        error // written by the block handler before wg.Done
 	wg             sync.WaitGroup
 	quit           chan struct{}
 
@@ -1479,6 +1481,7 @@ out:
 
 	log.Debug("Block handler shutting down: flushing blockchain caches...")
 	if err := sm.chain.FlushUtxoCache(blockchain.FlushRequired); err != nil {
+		sm.stopErr = fmt.Errorf("flush UTXO cache: %w", err)
 		log.Errorf("Error while flushing blockchain caches: %v", err)
 	}
 
@@ -1684,7 +1687,8 @@ func (sm *SyncManager) Start() {
 }
 
 // Stop gracefully shuts down the sync manager by stopping all asynchronous
-// handlers and waiting for them to finish.
+// handlers and waiting for them to finish. All callers receive the result
+// of the final cache flush, including calls after shutdown.
 func (sm *SyncManager) Stop() error {
 	sm.stopOnce.Do(func() {
 		atomic.StoreInt32(&sm.shutdown, 1)
@@ -1713,7 +1717,7 @@ func (sm *SyncManager) Stop() error {
 		sm.rejectedTxns = nil
 		sm.resetHeaderState()
 	})
-	return nil
+	return sm.stopErr
 }
 
 // SyncPeerID returns the ID of the current sync peer, or 0 if there is none.
