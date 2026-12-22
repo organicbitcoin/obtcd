@@ -3899,13 +3899,14 @@ func handleTestMempoolAccept(s *rpcServer, cmd interface{},
 		// Check the mempool acceptance.
 		result, err := s.cfg.TxMemPool.CheckMempoolAcceptance(tx)
 
-		// If an error is returned, this tx is not allow, hence we
-		// record the reason.
+		// Only return a per-transaction verdict if the check actually
+		// ran to completion. A failed view invalidates the batch.
 		if err != nil {
+			var rule mempool.RuleError
+			if !errors.As(err, &rule) {
+				return nil, rpcSubmissionError(err, "Could not check mempool acceptance")
+			}
 			item.Allowed = false
-
-			// TODO(yy): differentiate the errors and put package
-			// error in `PackageError` field.
 			item.RejectReason = err.Error()
 
 			results = append(results, item)

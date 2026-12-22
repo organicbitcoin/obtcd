@@ -15,8 +15,10 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -222,6 +224,7 @@ func TestSendRawTransactionStorageRetry(t *testing.T) {
 	raw, err := messageToHex(tx)
 	require.NoError(t, err)
 	cmd := &btcjson.SendRawTransactionCmd{HexTx: raw}
+	preview := btcjson.NewTestMempoolAcceptCmd([]string{raw}, 0)
 	require.NoError(t, s.cfg.Chain.FlushUtxoCache(blockchain.FlushRequired))
 	for _, tc := range []struct {
 		cause error
@@ -231,6 +234,11 @@ func TestSendRawTransactionStorageRetry(t *testing.T) {
 		{fmt.Errorf("disk full: %w", syscall.ENOSPC), btcjson.ErrRPCDatabase},
 		{errors.New("temporary failure"), btcjson.ErrRPCVerify},
 	} {
+		db.fail = tc.cause
+		decision, err := handleTestMempoolAccept(s, preview, nil)
+		require.Nil(t, db.fail)
+		require.Nil(t, decision)
+		requireQueryCode(t, err, tc.code)
 		db.fail = tc.cause
 		got, err := handleSendRawTransaction(s, cmd, nil)
 		require.Nil(t, db.fail)
@@ -242,10 +250,29 @@ func TestSendRawTransactionStorageRetry(t *testing.T) {
 		require.Empty(t, cm.replay)
 		require.Empty(t, notifications)
 	}
+	decision, err := handleTestMempoolAccept(s, preview, nil)
+	require.NoError(t, err)
+	require.True(t, decision.([]*btcjson.TestMempoolAcceptResult)[0].Allowed)
+	require.True(t, pool.IsEmpty())
 	got, err := handleSendRawTransaction(s, cmd, nil)
 	require.NoError(t, err)
 	require.Equal(t, tx.TxHash().String(), got)
 	require.Len(t, cm.sent, 1)
 	require.Len(t, cm.replay, 1)
 	require.Len(t, notifications, 1)
+}
+
+func TestMempoolPreviewStorageFailureAfterResult(t *testing.T) {
+	mm := &mempool.MockTxMempool{}
+	mm.Test(t)
+	s := &rpcServer{cfg: rpcserverConfig{TxMemPool: mm}}
+	cmd := btcjson.NewTestMempoolAcceptCmd([]string{txHex1, txHex2, txHex3}, 0)
+	mm.On("CheckMempoolAcceptance", mock.Anything).Return(
+		&mempool.MempoolAcceptResult{TxFee: 1000, TxSize: 180}, nil).Once()
+	mm.On("CheckMempoolAcceptance", mock.Anything).Return(nil,
+		database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable UTXO"}).Once()
+	got, err := handleTestMempoolAccept(s, cmd, nil)
+	require.Nil(t, got)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	mm.AssertExpectations(t)
 }
