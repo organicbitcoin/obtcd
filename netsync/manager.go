@@ -1352,12 +1352,14 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 
 // sendInventoryRequests sends at most one getdata message.
 func (sm *SyncManager) sendInventoryRequests(peer *peerpkg.Peer, state *peerSyncState) {
-	witness := peer.IsWitnessEnabled()
-	gdmsg := wire.NewMsgGetData()
-	for len(state.requestQueue) > 0 && len(gdmsg.InvList) < wire.MaxInvPerMsg {
-		iv := state.requestQueue[0]
-		state.requestQueue[0] = nil
-		state.requestQueue = state.requestQueue[1:]
+	// Compact the selected pointers into the consumed prefix of the
+	// queue. Duplicate announcements need no outgoing allocation.
+	queue := state.requestQueue
+	selected := queue[:0]
+	consumed := 0
+	for consumed < len(queue) && len(selected) < wire.MaxInvPerMsg {
+		iv := queue[consumed]
+		consumed++
 
 		kind := iv.Type &^ wire.InvWitnessFlag
 		switch kind {
@@ -1377,16 +1379,34 @@ func (sm *SyncManager) sendInventoryRequests(peer *peerpkg.Peer, state *peerSync
 			continue
 		}
 
-		// Choose the encoding from the negotiated capabilities.
-		// Leave the received announcement intact.
-		if witness {
-			kind |= wire.InvWitnessFlag
-		}
-		gdmsg.AddInvVect(wire.NewInvVect(kind, &iv.Hash))
+		selected = append(selected, iv)
 	}
-	if len(gdmsg.InvList) > 0 {
-		peer.QueueMessage(gdmsg, nil)
+	state.requestQueue = queue[consumed:]
+	if len(state.requestQueue) == 0 {
+		state.requestQueue = nil
 	}
+	if len(selected) == 0 {
+		return
+	}
+
+	// Copy only the vectors that fit this message. The wire encoding
+	// belongs to this connection, not to the original announcement.
+	flag := wire.InvType(0)
+	if peer.IsWitnessEnabled() {
+		flag = wire.InvWitnessFlag
+	}
+	items := make([]wire.InvVect, len(selected))
+	msg := &wire.MsgGetData{InvList: make([]*wire.InvVect, len(items))}
+	for i, iv := range selected {
+		items[i] = *iv
+		items[i].Type = iv.Type&^wire.InvWitnessFlag | flag
+		msg.InvList[i] = &items[i]
+	}
+	if len(state.requestQueue) > 0 {
+		// Only a partial batch still shares the queue's backing array.
+		clear(queue[:consumed])
+	}
+	peer.QueueMessage(msg, nil)
 }
 
 // blockHandler is the main handler for the sync manager.  It must be run as a
