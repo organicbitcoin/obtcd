@@ -13,6 +13,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -270,6 +271,7 @@ type SyncManager struct {
 	sendMu         sync.RWMutex // serializes queue closure with sends and Start
 	stopOnce       sync.Once
 	stopErr        error // written by the block handler before wg.Done
+	storageFailed  chan struct{}
 	wg             sync.WaitGroup
 	quit           chan struct{}
 
@@ -837,9 +839,8 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 			log.Errorf("Failed to process block %v: %v",
 				blockHash, err)
 		}
-		if dbErr, ok := err.(database.Error); ok && dbErr.ErrorCode ==
-			database.ErrCorruption {
-			panic(dbErr)
+		if sm.recordStorageFailure(err) {
+			return
 		}
 
 		// Convert the error into an appropriate reject message and
@@ -935,6 +936,9 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	if sm.phase == syncByInv {
 		if err := sm.chain.FlushUtxoCache(blockchain.FlushPeriodic); err != nil {
 			log.Errorf("Error while flushing the blockchain cache: %v", err)
+			if sm.recordStorageFailure(err) {
+				return
+			}
 		}
 	}
 	sm.continueSync()
@@ -1455,6 +1459,24 @@ func (sm *SyncManager) sendInventoryRequests(peer *peerpkg.Peer, state *peerSync
 	peer.QueueMessage(msg, nil)
 }
 
+// StorageFailed closes when the node must stop processing blocks because
+// storage is full or the database reports corruption. Stop returns the cause.
+func (sm *SyncManager) StorageFailed() <-chan struct{} {
+	return sm.storageFailed
+}
+
+// recordStorageFailure is called only from the block handler. A failed
+// local write must not be reported to the peer as a rejected block.
+func (sm *SyncManager) recordStorageFailure(err error) bool {
+	var dbErr database.Error
+	if !errors.Is(err, syscall.ENOSPC) &&
+		(!errors.As(err, &dbErr) || dbErr.ErrorCode != database.ErrCorruption) {
+		return false
+	}
+	sm.stopErr = fmt.Errorf("block storage failure: %w", err)
+	return true
+}
+
 // blockHandler is the main handler for the sync manager.  It must be run as a
 // goroutine.  It processes block and inv messages in a separate goroutine
 // from the peer handlers so the block (MsgBlock) messages are handled by a
@@ -1511,6 +1533,9 @@ out:
 			case processBlockMsg:
 				_, isOrphan, err := sm.chain.ProcessBlock(
 					msg.block, msg.flags)
+				if err != nil {
+					sm.recordStorageFailure(err)
+				}
 				if err == nil && !isOrphan {
 					sm.continueSync()
 				}
@@ -1536,6 +1561,15 @@ out:
 				log.Warnf("Invalid message type in block "+
 					"handler: %T", msg)
 			}
+			if sm.stopErr != nil {
+				// Finish the caller's reply first. Stop drains other
+				// requests and waits for this goroutine, so run it
+				// separately even if the owner also calls Stop.
+				log.Errorf("Stopping sync manager: %v", sm.stopErr)
+				close(sm.storageFailed)
+				go sm.Stop()
+				break out
+			}
 
 		case <-stallTicker.C:
 			sm.handleStallSample()
@@ -1547,7 +1581,7 @@ out:
 
 	log.Debug("Block handler shutting down: flushing blockchain caches...")
 	if err := sm.chain.FlushUtxoCache(blockchain.FlushRequired); err != nil {
-		sm.stopErr = fmt.Errorf("flush UTXO cache: %w", err)
+		sm.stopErr = errors.Join(sm.stopErr, fmt.Errorf("flush UTXO cache: %w", err))
 		log.Errorf("Error while flushing blockchain caches: %v", err)
 	}
 
@@ -1873,6 +1907,7 @@ func New(config *Config) (*SyncManager, error) {
 		msgChan:            make(chan interface{}, config.MaxPeers*messagesPerPeer),
 		headerList:         list.New(),
 		quit:               make(chan struct{}),
+		storageFailed:      make(chan struct{}),
 		feeEstimator:       config.FeeEstimator,
 	}
 

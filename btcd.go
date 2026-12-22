@@ -224,13 +224,20 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		case serverChan <- server:
 		case <-interrupt:
 			return nil
+		case <-server.syncManager.StorageFailed():
+			return nil // server.Stop returns the storage failure.
 		}
 	}
 
 	// Wait until the interrupt signal is received from an OS signal or
 	// shutdown is requested through one of the subsystems such as the RPC
 	// server.
-	<-interrupt
+	select {
+	case <-interrupt:
+	case <-server.syncManager.StorageFailed():
+		// Deferred shutdown collects the storage error and releases
+		// the database, listeners, and profiling outputs.
+	}
 	return nil
 }
 
