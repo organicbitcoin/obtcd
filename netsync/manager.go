@@ -321,6 +321,12 @@ func requestBlocks(peer *peerpkg.Peer, locator blockchain.BlockLocator, stop *ch
 // requestOrphanParents searches from the latest local tip to the earliest
 // known orphan, whether its body or another announcement triggered the search.
 func (sm *SyncManager) requestOrphanParents(peer *peerpkg.Peer, hash *chainhash.Hash) {
+	// Another source may announce the child after we downloaded it.
+	// Preserve that offer if the original provider goes away.
+	if src, ok := sm.orphanSources[*hash]; ok && src.peer != peer.ID() && peer.IsWitnessEnabled() {
+		src.alternate = peer.ID()
+		sm.orphanSources[*hash] = src
+	}
 	root := sm.chain.GetOrphanRoot(hash)
 	locator, err := sm.chain.LatestBlockLocator()
 	if err != nil {
@@ -1359,6 +1365,15 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 		}
 		switch inv.Type {
 		case wire.InvTypeWitnessBlock, wire.InvTypeBlock:
+			if src, ok := sm.orphanSources[inv.Hash]; ok {
+				if src.peer == state.id {
+					src.peer = 0
+				}
+				if src.alternate == state.id {
+					src.alternate = 0
+				}
+				sm.orphanSources[inv.Hash] = src
+			}
 			if sm.requestedBlocks[inv.Hash].owner == state {
 				missingBlock = true
 			}
