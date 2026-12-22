@@ -9,6 +9,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -114,6 +115,97 @@ func TestGenesisRecordRollback(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, *p.GenesisHash, loaded.BestSnapshot().Hash)
 			assertBestRecord(t, loaded)
+		})
+	}
+}
+
+// Use a real spend so both the spend journal and the UTXO entries change.
+func recordRollbackChain(t *testing.T) (*recordFaultDB, func() *BlockChain, *BlockChain, *btcutil.Block, *btcutil.Block) {
+	t.Helper()
+	params := chaincfg.RegressionNetParams
+	params.CoinbaseMaturity = 1
+	raw, reopen := restartableUTXODB(t, params.Net)
+	db := &recordFaultDB{DB: raw}
+	start := func() *BlockChain {
+		t.Helper()
+		chain, err := New(&Config{DB: db, ChainParams: &params,
+			TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+		require.NoError(t, err)
+		return chain
+	}
+	chain := start()
+	genesis, err := chain.BlockByHeight(0)
+	require.NoError(t, err)
+	parent, spend, err := newBlock(chain, genesis, nil)
+	require.NoError(t, err)
+	main, _, err := chain.ProcessBlock(parent, BFNone)
+	require.NoError(t, err)
+	require.True(t, main)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	child, _, err := newBlock(chain, parent, spend)
+	require.NoError(t, err)
+	restart := func() *BlockChain {
+		t.Helper()
+		db.DB = reopen()
+		return start()
+	}
+	return db, restart, chain, parent, child
+}
+
+func checkSpendRecords(t *testing.T, chain *BlockChain, parent, child *btcutil.Block, attached bool) {
+	t.Helper()
+	want := parent
+	if attached {
+		want = child
+	}
+	assertBestRecord(t, chain)
+	require.Equal(t, *want.Hash(), chain.BestSnapshot().Hash)
+	require.NoError(t, chain.db.View(func(tx database.Tx) error {
+		require.NoError(t, checkBestMappings(tx, *want.Hash(), want.Height()))
+		journal := tx.Metadata().Bucket(spendJournalBucketName).Get(child.Hash()[:])
+		require.Equal(t, attached, len(journal) > 0)
+		if !attached {
+			_, err := dbFetchHeightByHash(tx, child.Hash())
+			require.True(t, isNotInMainChainErr(err))
+			_, err = dbFetchHashByHeight(tx, child.Height())
+			require.True(t, isNotInMainChainErr(err))
+		}
+		return nil
+	}))
+	for _, coin := range []struct {
+		tx   *btcutil.Tx
+		live bool
+	}{
+		{parent.Transactions()[0], !attached},
+		{child.Transactions()[1], attached},
+	} {
+		entry, err := chain.FetchUtxoEntry(wire.OutPoint{Hash: *coin.tx.Hash()})
+		require.NoError(t, err)
+		require.Equal(t, coin.live, entry != nil && !entry.IsSpent(), "tx %v", coin.tx.Hash())
+	}
+}
+
+func TestConnectRecordRollback(t *testing.T) {
+	for _, k := range [][]byte{chainStateKeyName, hashIndexBucketName, heightIndexBucketName, spendJournalBucketName} {
+		t.Run(string(k), func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			db.fail = "put " + string(k)
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			_, _, err := chain.ProcessBlock(child, BFNone)
+			require.ErrorIs(t, err, errTestIndexAbort)
+			require.Empty(t, events)
+			checkSpendRecords(t, chain, parent, child, false)
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+			db.fail = ""
+			chain = restart()
+			checkSpendRecords(t, chain, parent, child, false)
+			main, orphan, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.False(t, orphan)
+			checkSpendRecords(t, chain, parent, child, true)
+			checkSpendRecords(t, restart(), parent, child, true)
 		})
 	}
 }
