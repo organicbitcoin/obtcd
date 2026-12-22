@@ -87,6 +87,7 @@ type dbCacheIterator struct {
 	dbIter        iterator.Iterator
 	cacheIter     iterator.Iterator
 	currentIter   iterator.Iterator
+	forwards      bool
 	released      bool
 }
 
@@ -124,6 +125,7 @@ func (iter *dbCacheIterator) skipPendingUpdates(forwards bool) {
 // and both iterators are valid, the iterator with the smaller key is chosen and
 // vice versa when the iterator is being moved backwards.
 func (iter *dbCacheIterator) chooseIterator(forwards bool) bool {
+	iter.forwards = forwards
 	// Skip any keys at the current database iterator position that are
 	// being updated by the cache.
 	iter.skipPendingUpdates(forwards)
@@ -181,6 +183,24 @@ func (iter *dbCacheIterator) Last() bool {
 	return iter.chooseIterator(false)
 }
 
+// turnIterators positions both inputs strictly beyond the current key in
+// the new direction. The unselected input may be exhausted or still ahead
+// of the selected one in the old direction. Seek can reuse its key buffer.
+func turnIterators(current, first, second iterator.Iterator, forwards bool) {
+	key := bytes.Clone(current.Key())
+	for _, input := range []iterator.Iterator{first, second} {
+		found := input.Seek(key)
+		switch {
+		case forwards && found && bytes.Equal(input.Key(), key):
+			input.Next()
+		case !forwards && found:
+			input.Prev()
+		case !forwards && input.Error() == nil:
+			input.Last()
+		}
+	}
+}
+
 // Next moves the iterator one key/value pair forward and returns whether or not
 // the pair exists.
 //
@@ -193,7 +213,11 @@ func (iter *dbCacheIterator) Next() bool {
 
 	// Move the current iterator to the next entry and choose the iterator
 	// that is both valid and has the smaller key.
-	iter.currentIter.Next()
+	if iter.forwards {
+		iter.currentIter.Next()
+	} else {
+		turnIterators(iter.currentIter, iter.dbIter, iter.cacheIter, true)
+	}
 	return iter.chooseIterator(true)
 }
 
@@ -209,7 +233,11 @@ func (iter *dbCacheIterator) Prev() bool {
 
 	// Move the current iterator to the previous entry and choose the
 	// iterator that is both valid and has the larger key.
-	iter.currentIter.Prev()
+	if iter.forwards {
+		turnIterators(iter.currentIter, iter.dbIter, iter.cacheIter, false)
+	} else {
+		iter.currentIter.Prev()
+	}
 	return iter.chooseIterator(false)
 }
 
