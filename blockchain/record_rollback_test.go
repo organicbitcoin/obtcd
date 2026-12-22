@@ -76,6 +76,13 @@ func (b recordFaultBucket) Put(key, value []byte) error {
 	return b.recordBucket.Put(key, value)
 }
 
+func (b recordFaultBucket) Delete(key []byte) error {
+	if b.db.fail == "delete "+b.name {
+		return errTestIndexAbort
+	}
+	return b.recordBucket.Delete(key)
+}
+
 func TestGenesisRecordRollback(t *testing.T) {
 	buckets := [][]byte{blockIndexBucketName, hashIndexBucketName, heightIndexBucketName,
 		spendJournalBucketName, utxoSetBucketName}
@@ -206,6 +213,49 @@ func TestConnectRecordRollback(t *testing.T) {
 			require.False(t, orphan)
 			checkSpendRecords(t, chain, parent, child, true)
 			checkSpendRecords(t, restart(), parent, child, true)
+		})
+	}
+}
+
+func TestDisconnectRecordRollback(t *testing.T) {
+	for _, step := range []string{
+		"put " + string(chainStateKeyName),
+		"delete " + string(hashIndexBucketName),
+		"delete " + string(heightIndexBucketName),
+		"put " + string(utxoStateConsistencyKeyName),
+		"put " + string(utxoSetBucketName),
+		"delete " + string(utxoSetBucketName),
+		"delete " + string(spendJournalBucketName),
+		"put " + string(blockIndexBucketName),
+	} {
+		t.Run(step, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			main, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			db.fail = step
+			require.ErrorIs(t, chain.InvalidateBlock(child.Hash()), errTestIndexAbort)
+			require.Empty(t, events)
+			checkSpendRecords(t, chain, parent, child, true)
+			assertBranchStatus(t, chain, child, false)
+			require.NoError(t, assertConsistencyState(chain, child.Hash()))
+
+			// A cold retry must still find the journal and the original
+			// active chain, even if the last write of the detach failed.
+			db.fail = ""
+			chain = restart()
+			checkSpendRecords(t, chain, parent, child, true)
+			require.NoError(t, chain.InvalidateBlock(child.Hash()))
+			checkSpendRecords(t, chain, parent, child, false)
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+			chain = restart()
+			assertBranchStatus(t, chain, child, true)
+			checkSpendRecords(t, chain, parent, child, false)
+			require.NoError(t, chain.ReconsiderBlock(child.Hash()))
+			checkSpendRecords(t, chain, parent, child, true)
 		})
 	}
 }
