@@ -4420,8 +4420,10 @@ func handleGetExpiryCommitment(s *rpcServer, cmd interface{}, closeChan <-chan s
 
 // rpcServer provides a concurrent safe RPC server to a chain server.
 type rpcServer struct {
-	started                int32
-	shutdown               int32
+	lifecycleMu            sync.Mutex
+	started                bool
+	shutdown               int32 // Read atomically by request handlers.
+	shutdownErr            error
 	cfg                    rpcserverConfig
 	authsha                [sha256.Size]byte
 	limitauthsha           [sha256.Size]byte
@@ -4494,12 +4496,15 @@ func (s *rpcServer) writeHTTPResponseHeaders(req *http.Request, headers http.Hea
 	return err
 }
 
-// Stop is used by server.go to stop the rpc listener.
+// Stop retires all RPC listeners and returns the original shutdown
+// result to every caller. It also excludes new listener registration.
 func (s *rpcServer) Stop() error {
-	if atomic.AddInt32(&s.shutdown, 1) != 1 {
-		rpcsLog.Infof("RPC server is already in the process of shutting down")
-		return nil
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if atomic.LoadInt32(&s.shutdown) != 0 {
+		return s.shutdownErr
 	}
+	atomic.StoreInt32(&s.shutdown, 1)
 	rpcsLog.Warnf("RPC server shutting down")
 	err := closeListeners(s.cfg.Listeners)
 	// Release sends to the notification queue before waiting for
@@ -4512,6 +4517,7 @@ func (s *rpcServer) Stop() error {
 	close(s.quit)
 	s.wg.Wait()
 	rpcsLog.Infof("RPC server shutdown complete")
+	s.shutdownErr = err
 	return err
 }
 
@@ -4958,9 +4964,12 @@ func jsonAuthFail(w http.ResponseWriter) {
 
 // Start is used by server.go to start the rpc listener.
 func (s *rpcServer) Start() {
-	if atomic.AddInt32(&s.started, 1) != 1 {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.started || atomic.LoadInt32(&s.shutdown) != 0 {
 		return
 	}
+	s.started = true
 
 	rpcsLog.Trace("Starting RPC server")
 	rpcServeMux := http.NewServeMux()
