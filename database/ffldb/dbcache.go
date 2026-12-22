@@ -610,8 +610,10 @@ func (c *dbCache) needsFlush(tx *transaction) bool {
 	// referenced by the snapshot used by the transaction.
 	snap := tx.snapshot
 	totalSize := snap.pendingKeys.Size() + snap.pendingRemove.Size()
-	totalSize = uint64(float64(totalSize) * 1.5)
-	return totalSize > c.maxSize
+	// Include the incoming transaction. Its updated rows can be live at
+	// the same time as the old rows held by the snapshot.
+	totalSize += tx.pendingKeys.Size() + tx.pendingRemove.Size()
+	return totalSize+totalSize/2 > c.maxSize
 }
 
 // commitTx atomically adds all of the pending keys to add and remove into the
