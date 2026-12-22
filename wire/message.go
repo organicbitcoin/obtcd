@@ -286,33 +286,6 @@ func readMessageHeader(r io.Reader) (int, *messageHeader, error) {
 	return n, &hdr, nil
 }
 
-// readPartialHeader reads a partial bitcon message header from r. It takes a
-// prefix that contains the already-parsed bytes. This is needed in the case of
-// a downgraded v2->v1 transport connection since we have already started
-// parsing the header bytes when calling into this function.
-func readPartialHeader(prefix []byte, r io.Reader) (int, *messageHeader,
-	error) {
-
-	// Fill out the messageHeader with the network magic from the prefix.
-	hdr := messageHeader{}
-
-	var command [CommandSize]byte
-	prefixReader := bytes.NewReader(prefix[:])
-	if err := readElements(prefixReader, &hdr.magic, &command); err != nil {
-		return 0, nil, err
-	}
-
-	// Strip trailing zeros from command string.
-	hdr.command = string(bytes.TrimRight(command[:], "\x00"))
-
-	// Read the rest of the message header from the passed-in reader.
-	if err := readElements(r, &hdr.length, &hdr.checksum); err != nil {
-		return 0, nil, err
-	}
-
-	return MessageHeaderSize, &hdr, nil
-}
-
 // discardInput reads n bytes from reader r in chunks and discards the read
 // bytes.  This is used to skip payloads when various errors occur and helps
 // prevent rogue nodes from causing massive memory allocation through forging
@@ -493,53 +466,38 @@ func ReadV2MessageN(plaintext []byte, pver uint32, enc MessageEncoding) (
 	return msg, plaintext, nil
 }
 
-// ReadMessageWithEncodingN reads, validates, and parses the next bitcoin Message
-// from r for the provided protocol version and bitcoin network.  It returns the
-// number of bytes read in addition to the parsed Message and raw bytes which
-// comprise the message.  This function is the same as ReadMessageN except it
-// allows the caller to specify which message encoding is to to consult when
-// decoding wire messages.
-func ReadMessageWithEncodingN(r io.Reader, pver uint32, btcnet BitcoinNet,
-	enc MessageEncoding) (int, Message, []byte, error) {
-
-	totalBytes := 0
-	n, hdr, err := readMessageHeader(r)
-	totalBytes += n
-	if err != nil {
-		return totalBytes, nil, nil, err
-	}
-
-	return readMessageWithEncodingNInternal(
-		r, pver, hdr, btcnet, enc, totalBytes,
-	)
-}
-
-// ReadPartialMessageWithEncodingN is used in the case that we are expecting a
-// v2 connection and then receive a v1 version header. In this case, we
-// downgrade the implicit v2 connection to a v1 connection and must parse the
-// rest of the version bytes and check it properly.
+// ReadPartialMessageWithEncodingN finishes a v1 message when transport
+// negotiation has already read its network magic and command. The returned
+// count includes that prefix, even if the remaining stream ends early.
+// A prefix of the wrong length is rejected without consuming r.
 func ReadPartialMessageWithEncodingN(r io.Reader, pver uint32,
 	btcnet BitcoinNet, enc MessageEncoding, prefix []byte) (int, Message,
 	[]byte, error) {
 
-	totalBytes := 0
-	n, hdr, err := readPartialHeader(prefix, r)
-	totalBytes += n
+	const prefixSize = 4 + CommandSize
+	if len(prefix) != prefixSize {
+		str := fmt.Sprintf("expected %d prefix bytes, got %d",
+			prefixSize, len(prefix))
+		return 0, nil, nil, messageError("ReadPartialMessageWithEncodingN", str)
+	}
+
+	combined := io.MultiReader(bytes.NewReader(prefix), r)
+	return ReadMessageWithEncodingN(combined, pver, btcnet, enc)
+}
+
+// ReadMessageWithEncodingN reads, validates, and parses the next bitcoin Message
+// from r for the provided protocol version and bitcoin network.  It returns the
+// number of bytes read in addition to the parsed Message and raw bytes which
+// comprise the message.  This function is the same as ReadMessageN except it
+// allows the caller to specify which message encoding is to consult when
+// decoding wire messages.
+func ReadMessageWithEncodingN(r io.Reader, pver uint32, btcnet BitcoinNet,
+	enc MessageEncoding) (int, Message, []byte, error) {
+
+	totalBytes, hdr, err := readMessageHeader(r)
 	if err != nil {
 		return totalBytes, nil, nil, err
 	}
-
-	return readMessageWithEncodingNInternal(
-		r, pver, hdr, btcnet, enc, totalBytes,
-	)
-}
-
-// readMessageWithEncodingNInternal is used to deduplicate the code because we
-// typically parse messages and headers all at once except in the case of a
-// downgraded v2->v1 conncection.
-func readMessageWithEncodingNInternal(r io.Reader, pver uint32,
-	hdr *messageHeader, btcnet BitcoinNet, enc MessageEncoding,
-	totalBytes int) (int, Message, []byte, error) {
 
 	// Enforce maximum message payload.
 	if hdr.length > MaxMessagePayload {

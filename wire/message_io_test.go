@@ -130,3 +130,54 @@ func TestV2MessageForms(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitMessageStream(t *testing.T) {
+	// The transport already consumed the network and command. A split
+	// read must have the same accounting as one uninterrupted read.
+	const prefix = 4 + CommandSize
+	for _, msg := range []Message{NewMsgVerAck(), NewMsgPing(7), NewMsgVersion(&NetAddress{}, &NetAddress{}, 1, 12)} {
+		t.Run(msg.Command(), func(t *testing.T) {
+			var buf bytes.Buffer
+			require.NoError(t, WriteMessage(&buf, msg, ProtocolVersion, MainNet))
+			data := buf.Bytes()
+			for end := prefix; end <= len(data); end++ {
+				n, want, raw, wantErr := ReadMessageN(bytes.NewReader(data[:end]), ProtocolVersion, MainNet)
+				require.Equal(t, end, n)
+				got, decoded, payload, err := ReadPartialMessageWithEncodingN(
+					bytes.NewReader(data[prefix:end]), ProtocolVersion, MainNet, BaseEncoding, data[:prefix],
+				)
+				require.Equal(t, n, got, "position %d", end)
+				require.ErrorIs(t, err, wantErr, "position %d", end)
+				require.Equal(t, want, decoded)
+				require.Equal(t, raw, payload)
+			}
+
+			// Reading a complete message leaves the next header available.
+			require.NoError(t, WriteMessage(&buf, NewMsgPong(9), ProtocolVersion, MainNet))
+			stream := bytes.NewReader(buf.Bytes()[prefix:])
+			n, decoded, _, err := ReadPartialMessageWithEncodingN(stream, ProtocolVersion, MainNet, BaseEncoding, data[:prefix])
+			require.NoError(t, err)
+			require.Equal(t, len(data), n)
+			require.Equal(t, msg.Command(), decoded.Command())
+			next, _, err := ReadMessage(stream, ProtocolVersion, MainNet)
+			require.NoError(t, err)
+			require.Equal(t, NewMsgPong(9), next)
+			require.Zero(t, stream.Len())
+		})
+	}
+}
+
+func TestSplitMessagePrefix(t *testing.T) {
+	const prefix = 4 + CommandSize
+	for _, size := range []int{0, prefix - 1, prefix + 1, MessageHeaderSize} {
+		// A caller handing off the wrong prefix cannot establish where to
+		// resume. Leave the remaining stream untouched.
+		rest := bytes.NewReader(make([]byte, MessageHeaderSize-prefix))
+		n, decoded, payload, err := ReadPartialMessageWithEncodingN(rest, ProtocolVersion, MainNet, BaseEncoding, make([]byte, size))
+		require.Error(t, err, "size %d", size)
+		require.Zero(t, n)
+		require.Nil(t, decoded)
+		require.Nil(t, payload)
+		require.Equal(t, MessageHeaderSize-prefix, rest.Len())
+	}
+}
