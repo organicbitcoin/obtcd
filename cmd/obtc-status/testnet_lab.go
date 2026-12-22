@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1387,7 +1388,6 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 		}
 		if logSummary.Error != "" {
 			alerts = append(alerts, warningAlert("log_unavailable", name, logSummary.Error))
-			continue
 		}
 		if logSummary.CriticalCount > 0 {
 			alerts = append(alerts, criticalAlert("log_critical_pattern", name,
@@ -1423,7 +1423,6 @@ func summarizeLabLog(spec labLog, maxLines int) labLogSummary {
 	lines, err := readRecentLogLines(spec.Path, maxLines)
 	if err != nil {
 		summary.Error = err.Error()
-		return summary
 	}
 	summary.ScannedLines = len(lines)
 	for _, line := range lines {
@@ -1473,6 +1472,9 @@ func isBenignLabLogLine(lower string) bool {
 }
 
 func readRecentLogLines(path string, maxLines int) ([]string, error) {
+	if maxLines <= 0 {
+		return nil, nil
+	}
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("empty log path")
 	}
@@ -1480,8 +1482,11 @@ func readRecentLogLines(path string, maxLines int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() {
+	if info.Mode().IsRegular() {
 		return tailFileLines(path, maxLines)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("log source %s is not a regular file or directory", path)
 	}
 
 	entries, err := os.ReadDir(path)
@@ -1498,7 +1503,13 @@ func readRecentLogLines(path string, maxLines int) ([]string, error) {
 			continue
 		}
 		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} // Rotated between ReadDir and Info.
 		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		files = append(files, fileInfo{
@@ -1506,21 +1517,30 @@ func readRecentLogLines(path string, maxLines int) ([]string, error) {
 			modTime: info.ModTime(),
 		})
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].modTime.After(files[j].modTime)
-	})
+	// ReadDir supplies name order as a deterministic tie breaker when
+	// rotations share a modification time.
+	sort.SliceStable(files, func(i, j int) bool { return files[i].modTime.After(files[j].modTime) })
+	// Read only as far back as needed. Reverse twice so each file's
+	// lines, and the complete result, run oldest to newest.
 	var lines []string
+	var readErr error
 	for _, file := range files {
-		fileLines, err := tailFileLines(file.path, maxLines-len(lines))
-		if err != nil {
+		chunk, err := tailFileLines(file.path, maxLines-len(lines))
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		lines = append(lines, fileLines...)
+		if err != nil {
+			readErr = fmt.Errorf("read %s: %w", file.path, err)
+			break
+		}
+		slices.Reverse(chunk)
+		lines = append(lines, chunk...)
 		if len(lines) >= maxLines {
 			break
 		}
 	}
-	return lines, nil
+	slices.Reverse(lines)
+	return lines, readErr
 }
 
 func tailFileLines(path string, maxLines int) ([]string, error) {
