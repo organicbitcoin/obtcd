@@ -2572,10 +2572,9 @@ func NewInboundPeer(cfg *Config) *Peer {
 	return newPeerBase(cfg, true)
 }
 
-// NewOutboundPeer returns a new outbound bitcoin peer. If the Config argument
-// does not set HostToNetAddress, connecting to anything other than an ipv4 or
-// ipv6 address will fail and may cause a nil-pointer-dereference. This
-// includes hostnames and onion services.
+// NewOutboundPeer returns a new outbound bitcoin peer. Hostnames and
+// onion services require a HostToNetAddress callback. Without one, addr
+// must contain an IPv4 or IPv6 literal and port.
 func NewOutboundPeer(cfg *Config, addr string) (*Peer, error) {
 	p := newPeerBase(cfg, false)
 	p.addr = addr
@@ -2595,14 +2594,16 @@ func NewOutboundPeer(cfg *Config, addr string) (*Peer, error) {
 		if err != nil {
 			return nil, err
 		}
+		if na == nil || na.Addr == nil {
+			return nil, errors.New("HostToNetAddress returned no address")
+		}
 		p.na = na
 	} else {
-		// If host is an onion hidden service or a hostname, it is
-		// likely that a nil-pointer-dereference will occur. The caller
-		// should set HostToNetAddress if connecting to these.
-		p.na = wire.NetAddressV2FromBytes(
-			time.Now(), 0, net.ParseIP(host), uint16(port),
-		)
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return nil, errors.New("non-IP peer address requires HostToNetAddress")
+		}
+		p.na = wire.NetAddressV2FromBytes(time.Now(), 0, ip, uint16(port))
 	}
 
 	return p, nil
