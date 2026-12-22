@@ -4880,8 +4880,7 @@ func (s *rpcServer) jsonRPCRead(w http.ResponseWriter, r *http.Request, isAdmin 
 
 	// Read and close the JSON-RPC request body from the caller.
 	body, err := io.ReadAll(r.Body)
-	r.Body.Close()
-	if err != nil {
+	if err = errors.Join(err, r.Body.Close()); err != nil {
 		errCode := http.StatusBadRequest
 		http.Error(w, fmt.Sprintf("%d error reading JSON message: %v",
 			errCode, err), errCode)
@@ -4909,9 +4908,20 @@ func (s *rpcServer) jsonRPCRead(w http.ResponseWriter, r *http.Request, isAdmin 
 		http.Error(w, strconv.Itoa(errCode)+" "+err.Error(), errCode)
 		return
 	}
-	defer conn.Close()
-	defer buf.Flush()
-	conn.SetReadDeadline(timeZeroVal)
+	defer func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			rpcsLog.Debugf("Closing RPC connection: %v", err)
+		}
+	}()
+	if err := conn.SetReadDeadline(timeZeroVal); err != nil {
+		rpcsLog.Warnf("Could not clear RPC read deadline: %v", err)
+		return
+	}
+	defer func() {
+		if err := buf.Flush(); err != nil {
+			rpcsLog.Debugf("Flushing RPC response: %v", err)
+		}
+	}()
 
 	// Setup a close notifier.  Since the connection is hijacked,
 	// the CloseNotifier on the ResponseWriter is not available.
