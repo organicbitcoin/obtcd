@@ -14,12 +14,12 @@ import (
 	"maps"
 	"math"
 	"os"
-
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/scripts/validationfile"
 	"github.com/btcsuite/btcd/scripts/validationrpc"
@@ -432,6 +432,13 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 		return details, errors.New("pagination did not advance beyond the first output")
 	}
 
+	first := result.ExpiringUTXOs[0].outpoint()
+	for _, row := range nextResult.ExpiringUTXOs {
+		if row.outpoint() == first {
+			return details, errors.New("pagination repeated the first outpoint at a different expiry height")
+		}
+	}
+
 	details["next_height"] = nextStart
 	details["next_total_results"] = nextResult.TotalResults
 
@@ -645,14 +652,29 @@ type expiryPage struct {
 	NextOutpoint  *string     `json:"next_outpoint"`
 }
 
+type expiryOutpoint struct {
+	txID  string
+	index uint32
+}
+
+// Call only after checking required fields. Each outpoint can expire at
+// only one height, even if the rows would otherwise be in scan order.
+func (r expiryRow) outpoint() expiryOutpoint { return expiryOutpoint{r.TxID, *r.Vout} }
+
 func (p *expiryPage) checkRows() error {
+	seen := make(map[expiryOutpoint]struct{}, len(p.ExpiringUTXOs))
 	var tip int64
 	for i, row := range p.ExpiringUTXOs {
 		if len(row.TxID) != 64 || strings.Trim(row.TxID, "0123456789abcdef") != "" ||
-			row.Vout == nil || row.AmountSat == nil || *row.AmountSat < 0 ||
+			row.Vout == nil || row.AmountSat == nil || *row.AmountSat < 0 || *row.AmountSat > btcutil.MaxSatoshi ||
 			row.ExpiryHeight == nil || row.CreateHeight == nil || row.BlocksToExpiry == nil {
 			return fmt.Errorf("incomplete or invalid listexpiring row %d", i)
 		}
+		op := row.outpoint()
+		if _, ok := seen[op]; ok {
+			return fmt.Errorf("duplicate listexpiring outpoint at row %d", i)
+		}
+		seen[op] = struct{}{}
 		h := *row.ExpiryHeight
 		if h < p.StartHeight || h > p.EndHeight || *row.CreateHeight < 0 || *row.CreateHeight > h {
 			return fmt.Errorf("invalid heights at listexpiring row %d", i)

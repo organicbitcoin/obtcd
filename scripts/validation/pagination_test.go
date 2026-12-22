@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 )
 
 func sampleRow(h uint64, id int, vout uint32) btcjson.ExpiringUTXOResult {
@@ -57,6 +58,8 @@ func TestPaginationKeepsEndAndOutpoint(t *testing.T) {
 		{"same transaction", samplePage(5, 7, false, sampleRow(5, 1, 10)), false},
 		{"same height", samplePage(5, 7, false, sampleRow(5, 2, 0)), false},
 		{"next height", samplePage(5, 7, false, sampleRow(6, 1, 0)), false},
+		{"repeated outpoint across heights", samplePage(5, 7, false, sampleRow(6, 1, 9)), true},
+		{"repeated later in continuation", samplePage(5, 7, false, sampleRow(5, 2, 0), sampleRow(7, 1, 9)), true},
 		{"empty continuation", samplePage(5, 7, false), true},
 		{"repeated", samplePage(5, 7, false, row), true},
 		{"backwards", samplePage(5, 7, false, sampleRow(5, 1, 8)), true},
@@ -113,6 +116,10 @@ func TestBasicQueryChecksRows(t *testing.T) {
 	badID.TxID = "1234"
 	negative := row
 	negative.AmountSat = -1
+	atLimit := row
+	atLimit.AmountSat = btcutil.MaxSatoshi
+	overLimit := atLimit
+	overLimit.AmountSat++
 	badHeight := row
 	badHeight.CreateHeight = 8
 	tests := []struct {
@@ -122,6 +129,9 @@ func TestBasicQueryChecksRows(t *testing.T) {
 	}{
 		{"empty", nil, false},
 		{"zero amount", []btcjson.ExpiringUTXOResult{zero}, false},
+		{"maximum amount", []btcjson.ExpiringUTXOResult{atLimit}, false},
+		{"amount over maximum", []btcjson.ExpiringUTXOResult{overLimit}, true},
+		{"duplicate at different height", []btcjson.ExpiringUTXOResult{sampleRow(6, 1, 0), row}, true},
 		{"explicit zeroes", []btcjson.ExpiringUTXOResult{earlier, row}, false},
 		{"repeated", []btcjson.ExpiringUTXOResult{row, row}, true},
 		{"out of order", []btcjson.ExpiringUTXOResult{row, earlier}, true},
