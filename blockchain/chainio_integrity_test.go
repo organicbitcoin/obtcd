@@ -54,6 +54,42 @@ func TestUTXOValueIntegrity(t *testing.T) {
 	}
 }
 
+func TestMissingBlockIndexOnWrite(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	tip := chain.bestChain.Tip()
+	for _, name := range [][]byte{blockIndexBucketName, hashIndexBucketName, heightIndexBucketName} {
+		t.Run(string(name), func(t *testing.T) {
+			tx, err := chain.db.Begin(true)
+			require.NoError(t, err)
+			defer tx.Rollback()
+			require.NoError(t, tx.Metadata().DeleteBucket(name))
+			check := func(err error) {
+				t.Helper()
+				var dbErr database.Error
+				require.ErrorAs(t, err, &dbErr)
+				require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+			}
+			if bytes.Equal(name, blockIndexBucketName) {
+				check(dbStoreBlockNode(tx, tip))
+				return
+			}
+			check(dbPutBlockIndex(tx, p.GenesisHash, 1))
+			check(dbRemoveBlockIndex(tx, p.GenesisHash, 0))
+			if bytes.Equal(name, heightIndexBucketName) {
+				h, err := dbFetchHeightByHash(tx, p.GenesisHash)
+				require.NoError(t, err)
+				require.Zero(t, h)
+			} else {
+				hash, err := dbFetchHashByHeight(tx, 0)
+				require.NoError(t, err)
+				require.Equal(t, p.GenesisHash, hash)
+			}
+		})
+	}
+	assertBestRecord(t, chain)
+}
+
 func TestMissingSpendJournalBucket(t *testing.T) {
 	chain, p, done := utxoCacheTestChain(t.Name())
 	defer done()

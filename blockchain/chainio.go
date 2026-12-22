@@ -931,6 +931,20 @@ func dbPutUtxoEntry(utxoBucket database.Bucket, outpoint wire.OutPoint,
 //   hash       chainhash.Hash   chainhash.HashSize
 // -----------------------------------------------------------------------------
 
+// Check both directions before changing either mapping.
+func blockMappingBuckets(dbTx database.Tx) (database.Bucket, database.Bucket, error) {
+	meta := dbTx.Metadata()
+	hashes := meta.Bucket(hashIndexBucketName)
+	if hashes == nil {
+		return nil, nil, corruptBlockIndex("missing block hash index")
+	}
+	heights := meta.Bucket(heightIndexBucketName)
+	if heights == nil {
+		return nil, nil, corruptBlockIndex("missing block height index")
+	}
+	return hashes, heights, nil
+}
+
 // dbPutBlockIndex uses an existing database transaction to update or add the
 // block index entries for the hash to height and height to hash mappings for
 // the provided values.
@@ -940,14 +954,15 @@ func dbPutBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) error
 	byteOrder.PutUint32(serializedHeight[:], uint32(height))
 
 	// Add the block hash to height mapping to the index.
-	meta := dbTx.Metadata()
-	hashIndex := meta.Bucket(hashIndexBucketName)
+	hashIndex, heightIndex, err := blockMappingBuckets(dbTx)
+	if err != nil {
+		return err
+	}
 	if err := hashIndex.Put(hash[:], serializedHeight[:]); err != nil {
 		return err
 	}
 
 	// Add the block height to hash mapping to the index.
-	heightIndex := meta.Bucket(heightIndexBucketName)
 	return heightIndex.Put(serializedHeight[:], hash[:])
 }
 
@@ -956,8 +971,10 @@ func dbPutBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) error
 // values.
 func dbRemoveBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) error {
 	// Remove the block hash to height mapping.
-	meta := dbTx.Metadata()
-	hashIndex := meta.Bucket(hashIndexBucketName)
+	hashIndex, heightIndex, err := blockMappingBuckets(dbTx)
+	if err != nil {
+		return err
+	}
 	if err := hashIndex.Delete(hash[:]); err != nil {
 		return err
 	}
@@ -965,7 +982,6 @@ func dbRemoveBlockIndex(dbTx database.Tx, hash *chainhash.Hash, height int32) er
 	// Remove the block height to hash mapping.
 	var serializedHeight [4]byte
 	byteOrder.PutUint32(serializedHeight[:], uint32(height))
-	heightIndex := meta.Bucket(heightIndexBucketName)
 	return heightIndex.Delete(serializedHeight[:])
 }
 
@@ -1580,6 +1596,9 @@ func dbStoreBlockNode(dbTx database.Tx, node *blockNode) error {
 
 	// Write block header data to block index bucket.
 	blockIndexBucket := dbTx.Metadata().Bucket(blockIndexBucketName)
+	if blockIndexBucket == nil {
+		return corruptBlockIndex("missing block header index")
+	}
 	key := blockIndexKey(&node.hash, uint32(node.height))
 	return blockIndexBucket.Put(key, value)
 }
