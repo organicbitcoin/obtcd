@@ -78,3 +78,48 @@ func TestDynamicBanScoreString(t *testing.T) {
 	}
 	t.Log(bs.String())
 }
+
+// Mutating only the persistent score must not restore an expired
+// transient component or move the age of the last transient event.
+func TestDynamicBanScorePersistentOnly(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	for _, tc := range []struct {
+		name string
+		dt   time.Duration
+		want uint32
+	}{
+		{"same second", 0, 95},
+		{"half life", time.Minute, 55},
+		{"two half lives", 2 * time.Minute, 35},
+		{"expired", (Lifetime + 1) * time.Second, 15},
+		{"earlier clock", -time.Second, 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s DynamicBanScore
+			s.increase(10, 80, base)
+			when := base.Add(tc.dt)
+			got := s.increase(5, 0, when)
+			if got != tc.want || s.int(when) != got || s.increase(0, 0, when) != got {
+				t.Fatalf("increase=%d read=%d want=%d", got, s.int(when), tc.want)
+			}
+			if s.lastUnix != base.Unix() {
+				t.Fatal("persistent update changed the last transient timestamp")
+			}
+		})
+	}
+}
+
+func TestDynamicBanScoreFractionalDecay(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	var s DynamicBanScore
+	s.increase(0, 1, base)
+	if got := s.increase(0, 1, base.Add(time.Minute)); got != 1 {
+		t.Fatalf("after one half life got %d, want 1", got)
+	}
+	if s.transient != 1.5 {
+		t.Fatalf("lost fractional score, got %v", s.transient)
+	}
+	if got := s.increase(0, 2, base.Add((Lifetime+61)*time.Second)); got != 2 {
+		t.Fatalf("expired transient score persisted, got %d", got)
+	}
+}

@@ -115,11 +115,17 @@ func (s *DynamicBanScore) Reset() {
 // This function is not safe for concurrent access. It is intended to be used
 // internally and during testing.
 func (s *DynamicBanScore) int(t time.Time) uint32 {
+	return s.persistent + uint32(s.transientAt(t))
+}
+
+// transientAt retains the fractional part for subsequent updates.
+// Only convert to an integer when reporting the score.
+func (s *DynamicBanScore) transientAt(t time.Time) float64 {
 	dt := t.Unix() - s.lastUnix
-	if s.transient < 1 || dt < 0 || Lifetime < dt {
-		return s.persistent
+	if dt < 0 || dt > Lifetime {
+		return 0
 	}
-	return s.persistent + uint32(s.transient*decayFactor(dt))
+	return s.transient * decayFactor(dt)
 }
 
 // increase increases the persistent, the decaying or both scores by the values
@@ -130,17 +136,9 @@ func (s *DynamicBanScore) int(t time.Time) uint32 {
 // This function is not safe for concurrent access.
 func (s *DynamicBanScore) increase(persistent, transient uint32, t time.Time) uint32 {
 	s.persistent += persistent
-	tu := t.Unix()
-	dt := tu - s.lastUnix
-
 	if transient > 0 {
-		if Lifetime < dt {
-			s.transient = 0
-		} else if s.transient > 1 && dt > 0 {
-			s.transient *= decayFactor(dt)
-		}
-		s.transient += float64(transient)
-		s.lastUnix = tu
+		s.transient = s.transientAt(t) + float64(transient)
+		s.lastUnix = t.Unix()
 	}
-	return s.persistent + uint32(s.transient)
+	return s.int(t)
 }
