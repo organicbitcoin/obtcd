@@ -34,7 +34,7 @@ func (m *MsgAddrV2) BtcDecode(r io.Reader, pver uint32,
 	}
 
 	addrList := make([]NetAddressV2, count)
-	m.AddrList = make([]*NetAddressV2, 0, count)
+	decoded := make([]*NetAddressV2, 0, count)
 	for i := uint64(0); i < count; i++ {
 		na := &addrList[i]
 		err := readNetAddressV2(r, pver, na)
@@ -49,8 +49,9 @@ func (m *MsgAddrV2) BtcDecode(r io.Reader, pver uint32,
 			return err
 		}
 
-		m.AddrList = append(m.AddrList, na)
+		decoded = append(decoded, na)
 	}
+	m.AddrList = decoded
 
 	return nil
 }

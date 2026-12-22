@@ -71,15 +71,16 @@ func (msg *MsgAddr) BtcDecode(r io.Reader, pver uint32, enc MessageEncoding) err
 	}
 
 	addrList := make([]NetAddress, count)
-	msg.AddrList = make([]*NetAddress, 0, count)
+	decoded := make([]*NetAddress, count)
 	for i := uint64(0); i < count; i++ {
 		na := &addrList[i]
 		err := readNetAddress(r, pver, na, true)
 		if err != nil {
 			return err
 		}
-		msg.AddAddress(na)
+		decoded[i] = na
 	}
+	msg.AddrList = decoded
 	return nil
 }
 
