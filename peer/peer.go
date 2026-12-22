@@ -450,6 +450,7 @@ type Peer struct {
 	lastSend      int64
 	connected     int32
 	disconnect    int32
+	usingV2       atomic.Bool // Negotiated transport may change during setup.
 
 	// Configuration and direction are fixed at creation.
 	cfg     Config
@@ -587,7 +588,7 @@ func (p *Peer) StatsSnapshot() *StatsSnap {
 		LastPingNonce:  p.lastPingNonce,
 		LastPingMicros: p.lastPingMicros,
 		LastPingTime:   p.lastPingTime,
-		V2Connection:   p.cfg.UsingV2Conn,
+		V2Connection:   p.usingV2.Load(),
 	}
 
 	p.statsMtx.RUnlock()
@@ -1106,7 +1107,7 @@ func (p *Peer) readMessage(encoding wire.MessageEncoding, partial bool) (
 		err       error
 	)
 
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		plaintext, err = p.V2Transport.V2ReceivePacket(nil)
 		if err != nil {
 			return nil, nil, err
@@ -1169,7 +1170,7 @@ func (p *Peer) writeMessage(msg wire.Message, enc wire.MessageEncoding) error {
 		err error
 	)
 
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		_, err = wire.WriteV2MessageN(&buf, msg, p.ProtocolVersion(), enc)
 		if err != nil {
 			return err
@@ -2315,7 +2316,7 @@ func (p *Peer) negotiateInboundProtocol() error {
 	// downgraded the connection internally.
 	downgradedConn := false
 
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		garbageLen := rand.Intn(v2transport.MaxGarbageLen + 1)
 		err := p.V2Transport.RespondV2Handshake(
 			garbageLen,
@@ -2327,7 +2328,7 @@ func (p *Peer) negotiateInboundProtocol() error {
 				"downgraded to v1 (peer sent v1 version "+
 				"message)", p.addr)
 
-			p.cfg.UsingV2Conn = false
+			p.usingV2.Store(false)
 			downgradedConn = true
 
 		case err != nil:
@@ -2385,7 +2386,7 @@ func (p *Peer) negotiateInboundProtocol() error {
 //     in the inbound case.
 //  6. If sendaddrv2 was received, wait for receipt of verack.
 func (p *Peer) negotiateOutboundProtocol() error {
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		// Note that it's possible that the v2 handshake fails because
 		// the peer does not support v2 connections. In this case, we
 		// should detect that and reconnect using a v1 connection. This
@@ -2517,7 +2518,7 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 		)
 	}
 
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		p.V2Transport.UseReadWriter(conn)
 	}
 
@@ -2569,7 +2570,7 @@ func (p *Peer) WaitForDisconnect() {
 func (p *Peer) ShouldDowngradeToV1() bool {
 	// If we weren't attempting a V2 connection with a V2 transport,
 	// or have no V2 transport instance, then no downgrade is indicated.
-	if !p.cfg.UsingV2Conn || p.V2Transport == nil {
+	if !p.usingV2.Load() || p.V2Transport == nil {
 		return false
 	}
 	return p.V2Transport.ShouldDowngradeToV1()
@@ -2615,11 +2616,9 @@ func newPeerBase(origCfg *Config, inbound bool) *Peer {
 		protocolVersion: cfg.ProtocolVersion,
 	}
 
-	if p.cfg.UsingV2Conn && p.Services()&wire.SFNodeP2PV2 == wire.SFNodeP2PV2 {
+	if cfg.UsingV2Conn && cfg.Services&wire.SFNodeP2PV2 != 0 {
 		p.V2Transport = v2transport.NewPeer()
-	} else {
-		// TODO: Hack, change.
-		p.cfg.UsingV2Conn = false
+		p.usingV2.Store(true)
 	}
 
 	return &p
