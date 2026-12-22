@@ -235,8 +235,12 @@ type handleFailed struct {
 type ConnManager struct {
 	// The following variables must only be used atomically.
 	connReqCount uint64
-	start        int32
 	stop         int32
+
+	// Serialize handler registration with Stop. After Stop returns no
+	// concurrent Start can add a handler to the wait group.
+	lifecycleMu sync.Mutex
+	started     bool
 
 	cfg            Config
 	wg             sync.WaitGroup
@@ -474,8 +478,8 @@ out:
 		c.updateState(ConnDisconnected)
 	}
 
-	cm.wg.Done()
 	log.Trace("Connection handler done")
+	cm.wg.Done()
 }
 
 // NewConnReq creates a new connection request and connects to the
@@ -646,7 +650,12 @@ func (cm *ConnManager) Remove(id uint64) {
 // listenHandler accepts incoming connections on a given listener.  It must be
 // run as a goroutine.
 func (cm *ConnManager) listenHandler(listener net.Listener) {
-	log.Infof("Server listening on %s", listener.Addr())
+	defer cm.wg.Done()
+	if atomic.LoadInt32(&cm.stop) != 0 {
+		return
+	}
+	addr := listener.Addr()
+	log.Infof("Server listening on %s", addr)
 	var delay time.Duration
 	for atomic.LoadInt32(&cm.stop) == 0 {
 		conn, err := listener.Accept()
@@ -685,24 +694,25 @@ func (cm *ConnManager) listenHandler(listener net.Listener) {
 		go cm.cfg.OnAccept(conn)
 	}
 
-	cm.wg.Done()
-	log.Tracef("Listener handler done for %s", listener.Addr())
+	log.Tracef("Listener handler done for %s", addr)
 }
 
 // Start launches the connection manager and begins connecting to the network.
 func (cm *ConnManager) Start() {
-	// Already started?
-	if atomic.AddInt32(&cm.start, 1) != 1 {
+	cm.lifecycleMu.Lock()
+	if cm.started || atomic.LoadInt32(&cm.stop) != 0 {
+		cm.lifecycleMu.Unlock()
 		return
 	}
+	cm.started = true
+	cm.wg.Add(1 + len(cm.cfg.Listeners))
+	cm.lifecycleMu.Unlock()
 
 	log.Trace("Connection manager started")
-	cm.wg.Add(1)
 	go cm.connHandler()
 
 	// New retains listeners only when OnAccept is configured.
 	for _, listener := range cm.cfg.Listeners {
-		cm.wg.Add(1)
 		go cm.listenHandler(listener)
 	}
 
@@ -718,7 +728,10 @@ func (cm *ConnManager) Wait() {
 
 // Stop gracefully shuts down the connection manager.
 func (cm *ConnManager) Stop() {
-	if atomic.AddInt32(&cm.stop, 1) != 1 {
+	cm.lifecycleMu.Lock()
+	stopping := atomic.SwapInt32(&cm.stop, 1) != 0
+	cm.lifecycleMu.Unlock()
+	if stopping {
 		log.Warnf("Connection manager already stopped")
 		return
 	}
