@@ -37,6 +37,25 @@ class CoverageProfiles(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 report(root)
 
+    def test_source_file_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="module with spaces ") as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "a.go").write_text("package sample\nfunc A() int { return 1 }\n")
+            (root / "types.go").write_text("package sample\ntype T struct{}\n")
+            (root / "tag.go").write_text("//go:build rpctest\n\npackage sample\nfunc T1() {}\n")
+            profile = root / "coverage.txt"
+            row = "mode: atomic\nsample/a.go:2.14,2.26 1 1\n"
+            profile.write_text(row)
+            self.assertIn("100.00%", report(root))
+            profile.write_text(row + "sample/old.go:1.1,2.1 1 1\n")
+            with self.assertRaisesRegex(ValueError, "unexpected source sample/old.go"):
+                report(root)
+            profile.write_text(row)
+            (root / "b.go").write_text("package sample\nfunc B() int { return 2 }\n")
+            with self.assertRaisesRegex(ValueError, "missing coverage for sample/b.go"):
+                report(root)
+
     def test_reject_incomplete_or_unrelated_profiles(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "coverage.txt"
@@ -45,7 +64,7 @@ class CoverageProfiles(unittest.TestCase):
                         "pkg/x.go:1.1,2.1 1 1\npkg/x.go:1.1,2.1 2 0"):
                 with self.subTest(row=row), self.assertRaises(ValueError):
                     path.write_text("mode: atomic\n" + row)
-                    statements(path, {"pkg"})
+                    statements(path, {"pkg/x.go": "x.go"})
 
 
 class ModuleCommands(unittest.TestCase):

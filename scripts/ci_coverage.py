@@ -13,13 +13,26 @@ import sys
 from ci_go_test import module_directories
 
 
-ROW = re.compile(r"((.+)/[^/]+\.go:\d+\.\d+,\d+\.\d+) (\d+) (\d+)")
+ROW = re.compile(r"((.+/[^/]+\.go):\d+\.\d+,\d+\.\d+) (\d+) (\d+)")
 
 
-def statements(profile, packages):
+def source_files(module):
+    """Use the host Go toolchain's selected source files and import paths."""
+    fmt = ''.join(
+        '{{range .' + field + '}}{{$.ImportPath}}/{{.}}{{"\\t"}}{{$.Dir}}/{{.}}{{"\\n"}}{{end}}'
+        for field in ("GoFiles", "CgoFiles")
+    )
+    listing = subprocess.check_output(
+        ["go", "list", "-mod=readonly", "-f", fmt, "./..."], cwd=module, text=True,
+    )
+    return dict(line.split("\t", 1) for line in listing.splitlines() if line)
+
+
+def statements(profile, files):
     # -coverpkg records the same source range for several test binaries.
     # A range counts once, and any binary may have covered it.
     blocks = {}
+    missing = set(files)
     with profile.open(encoding="utf-8") as lines:
         if next(lines, "").strip() != "mode: atomic":
             raise ValueError(f"{profile}: expected atomic coverage")
@@ -27,9 +40,10 @@ def statements(profile, packages):
             match = ROW.fullmatch(line.rstrip("\n"))
             if not match:
                 raise ValueError(f"{profile}:{number}: invalid coverage row")
-            location, package, size, hits = match.groups()
-            if package not in packages:
-                raise ValueError(f"{profile}:{number}: unexpected package {package}")
+            location, source, size, hits = match.groups()
+            if source not in files:
+                raise ValueError(f"{profile}:{number}: unexpected source {source}")
+            missing.discard(source)
             count, covered = blocks.get(location, (int(size), False))
             if count != int(size):
                 raise ValueError(f"{profile}:{number}: conflicting statement counts")
@@ -37,6 +51,15 @@ def statements(profile, packages):
     total = sum(size for size, _ in blocks.values())
     if not total:
         raise ValueError(f"{profile}: no statements")
+    for source in sorted(missing):
+        # A file containing only declarations or documentation has no rows.
+        # Ask Go to instrument missing files instead of guessing from names.
+        annotated = subprocess.check_output(
+            ["go", "tool", "cover", "-mode=set", "-var=ProbeMissingFile", files[source]],
+            cwd=profile.parent,
+        )
+        if b"ProbeMissingFile.Count[" in annotated:
+            raise ValueError(f"{profile}: missing coverage for {source}")
     return sum(size for size, hit in blocks.values() if hit), total
 
 
@@ -45,10 +68,7 @@ def report(root):
     covered = total = 0
     for module in sorted(module_directories(root)):
         base = root / module
-        packages = subprocess.check_output(
-            ["go", "list", "-mod=readonly", "./..."], cwd=base, text=True,
-        )
-        hit, count = statements(base / "coverage.txt", set(packages.splitlines()))
+        hit, count = statements(base / "coverage.txt", source_files(base))
         rows.append(f"| `{module}` | {hit} | {count} | {hit / count:.2%} |")
         covered += hit
         total += count
