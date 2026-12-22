@@ -178,3 +178,38 @@ func TestMappingCleanupResult(t *testing.T) {
 	require.Len(t, n.deleted, 1)
 	require.Equal(t, 41234, n.deleted[0].external)
 }
+
+func TestMappingReplacement(t *testing.T) {
+	n := &testMapping{}
+	s := mappingServer(t, "18555", n)
+	remote := wire.NetAddressV2FromBytes(time.Now(), 0, net.IPv4(9, 9, 9, 9), 18555)
+	localPort := func() uint16 { return s.addrManager.GetBestLocalAddress(remote).Port }
+	ticks := make(chan time.Time, 2)
+	ticks <- time.Now()
+	ticks <- time.Now()
+	n.add = func() (int, error) {
+		switch len(n.added) {
+		case 1:
+			return 41001, nil
+		case 2:
+			require.Equal(t, uint16(41001), localPort())
+			return 41002, nil
+		default:
+			require.Equal(t, uint16(41002), localPort())
+			close(s.quit)
+			return 41002, nil
+		}
+	}
+	n.lookup = func() (net.IP, error) {
+		if n.lookups == 2 {
+			// A replacement must withdraw the expired address before
+			// attempting to publish the next one.
+			require.Zero(t, localPort())
+		}
+		return net.IPv4(8, 8, 2, 2), nil
+	}
+	require.NoError(t, s.maintainPortMapping(ticks))
+	require.Equal(t, 2, n.lookups)
+	require.Equal(t, []mappingCall{{"tcp", 41001, 18555}, {"tcp", 41002, 18555}}, n.deleted)
+	require.Zero(t, localPort())
+}

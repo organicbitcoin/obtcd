@@ -2712,11 +2712,16 @@ func (s *server) maintainPortMapping(renew <-chan time.Time) error {
 		return fmt.Errorf("invalid UPnP port %q", s.chainParams.DefaultPort)
 	}
 	internal := int(port)
-	var external, advertised int
+	var external int
+	var advertised bool
 	var cleanupErr error
 	release := func() {
 		if external == 0 {
 			return
+		}
+		if advertised {
+			s.addrManager.SetMappedLocalAddress(nil)
+			advertised = false
 		}
 		err := s.nat.DeletePortMapping("tcp", external, internal)
 		if err != nil {
@@ -2753,8 +2758,8 @@ out:
 			if atomic.LoadInt32(&s.shutdown) != 0 {
 				break out
 			}
-			if advertised != mapped && s.advertiseMappedAddress(uint16(mapped)) {
-				advertised = mapped
+			if !advertised {
+				advertised = s.advertiseMappedAddress(uint16(mapped))
 			}
 		}
 
@@ -2781,8 +2786,8 @@ func (s *server) advertiseMappedAddress(port uint16) bool {
 		return false
 	}
 	na := wire.NetAddressV2FromBytes(time.Now(), s.services, ip, port)
-	if err := s.addrManager.AddLocalAddress(na, addrmgr.UpnpPrio); err != nil {
-		srvrLog.Warnf("Skipping UPnP address: %v", err)
+	if !s.addrManager.SetMappedLocalAddress(na) {
+		srvrLog.Warnf("Skipping unroutable UPnP address %v", ip)
 		return false
 	}
 	srvrLog.Infof("Bound via UPnP to %s", addrmgr.NetAddressKey(na))

@@ -140,3 +140,43 @@ func TestAddressSampleWordBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestMappedLocalAddress(t *testing.T) {
+	now := time.Now()
+	remote := bucketAddress(2, now)
+	for _, tc := range []struct {
+		name          string
+		priority      AddressPriority
+		preferMapping bool
+	}{
+		{"interface", InterfacePrio, true},
+		{"bound", BoundPrio, true},
+		{"manual", ManualPrio, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(t.TempDir(), nil)
+			existing := bucketAddress(1, now)
+			existing.Services = wire.SFNodeNetwork
+			require.NoError(t, a.AddLocalAddress(existing, tc.priority))
+			mapped := *existing
+			mapped.Services = wire.SFNodeWitness
+			require.True(t, a.SetMappedLocalAddress(&mapped))
+			mapped.Port = 0
+			for _, bad := range []*wire.NetAddressV2{&mapped, {}, wire.NetAddressV2FromBytes(now, 0, []byte{127, 0, 0, 1}, 18555)} {
+				require.False(t, a.SetMappedLocalAddress(bad))
+			}
+			best := a.GetBestLocalAddress(remote)
+			require.Equal(t, existing.Port, best.Port)
+			if tc.preferMapping {
+				require.Equal(t, wire.SFNodeWitness, best.Services)
+			} else {
+				require.Equal(t, existing.Services, best.Services)
+			}
+			best.Port++
+			require.Equal(t, existing.Port, a.GetBestLocalAddress(remote).Port)
+			require.True(t, a.SetMappedLocalAddress(nil))
+			require.True(t, a.SetMappedLocalAddress(nil))
+			require.Equal(t, existing, a.GetBestLocalAddress(remote))
+		})
+	}
+}

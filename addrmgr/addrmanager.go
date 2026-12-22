@@ -49,6 +49,7 @@ type AddrManager struct {
 	nNew           int
 	lamtx          sync.Mutex
 	localAddresses map[string]*localAddress
+	mappedAddress  *wire.NetAddressV2 // Current gateway lease, protected by lamtx.
 	version        int
 }
 
@@ -858,6 +859,25 @@ func (a *AddrManager) AddLocalAddress(na *wire.NetAddressV2, priority AddressPri
 	return nil
 }
 
+// SetMappedLocalAddress replaces the one gateway address advertised while
+// a port mapping is active. Passing nil withdraws it without changing
+// configured or interface addresses. Invalid replacements leave the
+// existing address untouched and return false.
+func (a *AddrManager) SetMappedLocalAddress(na *wire.NetAddressV2) bool {
+	var next *wire.NetAddressV2
+	if na != nil {
+		if na.Addr == nil || na.Port == 0 || !IsRoutable(na) {
+			return false
+		}
+		snapshot := *na
+		next = &snapshot
+	}
+	a.lamtx.Lock()
+	a.mappedAddress = next
+	a.lamtx.Unlock()
+	return true
+}
+
 // getReachabilityFrom returns the relative reachability of the provided local
 // address to the provided remote address.
 func getReachabilityFrom(localAddr, remoteAddr *wire.NetAddressV2) int {
@@ -976,6 +996,11 @@ func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.N
 	bestreach := 0
 	var bestscore AddressPriority
 	var bestAddress *wire.NetAddressV2
+	if mapped := a.mappedAddress; mapped != nil {
+		if reach := getReachabilityFrom(mapped, remoteAddr); reach > 0 {
+			bestreach, bestscore, bestAddress = reach, UpnpPrio, mapped
+		}
+	}
 	for _, la := range a.localAddresses {
 		reach := getReachabilityFrom(la.na, remoteAddr)
 		if reach == 0 {
