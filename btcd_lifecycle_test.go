@@ -108,6 +108,39 @@ func TestNodeMainRestart(t *testing.T) {
 	}
 }
 
+func TestNodeMainServerStop(t *testing.T) {
+	os.Args = nodeMainArgs(t)
+	for _, scheduled := range []bool{true, false} {
+		ready := make(chan *server)
+		done := make(chan error, 1)
+		go func() { done <- btcdMain(ready) }()
+		select {
+		case s := <-ready:
+			if scheduled {
+				s.ScheduleShutdown(0)
+			} else {
+				require.NoError(t, s.Stop())
+			}
+		case err := <-done:
+			t.Fatalf("exited before startup: %v", err)
+		case <-time.After(15 * time.Second):
+			t.Fatal("waiting for node startup")
+		}
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			select {
+			case shutdownRequestChannel <- struct{}{}:
+				<-done
+			case <-done:
+			}
+			t.Fatal("server stopped but main still needed an interrupt")
+		}
+		require.Nil(t, logRotator)
+	}
+}
+
 func TestLogRotatorLifecycle(t *testing.T) {
 	require.Nil(t, logRotator)
 	path := filepath.Join(t.TempDir(), defaultLogFilename)
