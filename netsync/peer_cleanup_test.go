@@ -44,3 +44,40 @@ func TestQueuedOrphanCleanup(t *testing.T) {
 	require.True(t, sm.txMemPool.IsOrphanInPool(keep.Hash()))
 	require.False(t, sm.txMemPool.HaveTransaction(drop.Hash()))
 }
+
+// Stop cancels queued DonePeer requests and may run with a paused handler.
+// Discard the associated download plan without asking for more inventory.
+func TestStopRetiresPeerState(t *testing.T) {
+	sm := shutdownTestManager(t, 6)
+	peer, _ := createConnectedSyncPeer(t, sm.chainParams, 5, wire.SFNodeNetwork|wire.SFNodeWitness, "127.0.0.1:19002")
+	newReorgPool(sm, func() int32 { return 1 })
+	sm.Start()
+	t.Cleanup(func() { require.NoError(t, sm.Stop()) })
+	sm.NewPeer(peer)
+	resume := sm.Pause()
+	defer close(resume)
+	state := sm.peerStates[peer]
+	require.NotNil(t, state)
+	require.Same(t, peer, sm.syncPeer.Load())
+	tx := reorgSpend(wire.OutPoint{Index: 2}, 50000)
+	_, err := sm.txMemPool.ProcessTransaction(tx, true, false, mempool.Tag(peer.ID()))
+	require.NoError(t, err)
+	require.True(t, sm.txMemPool.IsOrphanInPool(tx.Hash()))
+	sm.requestedTxns.add(state, state.requestedTxns, *tx.Hash(), 5)
+	sm.requestedBlocks.add(state, state.requestedBlocks, *sm.chainParams.GenesisHash, 5)
+	sm.rejectedTxns[*sm.chainParams.GenesisHash] = struct{}{}
+	sm.phase = syncHeaderBlocks
+	sm.startHeader = sm.headerList.PushBack(&headerNode{height: 1, hash: tx.Hash()})
+	sm.DonePeer(peer)
+	require.NoError(t, sm.Stop())
+	require.Zero(t, len(sm.peerStates))
+	require.Nil(t, sm.syncPeer.Load())
+	require.Empty(t, sm.requestedTxns)
+	require.Empty(t, sm.requestedBlocks)
+	require.Empty(t, sm.rejectedTxns)
+	require.Zero(t, sm.headerList.Len())
+	require.Nil(t, sm.startHeader)
+	require.Equal(t, syncByInv, sm.phase)
+	require.False(t, sm.txMemPool.HaveTransaction(tx.Hash()))
+	require.True(t, peer.Connected(), "the caller owns the socket")
+}

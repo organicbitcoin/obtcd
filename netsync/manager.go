@@ -1700,6 +1700,18 @@ func (sm *SyncManager) Stop() error {
 			cancelQueued(m)
 		}
 		sm.wg.Wait()
+
+		// DonePeer can be left in the cancelled queue. Release the
+		// remaining peers and their work without initiating retries.
+		for _, state := range sm.peerStates {
+			sm.removePeerOrphans(state)
+		}
+		sm.syncPeer.Store(nil)
+		sm.peerStates = nil
+		sm.requestedTxns = nil
+		sm.requestedBlocks = nil
+		sm.rejectedTxns = nil
+		sm.resetHeaderState()
 	})
 	return nil
 }
