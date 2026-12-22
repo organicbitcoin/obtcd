@@ -60,8 +60,9 @@ func TestStartupInterruptBeforeIndexSetup(t *testing.T) {
 
 type startupStopDB struct {
 	database.DB
-	stop  chan struct{}
-	count int
+	stop   chan struct{}
+	count  int
+	stopAt int
 }
 type startupStopTx struct {
 	database.Tx
@@ -80,15 +81,33 @@ type startupStopCursor struct {
 func (d *startupStopDB) View(fn func(database.Tx) error) error {
 	return d.DB.View(func(tx database.Tx) error { return fn(startupStopTx{tx, d}) })
 }
+func (d *startupStopDB) Update(fn func(database.Tx) error) error {
+	return d.DB.Update(func(tx database.Tx) error { return fn(startupStopTx{tx, d}) })
+}
 func (tx startupStopTx) Metadata() database.Bucket {
 	return startupStopBucket{tx.Tx.Metadata(), tx.db}
 }
 func (b startupStopBucket) Bucket(key []byte) database.Bucket {
 	bucket := b.startupBucket.Bucket(key)
-	if bucket != nil && string(key) == string(blockIndexBucketName) {
+	if bucket != nil && (string(key) == string(blockIndexBucketName) || string(key) == "ffldb-blockidx") {
 		return startupStopBucket{bucket, b.db}
 	}
 	return bucket
+}
+
+// Both passes over the legacy index share this counter. Stop after the
+// chosen row, including when the final row has already been rewritten.
+func (b startupStopBucket) ForEach(fn func([]byte, []byte) error) error {
+	return b.startupBucket.ForEach(func(k, v []byte) error {
+		if err := fn(k, v); err != nil {
+			return err
+		}
+		b.db.count++
+		if b.db.count == b.db.stopAt {
+			close(b.db.stop)
+		}
+		return nil
+	})
 }
 func (b startupStopBucket) Cursor() database.Cursor {
 	return startupStopCursor{b.startupBucket.Cursor(), b.db}

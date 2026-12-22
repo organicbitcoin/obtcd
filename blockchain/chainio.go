@@ -1237,7 +1237,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	}
 
 	if !hasBlockIndex {
-		err := migrateBlockIndex(b.db)
+		err := migrateBlockIndex(b.db, interrupt)
 		if err != nil {
 			return fmt.Errorf("migrate block index: %w", err)
 		}

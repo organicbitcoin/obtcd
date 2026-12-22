@@ -91,6 +91,26 @@ func TestStartupLegacyBlockIndex(t *testing.T) {
 				return meta.DeleteBucket(blockIndexBucketName)
 			}))
 
+			if fault == "none" {
+				// Stop during the scan, at the end of the scan, and after
+				// partial and complete rewrites. Every legacy row must survive.
+				for _, after := range []int{2, len(all), len(all) + 2, 2 * len(all)} {
+					db := &startupStopDB{DB: chain.db, stop: make(chan struct{}), stopAt: after}
+					_, err := New(&Config{DB: db, ChainParams: p, TimeSource: NewMedianTime(),
+						Interrupt: db.stop, UtxoCacheMaxSize: 1 << 20})
+					require.ErrorIs(t, err, errInterruptRequested)
+					require.Equal(t, after, db.count)
+					require.NoError(t, chain.db.View(func(tx database.Tx) error {
+						require.Nil(t, tx.Metadata().Bucket(blockIndexBucketName))
+						legacy := tx.Metadata().Bucket(legacyName)
+						for _, b := range all {
+							require.Len(t, legacy.Get(b.Hash()[:]), blockHdrOffset+blockHdrSize)
+						}
+						return nil
+					}))
+				}
+			}
+
 			var reloaded *BlockChain
 			var err error
 			require.NotPanics(t, func() {
