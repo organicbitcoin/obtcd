@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -35,7 +36,8 @@ func newRescanClientOnServer(t *testing.T, s *rpcServer) (*wsClient, *btcjson.Re
 	t.Helper()
 	s.ntfnMgr = newWsNotificationManager(s)
 	s.ntfnMgr.queueNotification = make(chan interface{}, 4)
-	client := &wsClient{server: s, quit: make(chan struct{}), ntfnChan: make(chan []byte, 4)}
+	client := &wsClient{server: s, quit: make(chan struct{}), ntfnChan: make(chan []byte, 4),
+		ntfnMgrQuit: s.ntfnMgr.quit}
 	first, err := s.cfg.Chain.BlockHashByHeight(1)
 	require.NoError(t, err)
 	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), s.cfg.ChainParams)
@@ -341,6 +343,49 @@ func TestRescanActiveBlockReadFailure(t *testing.T) {
 			require.Equal(t, btcjson.ErrRPCDatabase, rpcErr.Code)
 			require.ErrorContains(t, err, "block read failed")
 			require.Empty(t, s.ntfnMgr.queueNotification)
+			require.Empty(t, client.ntfnChan)
+		})
+	}
+}
+
+// Stop notification delivery immediately after the first block read.
+// Neither rescan API should read another block or publish partial results.
+func TestRescanNotificationManagerShutdown(t *testing.T) {
+	for _, mode := range []string{"range", "blocks", "last block", "no lookups"} {
+		t.Run(mode, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 3)
+			client, cmd := newRescanClientOnServer(t, s)
+			checkRescanPauses(t, client, 0, nil)
+			second, err := s.cfg.Chain.BlockHashByHeight(2)
+			require.NoError(t, err)
+			after := errors.New("unexpected read after shutdown")
+			db.after = func() {
+				s.ntfnMgr.Shutdown()
+				db.fail = after
+			}
+			switch mode {
+			case "range", "no lookups":
+				if mode == "no lookups" {
+					cmd.Addresses = nil
+				}
+				result, err := handleRescan(client, cmd)
+				require.NoError(t, err)
+				require.Nil(t, result)
+			default:
+				blocks := []string{cmd.BeginBlock, second.String()}
+				if mode == "last block" {
+					blocks = blocks[:1]
+				}
+				client.filterData = newWSClientFilter(nil, nil)
+				result, err := handleRescanBlocks(client, btcjson.NewRescanBlocksCmd(blocks))
+				require.ErrorIs(t, err, ErrClientQuit)
+				require.Nil(t, result)
+				require.Empty(t, client.filterData.unspent)
+			}
+			require.ErrorIs(t, db.fail, after)
+			require.Empty(t, client.ntfnChan)
+			require.Empty(t, s.ntfnMgr.queueNotification)
+			require.ErrorIs(t, client.QueueNotification([]byte("event")), ErrClientQuit)
 			require.Empty(t, client.ntfnChan)
 		})
 	}

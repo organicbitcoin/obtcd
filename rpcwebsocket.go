@@ -1917,6 +1917,19 @@ func (c *wsClient) SendMessage(marshalledJSON []byte, doneChan chan bool) {
 // to the client having already been disconnected or dropped.
 var ErrClientQuit = errors.New("client quit")
 
+// notificationsStopped also covers the interval between a manager shutdown
+// and the asynchronous disconnection of the individual client.
+func (c *wsClient) notificationsStopped() bool {
+	select {
+	case <-c.quit:
+		return true
+	case <-c.ntfnMgrQuit:
+		return true
+	default:
+		return false
+	}
+}
+
 // QueueNotification queues the passed notification to be sent to the websocket
 // client.  This function, as the name implies, is only intended for
 // notifications since it has additional logic to prevent other subsystems, such
@@ -1928,7 +1941,7 @@ var ErrClientQuit = errors.New("client quit")
 // handlers to stop processing if there is no more work needed to be done.
 func (c *wsClient) QueueNotification(marshalledJSON []byte) error {
 	// Don't queue the message if disconnected.
-	if c.Disconnected() {
+	if c.notificationsStopped() || c.Disconnected() {
 		return ErrClientQuit
 	}
 
@@ -2310,6 +2323,9 @@ var ErrRescanReorg = btcjson.RPCError{
 // function for handleRescan.
 func rescanBlock(wsc *wsClient, lookups *rescanKeys, blk *btcutil.Block) {
 	for _, tx := range blk.Transactions() {
+		if wsc.notificationsStopped() {
+			return
+		}
 		// Hexadecimal representation of this tx.  Only created if
 		// needed, and reused for later notifications if already made.
 		var txHex string
@@ -2549,12 +2565,13 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	matches := make(map[wire.OutPoint]struct{})
 	var lastBlockHash *chainhash.Hash
 	for i := range blockHashes {
-		select {
-		case <-wsc.quit:
+		if wsc.notificationsStopped() {
 			return nil, ErrClientQuit
-		default:
 		}
 		block, err := bc.BlockByHash(blockHashes[i])
+		if wsc.notificationsStopped() {
+			return nil, ErrClientQuit
+		}
 		if err != nil {
 			code := btcjson.ErrRPCBlockNotFound
 			var dbErr database.Error
@@ -2586,10 +2603,8 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	// and a replacement filter must not inherit results for the old one.
 	filter.mu.Lock()
 	defer filter.mu.Unlock()
-	select {
-	case <-wsc.quit:
+	if wsc.notificationsStopped() {
 		return nil, ErrClientQuit
-	default:
 	}
 	// Each block was checked against its parent. If the last one
 	// is still active, the entire requested range is on that branch.
@@ -2638,6 +2653,9 @@ func scanBlockChunks(wsc *wsClient, addresses []string, lookups *rescanKeys, min
 	// to ensure large rescans consume a limited amount of memory.
 fetchRange:
 	for minBlock < maxBlock {
+		if wsc.notificationsStopped() {
+			return nil, nil, nil
+		}
 		// Limit the max number of hashes to fetch at once to the
 		// maximum number of items allowed in a single inventory.
 		// This value could be higher since it's not creating inventory
@@ -2699,6 +2717,9 @@ fetchRange:
 			return nil, nil, &ErrRescanReorg
 		}
 		for i := range hashList {
+			if wsc.notificationsStopped() {
+				return nil, nil, nil
+			}
 			blk, err := chain.BlockByHash(&hashList[i])
 			if err != nil {
 				// A missing block on the active chain is a read
@@ -2731,18 +2752,14 @@ fetchRange:
 				}
 			}
 
-			// A select statement is used to stop rescans if the
-			// client requesting the rescan has disconnected.
-			select {
-			case <-wsc.quit:
+			if wsc.notificationsStopped() {
 				rpcsLog.Debugf("Stopped rescan at height %v "+
 					"for disconnected client", blk.Height())
 				return nil, nil, nil
-			default:
-				rescanBlock(wsc, lookups, blk)
-				lastBlock = blk
-				lastBlockHash = blk.Hash()
 			}
+			rescanBlock(wsc, lookups, blk)
+			lastBlock = blk
+			lastBlockHash = blk.Hash()
 
 			// Periodically notify the client of the progress
 			// completed.  Continue with next block if no progress
@@ -2792,6 +2809,9 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	cmd, ok := icmd.(*btcjson.RescanCmd)
 	if !ok {
 		return nil, btcjson.ErrRPCInternal
+	}
+	if wsc.notificationsStopped() {
+		return nil, nil
 	}
 
 	outpoints, err := deserializeOutpoints(cmd.OutPoints, btcjson.ErrRPCDecodeHexString)
@@ -2896,6 +2916,9 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		}
 	}
 
+	if wsc.notificationsStopped() {
+		return nil, nil
+	}
 	// The exclusive end is never read by the loop. It can be
 	// replaced even if every block we fetched is still active.
 	if maxBlockHash != nil && (!chain.MainChainHasBlock(maxBlockHash) ||
