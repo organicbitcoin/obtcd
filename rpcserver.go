@@ -2830,7 +2830,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
 		entry, best, err := s.cfg.Chain.FetchUtxoEntryAtTip(out)
 		if err != nil {
-			return nil, rpcNoTxInfoError(txHash)
+			return nil, rpcDatabaseError(err, "Could not read transaction output")
 		}
 
 		// Spent or unknown outputs are represented as JSON null.

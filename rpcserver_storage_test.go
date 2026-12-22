@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -56,6 +57,37 @@ func TestGetBlockStorageErrors(t *testing.T) {
 			requireQueryCode(t, err, btcjson.ErrRPCDatabase)
 			_, err = handleGetBlock(s, btcjson.NewGetBlockCmd((chainhash.Hash{0xab}).String(), &v), nil)
 			requireQueryCode(t, err, btcjson.ErrRPCBlockNotFound)
+		})
+	}
+}
+
+func TestGetTxOutStorageErrors(t *testing.T) {
+	s, db := newRescanViewRPC(t, 2)
+	first, err := s.cfg.Chain.BlockByHeight(1)
+	require.NoError(t, err)
+	op := first.Transactions()[0].Hash()
+	noPool := false
+	for _, vout := range []uint32{0, 1} {
+		t.Run(fmt.Sprint(vout), func(t *testing.T) {
+			cmd := btcjson.NewGetTxOutCmd(op.String(), vout, &noPool)
+			want, err := handleGetTxOut(s, cmd, nil)
+			require.NoError(t, err)
+			if vout == 0 {
+				require.NotNil(t, want)
+			} else {
+				require.Nil(t, want)
+			}
+			require.NoError(t, s.cfg.Chain.FlushUtxoCache(blockchain.FlushRequired))
+			for _, failure := range []error{errors.New("temporary read failure"), database.Error{ErrorCode: database.ErrCorruption}} {
+				db.fail = failure
+				got, err := handleGetTxOut(s, cmd, nil)
+				require.Nil(t, db.fail)
+				require.Nil(t, got)
+				requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+			}
+			got, err := handleGetTxOut(s, cmd, nil)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
 		})
 	}
 }
