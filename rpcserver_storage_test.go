@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/blockchain/indexers"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -89,5 +90,74 @@ func TestGetTxOutStorageErrors(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, got)
 		})
+	}
+}
+
+type indexedReadDB struct {
+	database.DB
+	failure error
+}
+
+type indexedReadTx struct {
+	database.Tx
+	failure error
+}
+
+func (db indexedReadDB) View(fn func(database.Tx) error) error {
+	return db.DB.View(func(tx database.Tx) error {
+		return fn(indexedReadTx{tx, db.failure})
+	})
+}
+
+func (tx indexedReadTx) FetchBlockRegion(r *database.BlockRegion) ([]byte, error) {
+	return nil, tx.failure
+}
+
+func (tx indexedReadTx) FetchBlockRegions(rs []database.BlockRegion) ([][]byte, error) {
+	return nil, tx.failure
+}
+
+// The index found a transaction before consulting the block file.
+// A missing backing block is not evidence that the transaction is absent.
+func TestIndexedTransactionReadFailure(t *testing.T) {
+	s, addrs, txs := indexedQueryTransactions(t)
+	db := s.cfg.DB
+	good := s.cfg.TxIndex
+	for _, v := range []int{0, 1} {
+		get := btcjson.NewGetRawTransactionCmd(txs[0].Hash().String(), &v)
+		search := &btcjson.SearchRawTransactionsCmd{Address: addrs[0], Verbose: &v}
+		for _, cmd := range []struct {
+			name string
+			call func() (interface{}, error)
+		}{
+			{"getrawtransaction", func() (interface{}, error) { return handleGetRawTransaction(s, get, nil) }},
+			{"searchrawtransactions", func() (interface{}, error) { return handleSearchRawTransactions(s, search, nil) }},
+		} {
+			t.Run(fmt.Sprintf("%s/%d", cmd.name, v), func(t *testing.T) {
+				want, err := cmd.call()
+				require.NoError(t, err)
+				require.NotEmpty(t, want)
+				for _, bad := range []database.DB{
+					indexedReadDB{db, database.Error{ErrorCode: database.ErrBlockNotFound, Description: "missing indexed block"}},
+					indexedReadDB{db, errors.New("temporary region read failure")},
+					failedFilterView{db},
+				} {
+					s.cfg.DB, s.cfg.TxIndex = bad, indexers.NewTxIndex(bad)
+					got, err := cmd.call()
+					s.cfg.DB, s.cfg.TxIndex = db, good
+					require.Nil(t, got)
+					requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+					got, err = cmd.call()
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+				}
+			})
+		}
+		// An actual miss never reaches the failing region read.
+		s.cfg.TxIndex = indexers.NewTxIndex(indexedReadDB{db, errors.New("unexpected read")})
+		get.Txid = (chainhash.Hash{0xba}).String()
+		_, err := handleGetRawTransaction(s, get, nil)
+		s.cfg.TxIndex = good
+		requireQueryCode(t, err, btcjson.ErrRPCNoTxInfo)
 	}
 }

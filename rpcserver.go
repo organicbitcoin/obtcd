@@ -2705,11 +2705,9 @@ func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chai
 	}
 	tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
 	if err != nil {
-		var dbErr database.Error
-		if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrBlockNotFound {
-			return nil, nil, rpcNoTxInfoError(hash)
-		}
-		return nil, nil, internalRPCError(err.Error(), "Failed to retrieve indexed transaction")
+		// A missing index entry returns a nil transaction below. A
+		// missing block here means we could not read an indexed region.
+		return nil, nil, rpcDatabaseError(err, "Could not read indexed transaction")
 	}
 	if tx == nil {
 		return nil, nil, rpcNoTxInfoError(hash)
@@ -3304,8 +3302,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 			return nil
 		})
 		if err != nil {
-			context := "Failed to load address index entries"
-			return nil, internalRPCError(err.Error(), context)
+			return nil, rpcDatabaseError(err, "Could not read address index entries")
 		}
 
 	}
