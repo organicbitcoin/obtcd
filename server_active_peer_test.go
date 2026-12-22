@@ -200,3 +200,53 @@ func TestPeerAdmissionOrdering(t *testing.T) {
 		})
 	}
 }
+
+// A paused sync manager cannot drain its input. Stopping the server must
+// interrupt peer notifications blocked on that queue, including DonePeer.
+func TestShutdownBlockedSyncNotification(t *testing.T) {
+	for _, event := range []string{"admission", "disconnect"} {
+		t.Run(event, func(t *testing.T) {
+			db := startupDB(t)
+			cfg.MaxPeers = 1
+			cfg.DisableListen, cfg.DisableRPC = true, true
+			s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+			c := openPeerPipe(t, s, false)
+			var sp *serverPeer
+			select {
+			case sp = <-s.newPeers:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no admission request")
+			}
+			s.Start()
+			if event == "disconnect" {
+				s.AddPeer(sp)
+				c.ping(t, 11)
+			}
+			resume := s.syncManager.Pause()
+			defer close(resume)
+			// The sync queue has three slots per configured peer.
+			for range 3 * cfg.MaxPeers {
+				s.syncManager.QueueInv(wire.NewMsgInv(), sp.Peer)
+			}
+			if event == "disconnect" {
+				sp.Disconnect()
+				<-sp.quit
+				require.Eventually(t, func() bool { return len(s.donePeers) == 0 }, time.Second, time.Millisecond)
+			} else {
+				s.AddPeer(sp)
+				require.Eventually(t, func() bool { return len(s.newPeers) == 0 }, time.Second, time.Millisecond)
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.Stop() }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown waited for sync to resume")
+			}
+			c.waitClosed(t)
+		})
+	}
+}

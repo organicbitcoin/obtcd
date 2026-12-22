@@ -2244,13 +2244,8 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 // peers to and from the server, banning peers, and broadcasting messages to
 // peers.  It must be run in a goroutine.
 func (s *server) peerHandler() {
-	// Start the address manager and sync manager, both of which are needed
-	// by peers.  This is done here since their lifecycle is closely tied
-	// to this handler and rather than adding more channels to synchronize
-	// things, it's easier and slightly faster to simply start and stop them
-	// in this handler.
+	// Load known addresses before processing any peer callbacks.
 	s.addrManager.Start()
-	s.syncManager.Start()
 
 	srvrLog.Tracef("Starting peer handler")
 
@@ -2320,11 +2315,8 @@ out:
 
 	s.connManager.Stop()
 	s.connManager.Wait()
-	if err := s.syncManager.Stop(); err != nil {
-		s.peerStopErr = fmt.Errorf("stop sync manager: %w", err)
-	}
 	if err := s.addrManager.Stop(); err != nil {
-		s.peerStopErr = errors.Join(s.peerStopErr, fmt.Errorf("save peer addresses: %w", err))
+		s.peerStopErr = fmt.Errorf("save peer addresses: %w", err)
 	}
 
 	// Handshakes that completed before the shutdown signal may still
@@ -2508,8 +2500,9 @@ func (s *server) Start() {
 	// Server startup time. Used for the uptime command for uptime calculation.
 	s.startupTime = time.Now().Unix()
 
-	// Start the peer handler which in turn starts the address and block
-	// managers.
+	// Manage sync independently. The peer handler can block on a
+	// paused or full sync queue and must not own its shutdown.
+	s.syncManager.Start()
 	s.wg.Add(1)
 	go s.peerHandler()
 
@@ -2560,22 +2553,24 @@ func (s *server) Stop() error {
 	defer close(s.shutdownDone)
 	srvrLog.Warnf("Server shutting down")
 
-	// Stop the CPU miner if needed
-	s.cpuMiner.Stop()
-
+	close(s.quit)
 	var stopErr error
 	if s.rpcServer != nil {
 		stopErr = s.rpcServer.Stop()
 	}
 
-	close(s.quit)
+	// Release queued peer notifications and mining requests before
+	// waiting for either of their producers.
+	if err := s.syncManager.Stop(); err != nil {
+		stopErr = errors.Join(stopErr, fmt.Errorf("stop sync manager: %w", err))
+	}
+	s.cpuMiner.Stop()
 	if atomic.LoadInt32(&s.started) == 0 {
 		// No peer handler is running to release the bound listeners.
 		s.connManager.Stop()
 	}
-	// Wait for the sync manager to finish updating the estimator before
-	// taking the shutdown snapshot. Avoid holding a database transaction
-	// while serializing the estimator.
+	// Take the estimator snapshot after the last update, outside
+	// the database transaction.
 	s.wg.Wait()
 	stopErr = errors.Join(stopErr, s.peerStopErr, s.mappingStopErr)
 	state := s.feeEstimator.Save()
