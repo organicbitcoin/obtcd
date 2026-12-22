@@ -48,6 +48,9 @@ jobs:
         shell: bash
         run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 
+      - name: Verify profiles and report statement coverage
+        run: python3 scripts/ci_coverage.py
+
       - name: Send top-level coverage
         uses: coverallsapp/github-action@v2
         continue-on-error: true

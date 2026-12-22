@@ -104,6 +104,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", calls)
         self.assertIn("make check-operator-tests", calls)
+        self.assertIn("python3 scripts/ci_coverage.py", calls)
         rpc_test = "python3 -u scripts/ci_go_test.py --run-tag rpctest"
         self.assertIn(rpc_test, calls)
         workflow = self.root / ".github" / "workflows" / "main.yml"
@@ -122,6 +123,7 @@ class RunnerTests(unittest.TestCase):
     def test_group_failures_survive_later_success(self):
         for command, group in (
             ("make unit-cover", "Unit coverage"),
+            ("python3 scripts/ci_coverage.py", "Unit coverage"),
             ("make unit-race", "Unit race"),
             ("make check-chain-recovery", "Chain recovery"),
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),

@@ -11,10 +11,41 @@ import subprocess
 import tempfile
 import unittest
 
+from ci_coverage import report, statements
 from ci_go_test import module_directories
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class CoverageProfiles(unittest.TestCase):
+    def test_summarize_all_modules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for package, base in (("app", root), ("appcmd", root / "cmd")):
+                base.mkdir(exist_ok=True)
+                (base / "go.mod").write_text(f"module {package}\n\ngo 1.24.0\n")
+                (base / "a.go").write_text(f"package {package}\n")
+                (base / "coverage.txt").write_text(
+                    f"mode: atomic\n{package}/a.go:1.1,2.2 3 0\n"
+                    f"{package}/a.go:1.1,2.2 3 2\n{package}/a.go:3.1,4.2 1 0\n"
+                )
+            text = report(root)
+            self.assertIn("| `cmd` | 3 | 4 | 75.00% |", text)
+            self.assertIn("| **Total** | 6 | 8 | **75.00%** |", text)
+            (root / "cmd/coverage.txt").unlink()
+            with self.assertRaises(FileNotFoundError):
+                report(root)
+
+    def test_reject_incomplete_or_unrelated_profiles(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "coverage.txt"
+            for row in ("", "mode: set", "pkg/x.go:1.1,2.1 1",
+                        "dependency/x.go:1.1,2.1 1 1",
+                        "pkg/x.go:1.1,2.1 1 1\npkg/x.go:1.1,2.1 2 0"):
+                with self.subTest(row=row), self.assertRaises(ValueError):
+                    path.write_text("mode: atomic\n" + row)
+                    statements(path, {"pkg"})
 
 
 class ModuleCommands(unittest.TestCase):

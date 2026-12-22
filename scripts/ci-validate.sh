@@ -169,6 +169,7 @@ job_unit_cover() {
     print_status "Running make unit-cover"
     make unit-cover GOTEST='go test -json' |
         python3 -u scripts/ci_go_test.py --check-modules cover || return 1
+    python3 scripts/ci_coverage.py || return 1
     print_warn "Coveralls upload is a GitHub-hosted step; local runner only produces coverage artifacts."
 }
 
