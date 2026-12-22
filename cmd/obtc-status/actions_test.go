@@ -5,10 +5,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -90,6 +93,98 @@ func TestScriptLabelWidth(t *testing.T) {
 	} {
 		if got := trimMiddle(tc.input, tc.width); got != tc.want || !utf8.ValidString(got) {
 			t.Errorf("trim %q to %d got %q want %q", tc.input, tc.width, got, tc.want)
+		}
+	}
+}
+
+func localActionRunners(t testing.TB) (*scriptActionRunner, *testnetLabServer) {
+	t.Helper()
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash unavailable")
+	}
+	dir := t.TempDir()
+	script := writeLabLog(t, dir, "local fixture.sh", `
+case "$1" in
+  show) printf '%s|%s|%s' "$DEVNET_NETWORK" "$DEVNET_NODE_COUNT" "$2" ;;
+  health-check) printf '%s|%s' "$OBTC_NETWORK" "$OBTC_LAB_MANIFEST" ;;
+  large) printf '%*s' 1000000 start; printf 'last line\n' >&2 ;;
+  *) printf 'diagnostic\n' >&2; exit 9 ;;
+esac
+`, 0)
+	cfg := &config{NetworkName: "obtcregtest", DevnetNodes: 3}
+	dev := &scriptActionRunner{cfg: cfg, scriptPath: script, workdir: dir}
+	lab := &testnetLabServer{cfg: cfg, manifestPath: "local fixture.json", scriptPath: script, actionTimeout: 5 * time.Second}
+	return dev, lab
+}
+
+func TestDashboardScriptResults(t *testing.T) {
+	dev, lab := localActionRunners(t)
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, []string) devnetActionResult
+		args []string
+		want string
+	}{
+		{"devnet", func(ctx context.Context, args []string) devnetActionResult {
+			return dev.Run(ctx, "fixture", devnetActionSpec{Args: args})
+		}, []string{"show", "two words"}, "obtcregtest|3|two words"},
+		{"lab", func(ctx context.Context, args []string) devnetActionResult {
+			return lab.runLabScriptAction(ctx, "fixture", args)
+		}, []string{"health-check"}, "obtcregtest|local fixture.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.run(context.Background(), tc.args)
+			if !r.Success || r.Output != tc.want || r.Error != "" || r.Action != "fixture" || r.At.IsZero() {
+				t.Errorf("script success: %+v", r)
+			}
+			if r := tc.run(context.Background(), []string{"fail"}); r.Success || r.Output != "diagnostic\n" || r.Error == "" {
+				t.Errorf("script failure: %+v", r)
+			}
+			if r := tc.run(context.Background(), []string{"large"}); !r.Success || len(r.Output) != 12000 || !strings.HasPrefix(r.Output, "...\n") || !strings.HasSuffix(r.Output, "last line\n") {
+				t.Errorf("script output len=%d err=%s", len(r.Output), r.Error)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if r := tc.run(ctx, tc.args); r.Success || r.Error == "" {
+				t.Errorf("cancellation lost: %+v", r)
+			}
+		})
+	}
+	lab.scriptPath += ".missing"
+	if r := lab.runLabScriptAction(context.Background(), "fixture", nil); r.Success || !strings.Contains(r.Error, "unavailable") {
+		t.Errorf("missing file: %+v", r)
+	}
+}
+
+func BenchmarkLabScriptOutput(b *testing.B) {
+	_, lab := localActionRunners(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		r := lab.runLabScriptAction(context.Background(), "fixture", []string{"large"})
+		if !r.Success || !strings.HasSuffix(r.Output, "last line\n") {
+			b.Fatal(r.Error)
+		}
+	}
+}
+
+func TestActionTailMatchesCombinedOutput(t *testing.T) {
+	body := strings.Repeat("同一条记录\n", 4000) + "end"
+	for _, step := range []int{1, 17, 11999, 12000, 12001, 12002, 65536, len(body)} {
+		var w actionTail
+		for i := 0; i < len(body); i += step {
+			end := min(len(body), i+step)
+			if n, err := w.Write([]byte(body[i:end])); n != end-i || err != nil {
+				t.Fatalf("step %d: n=%d err=%v", step, n, err)
+			}
+			if step >= 11999 && w.String() != trimActionOutput(body[:end]) {
+				t.Fatalf("intermediate step %d end %d", step, end)
+			}
+		}
+		if n, err := w.Write(nil); n != 0 || err != nil {
+			t.Fatal(n, err)
+		}
+		if got := w.String(); got != trimActionOutput(body) || !utf8.ValidString(got) {
+			t.Errorf("step %d changed the retained suffix", step)
 		}
 	}
 }

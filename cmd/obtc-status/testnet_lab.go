@@ -646,8 +646,8 @@ func (s *testnetLabServer) runLabScriptAction(ctx context.Context, label string,
 		"OBTC_LAB_MANIFEST="+s.manifestPath,
 		"OBTC_NETWORK="+s.cfg.NetworkName,
 	)
-	output, err := cmd.CombinedOutput()
-	result.Output = trimActionOutput(string(output))
+	output, err := runActionCommand(cmd)
+	result.Output = output
 	if err != nil {
 		result.Error = err.Error()
 		return result

@@ -130,12 +130,12 @@ func (r *scriptActionRunner) Run(ctx context.Context, action string, spec devnet
 		fmt.Sprintf("DEVNET_NETWORK=%s", r.cfg.NetworkName),
 	)
 
-	output, err := cmd.CombinedOutput()
+	output, err := runActionCommand(cmd)
 	result := devnetActionResult{
 		At:     time.Now().UTC(),
 		Action: action,
 		Args:   append([]string(nil), spec.Args...),
-		Output: trimActionOutput(string(output)),
+		Output: output,
 	}
 	if err != nil {
 		result.Error = err.Error()
@@ -1140,21 +1140,6 @@ func plannedRole(idx int) string {
 	default:
 		return "relay"
 	}
-}
-
-const maxActionOutput = 12000
-
-func trimActionOutput(output string) string {
-	output = strings.ToValidUTF8(output, "\uFFFD")
-	if len(output) <= maxActionOutput {
-		return output
-	}
-	const prefix = "...\n"
-	start := len(output) - (maxActionOutput - len(prefix))
-	for !utf8.RuneStart(output[start]) {
-		start++
-	}
-	return prefix + output[start:]
 }
 
 func isLoopbackRequest(r *http.Request) bool {
