@@ -1184,7 +1184,11 @@ func (tx *transaction) StoreBlock(block *btcutil.Block) error {
 
 	// Reject the block if it already exists.
 	blockHash := block.Hash()
-	if tx.hasBlock(blockHash) {
+	exists, err := tx.HasBlock(blockHash)
+	if err != nil {
+		return err
+	}
+	if exists {
 		str := fmt.Sprintf("block %s already exists", blockHash)
 		return makeDbErr(database.ErrBlockExists, str, nil)
 	}
@@ -1226,7 +1230,8 @@ func (tx *transaction) HasBlock(hash *chainhash.Hash) (bool, error) {
 		return false, err
 	}
 
-	return tx.hasBlock(hash), nil
+	found := tx.hasBlock(hash)
+	return found, tx.snapshot.err()
 }
 
 // HasBlocks returns whether or not the blocks with the provided hashes
@@ -1245,6 +1250,9 @@ func (tx *transaction) HasBlocks(hashes []chainhash.Hash) ([]bool, error) {
 	results := make([]bool, len(hashes))
 	for i := range hashes {
 		results[i] = tx.hasBlock(&hashes[i])
+		if err := tx.snapshot.err(); err != nil {
+			return nil, err
+		}
 	}
 
 	return results, nil
@@ -1253,6 +1261,9 @@ func (tx *transaction) HasBlocks(hashes []chainhash.Hash) ([]bool, error) {
 // fetchBlockLocation loads the location prefix from the block index.
 func (tx *transaction) fetchBlockLocation(hash *chainhash.Hash) (blockLocation, error) {
 	row := tx.blockIdxBucket.Get(hash[:])
+	if err := tx.snapshot.err(); err != nil {
+		return blockLocation{}, err
+	}
 	if row == nil {
 		str := fmt.Sprintf("block %s does not exist", hash)
 		return blockLocation{}, makeDbErr(database.ErrBlockNotFound, str, nil)
@@ -1803,6 +1814,9 @@ func (tx *transaction) BeenPruned() (bool, error) {
 	}
 	if tx.metaBucket.Get(prunedKeyName) != nil {
 		return true, nil
+	}
+	if err := tx.snapshot.err(); err != nil {
+		return false, err
 	}
 	// Older databases have no marker. One retained file is sufficient
 	// evidence when its number is greater than zero.

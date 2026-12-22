@@ -7,6 +7,9 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
@@ -16,6 +19,44 @@ import (
 // deterministically while the database remains available for a retry.
 func stopSnapshot(tx database.Tx) {
 	tx.(*transaction).snapshot.dbSnapshot.Release()
+}
+
+func TestBlockIndexReadFailure(t *testing.T) {
+	db := cursorStore(t)
+	block := btcutil.NewBlock(chaincfg.ObtcRegTestParams.GenesisBlock)
+	hash := block.Hash()
+	for _, mode := range []string{"has", "batch", "fetch", "header", "pruned", "store"} {
+		t.Run(mode, func(t *testing.T) {
+			err := db.Update(func(tx database.Tx) error {
+				stopSnapshot(tx)
+				var err error
+				switch mode {
+				case "has":
+					_, err = tx.HasBlock(hash)
+				case "batch":
+					var results []bool
+					results, err = tx.HasBlocks([]chainhash.Hash{*hash})
+					require.Nil(t, results)
+				case "fetch":
+					_, err = tx.FetchBlock(hash)
+				case "header":
+					_, err = tx.FetchBlockHeader(hash)
+				case "pruned":
+					_, err = tx.BeenPruned()
+				case "store":
+					err = tx.StoreBlock(block)
+					require.Empty(t, tx.(*transaction).pendingBlockData)
+				}
+				require.ErrorIs(t, err, leveldb.ErrSnapshotReleased)
+				return err
+			})
+			requireRegionError(t, err, database.ErrTxClosed)
+			require.ErrorIs(t, err, leveldb.ErrSnapshotReleased)
+		})
+	}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.StoreBlock(block)
+	}))
 }
 
 func TestSnapshotReadFailure(t *testing.T) {
