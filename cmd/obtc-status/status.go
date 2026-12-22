@@ -230,10 +230,22 @@ type statusCollector struct {
 	network   string
 }
 
-// An omitted or null height must never look like genesis. A fresh
-// negative sentinel survives both forms of incomplete JSON.
-func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*btcjson.GetBlockChainInfoResult, error) {
-	info := btcjson.GetBlockChainInfoResult{Blocks: -1}
+// Decode only the status fields. The full RPC result has version-dependent
+// soft fork data, and a custom decoder may reset a missing height to zero.
+type statusChainInfo struct {
+	Chain                string  `json:"chain"`
+	Blocks               int32   `json:"blocks"`
+	Headers              int32   `json:"headers"`
+	BestBlockHash        string  `json:"bestblockhash"`
+	Difficulty           float64 `json:"difficulty"`
+	MedianTime           int64   `json:"mediantime"`
+	VerificationProgress float64 `json:"verificationprogress"`
+	InitialBlockDownload bool    `json:"initialblockdownload"`
+}
+
+// Both omitted and null heights leave the invalid initial value in place.
+func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*statusChainInfo, error) {
+	info := statusChainInfo{Blocks: -1}
 	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
 		return nil, err
 	}
@@ -284,7 +296,7 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 	return nil, fmt.Errorf("inconsistent chain tip during status collection")
 }
 
-func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.GetBlockChainInfoResult) (*statusSnapshot, error) {
+func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusChainInfo) (*statusSnapshot, error) {
 	var (
 		peerInfo    []btcjson.GetPeerInfoResult
 		mempoolInfo = btcjson.GetMempoolInfoResult{Size: -1, Bytes: -1}
