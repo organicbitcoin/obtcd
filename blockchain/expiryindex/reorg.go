@@ -101,12 +101,22 @@ func (v *reorgView) Detach(block *btcutil.Block, spent []blockchain.SpentTxOut) 
 	if v.index.interruptRequested() {
 		return errRebuildInterrupted
 	}
+	// A prospective reorg calls the index directly, outside the manager.
+	// Apply the same tip checks before changing any staged mappings.
+	if err := v.index.CheckIndexTip(v.tx, *block.Hash(), block.Height()); err != nil {
+		return err
+	}
 	return v.index.DisconnectBlock(v.tx, block, spent)
 }
 
 func (v *reorgView) Attach(block *btcutil.Block) error {
 	if v.index.interruptRequested() {
 		return errRebuildInterrupted
+	}
+	// Blocks without REAP transactions also have to extend the staged tip.
+	parent := block.MsgBlock().Header.PrevBlock
+	if err := v.index.CheckIndexTip(v.tx, parent, block.Height()-1); err != nil {
+		return err
 	}
 	// Forward indexing consumes inputs directly from the block. Only undo
 	// requires a spend journal.
