@@ -10,12 +10,19 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"maps"
+	"math"
 	"os"
-	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/scripts/validationfile"
+	"github.com/btcsuite/btcd/scripts/validationrpc"
 )
 
 type Config struct {
@@ -69,69 +76,99 @@ type testContext struct {
 }
 
 type testCase struct {
-	name string
-	fn   func(*testContext) (map[string]interface{}, error)
+	name     string
+	required bool
+	fn       func(*testContext) (map[string]interface{}, error)
 }
 
 func main() {
-	config := parseFlags()
-
-	if err := validateConfig(config); err != nil {
-		fatalf("Configuration error: %v", err)
+	config, err := parseFlags(os.Args[1:], os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
 	}
-
-	client, err := createRPCClient(config)
 	if err != nil {
-		fatalf("Failed to create RPC client: %v", err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
-	defer client.Shutdown()
-
-	tipHeight, err := getBlockCount(client)
-	if err != nil {
-		fatalf("Failed to query block count: %v", err)
-	}
-
-	ctx := &testContext{
-		client:    client,
-		config:    config,
-		tipHeight: tipHeight,
-	}
-
-	results := runTests(ctx)
-
-	printResults(results)
-
-	if config.OutputFile != "" {
-		report := buildReport(ctx, results)
-		if err := writeReport(config.OutputFile, report); err != nil {
-			fatalf("Failed to write report: %v", err)
-		}
-		if config.Verbose {
-			fmt.Printf("\nReport saved to: %s\n", config.OutputFile)
-		}
+	if err := runValidator(config, os.Stdout); err != nil {
+		fatalf("%v", err)
 	}
 }
 
-func parseFlags() *Config {
+func runValidator(config *Config, stdout io.Writer) error {
+	if err := validateConfig(config); err != nil {
+		return fmt.Errorf("configuration error: %w", err)
+	}
+	client, err := createRPCClient(config)
+	if err != nil {
+		return fmt.Errorf("create RPC client: %w", err)
+	}
+	defer func() {
+		client.Shutdown()
+		client.WaitForShutdown()
+	}()
+
+	out := &validationfile.Printer{Out: stdout}
+	ctx := &testContext{client: client, config: config}
+	report := buildReport(ctx, runTests(ctx, out))
+	printResults(out, report.Summary)
+
+	// A failed check is precisely when operators need the JSON report.
+	// Preserve both failures if the destination is also unavailable.
+	var validationErr, reportErr error
+	if report.Summary.Failed != 0 {
+		validationErr = fmt.Errorf("%d of %d validation checks failed",
+			report.Summary.Failed, report.Summary.TotalTests)
+	}
+	if config.OutputFile != "" {
+		if err := writeReport(config.OutputFile, report); err != nil {
+			reportErr = fmt.Errorf("write validation report: %w", err)
+		} else if config.Verbose {
+			out.Printf("\nReport saved to: %s\n", config.OutputFile)
+		}
+	}
+	if validationErr == nil && reportErr == nil {
+		out.Printf("\n✅ Validation completed successfully!\n")
+	}
+	return errors.Join(validationErr, reportErr, out.Err())
+}
+
+func parseFlags(args []string, usage io.Writer) (*Config, error) {
 	config := &Config{}
-	var startHeight int
-	var endHeight int
+	var startHeight, endHeight int64
+	fs := flag.NewFlagSet("utxo_expiry_validator", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 
-	flag.StringVar(&config.RPCHost, "rpchost", "", "RPC server host:port (auto-detected if empty)")
-	flag.StringVar(&config.RPCUser, "rpcuser", "", "RPC username (required)")
-	flag.StringVar(&config.RPCPass, "rpcpass", "", "RPC password (required)")
-	flag.StringVar(&config.RPCCert, "rpccert", "", "RPC TLS certificate path (optional)")
-	flag.StringVar(&config.Network, "network", "obtcregtest", "Network (obtcregtest/obtctestnet/obtcmainnet/obtcmainnet72h or regtest/testnet/mainnet)")
-	flag.BoolVar(&config.Verbose, "verbose", false, "Enable verbose output")
-	flag.IntVar(&config.MaxResults, "max", 100, "Maximum results per query")
-	flag.StringVar(&config.OutputFile, "output", "", "Write JSON report to file")
-	flag.BoolVar(&config.Stress, "stress", false, "Enable stress testing")
-	flag.IntVar(&config.StressIterations, "stress-iterations", 10, "Stress test iterations")
-	flag.BoolVar(&config.Bench, "bench", false, "Enable performance benchmarking")
-	flag.IntVar(&startHeight, "start", -1, "Start height for testing")
-	flag.IntVar(&endHeight, "end", -1, "End height for testing")
+	fs.StringVar(&config.RPCHost, "rpchost", "", "RPC server host:port (auto-detected if empty)")
+	fs.StringVar(&config.RPCUser, "rpcuser", "", "RPC username (required)")
+	fs.StringVar(&config.RPCPass, "rpcpass", "", "RPC password (required)")
+	fs.StringVar(&config.RPCCert, "rpccert", "", "RPC TLS certificate path (optional)")
+	fs.StringVar(&config.Network, "network", "obtcregtest", "Network (obtcregtest/obtctestnet/obtcmainnet/obtcmainnet72h or regtest/testnet/mainnet)")
+	fs.BoolVar(&config.Verbose, "verbose", false, "Enable verbose output")
+	fs.IntVar(&config.MaxResults, "max", 100, "Maximum results per query")
+	fs.StringVar(&config.OutputFile, "output", "", "Write JSON report to file")
+	fs.BoolVar(&config.Stress, "stress", false, "Enable stress testing")
+	fs.IntVar(&config.StressIterations, "stress-iterations", 10, "Stress test iterations")
+	fs.BoolVar(&config.Bench, "bench", false, "Enable performance benchmarking")
+	fs.Int64Var(&startHeight, "start", -1, "Start height for testing")
+	fs.Int64Var(&endHeight, "end", -1, "End height for testing")
 
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(usage)
+			if _, err := fmt.Fprintln(usage, "Usage of utxo_expiry_validator:"); err != nil {
+				return nil, err
+			}
+			fs.PrintDefaults()
+		}
+		return nil, err
+	}
+	if fs.NArg() != 0 {
+		return nil, errors.New("unexpected positional arguments")
+	}
+	if startHeight < -1 || endHeight < -1 || startHeight > math.MaxInt32 || endHeight > math.MaxInt32 {
+		return nil, fmt.Errorf("start and end must be -1 (automatic) or in [0,%d]", math.MaxInt32)
+	}
 
 	if startHeight >= 0 {
 		config.StartHeight = int32(startHeight)
@@ -163,7 +200,7 @@ func parseFlags() *Config {
 		}
 	}
 
-	return config
+	return config, nil
 }
 
 func validateConfig(config *Config) error {
@@ -178,42 +215,31 @@ func validateConfig(config *Config) error {
 		return fmt.Errorf("invalid network: %s", config.Network)
 	}
 
+	if (config.StartSet && config.StartHeight < 0) || (config.EndSet && config.EndHeight < 0) {
+		return errors.New("heights must be non-negative")
+	}
+	if config.StartSet && config.EndSet && config.EndHeight < config.StartHeight {
+		return errors.New("end height precedes start height")
+	}
 	if config.MaxResults <= 0 {
 		return fmt.Errorf("max results must be positive")
 	}
 
-	if config.StressIterations <= 0 {
-		return fmt.Errorf("stress iterations must be positive")
+	if config.StressIterations <= 0 || config.StressIterations > math.MaxInt32 {
+		return fmt.Errorf("stress iterations must be in [1,%d]", math.MaxInt32)
 	}
 
-	return nil
+	return validationfile.CheckDistinct(config.RPCCert, config.OutputFile)
 }
 
 func createRPCClient(config *Config) (*rpcclient.Client, error) {
-	rpcConfig := &rpcclient.ConnConfig{
-		Host:         config.RPCHost,
-		User:         config.RPCUser,
-		Pass:         config.RPCPass,
-		HTTPPostMode: true,
-		DisableTLS:   true,
-	}
-
-	if config.RPCCert != "" {
-		cert, err := os.ReadFile(filepath.Clean(config.RPCCert))
-		if err != nil {
-			return nil, fmt.Errorf("unable to read RPC cert: %w", err)
-		}
-		rpcConfig.DisableTLS = false
-		rpcConfig.Certificates = cert
-	}
-
-	return rpcclient.New(rpcConfig, nil)
+	return validationrpc.NewClient(config.RPCHost, config.RPCUser, config.RPCPass, config.RPCCert)
 }
 
-func runTests(ctx *testContext) []ValidationResult {
+func runTests(ctx *testContext, out *validationfile.Printer) []ValidationResult {
 	tests := []testCase{
-		{name: "connectivity", fn: testConnectivity},
-		{name: "index_availability", fn: testIndexAvailability},
+		{name: "connectivity", required: true, fn: testConnectivity},
+		{name: "index_availability", required: true, fn: testIndexAvailability},
 		{name: "basic_query", fn: testBasicQuery},
 		{name: "parameter_validation", fn: testParameterValidation},
 		{name: "pagination", fn: testPagination},
@@ -230,7 +256,7 @@ func runTests(ctx *testContext) []ValidationResult {
 	results := make([]ValidationResult, 0, len(tests))
 
 	for _, test := range tests {
-		fmt.Printf("🧪 Running test: %s...", test.name)
+		out.Printf("🧪 Running test: %s...", test.name)
 		start := time.Now()
 		details, err := test.fn(ctx)
 		duration := time.Since(start)
@@ -246,41 +272,67 @@ func runTests(ctx *testContext) []ValidationResult {
 
 		if err != nil {
 			result.ErrorMessage = err.Error()
-			fmt.Printf(" ❌ FAILED (%s)\n", duration)
+			out.Printf(" ❌ FAILED (%s)\n", duration)
 			if ctx.config.Verbose {
-				fmt.Printf("   Error: %v\n", err)
+				out.Printf("   Error: %v\n", err)
 			}
 		} else {
-			fmt.Printf(" ✅ PASSED (%s)\n", duration)
+			out.Printf(" ✅ PASSED (%s)\n", duration)
 			if ctx.config.Verbose && len(details) > 0 {
-				printDetails(details)
+				printDetails(out, details)
 			}
 		}
 
 		results = append(results, result)
+		if err != nil && test.required {
+			break
+		}
 	}
 
 	return results
 }
 
 func testConnectivity(ctx *testContext) (map[string]interface{}, error) {
-	_, err := ctx.client.GetBlockCount()
+	height, err := validationrpc.Height(ctx.client)
 	if err != nil {
-		return nil, fmt.Errorf("RPC connectivity test failed: %v", err)
+		return nil, fmt.Errorf("RPC connectivity test failed: %w", err)
 	}
-	return nil, nil
+	chain, err := validationrpc.Chain(ctx.client)
+	if err != nil {
+		return nil, err
+	}
+	want := ctx.config.Network
+	if want == "testnet" {
+		want = "testnet3"
+	}
+	if chain != want {
+		return nil, fmt.Errorf("RPC chain %q does not match expected %q", chain, want)
+	}
+	ctx.tipHeight = height
+	return map[string]interface{}{"tip_height": height, "chain": chain}, nil
 }
 
 func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
 	stats, err := getExpiryStats(ctx.client)
 	if err != nil {
-		return nil, fmt.Errorf("expiry index not available: %v", err)
+		return nil, fmt.Errorf("expiry index not available: %w", err)
+	}
+	if stats.Disabled {
+		return nil, errors.New("expiry index is disabled")
+	}
+	// A block can arrive (or be disconnected) between the two RPCs.
+	// Recheck a mismatch before trusting a different snapshot height.
+	if stats.TipHeight != ctx.tipHeight {
+		current, err := validationrpc.Height(ctx.client)
+		if err != nil {
+			return nil, fmt.Errorf("recheck expiry tip: %w", err)
+		}
+		if current != stats.TipHeight {
+			return nil, fmt.Errorf("expiry index tip %d differs from chain height %d", stats.TipHeight, current)
+		}
+		ctx.tipHeight = current
 	}
 	ctx.expiryStats = stats
-
-	if stats.Disabled {
-		return nil, fmt.Errorf("expiry index is disabled")
-	}
 
 	details := map[string]interface{}{
 		"total_utxos":       stats.TotalUTXOs,
@@ -303,14 +355,7 @@ func testBasicQuery(ctx *testContext) (map[string]interface{}, error) {
 
 	result, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("listexpiring query failed: %v", err)
-	}
-
-	if result.StartHeight != startHeight || result.EndHeight != endHeight {
-		return nil, fmt.Errorf("unexpected response range: got %d-%d", result.StartHeight, result.EndHeight)
-	}
-	if result.TotalResults != len(result.ExpiringUTXOs) {
-		return nil, fmt.Errorf("result count mismatch: total_results=%d len=%d", result.TotalResults, len(result.ExpiringUTXOs))
+		return nil, fmt.Errorf("listexpiring query failed: %w", err)
 	}
 
 	details := map[string]interface{}{
@@ -324,27 +369,31 @@ func testBasicQuery(ctx *testContext) (map[string]interface{}, error) {
 
 func testParameterValidation(ctx *testContext) (map[string]interface{}, error) {
 	var failures []string
-
-	startNegative := int32(-1)
-	endZero := int32(0)
-	maxOne := 1
-	if _, err := callListExpiring(ctx.client, &startNegative, &endZero, &maxOne); err == nil {
-		failures = append(failures, "expected error for negative start height")
+	cases := []struct {
+		name       string
+		start, end int32
+		limit      int
+	}{
+		{"negative start height", -1, 0, 1},
+		{"reversed range", 10, 9, 1},
+		{"zero result limit", 10, 10, 0},
 	}
-
-	startTen := int32(10)
-	endNine := int32(9)
-	if _, err := callListExpiring(ctx.client, &startTen, &endNine, &maxOne); err == nil {
-		failures = append(failures, "expected error for end < start")
-	}
-
-	maxZero := 0
-	if _, err := callListExpiring(ctx.client, &startTen, &startTen, &maxZero); err == nil {
-		failures = append(failures, "expected error for max_results <= 0")
+	for _, probe := range cases {
+		// A successful RPC here is itself the failure. Decoding the page
+		// first can replace that diagnostic with a local range error.
+		params := buildListExpiringParams(&probe.start, &probe.end, &probe.limit)
+		_, err := ctx.client.RawRequest("listexpiring", params)
+		var failure *btcjson.RPCError
+		switch {
+		case err == nil:
+			failures = append(failures, probe.name+" was accepted")
+		case !errors.As(err, &failure) || failure.Code != btcjson.ErrRPCInvalidParameter:
+			failures = append(failures, fmt.Sprintf("%s returned an unexpected error: %v", probe.name, err))
+		}
 	}
 
 	details := map[string]interface{}{
-		"checks": 3,
+		"checks": len(cases),
 		"failed": len(failures),
 	}
 
@@ -361,7 +410,7 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 
 	result, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("pagination initial query failed: %v", err)
+		return nil, fmt.Errorf("pagination initial query failed: %w", err)
 	}
 
 	details := map[string]interface{}{
@@ -370,35 +419,27 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 		"total_results": result.TotalResults,
 	}
 
-	if result.TotalResults == 0 {
-		details["note"] = "no results to paginate"
-		return details, nil
-	}
-
-	if result.TotalResults < maxResults {
-		details["note"] = "insufficient results for pagination"
-		return details, nil
-	}
-
+	// An exact page-sized result can be the last page. Only the pair
+	// next_height and next_outpoint signals that more rows exist.
 	if result.NextHeight == nil {
-		return details, fmt.Errorf("expected next_height for pagination but got nil")
+		details["note"] = "last page"
+		return details, nil
 	}
-
 	nextStart := *result.NextHeight
-	horizon := endHeight - startHeight
-	if horizon < 1 {
-		horizon = 1
-	}
-	nextEnd := nextStart + horizon
 	maxNext := ctx.config.MaxResults
-
-	nextResult, err := callListExpiring(ctx.client, &nextStart, &nextEnd, &maxNext)
+	nextResult, err := callExpiringPage(ctx.client, &nextStart, &endHeight, &maxNext, result.NextOutpoint)
 	if err != nil {
-		return details, fmt.Errorf("pagination follow-up query failed: %v", err)
+		return details, fmt.Errorf("pagination follow-up query failed: %w", err)
+	}
+	if len(nextResult.ExpiringUTXOs) == 0 || !beforeOutput(result.ExpiringUTXOs[0], nextResult.ExpiringUTXOs[0]) {
+		return details, errors.New("pagination did not advance beyond the first output")
 	}
 
-	if nextResult.StartHeight != nextStart {
-		return details, fmt.Errorf("pagination next start height mismatch: got %d want %d", nextResult.StartHeight, nextStart)
+	first := result.ExpiringUTXOs[0].outpoint()
+	for _, row := range nextResult.ExpiringUTXOs {
+		if row.outpoint() == first {
+			return details, errors.New("pagination repeated the first outpoint at a different expiry height")
+		}
 	}
 
 	details["next_height"] = nextStart
@@ -408,39 +449,48 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 }
 
 func testEdgeCases(ctx *testContext) (map[string]interface{}, error) {
-	// Case 1: Nil parameters (use defaults)
-	if _, err := callListExpiring(ctx.client, nil, nil, nil); err != nil {
-		return nil, fmt.Errorf("listexpiring default parameters failed: %v", err)
-	}
-
-	// Case 2: Far future range should return empty set
-	offset := int32(1000000)
-	if ctx.expiryStats != nil && ctx.expiryStats.NetworkParams != nil {
-		window := ctx.expiryStats.NetworkParams.WindowBlocks
-		if window > 0 {
-			offset = int32(window) + 100
-		}
-	}
-
-	futureStart := ctx.tipHeight + offset
-	futureEnd := futureStart
-	maxResults := ctx.config.MaxResults
-	futureResult, err := callListExpiring(ctx.client, &futureStart, &futureEnd, &maxResults)
+	page, err := callListExpiring(ctx.client, nil, nil, nil)
 	if err != nil {
-		return nil, fmt.Errorf("listexpiring future range failed: %v", err)
+		return nil, fmt.Errorf("listexpiring default parameters failed: %w", err)
+	}
+	// The RPC returns a 144-block horizon, clipped at the maximum height.
+	if int64(page.EndHeight) != min(int64(page.StartHeight)+144, math.MaxInt32) {
+		return nil, errors.New("unexpected listexpiring default end height")
+	}
+	details := map[string]interface{}{"default_call": "ok"}
+
+	// A tip can advance while validation runs. Anchor the probe on the
+	// default page and check the window before addition or conversion.
+	var window uint64
+	if ctx.expiryStats != nil && ctx.expiryStats.NetworkParams != nil {
+		window = ctx.expiryStats.NetworkParams.WindowBlocks
+	}
+	offset := uint64(1000000)
+	if window > 0 {
+		offset = min(window, math.MaxInt32) + 100
+	}
+	if offset > uint64(math.MaxInt32-page.StartHeight) {
+		details["future_probe_skipped"] = "height exceeds the RPC range"
+		return details, nil
 	}
 
-	details := map[string]interface{}{
-		"default_call":   "ok",
-		"future_start":   futureStart,
-		"future_end":     futureEnd,
-		"future_results": futureResult.TotalResults,
+	future := page.StartHeight + int32(offset)
+	maxResults := ctx.config.MaxResults
+	result, err := callListExpiring(ctx.client, &future, &future, &maxResults)
+	if err != nil {
+		return details, fmt.Errorf("listexpiring future range failed: %w", err)
 	}
-
-	if futureResult.TotalResults != 0 {
+	details["future_start"] = future
+	details["future_end"] = future
+	details["future_results"] = result.TotalResults
+	if result.TotalResults > 0 {
+		// All rows on this page share one tip. Blocks may have arrived
+		// between the default and future calls.
+		if window > 0 && *result.ExpiringUTXOs[0].BlocksToExpiry > int64(window) {
+			return details, errors.New("future output exceeds the expiry window")
+		}
 		details["note"] = "future range returned non-empty results"
 	}
-
 	return details, nil
 }
 
@@ -449,6 +499,7 @@ func testStress(ctx *testContext) (map[string]interface{}, error) {
 	maxResults := ctx.config.MaxResults
 
 	var totalDuration time.Duration
+	var firstErr error
 	failures := 0
 
 	for i := 0; i < iterations; i++ {
@@ -458,6 +509,9 @@ func testStress(ctx *testContext) (map[string]interface{}, error) {
 		dur := time.Since(start)
 		totalDuration += dur
 		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("iteration %d (%d..%d): %w", i+1, startHeight, endHeight, err)
+			}
 			failures++
 		}
 	}
@@ -470,7 +524,7 @@ func testStress(ctx *testContext) (map[string]interface{}, error) {
 	}
 
 	if failures > 0 {
-		return details, fmt.Errorf("stress test failed: %d/%d iterations", failures, iterations)
+		return details, fmt.Errorf("stress test failed: %d/%d iterations, first error at %w", failures, iterations, firstErr)
 	}
 
 	return details, nil
@@ -482,15 +536,15 @@ func testBenchmark(ctx *testContext) (map[string]interface{}, error) {
 
 	smallAvg, err := benchmarkRange(ctx, 10, runs, maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("small range benchmark failed: %v", err)
+		return nil, fmt.Errorf("small range benchmark failed: %w", err)
 	}
 	mediumAvg, err := benchmarkRange(ctx, 100, runs, maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("medium range benchmark failed: %v", err)
+		return nil, fmt.Errorf("medium range benchmark failed: %w", err)
 	}
 	largeAvg, err := benchmarkRange(ctx, 1000, runs, maxResults)
 	if err != nil {
-		return nil, fmt.Errorf("large range benchmark failed: %v", err)
+		return nil, fmt.Errorf("large range benchmark failed: %w", err)
 	}
 
 	details := map[string]interface{}{
@@ -519,22 +573,14 @@ func benchmarkRange(ctx *testContext, window int32, runs int, maxResults int) (t
 }
 
 func benchmarkWindow(ctx *testContext, window int32, offset int32) (int32, int32) {
-	start := ctx.tipHeight - window - offset
-	if start < 0 {
-		start = 0
-	}
-	end := start + window
-	return start, end
+	start := int32(max(0, int64(ctx.tipHeight)-int64(window)-int64(offset)))
+	return start, start + window
 }
 
 func stressRange(ctx *testContext, i int32) (int32, int32) {
 	window := int32(25 + (i % 25))
-	start := ctx.tipHeight - window - (i * 3)
-	if start < 0 {
-		start = 0
-	}
-	end := start + window
-	return start, end
+	start := int32(max(0, int64(ctx.tipHeight)-int64(window)-int64(i)*3))
+	return start, start + window
 }
 
 func resolveRange(ctx *testContext) (int32, int32) {
@@ -542,11 +588,11 @@ func resolveRange(ctx *testContext) (int32, int32) {
 		return ctx.config.StartHeight, ctx.config.EndHeight
 	}
 	if ctx.config.StartSet && !ctx.config.EndSet {
-		end := ctx.config.StartHeight + 1000
-		if end > ctx.tipHeight {
-			end = ctx.tipHeight
-		}
-		return ctx.config.StartHeight, end
+		// Expiry queries can start above the chain tip. In that case
+		// keep a single inclusive future height, never an inverted range.
+		start := ctx.config.StartHeight
+		end := min(int64(start)+1000, int64(max(start, ctx.tipHeight)))
+		return start, int32(end)
 	}
 	if !ctx.config.StartSet && ctx.config.EndSet {
 		start := ctx.config.EndHeight - 1000
@@ -563,37 +609,149 @@ func resolveRange(ctx *testContext) (int32, int32) {
 	return start, ctx.tipHeight
 }
 
-func getBlockCount(client *rpcclient.Client) (int32, error) {
-	count, err := client.GetBlockCount()
-	if err != nil {
-		return 0, err
-	}
-	return int32(count), nil
-}
-
 func getExpiryStats(client *rpcclient.Client) (*btcjson.ExpiryIndexStatsResult, error) {
 	result, err := client.RawRequest("getexpiryindexstats", nil)
 	if err != nil {
 		return nil, err
 	}
 
-	var stats btcjson.ExpiryIndexStatsResult
-	if err := json.Unmarshal(result, &stats); err != nil {
+	var reply struct {
+		Disabled *bool                       `json:"disabled"`
+		Tip      *int32                      `json:"tip_height"`
+		Outputs  *int                        `json:"total_utxos"`
+		Keys     *int                        `json:"total_expiry_keys"`
+		Params   *btcjson.ExpiryParamsResult `json:"network_params"`
+	}
+	if err := json.Unmarshal(result, &reply); err != nil {
 		return nil, err
 	}
-	return &stats, nil
+	if reply.Disabled == nil || reply.Tip == nil || *reply.Tip < -1 ||
+		reply.Outputs == nil || *reply.Outputs < 0 || reply.Keys == nil || *reply.Keys < 0 {
+		return nil, errors.New("missing or invalid expiry index statistics")
+	}
+	return &btcjson.ExpiryIndexStatsResult{
+		Disabled: *reply.Disabled, TipHeight: *reply.Tip, TotalUTXOs: *reply.Outputs,
+		TotalExpiryKeys: *reply.Keys, NetworkParams: reply.Params,
+	}, nil
 }
 
-func callListExpiring(client *rpcclient.Client, start *int32, end *int32, max *int) (*btcjson.ListExpiringResult, error) {
+// Pointer fields distinguish a missing or null number from an explicit
+// zero. Query bounds guarantee that returned heights fit in int32.
+type expiryRow struct {
+	TxID           string  `json:"txid"`
+	Vout           *uint32 `json:"vout"`
+	ExpiryHeight   *int32  `json:"expiry_height"`
+	CreateHeight   *int32  `json:"create_height"`
+	BlocksToExpiry *int64  `json:"blocks_to_expiry"`
+	AmountSat      *int64  `json:"amount_sat"`
+}
+
+type expiryPage struct {
+	StartHeight   int32       `json:"start_height"`
+	EndHeight     int32       `json:"end_height"`
+	TotalResults  int         `json:"total_results"`
+	ExpiringUTXOs []expiryRow `json:"expiring_utxos"`
+	NextHeight    *int32      `json:"next_height"`
+	NextOutpoint  *string     `json:"next_outpoint"`
+}
+
+type expiryOutpoint struct {
+	txID  string
+	index uint32
+}
+
+// Call only after checking required fields. Each outpoint can expire at
+// only one height, even if the rows would otherwise be in scan order.
+func (r expiryRow) outpoint() expiryOutpoint { return expiryOutpoint{r.TxID, *r.Vout} }
+
+func (p *expiryPage) checkRows() error {
+	seen := make(map[expiryOutpoint]struct{}, len(p.ExpiringUTXOs))
+	var tip int64
+	for i, row := range p.ExpiringUTXOs {
+		if len(row.TxID) != 64 || strings.Trim(row.TxID, "0123456789abcdef") != "" ||
+			row.Vout == nil || row.AmountSat == nil || *row.AmountSat < 0 || *row.AmountSat > btcutil.MaxSatoshi ||
+			row.ExpiryHeight == nil || row.CreateHeight == nil || row.BlocksToExpiry == nil {
+			return fmt.Errorf("incomplete or invalid listexpiring row %d", i)
+		}
+		op := row.outpoint()
+		if _, ok := seen[op]; ok {
+			return fmt.Errorf("duplicate listexpiring outpoint at row %d", i)
+		}
+		seen[op] = struct{}{}
+		h := *row.ExpiryHeight
+		if h < p.StartHeight || h > p.EndHeight || *row.CreateHeight < 0 || *row.CreateHeight > h {
+			return fmt.Errorf("invalid heights at listexpiring row %d", i)
+		}
+		// All rows on a page are measured at one tip, even if a block
+		// arrives between RPCs. Past expiries have negative offsets.
+		remaining := *row.BlocksToExpiry
+		if remaining > int64(h) || remaining < int64(h)-math.MaxInt32 {
+			return fmt.Errorf("invalid expiry offset at row %d", i)
+		}
+		if int64(*row.CreateHeight) > int64(h)-remaining {
+			return fmt.Errorf("creation height exceeds the page tip at row %d", i)
+		}
+		if i == 0 {
+			tip = int64(h) - remaining
+		} else if int64(h)-remaining != tip || !beforeOutput(p.ExpiringUTXOs[i-1], row) {
+			return fmt.Errorf("inconsistent tip or output order at listexpiring row %d", i)
+		}
+	}
+	return nil
+}
+
+func callListExpiring(client *rpcclient.Client, start *int32, end *int32, max *int) (*expiryPage, error) {
+	return callExpiringPage(client, start, end, max, nil)
+}
+
+// Order by expiry height, displayed transaction ID, then numeric output
+// index. Comparing the complete "txid:vout" string misorders 9 and 10.
+func beforeOutput(a, b expiryRow) bool {
+	if *a.ExpiryHeight != *b.ExpiryHeight {
+		return *a.ExpiryHeight < *b.ExpiryHeight
+	}
+	if a.TxID != b.TxID {
+		return a.TxID < b.TxID
+	}
+	return *a.Vout < *b.Vout
+}
+
+func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cursor *string) (*expiryPage, error) {
 	params := buildListExpiringParams(start, end, max)
+	if cursor != nil {
+		if len(params) != 3 {
+			return nil, errors.New("missing pagination range or limit")
+		}
+		params = append(params, mustMarshal(*cursor))
+	}
 	result, err := client.RawRequest("listexpiring", params)
 	if err != nil {
 		return nil, err
 	}
 
-	var list btcjson.ListExpiringResult
+	list := expiryPage{StartHeight: -1, EndHeight: -1, TotalResults: -1}
 	if err := json.Unmarshal(result, &list); err != nil {
 		return nil, err
+	}
+	if list.StartHeight < 0 || list.EndHeight < list.StartHeight || list.ExpiringUTXOs == nil ||
+		(start != nil && list.StartHeight != *start) || (end != nil && list.EndHeight != *end) ||
+		list.TotalResults != len(list.ExpiringUTXOs) || (max != nil && list.TotalResults > *max) {
+		return nil, errors.New("inconsistent listexpiring range or result count")
+	}
+	if err := list.checkRows(); err != nil {
+		return nil, err
+	}
+	// The validator never filters by amount. A continuation always
+	// identifies the last visible row on this page.
+	if list.NextHeight != nil || list.NextOutpoint != nil {
+		if list.NextHeight == nil || list.NextOutpoint == nil || list.TotalResults == 0 {
+			return nil, errors.New("incomplete listexpiring cursor")
+		}
+		last := list.ExpiringUTXOs[list.TotalResults-1]
+		if *list.NextHeight != *last.ExpiryHeight ||
+			*list.NextOutpoint != fmt.Sprintf("%s:%d", last.TxID, *last.Vout) {
+			return nil, errors.New("listexpiring cursor does not match the last output")
+		}
 	}
 	return &list, nil
 }
@@ -631,32 +789,12 @@ func mustMarshal(v interface{}) json.RawMessage {
 	return json.RawMessage(data)
 }
 
-func printResults(results []ValidationResult) {
-	fmt.Printf("\n📊 Validation Summary:\n")
-	passed := 0
-	failed := 0
-	for _, result := range results {
-		if result.Success {
-			passed++
-		} else {
-			failed++
-		}
-	}
-
-	fmt.Printf("   Total Tests: %d\n", len(results))
-	fmt.Printf("   Passed: %d ✅\n", passed)
-	fmt.Printf("   Failed: %d ❌\n", failed)
-	if len(results) > 0 {
-		successRate := float64(passed) / float64(len(results)) * 100
-		fmt.Printf("   Success Rate: %.1f%%\n", successRate)
-	}
-
-	if failed == 0 {
-		fmt.Printf("\n✅ Validation completed successfully!\n")
-	} else {
-		fmt.Printf("\n❌ Some tests failed. Check OBTCD configuration and ensure --expiryindex is enabled.\n")
-		os.Exit(1)
-	}
+func printResults(out *validationfile.Printer, summary ValidationSummary) {
+	out.Printf("\n📊 Validation Summary:\n")
+	out.Printf("   Total Tests: %d\n", summary.TotalTests)
+	out.Printf("   Passed: %d ✅\n", summary.Passed)
+	out.Printf("   Failed: %d ❌\n", summary.Failed)
+	out.Printf("   Success Rate: %.1f%%\n", summary.SuccessRate)
 }
 
 func buildReport(ctx *testContext, results []ValidationResult) ValidationReport {
@@ -697,11 +835,7 @@ func buildReport(ctx *testContext, results []ValidationResult) ValidationReport 
 }
 
 func writeReport(path string, report ValidationReport) error {
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0644)
+	return validationfile.WriteJSON(path, report)
 }
 
 func successRate(passed int, total int) float64 {
@@ -711,9 +845,9 @@ func successRate(passed int, total int) float64 {
 	return float64(passed) / float64(total) * 100
 }
 
-func printDetails(details map[string]interface{}) {
-	for key, value := range details {
-		fmt.Printf("   %s: %v\n", key, value)
+func printDetails(out *validationfile.Printer, details map[string]interface{}) {
+	for _, key := range slices.Sorted(maps.Keys(details)) {
+		out.Printf("   %s: %v\n", key, details[key])
 	}
 }
 

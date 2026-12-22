@@ -98,6 +98,10 @@ check: unit
 check-go-modules:
 	python3 scripts/go_modules_test.py
 
+#? check-ci-runner: Exercise failure reporting in the local CI runner
+check-ci-runner:
+	python3 scripts/ci_validate_test.py
+
 #? check-doc-links: Check handbook links and section anchors without network access
 check-doc-links:
 	python3 scripts/check_doc_links.py
@@ -163,6 +167,7 @@ tidy-module:
 	build \
 	check \
 	check-go-modules \
+	check-ci-runner \
 	check-doc-links \
 	check-obtc-parameters \
 	check-obtc-parameters-tests \

@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net"
@@ -19,11 +20,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -94,10 +96,12 @@ func (s *rpcNodeSnapshotSource) Snapshot(ctx context.Context, node devnetNode) (
 	if err != nil {
 		return nil, err
 	}
+	defer caller.httpClient.CloseIdleConnections()
 
 	collector := &statusCollector{
 		rpc:       caller,
 		rpcServer: node.RPCServer,
+		network:   s.cfg.NetworkName,
 	}
 	return collector.Snapshot(ctx)
 }
@@ -126,12 +130,12 @@ func (r *scriptActionRunner) Run(ctx context.Context, action string, spec devnet
 		fmt.Sprintf("DEVNET_NETWORK=%s", r.cfg.NetworkName),
 	)
 
-	output, err := cmd.CombinedOutput()
+	output, err := runActionCommand(cmd)
 	result := devnetActionResult{
 		At:     time.Now().UTC(),
 		Action: action,
 		Args:   append([]string(nil), spec.Args...),
-		Output: trimActionOutput(string(output)),
+		Output: output,
 	}
 	if err != nil {
 		result.Error = err.Error()
@@ -208,18 +212,19 @@ func (f *rpcDevnetBlockFetcher) FetchBlock(ctx context.Context, node devnetNode,
 	if err != nil {
 		return nil, err
 	}
+	defer caller.httpClient.CloseIdleConnections()
 
-	blockHash, err := resolveBlockHash(ctx, caller, height, hash)
+	ref, err := resolveBlock(ctx, caller, height, hash)
 	if err != nil {
 		return nil, err
 	}
-	payload, err := fetchPrettyBlockJSON(ctx, caller, blockHash, mode)
+	payload, _, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
 	if err != nil {
 		return nil, err
 	}
 
 	return &devnetBlockResult{
-		BlockHash:  blockHash,
+		BlockHash:  ref.hash,
 		PrettyJSON: payload,
 	}, nil
 }
@@ -229,94 +234,165 @@ func (f *rpcDevnetBlockFetcher) FetchRecentBlocks(ctx context.Context, node devn
 	if err != nil {
 		return nil, err
 	}
+	defer caller.httpClient.CloseIdleConnections()
 
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > 50 {
-		limit = 50
-	}
-
-	var chainInfo struct {
-		Blocks int64 `json:"blocks"`
-	}
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &chainInfo); err != nil {
+	params, err := diagnosticsNetworkParams(f.cfg)
+	if err != nil {
 		return nil, err
 	}
-
-	startHeight := chainInfo.Blocks - int64(limit) + 1
-	if startHeight < 0 {
-		startHeight = 0
+	tip, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
 	}
-
-	blocks := make([]devnetBlockListItem, 0, chainInfo.Blocks-startHeight+1)
-	for height := chainInfo.Blocks; height >= startHeight; height-- {
-		var blockHash string
-		if err := caller.Call(ctx, "getblockhash", []interface{}{height}, &blockHash); err != nil {
-			return nil, err
-		}
-		payload, err := fetchPrettyBlockJSON(ctx, caller, blockHash, mode)
+	limit = max(1, min(50, limit))
+	blocks := make([]devnetBlockListItem, 0, limit)
+	err = walkRecentBlocks(ctx, caller, params, tip, limit, func(ref blockRef) (string, error) {
+		payload, parent, err := fetchPrettyBlockJSON(ctx, caller, ref, mode)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-
 		blocks = append(blocks, devnetBlockListItem{
-			Height:     height,
-			Hash:       blockHash,
-			PrettyJSON: payload,
+			Height: ref.height, Hash: ref.hash, PrettyJSON: payload,
 		})
+		return parent, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
 	return blocks, nil
 }
 
-func resolveBlockHash(ctx context.Context, caller *jsonRPCCaller, height, hash string) (string, error) {
-	blockHash := strings.TrimSpace(hash)
-	if blockHash != "" {
-		return blockHash, nil
-	}
-
-	if strings.TrimSpace(height) != "" {
-		h, err := strconv.ParseInt(strings.TrimSpace(height), 10, 64)
+// Follow parents from a single tip. Independent height lookups can combine
+// blocks from different branches if the node reorganizes mid-page. Callers
+// discard any collected rows on error, including a failed final tip check.
+func walkRecentBlocks(ctx context.Context, caller rpcCaller, params *chaincfg.Params, tip diagnosticTip, limit int, visit func(blockRef) (string, error)) error {
+	ref := blockRef{hash: tip.hash, height: tip.height}
+	seen := make(map[string]struct{})
+	for range min(int64(limit), tip.height+1) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if ref.height == 0 && ref.hash != params.GenesisHash.String() {
+			return fmt.Errorf("unexpected genesis for %s", params.Name)
+		}
+		seen[ref.hash] = struct{}{}
+		parent, err := visit(ref)
 		if err != nil {
-			return "", fmt.Errorf("invalid block height: %w", err)
+			return err
 		}
-		if err := caller.Call(ctx, "getblockhash", []interface{}{h}, &blockHash); err != nil {
-			return "", err
+		if _, repeat := seen[parent]; repeat {
+			return fmt.Errorf("repeated block %s in recent history", parent)
 		}
-		return blockHash, nil
+		ref = blockRef{hash: parent, height: ref.height - 1}
 	}
-
-	if err := caller.Call(ctx, "getbestblockhash", nil, &blockHash); err != nil {
-		return "", err
+	after, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return err
 	}
-	return blockHash, nil
+	if after != tip {
+		return fmt.Errorf("chain tip changed while loading recent blocks")
+	}
+	return nil
 }
 
-func fetchPrettyBlockJSON(ctx context.Context, caller *jsonRPCCaller, blockHash string, mode devnetBlockViewMode) (string, error) {
-	switch normalizeDevnetBlockViewMode(mode) {
-	case devnetBlockViewModeRPC:
-		var block interface{}
-		if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 2}, &block); err != nil {
-			return "", err
-		}
-
-		payload, err := json.MarshalIndent(block, "", "  ")
-		if err != nil {
-			return "", err
-		}
-		return string(payload), nil
-
-	case devnetBlockViewModeRaw:
-		var rawHex string
-		if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
-			return "", err
-		}
-		return renderRawBlockPrettyJSON(rawHex)
-
-	default:
-		return "", fmt.Errorf("unsupported block view mode %q", mode)
+func checkedBlockHash(value string) (string, error) {
+	if len(value) != chainhash.MaxHashStringSize {
+		return "", fmt.Errorf("expected a full block hash")
 	}
+	hash, err := chainhash.NewHashFromStr(value)
+	if err != nil {
+		return "", fmt.Errorf("invalid block hash: %w", err)
+	}
+	return hash.String(), nil
+}
+
+type blockRef struct {
+	hash   string
+	height int64 // -1 when the user requested a hash or the current tip
+}
+
+func resolveBlock(ctx context.Context, caller rpcCaller, height, hash string) (blockRef, error) {
+	ref := blockRef{height: -1}
+	if hash = strings.TrimSpace(hash); hash != "" {
+		id, err := checkedBlockHash(hash)
+		ref.hash = id
+		return ref, err
+	}
+	method := "getbestblockhash"
+	var params []any
+	if height = strings.TrimSpace(height); height != "" {
+		h, err := strconv.ParseInt(height, 10, 32)
+		if err != nil || h < 0 {
+			return ref, fmt.Errorf("invalid block height %q", height)
+		}
+		ref.height = h
+		method, params = "getblockhash", []any{h}
+	}
+	var blockHash string
+	if err := caller.Call(ctx, method, params, &blockHash); err != nil {
+		return ref, err
+	}
+	id, err := checkedBlockHash(blockHash)
+	ref.hash = id
+	return ref, err
+}
+
+// fetchPrettyBlockJSON returns the rendered body and its parent hash.
+// Decode only the metadata needed to match a verbose result to the query.
+// Preserve integer precision and any extra fields in the displayed JSON.
+func fetchPrettyBlockJSON(ctx context.Context, caller rpcCaller, ref blockRef, mode devnetBlockViewMode) (string, string, error) {
+	if normalizeDevnetBlockViewMode(mode) == devnetBlockViewModeRaw {
+		block, err := fetchRawBlock(ctx, caller, ref.hash)
+		if err != nil {
+			return "", "", err
+		}
+		payload, err := json.MarshalIndent(makeRawBlockJSON(block), "", "  ")
+		return string(payload), block.Header.PrevBlock.String(), err
+	}
+
+	raw, parent, err := fetchVerboseBlock(ctx, caller, ref)
+	if err != nil {
+		return "", "", err
+	}
+	var payload bytes.Buffer
+	if err := json.Indent(&payload, raw, "", "  "); err != nil {
+		return "", "", err
+	}
+	return payload.String(), parent, nil
+}
+
+func fetchVerboseBlock(ctx context.Context, caller rpcCaller, ref blockRef) (json.RawMessage, string, error) {
+	var raw json.RawMessage
+	if err := caller.Call(ctx, "getblock", []any{ref.hash, 2}, &raw); err != nil {
+		return nil, "", err
+	}
+	var meta struct {
+		Hash         string `json:"hash"`
+		Height       *int32 `json:"height"`
+		PreviousHash string `json:"previousblockhash"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, "", fmt.Errorf("decode verbose block: %w", err)
+	}
+	if hash, err := checkedBlockHash(meta.Hash); err != nil || hash != ref.hash {
+		return nil, "", fmt.Errorf("block does not match requested hash %s", ref.hash)
+	}
+	if meta.Height == nil || *meta.Height < 0 || (ref.height >= 0 && int64(*meta.Height) != ref.height) {
+		return nil, "", fmt.Errorf("inconsistent block height for %s", ref.hash)
+	}
+	parent := meta.PreviousHash
+	if *meta.Height > 0 || parent != "" {
+		var err error
+		parent, err = checkedBlockHash(parent)
+		if err != nil {
+			return nil, "", fmt.Errorf("invalid parent of %s: %w", ref.hash, err)
+		}
+	}
+	noParent := parent == "" || parent == (chainhash.Hash{}).String()
+	if (*meta.Height == 0) != noParent || parent == ref.hash {
+		return nil, "", fmt.Errorf("inconsistent parent of %s at height %d", ref.hash, *meta.Height)
+	}
+	return raw, parent, nil
 }
 
 type rawBlockJSON struct {
@@ -376,25 +452,6 @@ type rawScriptPayloadJSON struct {
 	Hex       string `json:"hex"`
 	Text      string `json:"text,omitempty"`
 	ScriptASM string `json:"script_asm,omitempty"`
-}
-
-func renderRawBlockPrettyJSON(rawHex string) (string, error) {
-	rawBytes, err := hex.DecodeString(strings.TrimSpace(rawHex))
-	if err != nil {
-		return "", fmt.Errorf("decode raw block hex: %w", err)
-	}
-
-	var msgBlock wire.MsgBlock
-	if err := msgBlock.Deserialize(bytes.NewReader(rawBytes)); err != nil {
-		return "", fmt.Errorf("deserialize raw block: %w", err)
-	}
-
-	blockJSON := makeRawBlockJSON(&msgBlock)
-	payload, err := json.MarshalIndent(blockJSON, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	return string(payload), nil
 }
 
 func makeRawBlockJSON(block *wire.MsgBlock) rawBlockJSON {
@@ -611,8 +668,7 @@ type devnetServer struct {
 	blockFetcher  devnetBlockFetcher
 	diagnostics   devnetDiagnosticsSource
 
-	mu         sync.RWMutex
-	lastAction *devnetActionResult
+	lastActionStore
 }
 
 func newDevnetServer(cfg *config) (*devnetServer, error) {
@@ -863,9 +919,19 @@ func (s *devnetServer) collectSnapshot(ctx context.Context) *devnetDashboardSnap
 		minHeight int32
 	)
 
-	for idx, node := range manifest.Nodes {
+	tips := make(map[int32]string)
+	disagreement := false
+	for _, node := range manifest.Nodes {
 		nodeSnapshot := devnetNodeSnapshot{Node: node}
 		status, err := s.source.Snapshot(ctx, node)
+		if err == nil {
+			switch {
+			case status == nil || status.Chain.Blocks < 0 || status.Chain.BestBlockHash == "":
+				err = fmt.Errorf("missing or invalid chain tip")
+			case status.Chain.Name != manifest.Network:
+				err = fmt.Errorf("node reports chain %q, expected %q", status.Chain.Name, manifest.Network)
+			}
+		}
 		if err != nil {
 			nodeSnapshot.Error = err.Error()
 			snapshot.Warnings = append(snapshot.Warnings,
@@ -873,10 +939,17 @@ func (s *devnetServer) collectSnapshot(ctx context.Context) *devnetDashboardSnap
 		} else {
 			nodeSnapshot.Healthy = true
 			nodeSnapshot.Snapshot = status
+			for _, warning := range status.Warnings {
+				snapshot.Warnings = append(snapshot.Warnings, node.Name+": "+warning)
+			}
 			snapshot.Summary.HealthyNodes++
 			snapshot.Summary.TotalMempoolTxs += status.Mempool.Transactions
 
 			height := status.Chain.Blocks
+			if tip, exists := tips[height]; exists && tip != status.Chain.BestBlockHash {
+				disagreement = true
+			}
+			tips[height] = status.Chain.BestBlockHash
 			if snapshot.Summary.HealthyNodes == 1 || height > maxHeight {
 				maxHeight = height
 			}
@@ -885,17 +958,17 @@ func (s *devnetServer) collectSnapshot(ctx context.Context) *devnetDashboardSnap
 			}
 		}
 
-		if idx == 0 {
-			snapshot.Network = manifest.Network
-		}
 		snapshot.Nodes = append(snapshot.Nodes, nodeSnapshot)
 	}
 
+	if disagreement {
+		snapshot.Warnings = append(snapshot.Warnings, "nodes report different block hashes at the same height")
+	}
 	if snapshot.Summary.HealthyNodes > 0 {
 		snapshot.Summary.BestHeight = maxHeight
 		snapshot.Summary.HeightSpread = maxHeight - minHeight
 		snapshot.Summary.Synced = snapshot.Summary.HealthyNodes == snapshot.Summary.ConfiguredNodes &&
-			snapshot.Summary.HeightSpread == 0
+			snapshot.Summary.HeightSpread == 0 && !disagreement
 	}
 
 	sort.Strings(snapshot.Warnings)
@@ -957,8 +1030,17 @@ func (s *devnetServer) fetchBlocksView(ctx context.Context, nodes []devnetNode, 
 
 func (s *devnetServer) loadManifest() (*devnetManifest, []string) {
 	manifest, err := readManifestFile(s.manifestPath)
+	if err == nil && manifest.Network != s.cfg.NetworkName {
+		err = fmt.Errorf("network %q differs from configured network %q", manifest.Network, s.cfg.NetworkName)
+	}
 	if err == nil {
 		return manifest, nil
+	}
+	// A missing file is expected while starting a new devnet. Never
+	// substitute a guessed layout for a broken or unrelated manifest.
+	if !errors.Is(err, os.ErrNotExist) {
+		return &devnetManifest{Network: s.cfg.NetworkName},
+			[]string{fmt.Sprintf("invalid devnet manifest: %v", err)}
 	}
 
 	warnings := []string{
@@ -966,31 +1048,6 @@ func (s *devnetServer) loadManifest() (*devnetManifest, []string) {
 		"showing planned local node layout until the devnet starts",
 	}
 	return plannedManifest(s.cfg), warnings
-}
-
-func (s *devnetServer) setLastAction(result *devnetActionResult) {
-	if result == nil {
-		return
-	}
-	copyResult := *result
-	copyResult.Args = append([]string(nil), result.Args...)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lastAction = &copyResult
-}
-
-func (s *devnetServer) getLastAction() *devnetActionResult {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if s.lastAction == nil {
-		return nil
-	}
-
-	copyResult := *s.lastAction
-	copyResult.Args = append([]string(nil), s.lastAction.Args...)
-	return &copyResult
 }
 
 func findDevnetNode(nodes []devnetNode, name string) (devnetNode, error) {
@@ -1027,8 +1084,28 @@ func readManifestFile(path string) (*devnetManifest, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, err
 	}
-	if manifest.NodeCount == 0 || len(manifest.Nodes) == 0 {
-		return nil, fmt.Errorf("manifest contains no nodes")
+	if manifest.NodeCount != len(manifest.Nodes) || len(manifest.Nodes) == 0 {
+		return nil, fmt.Errorf("node_count must match a nonempty nodes list")
+	}
+	names := make(map[string]bool)
+	endpoints := make(map[string]bool)
+	for _, node := range manifest.Nodes {
+		if node.Name == "" || strings.TrimSpace(node.Name) != node.Name || names[node.Name] {
+			return nil, fmt.Errorf("invalid or duplicate node name %q", node.Name)
+		}
+		names[node.Name] = true
+		host, _, err := net.SplitHostPort(node.RPCServer)
+		if err != nil || host == "" {
+			return nil, fmt.Errorf("expected RPC host and port for %s", node.Name)
+		}
+		addr, err := normalizeAddress(node.RPCServer, "")
+		if err != nil {
+			return nil, fmt.Errorf("invalid RPC address for %s: %w", node.Name, err)
+		}
+		if endpoints[addr] {
+			return nil, fmt.Errorf("duplicate RPC address for %s", node.Name)
+		}
+		endpoints[addr] = true
 	}
 
 	return &manifest, nil
@@ -1066,14 +1143,6 @@ func plannedRole(idx int) string {
 	default:
 		return "relay"
 	}
-}
-
-func trimActionOutput(output string) string {
-	const maxBytes = 12000
-	if len(output) <= maxBytes {
-		return output
-	}
-	return "...\n" + output[len(output)-maxBytes:]
 }
 
 func isLoopbackRequest(r *http.Request) bool {
@@ -1888,8 +1957,8 @@ var devnetTemplate = template.Must(template.New("devnet").Parse(`<!doctype html>
         <div><span>Peers</span><strong>{{.Snapshot.Peers.Count}}</strong></div>
         <div><span>Mempool</span><strong>{{.Snapshot.Mempool.Transactions}}</strong></div>
         <div><span>Expiry Index</span><strong>{{if .Snapshot.ExpiryIndex.Available}}{{if .Snapshot.ExpiryIndex.Disabled}}Disabled{{else}}Active{{end}}{{else}}N/A{{end}}</strong></div>
-        <div><span>Commitment</span><strong>{{if .Snapshot.ExpiryCommitment.Active}}Active{{else}}Inactive{{end}}</strong></div>
-        <div><span>REAP Picked</span><strong>{{.Snapshot.ReapPlan.Picked}}</strong></div>
+        <div><span>Commitment</span><strong>{{with .Snapshot.ExpiryCommitment}}{{if not .Available}}N/A{{else if not .Enabled}}Disabled{{else if .Active}}Active{{else}}Inactive{{end}}{{end}}</strong></div>
+        <div><span>REAP Picked</span><strong>{{with .Snapshot.ReapPlan}}{{if not .Available}}N/A{{else if not .Enabled}}Disabled{{else}}{{.Picked}}{{end}}{{end}}</strong></div>
         <div><span>Best Block</span><code>{{.Snapshot.Chain.BestBlockHash}}</code></div>
         {{else}}
         <div><span>Status</span><strong>{{.Error}}</strong></div>

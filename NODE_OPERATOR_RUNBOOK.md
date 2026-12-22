@@ -185,6 +185,16 @@ refund total 5,000,000,000 satoshis. Weight is in weight units.
 `marker_hash` identifies the selected inputs and can differ on another run.
 Zero picks can be normal when no output qualifies.
 
+To check the examples against your checkout, run this test from the
+repository root. It builds `btcctl` and uses an isolated regtest node with
+TLS. It compares the documented fields with the replies and checks the
+format and length of the variable marker.
+
+```bash
+go test -mod=readonly -tags=rpctest -count=1 \
+  -run '^TestOperatorRunbookRPCExamples$' ./integration
+```
+
 In this lab the best hash, both responses and the peer count matched after
 one restart with `--reindex-expiry` and a second without it. The next block
 also connected. Without `--expiryindex`, the statistics reported

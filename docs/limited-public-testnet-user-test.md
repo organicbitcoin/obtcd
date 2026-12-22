@@ -57,7 +57,10 @@ Leave the process running. Compare its best block with an independent testnet
 observer. Check that the expiry index is enabled and caught up. Stop here
 if the chain, peer list or checkpoint is uncertain. Use the
 [node troubleshooting table](testnet-join.md#node-troubleshooting)
-to check peers, RPC access and expiry state.
+to check peers, RPC access and expiry state. The
+[regtest RPC examples](../NODE_OPERATOR_RUNBOOK.md#reproduce-an-expiry-and-reap-sample)
+explain the index and REAP fields. Testnet has its own activation heights
+and expiry window.
 
 ## Create And Start A Wallet
 

@@ -5,11 +5,9 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -18,7 +16,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +23,8 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/mining/reap"
 )
 
@@ -71,6 +70,28 @@ type labWallet struct {
 	LogPath        string `json:"log_path,omitempty"`
 }
 
+// Manifest authentication settings are input only. List public fields
+// explicitly so future connection options stay out of JSON reports.
+func (n labNode) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Name      string `json:"name"`
+		Role      string `json:"role"`
+		RPCServer string `json:"rpc_server"`
+		UseTLS    bool   `json:"use_tls,omitempty"`
+		LogPath   string `json:"log_path,omitempty"`
+	}{n.Name, n.Role, n.RPCServer, n.UseTLS, n.LogPath})
+}
+
+func (w labWallet) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Name           string `json:"name"`
+		Behavior       string `json:"behavior"`
+		RPCServer      string `json:"rpc_server"`
+		AgentRPCServer string `json:"agent_rpc_server,omitempty"`
+		LogPath        string `json:"log_path,omitempty"`
+	}{w.Name, w.Behavior, w.RPCServer, w.AgentRPCServer, w.LogPath})
+}
+
 type labLog struct {
 	Name string `json:"name"`
 	Role string `json:"role"`
@@ -88,6 +109,9 @@ type labWalletSnapshot struct {
 	Wallet            labWallet `json:"wallet"`
 	Healthy           bool      `json:"healthy"`
 	Error             string    `json:"error,omitempty"`
+	BlocksAvailable   bool      `json:"blocks_available"`
+	BalanceAvailable  bool      `json:"balance_available"`
+	ExpiryAvailable   bool      `json:"expiry_available"`
 	Balance           float64   `json:"balance,omitempty"`
 	Blocks            int32     `json:"blocks,omitempty"`
 	ExpiryTipHeight   int32     `json:"expiry_tip_height,omitempty"`
@@ -143,6 +167,7 @@ type labExpiryIndexDetail struct {
 	NextCursor             string                         `json:"next_cursor,omitempty"`
 	PreviewPicked          int                            `json:"preview_picked"`
 	PreviewMaxInputs       int                            `json:"preview_max_inputs"`
+	PreviewDustMaxInputs   int                            `json:"preview_dust_max_inputs"`
 	PreviewWeightBudget    int64                          `json:"preview_weight_budget"`
 	ScanOrderDescription   string                         `json:"scan_order_description"`
 	StrictOrderDescription string                         `json:"strict_order_description"`
@@ -192,15 +217,17 @@ type labReapTx struct {
 }
 
 type labCommitmentDetail struct {
-	Node                 labNode                `json:"node"`
-	Chain                chainStatus            `json:"chain"`
-	ExpiryIndex          expiryIndexStatus      `json:"expiry_index"`
-	ExpiryCommitment     expiryCommitmentStatus `json:"expiry_commitment"`
-	ReapPlan             reapPlanStatus         `json:"reap_plan"`
-	NextHeight           int32                  `json:"next_height"`
-	ExpiryIndexLag       int32                  `json:"expiry_index_lag"`
-	CommitmentLag        int32                  `json:"commitment_lag"`
-	CommitmentTipMatches bool                   `json:"commitment_tip_matches"`
+	Node                    labNode                `json:"node"`
+	Chain                   chainStatus            `json:"chain"`
+	ExpiryIndex             expiryIndexStatus      `json:"expiry_index"`
+	ExpiryCommitment        expiryCommitmentStatus `json:"expiry_commitment"`
+	ReapPlan                reapPlanStatus         `json:"reap_plan"`
+	NextHeight              int64                  `json:"next_height"`
+	ExpiryIndexLag          int64                  `json:"expiry_index_lag"`
+	ExpiryIndexLagAvailable bool                   `json:"expiry_index_lag_available"`
+	CommitmentLagAvailable  bool                   `json:"commitment_lag_available"`
+	CommitmentLag           int64                  `json:"commitment_lag"`
+	CommitmentTipMatches    bool                   `json:"commitment_tip_matches"`
 }
 
 type testnetLabSnapshot struct {
@@ -218,15 +245,14 @@ type testnetLabSnapshot struct {
 }
 
 type testnetLabServer struct {
-	cfg             *config
-	manifestPath    string
-	scriptPath      string
-	refresh         time.Duration
-	timeout         time.Duration
-	actionTimeout   time.Duration
-	logTailLines    int
-	lastActionMutex sync.Mutex
-	lastAction      *devnetActionResult
+	cfg           *config
+	manifestPath  string
+	scriptPath    string
+	refresh       time.Duration
+	timeout       time.Duration
+	actionTimeout time.Duration
+	logTailLines  int
+	lastActionStore
 }
 
 func newTestnetLabServer(cfg *config) (*testnetLabServer, error) {
@@ -318,7 +344,7 @@ func (s *testnetLabServer) handleLabExpiryIndexHTML(w http.ResponseWriter, r *ht
 		http.NotFound(w, r)
 		return
 	}
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -375,7 +401,7 @@ func (s *testnetLabServer) handleLabExpiryIndexHTML(w http.ResponseWriter, r *ht
 }
 
 func (s *testnetLabServer) handleLabExpiryIndexJSON(w http.ResponseWriter, r *http.Request) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -406,7 +432,7 @@ func (s *testnetLabServer) handleLabReapHTML(w http.ResponseWriter, r *http.Requ
 		http.NotFound(w, r)
 		return
 	}
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -459,7 +485,7 @@ func (s *testnetLabServer) handleLabReapHTML(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *testnetLabServer) handleLabReapJSON(w http.ResponseWriter, r *http.Request) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -494,7 +520,7 @@ func (s *testnetLabServer) handleLabCommitmentHTML(w http.ResponseWriter, r *htt
 		http.NotFound(w, r)
 		return
 	}
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -536,7 +562,7 @@ func (s *testnetLabServer) handleLabCommitmentHTML(w http.ResponseWriter, r *htt
 }
 
 func (s *testnetLabServer) handleLabCommitmentJSON(w http.ResponseWriter, r *http.Request) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -558,7 +584,7 @@ func (s *testnetLabServer) handleLabCommitmentJSON(w http.ResponseWriter, r *htt
 }
 
 func (s *testnetLabServer) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if _, _, err := readLabManifest(s.manifestPath); err != nil {
+	if _, _, err := s.currentManifest(); err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
@@ -623,8 +649,8 @@ func (s *testnetLabServer) runLabScriptAction(ctx context.Context, label string,
 		"OBTC_LAB_MANIFEST="+s.manifestPath,
 		"OBTC_NETWORK="+s.cfg.NetworkName,
 	)
-	output, err := cmd.CombinedOutput()
-	result.Output = trimActionOutput(string(output))
+	output, err := runActionCommand(cmd)
+	result.Output = output
 	if err != nil {
 		result.Error = err.Error()
 		return result
@@ -701,7 +727,7 @@ func (s *testnetLabServer) snapshotWithTimeout(ctx context.Context) (*testnetLab
 }
 
 func (s *testnetLabServer) collectSnapshot(ctx context.Context) (*testnetLabSnapshot, error) {
-	manifest, warnings, err := readLabManifest(s.manifestPath)
+	manifest, warnings, err := s.currentManifest()
 	if err != nil {
 		return nil, err
 	}
@@ -720,6 +746,13 @@ func (s *testnetLabServer) collectSnapshot(ctx context.Context) (*testnetLabSnap
 	}
 
 	snapshot.Nodes = s.collectNodes(ctx, manifest.Nodes)
+	for _, node := range snapshot.Nodes {
+		if node.Snapshot != nil {
+			for _, warning := range node.Snapshot.Warnings {
+				snapshot.Warnings = append(snapshot.Warnings, node.Node.Name+": "+warning)
+			}
+		}
+	}
 	snapshot.Summary.HealthyNodes, snapshot.Summary.BestHeight,
 		snapshot.Summary.HeightSpread = labNodeHeightSummary(snapshot.Nodes)
 	snapshot.MinerWallets = s.collectWallets(ctx, manifest.MinerWallets)
@@ -796,7 +829,7 @@ func (s *testnetLabServer) collectWallets(ctx context.Context, wallets []labWall
 }
 
 func (s *testnetLabServer) collectLogSummaries() ([]labLogSummary, error) {
-	manifest, _, err := readLabManifest(s.manifestPath)
+	manifest, _, err := s.currentManifest()
 	if err != nil {
 		return nil, err
 	}
@@ -815,7 +848,8 @@ func (s *testnetLabServer) collectNode(ctx context.Context, node labNode) labNod
 	user := resolveSecret(node.RPCUser, node.RPCUserEnv)
 	pass := resolveSecret(node.RPCPass, node.RPCPassEnv)
 	caller := newRawJSONRPCCaller(node.RPCServer, user, pass, s.timeout, node.UseTLS)
-	collector := &statusCollector{rpc: caller, rpcServer: node.RPCServer}
+	defer caller.httpClient.CloseIdleConnections()
+	collector := &statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}
 	status, err := collector.Snapshot(ctx)
 	if err != nil {
 		return labNodeSnapshot{Node: node, Error: err.Error()}
@@ -827,6 +861,7 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	user := resolveSecret(wallet.RPCUser, wallet.RPCUserEnv)
 	pass := resolveSecret(wallet.RPCPass, wallet.RPCPassEnv)
 	caller := newRawJSONRPCCaller(wallet.RPCServer, user, pass, s.timeout, false)
+	defer caller.httpClient.CloseIdleConnections()
 	snapshot := labWalletSnapshot{Wallet: wallet}
 
 	var info map[string]interface{}
@@ -838,7 +873,10 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	var blocks int32
 	if err := caller.Call(ctx, "getblockcount", nil, &blocks); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "getblockcount failed: "+err.Error())
+	} else if blocks < 0 {
+		snapshot.Warnings = append(snapshot.Warnings, "getblockcount returned a negative height")
 	} else {
+		snapshot.BlocksAvailable = true
 		snapshot.Blocks = blocks
 	}
 
@@ -846,11 +884,12 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	if err := caller.Call(ctx, "getbalance", nil, &balance); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "getbalance failed: "+err.Error())
 	} else {
+		snapshot.BalanceAvailable = true
 		snapshot.Balance = balance
 	}
 
 	var expiry struct {
-		TipHeight    int32  `json:"tip_height"`
+		TipHeight    *int32 `json:"tip_height"`
 		WindowBlocks uint64 `json:"window_blocks"`
 		Items        []struct {
 			Status               string `json:"status"`
@@ -862,8 +901,11 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	params := []interface{}{100}
 	if err := caller.Call(ctx, "obtc.getexpiry", params, &expiry); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry failed: "+err.Error())
+	} else if expiry.TipHeight == nil || *expiry.TipHeight < 0 || expiry.WindowBlocks == 0 {
+		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry returned an invalid tip or window")
 	} else {
-		snapshot.ExpiryTipHeight = expiry.TipHeight
+		snapshot.ExpiryAvailable = true
+		snapshot.ExpiryTipHeight = *expiry.TipHeight
 		snapshot.ExpiryWindow = expiry.WindowBlocks
 		snapshot.ExpiryItems = len(expiry.Items)
 		for _, item := range expiry.Items {
@@ -896,24 +938,25 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 
 func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node labNode, startRaw, endRaw, limitRaw string) (*labExpiryIndexDetail, error) {
 	caller := s.labNodeCaller(node)
-	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
+	defer caller.httpClient.CloseIdleConnections()
+	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}).Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	var stats btcjson.ExpiryIndexStatsResult
-	if err := caller.Call(ctx, "getexpiryindexstats", nil, &stats); err != nil {
-		return nil, err
+	if !status.ExpiryIndex.Available {
+		return nil, fmt.Errorf("expiry index stats unavailable: %s", status.ExpiryIndex.Error)
+	}
+	stats := status.ExpiryIndex.ExpiryIndexStatsResult
+	if stats.Disabled || stats.TipHeight != status.Chain.Blocks {
+		return nil, fmt.Errorf("expiry index is disabled or not at the chain tip")
 	}
 
 	defaultStart := status.Chain.Blocks
 	defaultEnd := defaultStart
 	if stats.NetworkParams != nil && stats.NetworkParams.WindowBlocks > 0 {
-		window := stats.NetworkParams.WindowBlocks
-		if window > uint64(^uint32(0)>>1) {
-			window = uint64(^uint32(0) >> 1)
-		}
-		defaultEnd += int32(window)
+		remaining := uint64(math.MaxInt32 - defaultStart)
+		defaultEnd += int32(min(remaining, stats.NetworkParams.WindowBlocks))
 	}
 
 	startHeight, err := parseExpiryHeight(startRaw, defaultStart)
@@ -932,21 +975,35 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		return nil, err
 	}
 
-	var result btcjson.ListExpiringResult
-	if err := caller.Call(ctx, "listexpiring", []interface{}{
-		startHeight, endHeight, limit,
-	}, &result); err != nil {
+	result, err := fetchExpiryPage(ctx, caller, startHeight, endHeight, limit)
+	if err != nil {
+		return nil, err
+	}
+	params, err := diagnosticsNetworkParams(s.cfg)
+	if err != nil {
+		return nil, err
+	}
+	tip, err := readDiagnosticTip(ctx, caller, params)
+	if err != nil {
+		return nil, err
+	}
+	if tip.height != int64(status.Chain.Blocks) || tip.hash != status.Chain.BestBlockHash {
+		return nil, fmt.Errorf("chain tip changed while loading expiry rows")
+	}
+	ep := chaincfg.GetExpiryParams(params)
+	if ep == nil {
+		return nil, fmt.Errorf("expiry params unavailable for %s", params.Name)
+	}
+	candidates, err := validateExpiryPage(result, startHeight, endHeight, limit, tip, ep)
+	if err != nil {
 		return nil, err
 	}
 
-	rows := make([]*labExpiryIndexRow, 0, len(result.ExpiringUTXOs))
+	rows := make([]*labExpiryIndexRow, 0, len(candidates))
 	for idx, utxo := range result.ExpiringUTXOs {
-		outpoint := fmt.Sprintf("%s:%d", utxo.TxID, utxo.Vout)
-		selectorHash := utxo.TxID
-		if op, err := parseResultOutPoint(utxo.TxID, utxo.Vout); err == nil {
-			outpoint = formatOutPoint(op)
-			selectorHash = hex.EncodeToString(op.Hash[:])
-		}
+		op := candidates[idx].OutPoint
+		outpoint := formatOutPoint(op)
+		selectorHash := hex.EncodeToString(op.Hash[:])
 		rows = append(rows, &labExpiryIndexRow{
 			ScanRank:        idx + 1,
 			OutPoint:        outpoint,
@@ -960,40 +1017,18 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		})
 	}
 
-	strictRows := append([]*labExpiryIndexRow(nil), rows...)
-	sort.Slice(strictRows, func(i, j int) bool {
-		a := strictRows[i]
-		b := strictRows[j]
-		if a.ExpiryHeight != b.ExpiryHeight {
-			return a.ExpiryHeight < b.ExpiryHeight
-		}
-		if a.AmountSat != b.AmountSat {
-			return a.AmountSat < b.AmountSat
-		}
-		if a.SelectorHashHex != b.SelectorHashHex {
-			return a.SelectorHashHex < b.SelectorHashHex
-		}
-		return a.Vout < b.Vout
-	})
-
-	params, err := diagnosticsNetworkParams(s.cfg)
+	reapParams := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
+	preview, err := previewExpiryPage(ctx, candidates, reapParams, status.Chain.Blocks, ep.EnableAtHeight)
 	if err != nil {
 		return nil, err
 	}
-	reapParams := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
-	nextHeight := int64(status.Chain.Blocks) + 1
-	picked := 0
-	for idx, row := range strictRows {
-		row.StrictRank = idx + 1
-		row.EligibleNow = int64(row.ExpiryHeight) <= nextHeight
-		if !row.EligibleNow {
-			continue
-		}
-		nextWeight := reap.EstimateBlueprintWeight(picked + 1)
-		if picked < reapParams.MaxInputs && (reapParams.WeightBudget <= 0 || nextWeight <= reapParams.WeightBudget) {
-			row.Picked = true
-			picked++
-		}
+	strictRows := make([]*labExpiryIndexRow, len(rows))
+	for i, scan := range preview.order {
+		row := rows[scan]
+		row.StrictRank = i + 1
+		row.EligibleNow = i < preview.eligible
+		row.Picked = i < preview.picked
+		strictRows[i] = row
 	}
 
 	detail := &labExpiryIndexDetail{
@@ -1006,8 +1041,9 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 		Limit:                  limit,
 		Returned:               len(rows),
 		TotalResults:           result.TotalResults,
-		PreviewPicked:          picked,
+		PreviewPicked:          preview.picked,
 		PreviewMaxInputs:       reapParams.MaxInputs,
+		PreviewDustMaxInputs:   reapParams.DustMaxInputs,
 		PreviewWeightBudget:    reapParams.WeightBudget,
 		ScanOrderDescription:   "expiry_height -> canonical txid string -> vout",
 		StrictOrderDescription: "expiry_height -> amount_sat -> raw hash bytes -> vout",
@@ -1022,45 +1058,59 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 }
 
 func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, count int) (*labReapDetail, error) {
-	caller := s.labNodeCaller(node)
-	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
+	if count < 1 || count > maxReapHistoryCount {
+		return nil, fmt.Errorf("block count must be between 1 and %d", maxReapHistoryCount)
+	}
+	params, err := diagnosticsNetworkParams(s.cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	bestHeight := int64(status.Chain.Blocks)
-	startHeight := bestHeight - int64(count) + 1
-	if startHeight < 0 {
-		startHeight = 0
+	ep := chaincfg.GetExpiryParams(params)
+	if ep == nil {
+		return nil, fmt.Errorf("expiry params unavailable for %s", params.Name)
 	}
-
+	caller := s.labNodeCaller(node)
+	defer caller.httpClient.CloseIdleConnections()
+	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: params.Name}).Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tip := diagnosticTip{hash: status.Chain.BestBlockHash, height: int64(status.Chain.Blocks)}
 	detail := &labReapDetail{
-		Node:           node,
-		Chain:          status.Chain,
-		Plan:           status.ReapPlan,
-		HistoryCount:   count,
-		HistoryScanned: int(bestHeight - startHeight + 1),
-		History:        []labReapBlock{},
+		Node:         node,
+		Chain:        status.Chain,
+		Plan:         status.ReapPlan,
+		HistoryCount: count,
+		History:      []labReapBlock{},
 	}
-	for height := bestHeight; height >= startHeight; height-- {
-		var hash string
-		if err := caller.Call(ctx, "getblockhash", []interface{}{height}, &hash); err != nil {
-			return nil, err
+	err = walkRecentBlocks(ctx, caller, params, tip, count, func(ref blockRef) (string, error) {
+		raw, parent, err := fetchVerboseBlock(ctx, caller, ref)
+		if err != nil {
+			return "", err
 		}
 		var block btcjson.GetBlockVerboseTxResult
-		if err := caller.Call(ctx, "getblock", []interface{}{hash, 2}, &block); err != nil {
-			return nil, err
+		if err := json.Unmarshal(raw, &block); err != nil {
+			return "", fmt.Errorf("decode transactions for %s: %w", ref.hash, err)
 		}
-		reapTxs := labReapTxsFromBlock(labBlockRawTxs(block))
-		if len(reapTxs) == 0 {
-			continue
+		txs := labBlockRawTxs(block)
+		if len(txs) == 0 {
+			return "", fmt.Errorf("missing transactions for %s", ref.hash)
 		}
-		detail.History = append(detail.History, labReapBlock{
-			Height:  block.Height,
-			Hash:    block.Hash,
-			Time:    block.Time,
-			ReapTxs: reapTxs,
-		})
+		detail.HistoryScanned++
+		if ref.height < int64(ep.EnableAtHeight) {
+			return parent, nil
+		}
+		entries, err := labReapTxsFromBlock(txs)
+		if err != nil {
+			return "", fmt.Errorf("block %s: %w", ref.hash, err)
+		}
+		if len(entries) != 0 {
+			detail.History = append(detail.History, labReapBlock{Height: ref.height, Hash: ref.hash, Time: block.Time, ReapTxs: entries})
+		}
+		return parent, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return detail, nil
 }
@@ -1074,78 +1124,82 @@ func labBlockRawTxs(block btcjson.GetBlockVerboseTxResult) []btcjson.TxRawResult
 
 func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node labNode) (*labCommitmentDetail, error) {
 	caller := s.labNodeCaller(node)
-	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer}).Snapshot(ctx)
+	defer caller.httpClient.CloseIdleConnections()
+	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}).Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	detail := &labCommitmentDetail{
-		Node:             node,
-		Chain:            status.Chain,
-		ExpiryIndex:      status.ExpiryIndex,
-		ExpiryCommitment: status.ExpiryCommitment,
-		ReapPlan:         status.ReapPlan,
-		NextHeight:       status.Chain.Blocks + 1,
-		CommitmentTipMatches: status.ExpiryCommitment.TipHash != "" &&
-			status.ExpiryCommitment.TipHash == status.Chain.BestBlockHash,
+		Node:                    node,
+		Chain:                   status.Chain,
+		ExpiryIndex:             status.ExpiryIndex,
+		ExpiryCommitment:        status.ExpiryCommitment,
+		ReapPlan:                status.ReapPlan,
+		NextHeight:              int64(status.Chain.Blocks) + 1,
+		ExpiryIndexLagAvailable: status.ExpiryIndex.HasStats(),
+		CommitmentLagAvailable:  status.ExpiryCommitment.HasTip(),
 	}
-	if status.ExpiryIndex.Available {
-		detail.ExpiryIndexLag = status.Chain.Blocks - status.ExpiryIndex.TipHeight
+	// The RPC reports a zero tip for a disabled feature. Keep the lag
+	// fields numeric for existing clients and mark missing measurements.
+	if detail.ExpiryIndexLagAvailable {
+		detail.ExpiryIndexLag = int64(status.Chain.Blocks) - int64(status.ExpiryIndex.TipHeight)
 	}
-	if status.ExpiryCommitment.Available {
-		detail.CommitmentLag = status.Chain.Blocks - status.ExpiryCommitment.TipHeight
+	if detail.CommitmentLagAvailable {
+		detail.CommitmentTipMatches = status.ExpiryCommitment.TipHash == status.Chain.BestBlockHash
+		detail.CommitmentLag = int64(status.Chain.Blocks) - int64(status.ExpiryCommitment.TipHeight)
 	}
 	return detail, nil
 }
 
-func labReapTxsFromBlock(txs []btcjson.TxRawResult) []labReapTx {
+func labReapTxsFromBlock(txs []btcjson.TxRawResult) ([]labReapTx, error) {
 	var results []labReapTx
 	for _, tx := range txs {
-		payload, markerIndex, ok := labReapMarkerPayload(tx)
-		if !ok || !strings.HasPrefix(payload, "REAP:") {
+		payload, ok := labReapMarkerPayload(tx)
+		if !ok {
 			continue
 		}
-		refundTotal := int64(0)
-		for idx, out := range tx.Vout {
-			if idx == markerIndex {
-				continue
+		var refundTotal int64
+		for i, out := range tx.Vout[:len(tx.Vout)-1] {
+			// Verbose RPC uses coin units. Round-trip through satoshis
+			// before adding to avoid silently rounding a partial unit.
+			if out.Value < 0 || out.Value > btcutil.Amount(btcutil.MaxSatoshi).ToBTC() {
+				return nil, fmt.Errorf("REAP refund out of range at output %d", i)
 			}
-			refundTotal += btcToSat(out.Value)
-		}
-		inputs := 0
-		for _, in := range tx.Vin {
-			if !in.IsCoinBase() {
-				inputs++
+			amount, err := btcutil.NewAmount(out.Value)
+			if err != nil || amount.ToBTC() != out.Value || int64(amount) > btcutil.MaxSatoshi-refundTotal {
+				return nil, fmt.Errorf("invalid REAP refund at output %d", i)
 			}
+			refundTotal += int64(amount)
 		}
 		results = append(results, labReapTx{
 			TxID:                 tx.Txid,
-			Inputs:               inputs,
+			Inputs:               len(tx.Vin),
 			Outputs:              len(tx.Vout),
 			Weight:               tx.Weight,
 			MarkerPayload:        payload,
 			RefundOutputTotalSat: refundTotal,
 		})
 	}
-	return results
+	return results, nil
 }
 
-func labReapMarkerPayload(tx btcjson.TxRawResult) (string, int, bool) {
-	for idx, out := range tx.Vout {
-		rawScript, err := hex.DecodeString(out.ScriptPubKey.Hex)
-		if err != nil {
-			continue
-		}
-		payload, ok := reap.ExtractMarkerPayload(rawScript)
-		if ok {
-			return payload, idx, true
-		}
+// Match the version and final marker output used by reap.IsLikelyREAPTx
+// directly from verbose RPC data. Coinbase transactions never spend UTXOs.
+func labReapMarkerPayload(tx btcjson.TxRawResult) (string, bool) {
+	if tx.Version != reap.REAPTxVersion || len(tx.Vin) == 0 || tx.Vin[0].IsCoinBase() || len(tx.Vout) == 0 {
+		return "", false
 	}
-	return "", -1, false
-}
-
-func btcToSat(value float64) int64 {
-	return int64(math.Round(value * 1e8))
+	marker := tx.Vout[len(tx.Vout)-1]
+	if marker.Value != 0 {
+		return "", false
+	}
+	script, err := hex.DecodeString(marker.ScriptPubKey.Hex)
+	if err != nil {
+		return "", false
+	}
+	payload, ok := reap.ExtractMarkerPayload(script)
+	return payload, ok && strings.HasPrefix(payload, "REAP:")
 }
 
 func (s *testnetLabServer) labNodeCaller(node labNode) *jsonRPCCaller {
@@ -1177,14 +1231,37 @@ func findLabNode(nodes []labNode, name string) (labNode, error) {
 	return labNode{}, fmt.Errorf("node %q not found", name)
 }
 
+// Each dashboard request reads a fresh manifest so operators can
+// correct the file without restarting the server.
+func (s *testnetLabServer) currentManifest() (*labManifest, []string, error) {
+	manifest, warnings, err := readLabManifest(s.manifestPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if name := s.cfg.NetworkName; name != "" && manifest.Network != name {
+		return nil, nil, fmt.Errorf("lab manifest network %q differs from configured network %q", manifest.Network, name)
+	}
+	names := make(map[string]bool)
+	for _, node := range manifest.Nodes {
+		if node.Name == "" || strings.TrimSpace(node.Name) != node.Name || names[node.Name] {
+			return nil, nil, fmt.Errorf("invalid or duplicate lab node name %q", node.Name)
+		}
+		names[node.Name] = true
+	}
+	return manifest, warnings, nil
+}
+
 func readLabManifest(path string) (*labManifest, []string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	var manifest labManifest
+	var manifest *labManifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, nil, err
+	}
+	if manifest == nil {
+		return nil, nil, fmt.Errorf("expected a lab manifest object, got null")
 	}
 	var warnings []string
 	if manifest.Network == "" {
@@ -1200,11 +1277,50 @@ func readLabManifest(path string) (*labManifest, []string, error) {
 	if manifest.NoBlockCriticalSeconds <= 0 {
 		manifest.NoBlockCriticalSeconds = int(defaultLabNoBlockCritical.Seconds())
 	}
-	return &manifest, warnings, nil
+	if manifest.NoBlockWarningSeconds >= manifest.NoBlockCriticalSeconds {
+		warnings = append(warnings, "no_block_warning_seconds must be lower than no_block_critical_seconds for a warning before a critical alert")
+	}
+	return manifest, warnings, nil
+}
+
+func labExpiryAlerts(name string, status *statusSnapshot, ep *chaincfg.ExpiryParams) []labAlert {
+	var alerts []labAlert
+	if status.Chain.Blocks >= ep.EnableAtHeight {
+		lag := int64(status.Chain.Blocks) - int64(status.ExpiryIndex.TipHeight)
+		switch {
+		case !status.ExpiryIndex.Available || status.ExpiryIndex.Disabled:
+			alerts = append(alerts, criticalAlert("expiryindex_unavailable", name, "expiryindex is unavailable or disabled after activation"))
+		case lag < 0:
+			alerts = append(alerts, warningAlert("expiryindex_ahead", name, fmt.Sprintf("expiryindex is ahead of the chain tip by %d blocks", -lag)))
+		case lag > 3:
+			alerts = append(alerts, criticalAlert("expiryindex_lag", name, fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
+		case lag > 1:
+			alerts = append(alerts, warningAlert("expiryindex_lag", name, fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
+		}
+	}
+	c := status.ExpiryCommitment
+	if status.Chain.Blocks >= ep.ExpiryCommitmentEnableAtHeight && (!c.Available || !c.Enabled || !c.Active) {
+		alerts = append(alerts, criticalAlert("expiry_commitment_inactive", name, "expiry commitment is unavailable or inactive after activation"))
+	}
+	return alerts
 }
 
 func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []labAlert {
 	var alerts []labAlert
+	network := snapshot.Network
+	if network == "" {
+		network = manifest.Network
+	}
+	if network == "" {
+		network = chaincfg.ObtcTestNetParams.Name
+	}
+	var ep *chaincfg.ExpiryParams
+	if params, err := diagnosticsNetworkParams(&config{NetworkName: network}); err == nil {
+		ep = chaincfg.GetExpiryParams(params)
+	}
+	if ep == nil {
+		alerts = append(alerts, criticalAlert("unknown_network", network, "expiry activation heights unavailable"))
+	}
 	warnNoBlock := int64(manifest.NoBlockWarningSeconds)
 	critNoBlock := int64(manifest.NoBlockCriticalSeconds)
 	if warnNoBlock <= 0 {
@@ -1214,6 +1330,12 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 		critNoBlock = int64(defaultLabNoBlockCritical.Seconds())
 	}
 
+	// The height spread alone cannot distinguish competing tips.
+	type sample struct {
+		name, hash string
+		reported   bool
+	}
+	tips := make(map[int32]sample)
 	for _, node := range snapshot.Nodes {
 		name := node.Node.Name
 		if name == "" {
@@ -1224,6 +1346,17 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 			continue
 		}
 		status := node.Snapshot
+		height, hash := status.Chain.Blocks, status.Chain.BestBlockHash
+		if hash != "" {
+			if first, ok := tips[height]; !ok {
+				tips[height] = sample{name: name, hash: hash}
+			} else if !first.reported && !strings.EqualFold(first.hash, hash) {
+				alerts = append(alerts, criticalAlert("node_tip_disagreement", "nodes",
+					fmt.Sprintf("%s and %s reported different tips at height %d", first.name, name, height)))
+				first.reported = true
+				tips[height] = first
+			}
+		}
 		if status.Chain.TipAgeSeconds > critNoBlock {
 			alerts = append(alerts, criticalAlert("node_stale_tip", name,
 				fmt.Sprintf("tip age %ds exceeds %ds", status.Chain.TipAgeSeconds, critNoBlock)))
@@ -1231,24 +1364,8 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 			alerts = append(alerts, warningAlert("node_slow_blocks", name,
 				fmt.Sprintf("tip age %ds exceeds %ds", status.Chain.TipAgeSeconds, warnNoBlock)))
 		}
-		if status.Chain.Blocks >= 100 {
-			if !status.ExpiryIndex.Available || status.ExpiryIndex.Disabled {
-				alerts = append(alerts, criticalAlert("expiryindex_unavailable", name,
-					"expiryindex is unavailable or disabled after activation"))
-			} else {
-				lag := status.Chain.Blocks - status.ExpiryIndex.TipHeight
-				if lag > 3 {
-					alerts = append(alerts, criticalAlert("expiryindex_lag", name,
-						fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
-				} else if lag > 1 {
-					alerts = append(alerts, warningAlert("expiryindex_lag", name,
-						fmt.Sprintf("expiryindex lags chain tip by %d blocks", lag)))
-				}
-			}
-			if !status.ExpiryCommitment.Available || !status.ExpiryCommitment.Active {
-				alerts = append(alerts, criticalAlert("expiry_commitment_inactive", name,
-					"expiry commitment is unavailable or inactive after activation"))
-			}
+		if ep != nil {
+			alerts = append(alerts, labExpiryAlerts(name, status, ep)...)
 		}
 		if status.ReapPlan.Available && status.ReapPlan.Active && status.ReapPlan.Picked > 0 {
 			alerts = append(alerts, warningAlert("reap_candidates_pending", name,
@@ -1274,7 +1391,7 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 			alerts = append(alerts, criticalAlert("wallet_unavailable", name, wallet.Error))
 			continue
 		}
-		if lag := snapshot.Summary.BestHeight - wallet.Blocks; lag > 0 {
+		if lag := int64(snapshot.Summary.BestHeight) - int64(wallet.Blocks); wallet.BlocksAvailable && lag > 0 {
 			alerts = append(alerts, warningAlert("wallet_sync_lag", name,
 				fmt.Sprintf("wallet processed height lags node tip by %d blocks", lag)))
 		}
@@ -1290,7 +1407,6 @@ func evaluateLabAlerts(snapshot *testnetLabSnapshot, manifest *labManifest) []la
 		}
 		if logSummary.Error != "" {
 			alerts = append(alerts, warningAlert("log_unavailable", name, logSummary.Error))
-			continue
 		}
 		if logSummary.CriticalCount > 0 {
 			alerts = append(alerts, criticalAlert("log_critical_pattern", name,
@@ -1321,136 +1437,6 @@ func warningAlert(code, subject, message string) labAlert {
 	return labAlert{Severity: "warning", Code: code, Subject: subject, Message: message}
 }
 
-func summarizeLabLog(spec labLog, maxLines int) labLogSummary {
-	summary := labLogSummary{Log: spec}
-	lines, err := readRecentLogLines(spec.Path, maxLines)
-	if err != nil {
-		summary.Error = err.Error()
-		return summary
-	}
-	summary.ScannedLines = len(lines)
-	for _, line := range lines {
-		lower := strings.ToLower(line)
-		if isBenignLabLogLine(lower) {
-			continue
-		}
-		switch {
-		case strings.Contains(lower, "panic") ||
-			strings.Contains(lower, "fatal") ||
-			strings.Contains(lower, "corrupt"):
-			summary.CriticalCount++
-			summary.LastError = line
-		case strings.Contains(lower, "error") ||
-			strings.Contains(lower, "failed") ||
-			strings.Contains(lower, "auth failure"):
-			summary.ErrorCount++
-			summary.LastError = line
-		case strings.Contains(lower, "warn"):
-			summary.WarningCount++
-			summary.LastWarning = line
-		}
-	}
-	return summary
-}
-
-func summarizeLabLogForMode(spec labLog, maxLines int, deferMissing bool) labLogSummary {
-	summary := summarizeLabLog(spec, maxLines)
-	if !deferMissing || summary.Error == "" {
-		return summary
-	}
-	if _, err := os.Stat(spec.Path); errors.Is(err, os.ErrNotExist) {
-		summary.Error = ""
-		summary.Deferred = true
-	}
-	return summary
-}
-
-func (s *testnetLabServer) deferMissingLogs() bool {
-	return strings.TrimSpace(os.Getenv("OBTC_LAB_LOG_FETCH_SPEC")) != ""
-}
-
-func isBenignLabLogLine(lower string) bool {
-	return strings.Contains(lower, "transport closed by client") ||
-		(strings.Contains(lower, "websocket receive error") &&
-			strings.Contains(lower, "unexpected eof"))
-}
-
-func readRecentLogLines(path string, maxLines int) ([]string, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("empty log path")
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return tailFileLines(path, maxLines)
-	}
-
-	entries, err := os.ReadDir(path)
-	if err != nil {
-		return nil, err
-	}
-	type fileInfo struct {
-		path    string
-		modTime time.Time
-	}
-	var files []fileInfo
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		files = append(files, fileInfo{
-			path:    filepath.Join(path, entry.Name()),
-			modTime: info.ModTime(),
-		})
-	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].modTime.After(files[j].modTime)
-	})
-	var lines []string
-	for _, file := range files {
-		fileLines, err := tailFileLines(file.path, maxLines-len(lines))
-		if err != nil {
-			continue
-		}
-		lines = append(lines, fileLines...)
-		if len(lines) >= maxLines {
-			break
-		}
-	}
-	return lines, nil
-}
-
-func tailFileLines(path string, maxLines int) ([]string, error) {
-	if maxLines <= 0 {
-		return nil, nil
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	var lines []string
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
-		if len(lines) > maxLines {
-			copy(lines, lines[len(lines)-maxLines:])
-			lines = lines[:maxLines]
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	return lines, nil
-}
-
 func resolveSecret(value, envName string) string {
 	if envName == "" {
 		return value
@@ -1476,21 +1462,6 @@ func newRawJSONRPCCaller(endpoint, user, pass string, timeout time.Duration, use
 	}
 }
 
-func numberAsFloat64(v interface{}) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case int:
-		return float64(n), true
-	case int32:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	default:
-		return 0, false
-	}
-}
-
 func writeIndentedJSON(w http.ResponseWriter, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
@@ -1512,23 +1483,6 @@ func sortLabSnapshot(snapshot *testnetLabSnapshot) {
 		return snapshot.Logs[i].Log.Name < snapshot.Logs[j].Log.Name
 	})
 	sort.Strings(snapshot.Warnings)
-}
-
-func (s *testnetLabServer) setLastAction(result *devnetActionResult) {
-	s.lastActionMutex.Lock()
-	defer s.lastActionMutex.Unlock()
-	s.lastAction = result
-}
-
-func (s *testnetLabServer) getLastAction() *devnetActionResult {
-	s.lastActionMutex.Lock()
-	defer s.lastActionMutex.Unlock()
-	if s.lastAction == nil {
-		return nil
-	}
-	cp := *s.lastAction
-	cp.Args = append([]string(nil), s.lastAction.Args...)
-	return &cp
 }
 
 var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doctype html>
@@ -1576,6 +1530,7 @@ var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doct
     <tr><th>Warning Alerts</th><td class="{{if gt .Snapshot.Summary.WarningAlerts 0}}warning{{else}}ok{{end}}">{{.Snapshot.Summary.WarningAlerts}}</td></tr>
   </table>
 
+  {{range .Snapshot.Warnings}}<p class="warning">{{.}}</p>{{end}}
   <h2>Alerts</h2>
   {{if .Snapshot.Alerts}}
   <table>
@@ -1595,8 +1550,8 @@ var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doct
       <td>{{if .Snapshot}}{{.Snapshot.Chain.Blocks}}{{end}}</td>
       <td>{{if .Snapshot}}{{.Snapshot.Peers.Count}}{{end}}</td>
       <td>{{if .Snapshot}}{{if .Snapshot.ExpiryIndex.Available}}{{if .Snapshot.ExpiryIndex.Disabled}}disabled{{else}}active tip {{.Snapshot.ExpiryIndex.TipHeight}}{{end}}{{else}}n/a{{end}}{{end}}</td>
-      <td>{{if .Snapshot}}{{if .Snapshot.ExpiryCommitment.Available}}{{if .Snapshot.ExpiryCommitment.Active}}active{{else}}inactive{{end}} tip {{.Snapshot.ExpiryCommitment.TipHeight}}{{else}}n/a{{end}}{{end}}</td>
-      <td>{{if .Snapshot}}{{.Snapshot.ReapPlan.Picked}}{{end}}</td>
+      <td>{{if .Snapshot}}{{with .Snapshot.ExpiryCommitment}}{{if not .Available}}n/a{{else if not .Enabled}}disabled{{else}}{{if .Active}}active{{else}}inactive{{end}} tip {{.TipHeight}}{{end}}{{end}}{{end}}</td>
+      <td>{{if .Snapshot}}{{with .Snapshot.ReapPlan}}{{if not .Available}}n/a{{else if not .Enabled}}disabled{{else}}{{.Picked}}{{end}}{{end}}{{end}}</td>
       <td><a href="/expiryindex?node={{.Node.Name}}">expiry</a> <a href="/reap?node={{.Node.Name}}">reap</a> <a href="/commitment?node={{.Node.Name}}">commitment</a></td>
       <td>{{.Error}}</td>
     </tr>
@@ -1627,8 +1582,10 @@ var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doct
   <tr><th>Name</th><th>Behavior</th><th>Healthy</th><th>Blocks</th><th>Balance</th><th>Expiry Items</th><th>Expiring</th><th>Near Expiry</th><th>Too Late Renew</th><th>Expired</th><th>Error / Warnings</th></tr>
   {{range .}}
   <tr>
-    <td>{{.Wallet.Name}}</td><td>{{.Wallet.Behavior}}</td><td>{{.Healthy}}</td><td>{{.Blocks}}</td>
-    <td>{{printf "%.8f" .Balance}}</td><td>{{.ExpiryItems}}</td><td>{{.ExpiringItems}}</td><td>{{.NearExpiryItems}}</td><td>{{.TooLateRenewItems}}</td><td>{{.ExpiredItems}}</td>
+    <td>{{.Wallet.Name}}</td><td>{{.Wallet.Behavior}}</td><td>{{.Healthy}}</td><td>{{if .BlocksAvailable}}{{.Blocks}}{{else}}unavailable{{end}}</td>
+    <td>{{if .BalanceAvailable}}{{printf "%.8f" .Balance}}{{else}}unavailable{{end}}</td>
+    {{if .ExpiryAvailable}}<td>{{.ExpiryItems}}</td><td>{{.ExpiringItems}}</td><td>{{.NearExpiryItems}}</td><td>{{.TooLateRenewItems}}</td><td>{{.ExpiredItems}}</td>
+    {{else}}<td colspan="5">unavailable</td>{{end}}
     <td>{{.Error}}{{range .Warnings}}<div class="warning">{{.}}</div>{{end}}</td>
   </tr>
 {{end}}
@@ -1687,7 +1644,7 @@ var testnetLabExpiryIndexTemplate = template.Must(template.New("testnet-lab-expi
   <h2>REAP Strict Preview</h2>
   <table>
     <tr><th>Next Block</th><td>{{.ReapPlan.Height}}</td><th>Plan Picked</th><td>{{.ReapPlan.Picked}}</td></tr>
-    <tr><th>Preview Picked</th><td>{{.PreviewPicked}}</td><th>Max Inputs</th><td>{{.PreviewMaxInputs}}</td></tr>
+    <tr><th>Preview Picked</th><td>{{.PreviewPicked}}</td><th>Normal / Dust Input Limits</th><td>{{.PreviewMaxInputs}} / {{.PreviewDustMaxInputs}}</td></tr>
     <tr><th>Weight Budget</th><td>{{.PreviewWeightBudget}}</td><th>Strict Order</th><td>{{.StrictOrderDescription}}</td></tr>
   </table>
 
@@ -1749,10 +1706,16 @@ var testnetLabReapTemplate = template.Must(template.New("testnet-lab-reap").Pars
   <h2>Current REAP Plan</h2>
   <table>
     <tr><th>Node</th><td>{{.Node.Name}}</td><th>Chain Height</th><td>{{.Chain.Blocks}}</td></tr>
+    {{if .Plan.HasPlan}}
     <tr><th>Next Height</th><td>{{.Plan.Height}}</td><th>Active</th><td>{{.Plan.Active}}</td></tr>
     <tr><th>Enabled</th><td>{{.Plan.Enabled}}</td><th>Picked</th><td>{{.Plan.Picked}}</td></tr>
     <tr><th>Tax Total</th><td>{{.Plan.TaxTotal}}</td><th>Refund Total</th><td>{{.Plan.RefundTotal}}</td></tr>
     <tr><th>Estimated Weight</th><td>{{.Plan.EstWeight}}</td><th>Marker Hash</th><td><code>{{.Plan.MarkerHash}}</code></td></tr>
+    {{else if .Plan.Available}}
+    <tr><th>REAP</th><td colspan="3">Disabled</td></tr>
+    {{else}}
+    <tr><th>REAP</th><td colspan="3">Unavailable {{.Plan.Error}}</td></tr>
+    {{end}}
     <tr><th>Reason</th><td colspan="3">{{.Plan.Reason}}</td></tr>
   </table>
 
@@ -1815,9 +1778,9 @@ var testnetLabCommitmentTemplate = template.Must(template.New("testnet-lab-commi
     <tr><th>Best Block</th><td colspan="3"><code>{{.Chain.BestBlockHash}}</code></td></tr>
     <tr><th>Enabled</th><td>{{.ExpiryCommitment.Enabled}}</td><th>Available</th><td>{{.ExpiryCommitment.Available}}</td></tr>
     <tr><th>Active</th><td>{{.ExpiryCommitment.Active}}</td><th>Active At Next Height</th><td>{{.ExpiryCommitment.ActiveAtNextHeight}}</td></tr>
-    <tr><th>Tip Height</th><td>{{.ExpiryCommitment.TipHeight}}</td><th>Commitment Lag</th><td>{{.CommitmentLag}}</td></tr>
+    <tr><th>Tip Height</th><td>{{if .CommitmentLagAvailable}}{{.ExpiryCommitment.TipHeight}}{{else}}Unavailable{{end}}</td><th>Commitment Lag</th><td>{{if .CommitmentLagAvailable}}{{.CommitmentLag}}{{else}}Unavailable{{end}}</td></tr>
     <tr><th>Enable At Height</th><td>{{.ExpiryCommitment.EnableAtHeight}}</td><th>Next Height</th><td>{{.NextHeight}}</td></tr>
-    <tr><th>Tip Hash Matches Chain</th><td>{{.CommitmentTipMatches}}</td><th>Tip Hash</th><td><code>{{.ExpiryCommitment.TipHash}}</code></td></tr>
+    <tr><th>Tip Hash Matches Chain</th><td>{{if .CommitmentLagAvailable}}{{.CommitmentTipMatches}}{{else}}Unavailable{{end}}</td><th>Tip Hash</th><td><code>{{.ExpiryCommitment.TipHash}}</code></td></tr>
     <tr><th>Root</th><td colspan="3"><code>{{.ExpiryCommitment.Root}}</code></td></tr>
     <tr><th>Error</th><td colspan="3">{{.ExpiryCommitment.Error}}</td></tr>
   </table>
@@ -1825,9 +1788,11 @@ var testnetLabCommitmentTemplate = template.Must(template.New("testnet-lab-commi
   <h2>Related State</h2>
   <table>
     <tr><th>ExpiryIndex Available</th><td>{{.ExpiryIndex.Available}}</td><th>Disabled</th><td>{{.ExpiryIndex.Disabled}}</td></tr>
-    <tr><th>ExpiryIndex Tip</th><td>{{.ExpiryIndex.TipHeight}}</td><th>ExpiryIndex Lag</th><td>{{.ExpiryIndexLag}}</td></tr>
+    <tr><th>ExpiryIndex Tip</th><td>{{if .ExpiryIndexLagAvailable}}{{.ExpiryIndex.TipHeight}}{{else}}Unavailable{{end}}</td><th>ExpiryIndex Lag</th><td>{{if .ExpiryIndexLagAvailable}}{{.ExpiryIndexLag}}{{else}}Unavailable{{end}}</td></tr>
+    {{if .ExpiryIndex.HasStats}}
     <tr><th>Total UTXOs</th><td>{{.ExpiryIndex.TotalUTXOs}}</td><th>Total Expiry Keys</th><td>{{.ExpiryIndex.TotalExpiryKeys}}</td></tr>
-    <tr><th>REAP Active</th><td>{{.ReapPlan.Active}}</td><th>REAP Picked</th><td>{{.ReapPlan.Picked}}</td></tr>
+    {{end}}
+    <tr><th>REAP Active</th><td>{{if .ReapPlan.HasPlan}}{{.ReapPlan.Active}}{{else}}Unavailable{{end}}</td><th>REAP Picked</th><td>{{if .ReapPlan.HasPlan}}{{.ReapPlan.Picked}}{{else}}Unavailable{{end}}</td></tr>
   </table>
   {{end}}
 </body>

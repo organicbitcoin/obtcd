@@ -91,8 +91,9 @@ Useful places to continue:
   [fixture vectors](REVIEW_FIXTURE_VECTORS.md)
 - **Known risks:** [known limitations](KNOWN_LIMITATIONS.md) and
   [security review checklist](SECURITY_REVIEW_CHECKLIST.md)
-- **Node or wallet operator:** [node runbook](NODE_OPERATOR_RUNBOOK.md) and
-  [wallet runbook](WALLET_OPERATOR_RUNBOOK.md)
+- **Node or wallet operator:** [node runbook](NODE_OPERATOR_RUNBOOK.md),
+  [regtest RPC examples](NODE_OPERATOR_RUNBOOK.md#reproduce-an-expiry-and-reap-sample)
+  and [wallet runbook](WALLET_OPERATOR_RUNBOOK.md)
 - **Mining reviewer:** [mining review checklist](docs/mining-review-checklist.md)
 
 ## What is implemented

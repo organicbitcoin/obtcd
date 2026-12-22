@@ -5,7 +5,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -666,12 +665,9 @@ func TestRenderRawBlockPrettyJSON(t *testing.T) {
 		t.Fatalf("add transaction: %v", err)
 	}
 
-	var buf bytes.Buffer
-	if err := block.Serialize(&buf); err != nil {
-		t.Fatalf("serialize block: %v", err)
-	}
-
-	jsonText, err := renderRawBlockPrettyJSON(hexString(buf.Bytes()))
+	caller := &fakeRPCCaller{results: map[string]any{"getblock": diagnosticRaw(block)}}
+	ref := blockRef{hash: block.BlockHash().String(), height: 1}
+	jsonText, _, err := fetchPrettyBlockJSON(context.Background(), caller, ref, devnetBlockViewModeRaw)
 	if err != nil {
 		t.Fatalf("render raw block json: %v", err)
 	}
@@ -695,16 +691,6 @@ func TestRenderRawBlockPrettyJSON(t *testing.T) {
 	}
 }
 
-func hexString(data []byte) string {
-	const hexChars = "0123456789abcdef"
-	out := make([]byte, len(data)*2)
-	for i, b := range data {
-		out[i*2] = hexChars[b>>4]
-		out[i*2+1] = hexChars[b&0x0f]
-	}
-	return string(out)
-}
-
 func makeNodeSnapshot(rpcServer string, height int32, mempool int64) *statusSnapshot {
 	return &statusSnapshot{
 		GeneratedAt: time.Now().UTC(),
@@ -725,7 +711,6 @@ func makeNodeSnapshot(rpcServer string, height int32, mempool int64) *statusSnap
 		},
 		ExpiryIndex: expiryIndexStatus{
 			Available: true,
-			Disabled:  false,
 		},
 		ExpiryCommitment: expiryCommitmentStatus{
 			Available: true,

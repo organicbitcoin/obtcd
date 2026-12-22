@@ -153,12 +153,7 @@ func newRPCDevnetDiagnosticsSource(cfg *config) devnetDiagnosticsSource {
 }
 
 func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node devnetNode, count int) (*devnetReapHistoryData, error) {
-	if count < 1 {
-		count = 1
-	}
-	if count > 200 {
-		count = 200
-	}
+	count = max(1, min(maxReapHistoryCount, count))
 
 	params, err := diagnosticsNetworkParams(s.cfg)
 	if err != nil {
@@ -193,8 +188,11 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 			BlockLink: fmt.Sprintf("/block?node=%s&hash=%s&view=raw", node.Name, block.Hash),
 		}
 
-		for _, tx := range block.Txs {
-			if !reap.IsLikelyREAPTx(tx) {
+		for i, tx := range block.Txs {
+			if block.Height < int64(expiryParams.EnableAtHeight) {
+				break
+			}
+			if i == 0 || !reap.IsLikelyREAPTx(tx) {
 				continue
 			}
 
@@ -284,10 +282,18 @@ func validateExpiryPage(result *btcjson.ListExpiringResult, start, end int32, li
 		}
 	}
 	candidates := make([]blockchain.ReapPrefixCandidate, len(rows))
+	seen := make(map[wire.OutPoint]struct{}, len(rows))
 	for i, r := range rows {
 		op, err := parseResultOutPoint(r.TxID, r.Vout)
 		if err != nil {
 			return nil, fmt.Errorf("listexpiring row %d: %w", i+1, err)
+		}
+		if _, ok := seen[op]; ok {
+			return nil, fmt.Errorf("duplicate expiry row for %s", op)
+		}
+		seen[op] = struct{}{}
+		if r.AmountSat < 0 || r.AmountSat > btcutil.MaxSatoshi {
+			return nil, fmt.Errorf("invalid expiry amount for %s", op)
 		}
 		if r.ExpiryHeight < uint64(start) || r.ExpiryHeight > uint64(end) || r.CreateHeight > uint64(tip.height) ||
 			ep.CalculateExpiryKey(int32(r.CreateHeight)) != r.ExpiryHeight || r.BlocksToExpiry != int64(r.ExpiryHeight)-tip.height {
@@ -305,39 +311,59 @@ func validateExpiryPage(result *btcjson.ListExpiringResult, start, end int32, li
 	return candidates, nil
 }
 
-// Rank all visible rows and preview only the displayed inputs eligible in
-// the next block. Earlier pages may contain higher priority inputs.
-func (report *devnetExpiryIndexData) preview(ctx context.Context, candidates []blockchain.ReapPrefixCandidate, p reap.REAPParams, activationHeight int32) error {
-	byOutPoint := make(map[wire.OutPoint]*devnetExpiryIndexRow, len(candidates))
+// Both dashboards preview the visible page using the miner's ordering
+// and input limits. Earlier pages may contain higher priority inputs.
+// The order slice maps strict positions back to the original scan rows.
+type expiryPreview struct {
+	order    []int
+	eligible int
+	picked   int
+}
+
+func previewExpiryPage(ctx context.Context, candidates []blockchain.ReapPrefixCandidate,
+	p reap.REAPParams, tip, activationHeight int32) (expiryPreview, error) {
+
+	var result expiryPreview
+	byOutPoint := make(map[wire.OutPoint]int, len(candidates))
 	for i, c := range candidates {
-		byOutPoint[c.OutPoint] = report.ScanRows[i]
+		byOutPoint[c.OutPoint] = i
 	}
 	slices.SortFunc(candidates, blockchain.CompareReapCandidates)
+	result.order = make([]int, len(candidates))
 	for i, c := range candidates {
-		row := byOutPoint[c.OutPoint]
-		row.StrictRank = i + 1
-		report.StrictRows = append(report.StrictRows, row)
+		result.order[i] = byOutPoint[c.OutPoint]
 	}
-	next := int64(report.TipHeight) + 1
+	next := int64(tip) + 1
 	if next > math.MaxInt32 || next < int64(activationHeight) {
-		return nil
+		return result, nil
 	}
 	p.DebugEnabled = false
-	eligible := 0
 	for _, c := range candidates {
 		if c.ExpiryKey > uint64(next) {
 			break
 		}
-		eligible++
+		result.eligible++
 	}
-	plan, err := reap.SelectPrefixCandidates(ctx, int32(next), candidates[:eligible], p)
+	plan, err := reap.SelectPrefixCandidates(ctx, int32(next), candidates[:result.eligible], p)
+	if err != nil {
+		return expiryPreview{}, err
+	}
+	result.picked = len(plan.Inputs)
+	return result, nil
+}
+
+func (report *devnetExpiryIndexData) preview(ctx context.Context, candidates []blockchain.ReapPrefixCandidate, p reap.REAPParams, activationHeight int32) error {
+	preview, err := previewExpiryPage(ctx, candidates, p, report.TipHeight, activationHeight)
 	if err != nil {
 		return err
 	}
-	for _, op := range plan.Inputs {
-		byOutPoint[op].Picked = true
+	for i, scan := range preview.order {
+		row := report.ScanRows[scan]
+		row.StrictRank = i + 1
+		row.Picked = i < preview.picked
+		report.StrictRows = append(report.StrictRows, row)
 	}
-	report.PreviewPicked = len(plan.Inputs)
+	report.PreviewPicked = preview.picked
 	return nil
 }
 
@@ -368,9 +394,8 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 		return nil, fmt.Errorf("end height must be greater than or equal to start height")
 	}
 
-	var result btcjson.ListExpiringResult
-	args := []any{startHeight, endHeight, limit}
-	if err := caller.Call(ctx, "listexpiring", args, &result); err != nil {
+	result, err := fetchExpiryPage(ctx, caller, startHeight, endHeight, limit)
+	if err != nil {
 		return nil, err
 	}
 	after, err := readDiagnosticTip(ctx, caller, params)
@@ -380,7 +405,7 @@ func (s *rpcDevnetDiagnosticsSource) LoadExpiryOrdering(ctx context.Context, nod
 	if tip != after {
 		return nil, fmt.Errorf("chain tip changed while loading expiry rows")
 	}
-	candidates, err := validateExpiryPage(&result, startHeight, endHeight, limit, tip, ep)
+	candidates, err := validateExpiryPage(result, startHeight, endHeight, limit, tip, ep)
 	if err != nil {
 		return nil, err
 	}
@@ -430,25 +455,11 @@ type diagnosticTip struct {
 }
 
 func readDiagnosticTip(ctx context.Context, caller rpcCaller, params *chaincfg.Params) (diagnosticTip, error) {
-	var info btcjson.GetBlockChainInfoResult
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+	info, err := readChainInfo(ctx, caller, params.Name)
+	if err != nil {
 		return diagnosticTip{}, err
 	}
-	if info.Chain != params.Name {
-		return diagnosticTip{}, fmt.Errorf("node reports chain %q, expected %q", info.Chain, params.Name)
-	}
-	return chainTipFromInfo(&info)
-}
-
-func chainTipFromInfo(info *btcjson.GetBlockChainInfoResult) (diagnosticTip, error) {
-	if info.Chain == "" || info.Blocks < 0 || len(info.BestBlockHash) != chainhash.MaxHashStringSize {
-		return diagnosticTip{}, fmt.Errorf("invalid chain tip at height %d", info.Blocks)
-	}
-	hash, err := chainhash.NewHashFromStr(info.BestBlockHash)
-	if err != nil {
-		return diagnosticTip{}, fmt.Errorf("invalid tip hash: %w", err)
-	}
-	return diagnosticTip{height: int64(info.Blocks), hash: hash.String()}, nil
+	return diagnosticTip{height: int64(info.Blocks), hash: info.BestBlockHash}, nil
 }
 
 func (s *rpcDevnetDiagnosticsSource) loadChainState(ctx context.Context, node devnetNode, params *chaincfg.Params) (*devnetChainState, error) {
@@ -700,16 +711,20 @@ func formatOutPoint(op wire.OutPoint) string {
 	return fmt.Sprintf("%s:%d", op.Hash.String(), op.Index)
 }
 
-func trimMiddle(s string, max int) string {
-	if max <= 0 || len(s) <= max {
+func trimMiddle(s string, width int) string {
+	if width <= 0 || len(s) <= width {
 		return s
 	}
-	head := max / 2
-	tail := max - head - 1
-	if tail < 0 {
-		tail = 0
+	chars := []rune(s)
+	if len(chars) <= width {
+		return s
 	}
-	return s[:head] + "..." + s[len(s)-tail:]
+	const ellipsis = "..."
+	if width <= len(ellipsis) {
+		return ellipsis[:width]
+	}
+	keep := width - len(ellipsis)
+	return string(chars[:(keep+1)/2]) + ellipsis + string(chars[len(chars)-keep/2:])
 }
 
 func maxInt64(a, b int64) int64 {
@@ -726,16 +741,18 @@ func maxDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
+const maxReapHistoryCount = 200
+
 func parseReapHistoryCount(raw string) (int, error) {
 	if strings.TrimSpace(raw) == "" {
 		return 20, nil
 	}
 	count, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
-		return 0, fmt.Errorf("block count must be an integer between 1 and 200")
+		return 0, fmt.Errorf("block count must be an integer between 1 and %d", maxReapHistoryCount)
 	}
-	if count < 1 || count > 200 {
-		return 0, fmt.Errorf("block count must be between 1 and 200")
+	if count < 1 || count > maxReapHistoryCount {
+		return 0, fmt.Errorf("block count must be between 1 and %d", maxReapHistoryCount)
 	}
 	return count, nil
 }

@@ -17,18 +17,24 @@ import (
 func main() { os.Exit(runStatus(os.Args[1:], os.Stdout, os.Stderr, http.ListenAndServe)) }
 
 func runStatus(args []string, out, errOut io.Writer, serve func(string, http.Handler) error) int {
+	printAndExit := func(message string) int {
+		if _, err := fmt.Fprintln(out, message); err != nil {
+			_, _ = fmt.Fprintln(errOut, "write output:", err)
+			return 1
+		}
+		return 0
+	}
+
 	cfg, err := loadConfig(args)
 	if err != nil {
 		if e, ok := err.(*flags.Error); ok && e.Type == flags.ErrHelp {
-			fmt.Fprintln(out, err)
-			return 0
+			return printAndExit(err.Error())
 		}
-		fmt.Fprintln(errOut, err)
+		_, _ = fmt.Fprintln(errOut, err)
 		return 2
 	}
 	if cfg.ShowVersion {
-		fmt.Fprintln(out, "obtc-status version", version())
-		return 0
+		return printAndExit("obtc-status version " + version())
 	}
 	logger := log.New(errOut, "", log.LstdFlags)
 	var handler http.Handler
@@ -66,10 +72,12 @@ func runStatus(args []string, out, errOut io.Writer, serve func(string, http.Han
 			return 1
 		}
 
+		defer rpcCaller.httpClient.CloseIdleConnections()
 		server := &statusServer{
 			collector: &statusCollector{
 				rpc:       rpcCaller,
 				rpcServer: cfg.RPCServer,
+				network:   cfg.NetworkName,
 			},
 			refresh: cfg.Refresh,
 			timeout: cfg.RPCTimeout,

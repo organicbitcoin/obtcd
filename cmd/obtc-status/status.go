@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -18,9 +19,11 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 )
 
 type rpcCaller interface {
@@ -106,11 +109,10 @@ func (c *jsonRPCCaller) Call(ctx context.Context, method string, params []interf
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
+	respBody, readErr := io.ReadAll(resp.Body)
+	if err := errors.Join(readErr, resp.Body.Close()); err != nil {
+		return fmt.Errorf("%s response: %w", method, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if len(respBody) == 0 {
@@ -178,12 +180,9 @@ type tipStatus struct {
 }
 
 type expiryIndexStatus struct {
-	Available       bool   `json:"available"`
-	Disabled        bool   `json:"disabled"`
-	TipHeight       int32  `json:"tip_height"`
-	TotalUTXOs      int    `json:"total_utxos"`
-	TotalExpiryKeys int    `json:"total_expiry_keys"`
-	Error           string `json:"error,omitempty"`
+	Available bool `json:"available"`
+	btcjson.ExpiryIndexStatsResult
+	Error string `json:"error,omitempty"`
 }
 
 type expiryCommitmentStatus struct {
@@ -212,6 +211,12 @@ type reapPlanStatus struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// These predicates describe the presence of measurements, independent of
+// activation or agreement with the sampled tip.
+func (s expiryIndexStatus) HasStats() bool    { return s.Available && !s.Disabled }
+func (s expiryCommitmentStatus) HasTip() bool { return s.Available && s.Enabled }
+func (s reapPlanStatus) HasPlan() bool        { return s.Available && s.Enabled }
+
 type statusSnapshot struct {
 	GeneratedAt      time.Time              `json:"generated_at"`
 	RPCServer        string                 `json:"rpc_server"`
@@ -228,36 +233,65 @@ type statusSnapshot struct {
 type statusCollector struct {
 	rpc       rpcCaller
 	rpcServer string
+	network   string
+}
+
+// Decode only the status fields. The full RPC result has version-dependent
+// soft fork data, and a custom decoder may reset a missing height to zero.
+type statusChainInfo struct {
+	Chain                string  `json:"chain"`
+	Blocks               int32   `json:"blocks"`
+	Headers              int32   `json:"headers"`
+	BestBlockHash        string  `json:"bestblockhash"`
+	Difficulty           float64 `json:"difficulty"`
+	MedianTime           int64   `json:"mediantime"`
+	VerificationProgress float64 `json:"verificationprogress"`
+	InitialBlockDownload bool    `json:"initialblockdownload"`
+}
+
+// Both omitted and null heights leave the invalid initial value in place.
+func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*statusChainInfo, error) {
+	info := statusChainInfo{Blocks: -1, Headers: -1}
+	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+		return nil, err
+	}
+	if info.Chain == "" || network != "" && info.Chain != network {
+		return nil, fmt.Errorf("node reports chain %q, expected %q", info.Chain, network)
+	}
+	// Older snapshots can report -1 for an unknown header height.
+	if info.Blocks < 0 || info.Headers < -1 {
+		return nil, fmt.Errorf("missing or invalid chain height")
+	}
+	hash, err := checkedBlockHash(info.BestBlockHash)
+	if err != nil {
+		return nil, fmt.Errorf("invalid chain tip: %w", err)
+	}
+	info.BestBlockHash = hash
+	return &info, nil
 }
 
 // Sample the best block on both sides of the report. A block can arrive
 // between any two RPC calls, including a reorganization at the same height.
 // Retry once within the existing request deadline.
 func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error) {
-	var info btcjson.GetBlockChainInfoResult
-	if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+	info, err := readChainInfo(ctx, c.rpc, c.network)
+	if err != nil {
 		return nil, err
 	}
 	for range 2 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if _, err := chainTipFromInfo(&info); err != nil {
-			return nil, err
-		}
-		snapshot, err := c.snapshotAtTip(ctx, &info)
+		snapshot, err := c.snapshotAtTip(ctx, info)
 		if err != nil {
 			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var after btcjson.GetBlockChainInfoResult
-		if err := c.rpc.Call(ctx, "getblockchaininfo", nil, &after); err != nil {
+		after, err := readChainInfo(ctx, c.rpc, info.Chain)
+		if err != nil {
 			return nil, err
-		}
-		if after.Chain != info.Chain {
-			return nil, fmt.Errorf("node changed networks during status collection")
 		}
 		if after.Blocks == info.Blocks && after.BestBlockHash == info.BestBlockHash &&
 			snapshot.Tips.ActiveHeight == info.Blocks && snapshot.Tips.ActiveHash == info.BestBlockHash {
@@ -268,17 +302,24 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 	return nil, fmt.Errorf("inconsistent chain tip during status collection")
 }
 
-func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.GetBlockChainInfoResult) (*statusSnapshot, error) {
+func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusChainInfo) (*statusSnapshot, error) {
 	var (
 		peerInfo    []btcjson.GetPeerInfoResult
-		mempoolInfo btcjson.GetMempoolInfoResult
-		chainTips   []*btcjson.GetChainTipsResult
+		mempoolInfo = btcjson.GetMempoolInfoResult{Size: -1, Bytes: -1}
+		chainTips   []*struct {
+			Height *int32 `json:"height"`
+			Hash   string `json:"hash"`
+			Status string `json:"status"`
+		}
 	)
 	if err := c.rpc.Call(ctx, "getpeerinfo", nil, &peerInfo); err != nil {
 		return nil, err
 	}
 	if err := c.rpc.Call(ctx, "getmempoolinfo", nil, &mempoolInfo); err != nil {
 		return nil, err
+	}
+	if mempoolInfo.Size < 0 || mempoolInfo.Bytes < 0 {
+		return nil, fmt.Errorf("missing or negative mempool counters")
 	}
 	if err := c.rpc.Call(ctx, "getchaintips", nil, &chainTips); err != nil {
 		return nil, err
@@ -288,7 +329,7 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.
 	tipTimeUnix := chainInfo.MedianTime
 	var warnings []string
 	err := c.rpc.Call(ctx, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)
-	if err == nil && header.Time > 0 && header.Hash == chainInfo.BestBlockHash && header.Height == chainInfo.Blocks {
+	if err == nil && header.Time > 0 && strings.EqualFold(header.Hash, chainInfo.BestBlockHash) && header.Height == chainInfo.Blocks {
 		tipTimeUnix = header.Time
 	} else {
 		warnings = append(warnings, "tip header unavailable or inconsistent, using median time")
@@ -357,8 +398,11 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.
 				return nil, fmt.Errorf("multiple active chain tips")
 			}
 			active = true
-			snapshot.Tips.ActiveHeight = tip.Height
-			snapshot.Tips.ActiveHash = tip.Hash
+			if tip.Height == nil || *tip.Height < 0 {
+				return nil, fmt.Errorf("missing or negative active tip height")
+			}
+			snapshot.Tips.ActiveHeight = *tip.Height
+			snapshot.Tips.ActiveHash = strings.ToLower(tip.Hash)
 		default:
 			snapshot.Tips.ForkCount++
 		}
@@ -372,27 +416,66 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *btcjson.
 	return snapshot, nil
 }
 
+// The typed RPC results store feature flags as plain booleans. Check for
+// explicit values in these small responses before decoding the full result.
+// A disabled feature may omit its activation flags.
+func (c *statusCollector) readFeature(ctx context.Context, method string, result any) error {
+	var raw json.RawMessage
+	if err := c.rpc.Call(ctx, method, nil, &raw); err != nil {
+		return err
+	}
+	var flags struct {
+		Disabled *bool `json:"disabled"`
+		Enabled  *bool `json:"enabled"`
+		Active   *bool `json:"active"`
+		Next     *bool `json:"active_at_next_height"`
+	}
+	if err := json.Unmarshal(raw, &flags); err != nil {
+		return err
+	}
+	switch {
+	case method == "getexpiryindexstats":
+		if flags.Disabled == nil {
+			return fmt.Errorf("%s: missing disabled flag", method)
+		}
+	case flags.Enabled == nil:
+		return fmt.Errorf("%s: missing enabled flag", method)
+	case *flags.Enabled && flags.Active == nil:
+		return fmt.Errorf("%s: missing active flag", method)
+	case *flags.Enabled && method == "getexpirycommitment" && flags.Next == nil:
+		return fmt.Errorf("%s: missing active_at_next_height flag", method)
+	}
+	return json.Unmarshal(raw, result)
+}
+
 func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *statusSnapshot) {
-	var expiryStats btcjson.ExpiryIndexStatsResult
-	if err := c.rpc.Call(ctx, "getexpiryindexstats", nil, &expiryStats); err != nil {
+	// An index being initialized can have a tip of -1. Counters are
+	// always present for an enabled index, including when both are zero.
+	stats := btcjson.ExpiryIndexStatsResult{TipHeight: -2, TotalUTXOs: -1, TotalExpiryKeys: -1}
+	if err := c.readFeature(ctx, "getexpiryindexstats", &stats); err != nil {
 		snapshot.ExpiryIndex.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpiryindexstats failed")
-	} else {
+	} else if stats.Disabled {
 		snapshot.ExpiryIndex.Available = true
-		snapshot.ExpiryIndex.Disabled = expiryStats.Disabled
-		snapshot.ExpiryIndex.TipHeight = expiryStats.TipHeight
-		snapshot.ExpiryIndex.TotalUTXOs = expiryStats.TotalUTXOs
-		snapshot.ExpiryIndex.TotalExpiryKeys = expiryStats.TotalExpiryKeys
-		if !expiryStats.Disabled && expiryStats.TipHeight != snapshot.Chain.Blocks {
+		snapshot.ExpiryIndex.Disabled = true
+	} else if stats.TipHeight < -1 || stats.TotalUTXOs < 0 || stats.TotalExpiryKeys < 0 {
+		snapshot.ExpiryIndex.Error = "missing or invalid expiry index counters"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
+	} else {
+		snapshot.ExpiryIndex = expiryIndexStatus{Available: true, ExpiryIndexStatsResult: stats}
+		if stats.TipHeight != snapshot.Chain.Blocks {
 			snapshot.Warnings = append(snapshot.Warnings, "expiry index height differs from chain tip")
 		}
 	}
 
 	var commitment btcjson.GetExpiryCommitmentResult
-	if err := c.rpc.Call(ctx, "getexpirycommitment", nil, &commitment); err != nil {
+	if err := c.readFeature(ctx, "getexpirycommitment", &commitment); err != nil {
 		snapshot.ExpiryCommitment.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpirycommitment failed")
-	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || commitment.TipHash != snapshot.Chain.BestBlockHash) {
+	} else if commitment.EnableAtHeight < 0 || !commitment.Enabled && (commitment.Active || commitment.ActiveAtNextHeight) {
+		snapshot.ExpiryCommitment.Error = "inconsistent expiry commitment activation"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
+	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || !strings.EqualFold(commitment.TipHash, snapshot.Chain.BestBlockHash)) {
 		snapshot.ExpiryCommitment.Error = "expiry commitment does not match the chain tip"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
 	} else {
@@ -400,16 +483,19 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ExpiryCommitment.Enabled = commitment.Enabled
 		snapshot.ExpiryCommitment.Root = commitment.Root
 		snapshot.ExpiryCommitment.TipHeight = commitment.TipHeight
-		snapshot.ExpiryCommitment.TipHash = commitment.TipHash
+		snapshot.ExpiryCommitment.TipHash = strings.ToLower(commitment.TipHash)
 		snapshot.ExpiryCommitment.EnableAtHeight = commitment.EnableAtHeight
 		snapshot.ExpiryCommitment.Active = commitment.Active
 		snapshot.ExpiryCommitment.ActiveAtNextHeight = commitment.ActiveAtNextHeight
 	}
 
 	var reapPlan btcjson.GetReapPlanResult
-	if err := c.rpc.Call(ctx, "getreapplan", nil, &reapPlan); err != nil {
+	if err := c.readFeature(ctx, "getreapplan", &reapPlan); err != nil {
 		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getreapplan failed")
+	} else if !validReapTotals(&reapPlan) {
+		snapshot.ReapPlan.Error = "inconsistent REAP activation or preview totals"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
 	} else if reapPlan.Enabled && int64(reapPlan.Height) != int64(snapshot.Chain.Blocks)+1 {
 		snapshot.ReapPlan.Error = "REAP plan does not match the next block height"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
@@ -425,6 +511,15 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ReapPlan.MarkerHash = reapPlan.MarkerHash
 		snapshot.ReapPlan.Reason = reapPlan.Reason
 	}
+}
+
+func validReapTotals(plan *btcjson.GetReapPlanResult) bool {
+	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
+		return false
+	}
+	// Avoid adding two untrusted amounts before validating the total.
+	return plan.Picked >= 0 && plan.EstWeight >= 0 && plan.TaxTotal >= 0 && plan.RefundTotal >= 0 &&
+		plan.TaxTotal <= btcutil.MaxSatoshi-plan.RefundTotal
 }
 
 type statusServer struct {
@@ -530,8 +625,13 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
   <table>
     <tr><th>Network</th><td>{{.Snapshot.Chain.Name}}</td></tr>
     <tr><th>Blocks</th><td>{{.Snapshot.Chain.Blocks}}</td></tr>
+    {{if lt .Snapshot.Chain.Headers 0}}
+    <tr><th>Headers</th><td>Unavailable</td></tr>
+    <tr><th>Header Lag</th><td>Unavailable</td></tr>
+    {{else}}
     <tr><th>Headers</th><td>{{.Snapshot.Chain.Headers}}</td></tr>
     <tr><th>Header Lag</th><td>{{.Snapshot.Chain.HeaderLag}}</td></tr>
+    {{end}}
     <tr><th>Difficulty</th><td>{{printf "%.4f" .Snapshot.Chain.Difficulty}}</td></tr>
     <tr><th>IBD</th><td>{{.Snapshot.Chain.InitialBlockDownload}}</td></tr>
     <tr><th>Best Block</th><td><code>{{.Snapshot.Chain.BestBlockHash}}</code></td></tr>
@@ -556,28 +656,39 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
   <h2>Expiry Index</h2>
   <table>
     <tr><th>Available</th><td>{{.Snapshot.ExpiryIndex.Available}}</td></tr>
+    {{if .Snapshot.ExpiryIndex.Available}}
     <tr><th>Disabled</th><td>{{.Snapshot.ExpiryIndex.Disabled}}</td></tr>
+    {{end}}
+    {{if .Snapshot.ExpiryIndex.HasStats}}
     <tr><th>Tip Height</th><td>{{.Snapshot.ExpiryIndex.TipHeight}}</td></tr>
     <tr><th>Total UTXOs</th><td>{{.Snapshot.ExpiryIndex.TotalUTXOs}}</td></tr>
     <tr><th>Total Expiry Keys</th><td>{{.Snapshot.ExpiryIndex.TotalExpiryKeys}}</td></tr>
+    {{end}}
     <tr><th>Error</th><td>{{.Snapshot.ExpiryIndex.Error}}</td></tr>
   </table>
 
   <h2>Expiry Commitment</h2>
   <table>
     <tr><th>Available</th><td>{{.Snapshot.ExpiryCommitment.Available}}</td></tr>
+    {{if .Snapshot.ExpiryCommitment.Available}}
     <tr><th>Enabled</th><td>{{.Snapshot.ExpiryCommitment.Enabled}}</td></tr>
+    {{end}}
+    {{if .Snapshot.ExpiryCommitment.HasTip}}
     <tr><th>Tip Height</th><td>{{.Snapshot.ExpiryCommitment.TipHeight}}</td></tr>
     <tr><th>Active</th><td>{{.Snapshot.ExpiryCommitment.Active}}</td></tr>
     <tr><th>Active At Next Height</th><td>{{.Snapshot.ExpiryCommitment.ActiveAtNextHeight}}</td></tr>
     <tr><th>Root</th><td><code>{{.Snapshot.ExpiryCommitment.Root}}</code></td></tr>
+    {{end}}
     <tr><th>Error</th><td>{{.Snapshot.ExpiryCommitment.Error}}</td></tr>
   </table>
 
   <h2>REAP Plan</h2>
   <table>
     <tr><th>Available</th><td>{{.Snapshot.ReapPlan.Available}}</td></tr>
+    {{if .Snapshot.ReapPlan.Available}}
     <tr><th>Enabled</th><td>{{.Snapshot.ReapPlan.Enabled}}</td></tr>
+    {{end}}
+    {{if .Snapshot.ReapPlan.HasPlan}}
     <tr><th>Active</th><td>{{.Snapshot.ReapPlan.Active}}</td></tr>
     <tr><th>Next Height</th><td>{{.Snapshot.ReapPlan.Height}}</td></tr>
     <tr><th>Picked</th><td>{{.Snapshot.ReapPlan.Picked}}</td></tr>
@@ -585,6 +696,7 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
     <tr><th>Refund Total</th><td>{{.Snapshot.ReapPlan.RefundTotal}}</td></tr>
     <tr><th>Estimated Weight</th><td>{{.Snapshot.ReapPlan.EstWeight}}</td></tr>
     <tr><th>Marker Hash</th><td><code>{{.Snapshot.ReapPlan.MarkerHash}}</code></td></tr>
+    {{end}}
     <tr><th>Reason</th><td>{{.Snapshot.ReapPlan.Reason}}</td></tr>
     <tr><th>Error</th><td>{{.Snapshot.ReapPlan.Error}}</td></tr>
   </table>

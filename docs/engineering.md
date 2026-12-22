@@ -72,6 +72,9 @@ repositories in the parameter report. For broader coverage see
 [consensus tests](../CONSENSUS_TEST_COVERAGE.md)
 and [wallet tests](https://github.com/organicbitcoin/obtcwallet/blob/master/WALLET_LIFECYCLE_TESTS.md).
 Root-module tests do not automatically traverse nested Go modules.
+See the [operator validation guide](../scripts/validation/README.md) for
+the separate expiry and replay tests. The [status dashboard guide](../cmd/obtc-status/README.md)
+explains the health endpoints and how to verify them with a temporary node.
 
 ### Regression and performance review
 

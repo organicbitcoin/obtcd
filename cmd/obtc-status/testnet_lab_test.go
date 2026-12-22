@@ -71,9 +71,10 @@ func TestEvaluateLabAlertsDetectsWalletSyncLag(t *testing.T) {
 		Summary: labSummary{BestHeight: 120},
 		UserWallets: []labWalletSnapshot{
 			{
-				Wallet:  labWallet{Name: "w-passive"},
-				Healthy: true,
-				Blocks:  118,
+				Wallet:          labWallet{Name: "w-passive"},
+				Healthy:         true,
+				Blocks:          118,
+				BlocksAvailable: true,
 			},
 		},
 	}
@@ -240,6 +241,8 @@ func TestResolveLabActionValidatesScriptArgs(t *testing.T) {
 }
 
 func TestTestnetLabDetailRoutes(t *testing.T) {
+	// With a 144-block window an output created at height 1 expires
+	// just after the tip at height 144.
 	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     json.RawMessage   `json:"id"`
@@ -254,9 +257,9 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 		case "getblockchaininfo":
 			result = map[string]interface{}{
 				"chain":                "obtctestnet",
-				"blocks":               120,
-				"headers":              120,
-				"bestblockhash":        "0000000000000000000000000000000000000000000000000000000000000120",
+				"blocks":               144,
+				"headers":              144,
+				"bestblockhash":        "0000000000000000000000000000000000000000000000000000000000000144",
 				"difficulty":           1,
 				"mediantime":           int64(1700000000),
 				"verificationprogress": 1,
@@ -268,22 +271,22 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 			result = map[string]interface{}{"size": 0, "bytes": 0}
 		case "getchaintips":
 			result = []map[string]interface{}{{
-				"height":    120,
-				"hash":      "0000000000000000000000000000000000000000000000000000000000000120",
+				"height":    144,
+				"hash":      "0000000000000000000000000000000000000000000000000000000000000144",
 				"branchlen": 0,
 				"status":    "active",
 			}}
 		case "getblockheader":
 			result = map[string]interface{}{
-				"hash":          "0000000000000000000000000000000000000000000000000000000000000120",
-				"height":        120,
+				"hash":          "0000000000000000000000000000000000000000000000000000000000000144",
+				"height":        144,
 				"confirmations": 1,
 				"time":          time.Now().Unix(),
 			}
 		case "getexpiryindexstats":
 			result = map[string]interface{}{
 				"disabled":          false,
-				"tip_height":        120,
+				"tip_height":        144,
 				"total_utxos":       42,
 				"total_expiry_keys": 7,
 				"network_params": map[string]interface{}{
@@ -297,15 +300,15 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 			result = map[string]interface{}{
 				"enabled":               true,
 				"root":                  "abc123",
-				"tip_height":            120,
-				"tip_hash":              "0000000000000000000000000000000000000000000000000000000000000120",
+				"tip_height":            144,
+				"tip_hash":              "0000000000000000000000000000000000000000000000000000000000000144",
 				"enable_at_height":      100,
 				"active":                true,
 				"active_at_next_height": true,
 			}
 		case "getreapplan":
 			result = map[string]interface{}{
-				"height":       121,
+				"height":       145,
 				"enabled":      true,
 				"active":       true,
 				"picked":       1,
@@ -316,29 +319,31 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 			}
 		case "listexpiring":
 			result = map[string]interface{}{
-				"start_height":  120,
-				"end_height":    264,
+				"start_height":  144,
+				"end_height":    288,
 				"total_results": 1,
 				"expiring_utxos": []map[string]interface{}{{
 					"txid":             "00000000000000000000000000000000000000000000000000000000000000aa",
 					"vout":             0,
-					"expiry_height":    121,
+					"expiry_height":    145,
 					"create_height":    1,
 					"blocks_to_expiry": 1,
 					"amount_sat":       100,
 				}},
 			}
 		case "getblockhash":
-			result = "0000000000000000000000000000000000000000000000000000000000000120"
+			result = "0000000000000000000000000000000000000000000000000000000000000144"
 		case "getblock":
 			result = map[string]interface{}{
-				"hash":          "0000000000000000000000000000000000000000000000000000000000000120",
-				"height":        120,
-				"confirmations": 1,
-				"time":          time.Now().Unix(),
+				"hash":              "0000000000000000000000000000000000000000000000000000000000000144",
+				"height":            144,
+				"confirmations":     1,
+				"time":              time.Now().Unix(),
+				"previousblockhash": strings.Repeat("b", 64),
 				"rawtx": []map[string]interface{}{{
-					"txid":   "reap-tx",
-					"weight": 700,
+					"txid":    "reap-tx",
+					"version": 3,
+					"weight":  700,
 					"vin": []map[string]interface{}{{
 						"txid": "expired-utxo",
 						"vout": 0,
@@ -356,7 +361,7 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 							"value": 0,
 							"n":     1,
 							"scriptPubKey": map[string]interface{}{
-								"hex":  "6a0e524541503a3132303a313a616263",
+								"hex":  "6a0e524541503a3134343a313a616263",
 								"type": "nulldata",
 							},
 						},
@@ -430,7 +435,7 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 	if len(reapDetail.History) != 1 || len(reapDetail.History[0].ReapTxs) != 1 {
 		t.Fatalf("expected rawtx REAP history, got %+v", reapDetail.History)
 	}
-	if got := reapDetail.History[0].ReapTxs[0].MarkerPayload; got != "REAP:120:1:abc" {
+	if got := reapDetail.History[0].ReapTxs[0].MarkerPayload; got != "REAP:144:1:abc" {
 		t.Fatalf("unexpected marker payload %q", got)
 	}
 }
