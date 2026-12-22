@@ -84,6 +84,8 @@ func TestCanceledAddressLookup(t *testing.T) {
 			done := make(chan struct{})
 			go func() { cm.NewConnReq(); close(done) }()
 			m := waitForConnEvent(t, cm.requests).(registerPending)
+			require.True(t, cm.acceptRequest(m.c))
+			require.NotZero(t, m.c.ID())
 			var want int32
 			if event == "before lookup" {
 				m.c.updateState(ConnCanceled)

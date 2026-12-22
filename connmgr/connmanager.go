@@ -368,14 +368,9 @@ out:
 			switch msg := req.(type) {
 
 			case registerPending:
-				connReq := msg.c
-				connReq.stateMtx.Lock()
-				if connReq.state != ConnCanceled {
-					connReq.owner = cm.quit
-					connReq.registered = true
-					pending[connReq.ID()] = connReq
+				if cm.acceptRequest(msg.c) {
+					pending[msg.c.ID()] = msg.c
 				}
-				connReq.stateMtx.Unlock()
 				close(msg.done)
 
 			case *retryRequest:
@@ -498,29 +493,35 @@ out:
 	cm.wg.Done()
 }
 
+// acceptRequest publishes the ID only when the owner of the pending
+// table accepts a request. Before Start this runs under lifecycleMu.
+// Afterwards only the connection handler assigns IDs.
+func (cm *ConnManager) acceptRequest(c *ConnReq) bool {
+	c.stateMtx.Lock()
+	defer c.stateMtx.Unlock()
+	if atomic.LoadInt32(&cm.stop) != 0 || c.state == ConnCanceled {
+		c.state, c.dialing = ConnCanceled, false
+		return false
+	}
+	cm.nextID++
+	c.owner, c.registered = cm.quit, true
+	atomic.StoreUint64(&c.id, cm.nextID)
+	return true
+}
+
 // register reserves an ID before resolving the address or dialing. Both
 // operations can block, so the handler must be able to cancel them first.
 func (cm *ConnManager) register(c *ConnReq) bool {
 	reg := registerPending{c: c, done: make(chan struct{})}
 	cm.lifecycleMu.Lock()
-	c.stateMtx.Lock()
-	if atomic.LoadInt32(&cm.stop) != 0 || c.state == ConnCanceled {
-		c.state, c.dialing = ConnCanceled, false
-		c.stateMtx.Unlock()
-		cm.lifecycleMu.Unlock()
-		return false
-	}
-
-	// Before Start the manager owns registrations directly. Start moves
-	// only the live requests into the handler's pending map.
-	cm.nextID++
 	started := cm.started
 	if !started {
-		c.owner, c.registered = cm.quit, true
-		cm.initial[cm.nextID] = reg
+		if !cm.acceptRequest(c) {
+			cm.lifecycleMu.Unlock()
+			return false
+		}
+		cm.initial[c.ID()] = reg
 	}
-	atomic.StoreUint64(&c.id, cm.nextID)
-	c.stateMtx.Unlock()
 	cm.lifecycleMu.Unlock()
 
 	if started {

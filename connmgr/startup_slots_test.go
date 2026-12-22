@@ -98,3 +98,31 @@ func TestStartupRemovalByID(t *testing.T) {
 		})
 	}
 }
+
+// Hold a running registration between handoff and acceptance. A caller
+// must never see an ID while a Remove(id) could still reach an empty
+// slot ahead of the registration.
+func TestPendingIDPublication(t *testing.T) {
+	var dials atomic.Int32
+	cm, err := New(&Config{Dial: func(addr net.Addr) (net.Conn, error) {
+		dials.Add(1)
+		return mockDialer(addr)
+	}})
+	require.NoError(t, err)
+	defer cm.Stop()
+	// Act as the handler for the first message so the test controls
+	// precisely when registration completes.
+	cm.started = true
+	c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}}
+	returned := make(chan struct{})
+	go func() { cm.Connect(c); close(returned) }()
+	reg := waitForConnEvent(t, cm.requests).(registerPending)
+	require.Same(t, c, reg.c)
+	cm.RemoveRequest(c)
+	require.False(t, cm.acceptRequest(c))
+	close(reg.done)
+	waitForConnEvent(t, returned)
+	require.Zero(t, c.ID())
+	require.Equal(t, ConnCanceled, c.State())
+	require.Zero(t, dials.Load())
+}
