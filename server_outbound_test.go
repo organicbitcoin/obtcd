@@ -6,7 +6,13 @@ package main
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/addrmgr"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/wire"
 
 	"github.com/stretchr/testify/require"
 )
@@ -66,4 +72,93 @@ func TestOutboundAddressOwnsIP(t *testing.T) {
 	require.NoError(t, err)
 	ip[3]++
 	require.Equal(t, "127.0.0.1:18555", dst.String())
+}
+
+func TestOutboundAddressSelection(t *testing.T) {
+	// Exactly one routable record makes the selection deterministic. No
+	// resolver or network connection is involved in this test.
+	for _, tc := range []struct {
+		name                    string
+		port                    uint16
+		recent, busy            bool
+		stopBefore, stopOnReply bool
+		queries                 int
+		accept                  bool
+	}{
+		{name: "default port", port: 18555, queries: 1, accept: true},
+		{name: "recent", port: 18555, recent: true, queries: 31, accept: true},
+		{name: "alternate port", port: 65535, queries: 51, accept: true},
+		{name: "occupied", port: 18555, busy: true, queries: 100},
+		{name: "unusable port", port: 0},
+		{name: "stopping", port: 18555, stopBefore: true},
+		{name: "last reply", port: 18555, stopOnReply: true, queries: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &server{
+				quit: make(chan struct{}), query: make(chan interface{}),
+				addrManager: addrmgr.New(t.TempDir(), nil),
+				chainParams: &chaincfg.Params{DefaultPort: "18555"},
+			}
+			_, err := s.newOutboundAddress()
+			require.Error(t, err)
+			na := wire.NetAddressV2FromBytes(time.Now(), wire.SFNodeNetwork, net.IPv4(8, 8, 0, 1), tc.port)
+			s.addrManager.AddAddress(na, na)
+			if tc.recent {
+				s.addrManager.Attempt(na)
+			}
+			ka := s.addrManager.GetAddress()
+			require.NotNil(t, ka)
+			last := ka.LastAttempt()
+			stop := func() {
+				atomic.StoreInt32(&s.shutdown, 1)
+				close(s.quit)
+			}
+			if tc.stopBefore {
+				stop()
+			}
+
+			type result struct {
+				addr net.Addr
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				addr, err := s.newOutboundAddress()
+				done <- result{addr, err}
+			}()
+			queries := 0
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			for {
+				select {
+				case raw := <-s.query:
+					q := raw.(getOutboundGroup)
+					queries++
+					require.Equal(t, addrmgr.GroupKey(na), q.key)
+					if tc.stopOnReply && queries == 1 {
+						stop()
+					}
+					if tc.busy {
+						q.reply <- 1
+					} else {
+						q.reply <- 0
+					}
+				case got := <-done:
+					require.Equal(t, tc.queries, queries)
+					if !tc.accept {
+						require.Error(t, got.err)
+						require.Nil(t, got.addr)
+						require.Equal(t, last, ka.LastAttempt())
+						return
+					}
+					require.NoError(t, got.err)
+					require.Equal(t, addrmgr.NetAddressKey(na), got.addr.String())
+					require.False(t, ka.LastAttempt().IsZero())
+					return
+				case <-timer.C:
+					t.Fatal("address selection did not finish")
+				}
+			}
+		})
+	}
 }

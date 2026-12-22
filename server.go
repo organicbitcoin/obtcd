@@ -3050,45 +3050,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	// network.
 	var newAddressFunc func() (net.Addr, error)
 	if !cfg.SimNet && len(cfg.ConnectPeers) == 0 {
-		newAddressFunc = func() (net.Addr, error) {
-			for tries := 0; tries < 100; tries++ {
-				addr := s.addrManager.GetAddress()
-				if addr == nil {
-					break
-				}
-
-				// Address will not be invalid, local or unroutable
-				// because addrmanager rejects those on addition.
-				// Just check that we don't already have an address
-				// in the same group so that we are not connecting
-				// to the same network segment at the expense of
-				// others.
-				key := addrmgr.GroupKey(addr.NetAddress())
-				if s.OutboundGroupCount(key) != 0 {
-					continue
-				}
-
-				// only allow recent nodes (10mins) after we failed 30
-				// times
-				if tries < 30 && time.Since(addr.LastAttempt()) < 10*time.Minute {
-					continue
-				}
-
-				// allow nondefault ports after 50 failed tries.
-				if tries < 50 && fmt.Sprintf("%d", addr.NetAddress().Port) !=
-					activeNetParams.DefaultPort {
-					continue
-				}
-
-				// Mark an attempt for the valid address.
-				s.addrManager.Attempt(addr.NetAddress())
-
-				addrString := addrmgr.NetAddressKey(addr.NetAddress())
-				return addrStringToNetAddr(addrString)
-			}
-
-			return nil, errors.New("no valid connect address")
-		}
+		newAddressFunc = s.newOutboundAddress
 	}
 
 	// Create a connection manager.
@@ -3256,6 +3218,49 @@ func initListeners(amgr *addrmgr.AddrManager, listenAddrs []string, services wir
 	}
 
 	return listeners, nat, nil
+}
+
+// newOutboundAddress selects an automatic connection target, preserving
+// group diversity and gradually relaxing recency and port preferences.
+func (s *server) newOutboundAddress() (net.Addr, error) {
+	for tries := 0; tries < 100; tries++ {
+		if atomic.LoadInt32(&s.shutdown) != 0 {
+			break
+		}
+		addr := s.addrManager.GetAddress()
+		if addr == nil {
+			break
+		}
+
+		// Check group diversity first. The peer handler can exit while
+		// the query is outstanding, which also yields a count of zero.
+		na := addr.NetAddress()
+		if na.Port == 0 || s.OutboundGroupCount(addrmgr.GroupKey(na)) != 0 {
+			continue
+		}
+		if atomic.LoadInt32(&s.shutdown) != 0 {
+			break
+		}
+
+		// Allow recently tried nodes after 30 misses, and alternate
+		// ports after 50 misses.
+		if tries < 30 && time.Since(addr.LastAttempt()) < 10*time.Minute {
+			continue
+		}
+		if tries < 50 && strconv.Itoa(int(na.Port)) != s.chainParams.DefaultPort {
+			continue
+		}
+
+		// An unusable destination should not affect the retry history.
+		target, err := addrStringToNetAddr(addrmgr.NetAddressKey(na))
+		if err != nil {
+			return nil, err
+		}
+		s.addrManager.Attempt(na)
+		return target, nil
+	}
+
+	return nil, errors.New("no valid connect address")
 }
 
 // addrStringToNetAddr takes an address in the form of 'host:port' and returns
