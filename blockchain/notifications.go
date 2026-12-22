@@ -49,9 +49,10 @@ func (n NotificationType) String() string {
 	return fmt.Sprintf("Unknown Notification Type (%d)", int(n))
 }
 
-// Notification defines notification that is sent to the caller via the callback
-// function provided during the call to New and consists of a notification type
-// as well as associated data that depends on the type as follows:
+// Notification describes an event delivered by Subscribe or SubscribeWithCancel.
+// Each callback receives its own notification. The underlying block is shared
+// and must be treated as read-only.
+//
 //   - NTBlockAccepted:     *btcutil.Block
 //   - NTBlockConnected:    *btcutil.Block
 //   - NTBlockDisconnected: *btcutil.Block
@@ -116,7 +117,7 @@ func (s *NotificationSubscription) Cancel() <-chan struct{} {
 	return s.done
 }
 
-func (s *NotificationSubscription) deliver(n *Notification) {
+func (s *NotificationSubscription) deliver(n Notification) {
 	s.mu.Lock()
 	callback := s.callback
 	if callback == nil {
@@ -134,7 +135,7 @@ func (s *NotificationSubscription) deliver(n *Notification) {
 		}
 		s.mu.Unlock()
 	}()
-	callback(n)
+	callback(&n)
 }
 
 // sendNotification takes a snapshot of the subscriber list. Each
@@ -145,6 +146,6 @@ func (b *BlockChain) sendNotification(typ NotificationType, data interface{}) {
 	list := b.notifications
 	b.notificationsLock.RUnlock()
 	for _, subscriber := range list {
-		subscriber.deliver(&n)
+		subscriber.deliver(n)
 	}
 }

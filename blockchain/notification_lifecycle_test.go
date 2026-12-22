@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/stretchr/testify/require"
 )
 
@@ -168,4 +170,28 @@ func TestConcurrentNotificationRegistration(t *testing.T) {
 	group.Wait()
 	require.EqualValues(t, 4*rounds, permanent.Load())
 	require.Len(t, chain.notifications, 1)
+}
+
+// A callback can retain its notification for asynchronous delivery. Reusing
+// that envelope for another subscriber lets one consumer alter the other's
+// type and payload, even though neither changes the block itself.
+func TestNotificationIndependentDelivery(t *testing.T) {
+	chain := &BlockChain{}
+	block := btcutil.NewBlock(chaincfg.ObtcRegTestParams.GenesisBlock)
+	var first, second, third *Notification
+	chain.Subscribe(func(n *Notification) {
+		first = n
+		n.Type = NTBlockDisconnected
+		n.Data = nil
+	})
+	chain.Subscribe(func(n *Notification) { second = n })
+	chain.Subscribe(func(n *Notification) { third = n })
+	chain.sendNotification(NTBlockConnected, block)
+	require.NotSame(t, first, second)
+	require.NotSame(t, second, third)
+	require.Equal(t, NTBlockConnected, second.Type)
+	require.Same(t, block, second.Data)
+	second.Data = nil
+	require.Equal(t, NTBlockConnected, third.Type)
+	require.Same(t, block, third.Data)
 }
