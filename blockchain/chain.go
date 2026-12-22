@@ -739,11 +739,12 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 }
 
 // disconnectBlock handles disconnecting the passed node/block from the end of
-// the main (best) chain.
+// the main (best) chain. The journal must be the one used by
+// disconnectTransactions, including any recovered legacy output metadata.
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
-	view *UtxoViewpoint, updates branchUpdates) error {
+	view *UtxoViewpoint, stxos []SpentTxOut, updates branchUpdates) error {
 	// Make sure the node being disconnected is the end of the best chain.
 	if !node.hash.IsEqual(&b.bestChain.Tip().hash) {
 		return AssertError("disconnectBlock must be called with the " +
@@ -807,13 +808,6 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
 		// entails restoring all of the utxos spent and removing the new
 		// ones created by the block.
 		err = dbPutUtxoView(dbTx, view)
-		if err != nil {
-			return err
-		}
-
-		// Before we delete the spend journal entry for this back,
-		// we'll fetch it as is so the indexers can utilize if needed.
-		stxos, err := dbFetchSpendJournalEntry(dbTx, block)
 		if err != nil {
 			return err
 		}
@@ -942,9 +936,8 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 
 		// Update the view to unspend all of the spent txos and remove
 		// the utxos created by the block.
-		err = view.disconnectTransactions(
-			b.db, block, detachSpentTxOuts[i],
-		)
+		stxos := detachSpentTxOuts[i]
+		err = view.disconnectTransactions(b.db, block, stxos)
 		if err != nil {
 			return err
 		}
@@ -956,7 +949,7 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 		if n == invalidate {
 			updates = b.branchStatuses(n, b.index.InactiveTips(b.bestChain), true)
 		}
-		err = b.disconnectBlock(n, block, view, updates)
+		err = b.disconnectBlock(n, block, view, stxos, updates)
 		if err != nil {
 			return err
 		}

@@ -219,27 +219,36 @@ func (c upgradeStopCursor) Delete() error {
 	return nil
 }
 
-func TestUTXOUpgradeRestart(t *testing.T) {
-	params := chaincfg.RegressionNetParams
+// restartableUTXODB reopens the same files with fresh database handles
+// and leaves the final close to test cleanup.
+func restartableUTXODB(t *testing.T, network wire.BitcoinNet) (database.DB, func() database.DB) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "state")
-	db, err := database.Create(testDbType, path, params.Net)
+	db, err := database.Create(testDbType, path, network)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if db != nil {
 			require.NoError(t, db.Close())
 		}
 	})
+	reopen := func() database.DB {
+		t.Helper()
+		require.NoError(t, db.Close())
+		db, err = database.Open(testDbType, path, network)
+		require.NoError(t, err)
+		return db
+	}
+	return db, reopen
+}
+
+func TestUTXOUpgradeRestart(t *testing.T) {
+	params := chaincfg.RegressionNetParams
+	db, reopen := restartableUTXODB(t, params.Net)
 	start := func() *BlockChain {
 		t.Helper()
 		b, err := New(&Config{DB: db, ChainParams: &params, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
 		require.NoError(t, err)
 		return b
-	}
-	reopen := func() {
-		t.Helper()
-		require.NoError(t, db.Close())
-		db, err = database.Open(testDbType, path, params.Net)
-		require.NoError(t, err)
 	}
 
 	// Build a real chain. Capture its current rows as the byte-for-byte
@@ -269,14 +278,14 @@ func TestUTXOUpgradeRestart(t *testing.T) {
 		legacy[string(hash[:])] = append([]byte{1, byte(h), 3}, current[1:]...)
 	}
 	installUpgradeState(t, db, upgradeState{legacy: legacy})
-	reopen()
+	db = reopen()
 
 	stop := make(chan struct{})
 	interrupted, err := New(&Config{DB: upgradeStopDB{db, stop}, ChainParams: &params,
 		TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20, Interrupt: stop})
 	require.ErrorIs(t, err, errInterruptRequested)
 	require.Nil(t, interrupted)
-	reopen()
+	db = reopen()
 	partial := readUpgradeState(t, db)
 	require.Equal(t, []byte{1, 0, 0, 0}, partial.version)
 	require.Len(t, partial.legacy, len(coins)-1)
@@ -289,7 +298,7 @@ func TestUTXOUpgradeRestart(t *testing.T) {
 	// The first startup resumes. The second uses the migrated schema.
 	for i := 0; i < 2; i++ {
 		if i != 0 {
-			reopen()
+			db = reopen()
 		}
 		b = start()
 		require.Equal(t, want, readUpgradeState(t, db))

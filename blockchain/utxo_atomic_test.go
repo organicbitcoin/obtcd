@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain/internal/testhelper"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
@@ -78,20 +79,19 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 		{"post-commit", true, BFNone, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			chain, params, done := utxoCacheTestChain("TestUtxoCacheAbortBlock" + tc.name)
+			chain, _, done := utxoCacheTestChain("TestUtxoCacheAbortBlock" + tc.name)
 			defer done()
 			cache := chain.utxoCache
-			original := outpointFromInt(50)
-			unrelated := outpointFromInt(51)
-			for _, op := range []wire.OutPoint{original, unrelated} {
-				require.NoError(t, cache.addTxOut(op, wire.NewTxOut(100, []byte{0x51}), false, 0))
-			}
+			parent := splitCoinbaseFixture(t, chain)
+			origin := parent.MsgBlock().Transactions[0].TxHash()
+			original := wire.OutPoint{Hash: origin, Index: 0}
+			unrelated := wire.OutPoint{Hash: origin, Index: 1}
 			if tc.disk {
 				require.NoError(t, chain.FlushUtxoCache(FlushRequired))
 			}
-			cb := params.GenesisBlock.Transactions[0].Copy()
-			cb.TxIn[0].SignatureScript = []byte{1, 1}
-			cb.TxOut[0].PkScript = []byte{0x51}
+			next, _, err := newBlock(chain, parent, nil)
+			require.NoError(t, err)
+			cb := next.MsgBlock().Transactions[0]
 			makeSpend := func(prev wire.OutPoint, n int64) *wire.MsgTx {
 				tx := wire.NewMsgTx(1)
 				tx.AddTxIn(wire.NewTxIn(&prev, nil, nil))
@@ -100,13 +100,13 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 			}
 			a := makeSpend(original, 90)
 			b := makeSpend(wire.OutPoint{Hash: a.TxHash()}, 80)
-			header := params.GenesisBlock.Header
-			header.PrevBlock = *params.GenesisHash
-			header.Nonce++
-			msg := &wire.MsgBlock{Header: header, Transactions: []*wire.MsgTx{cb, a, b}}
+			msg := next.MsgBlock()
+			msg.Transactions = append(msg.Transactions, a, b)
+			msg.Header.MerkleRoot = calcMerkleRoot(msg.Transactions)
+			require.True(t, testhelper.SolveBlock(&msg.Header))
 			block := btcutil.NewBlock(msg)
-			block.SetHeight(1)
-			node := newBlockNode(&header, chain.bestChain.Tip())
+			block.SetHeight(parent.Height() + 1)
+			node := newBlockNode(&msg.Header, chain.bestChain.Tip())
 			chain.index.AddNode(node)
 			require.NoError(t, chain.db.Update(func(tx database.Tx) error { return tx.StoreBlock(block) }))
 			fail := new(abortingIndex)
@@ -121,6 +121,10 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 			require.Len(t, fail.spent, 2)
 			require.Equal(t, int64(100), fail.spent[0].Amount)
 			require.Equal(t, int64(90), fail.spent[1].Amount)
+			require.Equal(t, parent.Height(), fail.spent[0].Height)
+			require.True(t, fail.spent[0].IsCoinBase)
+			require.Equal(t, block.Height(), fail.spent[1].Height)
+			require.False(t, fail.spent[1].IsCoinBase)
 			assertCoins := func(connected bool) {
 				t.Helper()
 				for op, live := range map[wire.OutPoint]bool{
@@ -132,7 +136,7 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 					require.Equal(t, live, e != nil && !e.IsSpent(), "outpoint %v", op)
 				}
 			}
-			require.Equal(t, *params.GenesisHash, chain.BestSnapshot().Hash)
+			require.Equal(t, *parent.Hash(), chain.BestSnapshot().Hash)
 			assertCoins(false)
 			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
 			require.NoError(t, assertNbEntriesOnDisk(chain, 2))
@@ -148,7 +152,7 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 				cache.db = chain.db
 				cache.maxTotalMemoryUsage = limit
 				require.ErrorIs(t, err, errTestIndexAbort)
-				require.Equal(t, *params.GenesisHash, cache.lastFlushHash)
+				require.Equal(t, *parent.Hash(), cache.lastFlushHash)
 				require.NoError(t, assertNbEntriesOnDisk(chain, 2))
 			} else {
 				require.NoError(t, connect())
@@ -163,7 +167,7 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 			disconnect := func() error {
 				chain.chainLock.Lock()
 				defer chain.chainLock.Unlock()
-				return chain.disconnectBlock(node, block, view, nil)
+				return chain.disconnectBlock(node, block, view, journal, nil)
 			}
 			chain.indexManager = fail
 			require.ErrorIs(t, disconnect(), errTestIndexAbort)
