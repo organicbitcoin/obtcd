@@ -64,3 +64,20 @@ func TestRotatedLogReadErrors(t *testing.T) {
 		t.Errorf("read past requested window: %+v", s)
 	}
 }
+
+func TestLabLogNodeSeverityCodes(t *testing.T) {
+	// Actual btclog tags can appear without a corresponding English keyword.
+	path := writeLabLog(t, t.TempDir(), "node.log", strings.Join([]string{
+		"2026-01-01 10:11:12.123 [WRN] PEER: slow",
+		"2026-01-01 10:11:13.123 [ERR] DB: unavailable",
+		"[CRT] MAIN: shutdown",
+		"[ERR] RPCS: Websocket receive error: unexpected EOF",
+		"[INF] GRPC: loopyWriter exiting with error: transport closed by client",
+		"[CRT] MAIN: fatal while transport closed by client",
+		"panic: worker aborted after websocket receive error: unexpected EOF",
+	}, "\n"), 0)
+	s := summarizeLabLog(labLog{Path: path}, 10)
+	if s.Error != "" || s.ScannedLines != 7 || s.WarningCount != 1 || s.ErrorCount != 1 || s.CriticalCount != 3 || !strings.HasPrefix(s.LastError, "panic:") {
+		t.Fatalf("unexpected severity totals %+v", s)
+	}
+}

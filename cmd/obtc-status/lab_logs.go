@@ -25,21 +25,22 @@ func summarizeLabLog(spec labLog, maxLines int) labLogSummary {
 	summary.ScannedLines = len(lines)
 	for _, line := range lines {
 		lower := strings.ToLower(line)
-		if isBenignLabLogLine(lower) {
-			continue
-		}
+		// btclog severity tags can be the only indication of a problem.
+		// Never discard a fatal line just because it mentions a disconnect.
 		switch {
-		case strings.Contains(lower, "panic") ||
+		case strings.Contains(lower, "[crt]") || strings.Contains(lower, "panic") ||
 			strings.Contains(lower, "fatal") ||
 			strings.Contains(lower, "corrupt"):
 			summary.CriticalCount++
 			summary.LastError = line
-		case strings.Contains(lower, "error") ||
+		case isBenignLabLogLine(lower):
+			continue
+		case strings.Contains(lower, "[err]") || strings.Contains(lower, "error") ||
 			strings.Contains(lower, "failed") ||
 			strings.Contains(lower, "auth failure"):
 			summary.ErrorCount++
 			summary.LastError = line
-		case strings.Contains(lower, "warn"):
+		case strings.Contains(lower, "[wrn]") || strings.Contains(lower, "warn"):
 			summary.WarningCount++
 			summary.LastWarning = line
 		}
