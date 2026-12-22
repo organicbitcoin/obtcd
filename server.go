@@ -1248,35 +1248,14 @@ func (sp *serverPeer) OnAddr(_ *peer.Peer, msg *wire.MsgAddr) {
 
 	addrs := make([]*wire.NetAddressV2, 0, len(msg.AddrList))
 	for _, na := range msg.AddrList {
-		// Don't add more address if we're disconnecting.
 		if !sp.Connected() {
 			return
 		}
-
-		// Set the timestamp to 5 days ago if it's more than 24 hours
-		// in the future so this address is one of the first to be
-		// removed when space is needed.
-		now := time.Now()
-		if na.Timestamp.After(now.Add(time.Minute * 10)) {
-			na.Timestamp = now.Add(-1 * time.Hour * 24 * 5)
-		}
-
-		// Add address to known addresses for this peer. This is
-		// converted to NetAddressV2 since that's what the address
-		// manager uses.
-		currentNa := wire.NetAddressV2FromBytes(
+		addrs = append(addrs, wire.NetAddressV2FromBytes(
 			na.Timestamp, na.Services, na.IP, na.Port,
-		)
-		addrs = append(addrs, currentNa)
-		sp.addKnownAddresses([]*wire.NetAddressV2{currentNa})
+		))
 	}
-
-	// Add addresses to server address manager.  The address manager handles
-	// the details of things such as preventing duplicate addresses, max
-	// addresses, and last seen updates.
-	// XXX bitcoind gives a 2 hour time penalty here, do we want to do the
-	// same?
-	sp.server.addrManager.AddAddresses(addrs, sp.NA())
+	sp.recordAddresses(addrs, time.Now())
 }
 
 // OnAddrV2 is invoked when a peer receives an addrv2 bitcoin message and is
@@ -1295,27 +1274,32 @@ func (sp *serverPeer) OnAddrV2(_ *peer.Peer, msg *wire.MsgAddrV2) {
 		return
 	}
 
-	for _, na := range msg.AddrList {
-		// Don't add more to the set of known addresses if we're
-		// disconnecting.
+	sp.recordAddresses(msg.AddrList, time.Now())
+}
+
+// recordAddresses applies the same timestamp policy to both address
+// formats. Copy only when a correction is needed so observers of the
+// decoded packet continue to see the original announcement.
+func (sp *serverPeer) recordAddresses(received []*wire.NetAddressV2, now time.Time) {
+	addrs := received
+	cutoff := now.Add(10 * time.Minute)
+	copied := false
+	for i, na := range received {
 		if !sp.Connected() {
 			return
 		}
-
-		// Set the timestamp to 5 days ago if the timestamp received is
-		// more than 10 minutes in the future so this address is one of
-		// the first to be removed.
-		now := time.Now()
-		if na.Timestamp.After(now.Add(time.Minute * 10)) {
-			na.Timestamp = now.Add(-1 * time.Hour * 24 * 5)
+		if na.Timestamp.After(cutoff) {
+			if !copied {
+				addrs = slices.Clone(received)
+				copied = true
+			}
+			corrected := *na
+			corrected.Timestamp = now.Add(-5 * 24 * time.Hour)
+			addrs[i] = &corrected
 		}
-
-		// Add to the set of known addresses.
-		sp.addKnownAddresses([]*wire.NetAddressV2{na})
 	}
-
-	// Add the addresses to the addrmanager.
-	sp.server.addrManager.AddAddresses(msg.AddrList, sp.NA())
+	sp.addKnownAddresses(addrs)
+	sp.server.addrManager.AddAddresses(addrs, sp.NA())
 }
 
 // OnRead is invoked when a peer receives a message and it is used to update
