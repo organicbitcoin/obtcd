@@ -939,7 +939,14 @@ type orphanSource struct {
 // the child's fails. The parent is then a duplicate and only the child
 // can restart the branch. NeedsBlock filters out successful siblings.
 func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (bool, error) {
+	before := sm.chain.BestSnapshot()
 	_, orphan, err := sm.chain.ProcessBlock(block, flags)
+	// A transaction rejected at one tip can be valid at the next.
+	// Local submission and partial success (a parent committed before
+	// a child's write failed) can both change the tip.
+	if sm.chain.BestSnapshot() != before {
+		clear(sm.rejectedTxns)
+	}
 	if err != nil && sm.recordStorageFailure(err) {
 		return orphan, err
 	}
@@ -1092,9 +1099,6 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		best := sm.chain.BestSnapshot()
 		heightUpdate = best.Height
 		blkHashUpdate = &best.Hash
-
-		// Clear the rejected transactions.
-		sm.rejectedTxns = make(map[chainhash.Hash]struct{})
 	}
 
 	// Update the block height for this peer. But only send a message to

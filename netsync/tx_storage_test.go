@@ -213,3 +213,34 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 		})
 	}
 }
+
+// Rejection can depend on the chain tip. Blocks accepted through local
+// submission must expire this cache just as downloaded blocks do.
+func TestLocalBlockExpiresTransactionRejections(t *testing.T) {
+	sm, _ := inventoryLookupManager(t)
+	p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	sm.handleNewPeerMsg(p)
+	tx := reorgSpend(wire.OutPoint{Index: 1}, 50000)
+	item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+	sm.rejectedTxns[item.Hash] = struct{}{}
+	blocks := syncBlocks(t, sm.chainParams, 2)
+	sm.Start()
+	orphan, err := sm.ProcessBlock(blocks[1], blockchain.BFNone)
+	require.NoError(t, err)
+	require.True(t, orphan)
+	resume := sm.Pause()
+	retained := len(sm.rejectedTxns)
+	close(resume)
+	require.Equal(t, 1, retained)
+
+	orphan, err = sm.ProcessBlock(blocks[0], blockchain.BFNone)
+	require.NoError(t, err)
+	require.False(t, orphan)
+	resume = sm.Pause()
+	defer close(resume)
+	require.Equal(t, *blocks[1].Hash(), sm.chain.BestSnapshot().Hash)
+	require.Empty(t, sm.rejectedTxns)
+	announceInventory(t, sm, p, item)
+	require.Equal(t, []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, tx.Hash())},
+		nextRequest(t, received.data).InvList)
+}
