@@ -203,6 +203,7 @@ func TestStatusOptionalFeatureFlags(t *testing.T) {
 		{"getexpirycommitment", map[string]any{"enabled": true, "tip_hash": labTipID, "tip_height": 144, "active": nil, "active_at_next_height": true}, false},
 		{"getreapplan", map[string]any{}, false},
 		{"getreapplan", map[string]any{"enabled": nil}, false},
+		{"getreapplan", map[string]any{"enabled": "true"}, false},
 		{"getreapplan", map[string]any{"enabled": false}, true},
 		{"getreapplan", map[string]any{"enabled": true, "height": 145}, false},
 		{"getreapplan", map[string]any{"enabled": true, "height": 145, "active": nil}, false},

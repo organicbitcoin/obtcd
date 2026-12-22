@@ -173,3 +173,21 @@ func TestLabActionResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestLabReapCountValidation(t *testing.T) {
+	h := labServerForManifest(t, `{"nodes":[{"name":"only"}]}`).routes()
+	for _, n := range []string{"-1", "0", "201", "1.5", "bad", "18446744073709551616"} {
+		url := "?count=" + n
+		w := readDashboard(h, "/reap.json"+url)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "block count") {
+			t.Errorf("count %s JSON status %d: %s", n, w.Code, w.Body.String())
+		}
+		checkDashboardHTML(t, h, "/reap"+url, []string{"block count"}, []string{"Recent REAP Blocks"})
+	}
+	for raw, want := range map[string]int{" 1 ": 1, "200": 200, "": 20} {
+		got, err := parseReapHistoryCount(raw)
+		if err != nil || got != want {
+			t.Errorf("count %q: %d %v", raw, got, err)
+		}
+	}
+}

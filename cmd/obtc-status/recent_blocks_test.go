@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/chaincfg"
 )
 
 func TestRecentBlockListWalksParents(t *testing.T) {
@@ -147,5 +148,31 @@ func TestRecentBlocksInconsistentParents(t *testing.T) {
 				t.Fatalf("rows=%d err=%v", len(rows), err)
 			}
 		})
+	}
+}
+
+func TestHistoryStopsBetweenParentReads(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	visits := 0
+	tip := diagnosticTip{hash: labTipID, height: 4}
+	err := walkRecentBlocks(ctx, &fakeRPCCaller{}, &chaincfg.ObtcRegTestParams, tip, 3, func(blockRef) (string, error) {
+		visits++
+		cancel()
+		return strings.Repeat("b", 64), nil
+	})
+	if !errors.Is(err, context.Canceled) || visits != 1 {
+		t.Errorf("visits=%d err=%v", visits, err)
+	}
+}
+
+func TestRecentBlocksRejectConflictingNetworkBeforeRPC(t *testing.T) {
+	src, node, f := diagnosticsFixture(t, 1)
+	src.cfg.ObtcRegTest = true
+	src.cfg.NetworkName = "obtctestnet"
+	fetcher := rpcDevnetBlockFetcher{cfg: src.cfg}
+	rows, err := fetcher.FetchRecentBlocks(context.Background(), node, 1, devnetBlockViewModeRPC)
+	if err == nil || rows != nil || f.count("getblockchaininfo") != 0 {
+		t.Errorf("conflicting network returned %+v, %v", rows, err)
 	}
 }
