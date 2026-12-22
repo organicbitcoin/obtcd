@@ -26,7 +26,6 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/btcsuite/websocket"
@@ -2574,9 +2573,7 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		}
 		if err != nil {
 			code := btcjson.ErrRPCBlockNotFound
-			var dbErr database.Error
-			if bc.MainChainHasBlock(blockHashes[i]) &&
-				(!errors.As(err, &dbErr) || dbErr.ErrorCode != database.ErrBlockNotFound) {
+			if bc.MainChainHasBlock(blockHashes[i]) && !rpcBlockMissing(err) {
 				code = btcjson.ErrRPCDatabase
 			}
 			return nil, btcjson.NewRPCError(code, "Failed to fetch block: "+err.Error())

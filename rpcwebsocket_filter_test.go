@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"maps"
 	"path/filepath"
 	"sync"
@@ -88,6 +89,32 @@ func TestRescanBlocksFilterLifecycle(t *testing.T) {
 		require.Len(t, client.filterData.unspent, 1)
 		require.Contains(t, client.filterData.unspent, existing)
 	})
+	missing := database.Error{ErrorCode: database.ErrBlockNotFound, Description: "pruned body"}
+	for _, tc := range []struct {
+		name    string
+		failure error
+		code    btcjson.RPCErrorCode
+	}{
+		{"pruned", missing, btcjson.ErrRPCBlockNotFound},
+		{"pruned pointer", &missing, btcjson.ErrRPCBlockNotFound},
+		{"failed read", errors.Join(missing, errors.New("view failed")), btcjson.ErrRPCDatabase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newClient(t)
+			before := maps.Clone(client.filterData.unspent)
+			db.after = func() { db.fail = tc.failure }
+			t.Cleanup(func() { db.after = nil; db.fail = nil })
+			cmd := btcjson.NewRescanBlocksCmd([]string{first, second})
+			result, err := handleRescanBlocks(client, cmd)
+			require.Nil(t, result)
+			requireQueryCode(t, err, tc.code)
+			require.Equal(t, before, client.filterData.unspent)
+			result, err = handleRescanBlocks(client, cmd)
+			require.NoError(t, err)
+			require.NotEmpty(t, result)
+			require.NotEqual(t, before, client.filterData.unspent)
+		})
+	}
 	t.Run("tip detached during read", func(t *testing.T) {
 		client := newClient(t)
 		hash := tpl.Block.BlockHash()
