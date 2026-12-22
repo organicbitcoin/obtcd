@@ -59,7 +59,10 @@ func (ms *mapSlice) length() int {
 func (ms *mapSlice) size() int {
 	ms.mtx.Lock()
 	defer ms.mtx.Unlock()
+	return ms.sizeLocked()
+}
 
+func (ms *mapSlice) sizeLocked() int {
 	var size int
 	for i, num := range ms.maxEntries {
 		size += calculateRoughMapSize(max(num, len(ms.maps[i])), bucketSize)
@@ -120,7 +123,7 @@ func (ms *mapSlice) storeLocked(op wire.OutPoint, entry *UtxoEntry, totalEntryMe
 
 	for i, maxNum := range ms.maxEntries {
 		m := ms.maps[i]
-		if maxNum > 0 && len(m) >= maxNum {
+		if (maxNum == 0 && !replace) || (maxNum > 0 && len(m) >= maxNum) {
 			// Don't try to insert if the map already at max since
 			// that'll force the map to allocate double the memory it's
 			// currently taking up.
@@ -129,6 +132,12 @@ func (ms *mapSlice) storeLocked(op wire.OutPoint, entry *UtxoEntry, totalEntryMe
 
 		m[op] = entry
 		return entry, true
+	}
+
+	// Database reads may fill existing slots but must not grow the cache.
+	// Pending writes still have to be retained until a successful flush.
+	if !replace {
+		return entry, false
 	}
 
 	// We only reach this code if we've failed to insert into the map above as
@@ -328,16 +337,21 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	// Add each of the entries to the UTXO cache and update their memory
 	// usage.
 	//
-	// NOTE: When the fetched entry is nil, it is still added to the cache
-	// as a miss; this prevents future lookups to perform the same database
-	// fetch.
+	// Cache misses as well as hits while there is space. Pure reads have
+	// no corresponding flush at the end of a block.
 	// Several readers can miss the same key before any finishes the DB read.
 	// The chain's read lock excludes spend/flush operations, but not other fills.
 	s.cachedEntries.mtx.Lock()
+	used := uint64(s.cachedEntries.sizeLocked()) + s.totalEntryMemory
 	for i, op := range missingOps {
+		if used >= s.maxTotalMemoryUsage || dbEntries[i].memoryUsage() > s.maxTotalMemoryUsage-used {
+			entries[missingOpsIdx[i]] = dbEntries[i]
+			continue
+		}
 		resident, inserted := s.cachedEntries.storeLocked(op, dbEntries[i], s.totalEntryMemory, false)
 		if inserted {
 			s.totalEntryMemory += resident.memoryUsage()
+			used += resident.memoryUsage()
 		}
 		entries[missingOpsIdx[i]] = resident
 	}

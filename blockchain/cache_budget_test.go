@@ -63,3 +63,42 @@ func BenchmarkUtxoCacheSmallBudget(b *testing.B) {
 		}
 	}
 }
+
+// Long read-only scans have no block connection at which to flush. Hitting
+// the cache budget must not change the returned rows or drop a later spend.
+func TestUtxoCacheReadBudget(t *testing.T) {
+	const n = 512
+	db := syntheticUTXODatabase(t, n)
+	for _, limit := range []uint64{0, 1024, 4096, 1 << 16} {
+		t.Run(strconv.FormatUint(limit, 10), func(t *testing.T) {
+			s := newUtxoCache(db, limit)
+			initial := s.totalMemoryUsage()
+			ops := make([]wire.OutPoint, 2*n)
+			for i := range n {
+				ops[2*i] = wire.OutPoint{Index: uint32(i)}
+				ops[2*i+1] = outpointFromInt(i)
+			}
+			for round := 0; round < 2; round++ {
+				entries, err := s.fetchEntries(ops)
+				require.NoError(t, err)
+				require.Len(t, entries, 2*n)
+				for i := range n {
+					require.NotNil(t, entries[2*i])
+					require.EqualValues(t, i+1, entries[2*i].Amount())
+					require.Nil(t, entries[2*i+1])
+				}
+				require.LessOrEqual(t, s.totalMemoryUsage(), max(initial, limit))
+				require.Len(t, s.cachedEntries.maps, 1)
+				if limit == 0 {
+					require.Zero(t, s.cachedEntries.length())
+				}
+			}
+			// The final row is outside the smallest caches.
+			op := ops[2*(n-1)]
+			require.NoError(t, s.addTxIn(&wire.TxIn{PreviousOutPoint: op}, nil))
+			got, err := s.fetchEntries([]wire.OutPoint{op})
+			require.NoError(t, err)
+			require.True(t, got[0].IsSpent())
+		})
+	}
+}
