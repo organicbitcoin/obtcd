@@ -130,3 +130,60 @@ func TestOrphanBranchRecovery(t *testing.T) {
 	*b.GetOrphanRoot(&tip) = chainhash.Hash{}
 	require.Equal(t, *blocks[5].Hash(), tip)
 }
+
+// Two ordinary branches arrive out of order. An interrupted write for
+// one child must not strand its sibling or the sibling's queued descendants.
+func TestOrphanSiblingWriteRetry(t *testing.T) {
+	for _, failedFirst := range []bool{false, true} {
+		name := "after sibling"
+		if failedFirst {
+			name = "before sibling"
+		}
+		t.Run(name, func(t *testing.T) {
+			chain, _, done := utxoCacheTestChain(t.Name())
+			defer done()
+			genesis, err := chain.BlockByHeight(0)
+			require.NoError(t, err)
+			next := func(parent *btcutil.Block) *btcutil.Block {
+				block, _, err := newBlock(chain, parent, nil)
+				require.NoError(t, err)
+				return block
+			}
+			parent := next(genesis)
+			child := next(parent)
+			msg := child.MsgBlock().Copy()
+			msg.Header.Timestamp = msg.Header.Timestamp.Add(time.Second)
+			sibling := btcutil.NewBlock(msg)
+			sibling.SetHeight(child.Height())
+			waiting, ready := next(child), next(sibling)
+			order := []*btcutil.Block{ready, waiting, sibling, child}
+			if failedFirst {
+				order[2], order[3] = order[3], order[2]
+			}
+			for _, block := range order {
+				_, orphan, err := chain.ProcessBlock(block, BFNoPoWCheck)
+				require.NoError(t, err)
+				require.True(t, orphan)
+			}
+			db := chain.db
+			failed := abortHeaderDB{db, blockIndexKey(child.Hash(), 2)}
+			chain.db, chain.index.db = failed, failed
+			_, _, err = chain.ProcessBlock(parent, BFNoPoWCheck)
+			chain.db, chain.index.db = db, db
+			require.ErrorIs(t, err, errTestIndexAbort)
+			require.Equal(t, *ready.Hash(), chain.BestSnapshot().Hash)
+			require.Len(t, chain.orphans, 1)
+			require.True(t, chain.IsKnownOrphan(waiting.Hash()))
+			need, err := chain.NeedsBlock(child.Hash())
+			require.NoError(t, err)
+			require.True(t, need)
+			_, orphan, err := chain.ProcessBlock(child, BFNoPoWCheck)
+			require.NoError(t, err)
+			require.False(t, orphan)
+			require.Empty(t, chain.orphans)
+			require.Empty(t, chain.prevOrphans)
+			require.True(t, chain.index.HaveBlock(waiting.Hash()))
+			assertBestRecord(t, chain)
+		})
+	}
+}

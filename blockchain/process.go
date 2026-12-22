@@ -5,6 +5,7 @@
 package blockchain
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -76,11 +77,11 @@ func (b *BlockChain) blockExists(hash *chainhash.Hash) (bool, error) {
 // It repeats the process for the newly accepted blocks (to detect further
 // orphans which may no longer be orphans) until there are no more.
 //
-// The flags do not modify the behavior of this function directly, however they
-// are needed to pass along to maybeAcceptBlock.
-//
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) error {
+	// A parent's checkpoint status says nothing about a queued child.
+	flags &^= BFFastAdd
+	var processErr error
 	// Start with processing at least the passed hash.  Leave a little room
 	// for additional orphan blocks that need to be processed without
 	// needing to grow the array in the common case.
@@ -117,7 +118,15 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			// Potentially accept the block into the block chain.
 			_, err := b.maybeAcceptBlock(orphan.block, flags, nil)
 			if err != nil {
-				return err
+				// The parent is already connected. It will not be
+				// submitted again to release the other ready branches.
+				// Leave children of the failed block waiting for a retry.
+				if processErr == nil {
+					processErr = err
+				} else {
+					processErr = errors.Join(processErr, err)
+				}
+				continue
 			}
 
 			// Add this block to the list of blocks to process so
@@ -126,7 +135,7 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 			processHashes = append(processHashes, orphanHash)
 		}
 	}
-	return nil
+	return processErr
 }
 
 // pendingBlock identifies a stored candidate whose chain update did not
