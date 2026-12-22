@@ -43,7 +43,7 @@ func labDetailFixture(t *testing.T, h int32, override labOverride) (*testnetLabS
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode: %v", err)
-			http.Error(w, "bad request", 400)
+			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
 		mu.Lock()
@@ -54,7 +54,7 @@ func labDetailFixture(t *testing.T, h int32, override labOverride) (*testnetLabS
 			reply = override(req.Method, calls[req.Method], req.Params, reply)
 		}
 		if reply == nil {
-			http.Error(w, "unavailable "+req.Method, 503)
+			http.Error(w, "unavailable "+req.Method, http.StatusServiceUnavailable)
 			return
 		}
 		writeFakeRPCResponse(t, w, req.ID, reply)

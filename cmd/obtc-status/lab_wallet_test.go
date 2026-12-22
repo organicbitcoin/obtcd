@@ -52,7 +52,7 @@ func TestLabWalletMeasurementAvailability(t *testing.T) {
 			if w.Healthy != tc.healthy {
 				t.Fatalf("healthy=%t err=%s", w.Healthy, w.Error)
 			}
-			if tc.healthy && len(w.Warnings) == 0 && !(tc.blocks && tc.balance && tc.expiry) {
+			if tc.healthy && len(w.Warnings) == 0 && (!tc.blocks || !tc.balance || !tc.expiry) {
 				t.Error("missing warning")
 			}
 			snap := &testnetLabSnapshot{Summary: labSummary{BestHeight: 120}, UserWallets: []labWalletSnapshot{w}}
