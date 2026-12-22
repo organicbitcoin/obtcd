@@ -2076,7 +2076,7 @@ func New(config *Config) (*BlockChain, error) {
 	// Initialize the chain state from the passed database.  When the db
 	// does not yet contain any chain state, both it and the chain state
 	// will be initialized to contain only the genesis block.
-	if err := b.initChainState(); err != nil {
+	if err := b.initChainState(config.Interrupt); err != nil {
 		return nil, err
 	}
 
@@ -2110,9 +2110,15 @@ func New(config *Config) (*BlockChain, error) {
 		}
 	}
 
+	if interruptRequested(config.Interrupt) {
+		return nil, errInterruptRequested
+	}
 	if config.IndexManagerSetup != nil {
 		if err := config.IndexManagerSetup(&b); err != nil {
 			return nil, err
+		}
+		if interruptRequested(config.Interrupt) {
+			return nil, errInterruptRequested
 		}
 	}
 
@@ -2125,6 +2131,9 @@ func New(config *Config) (*BlockChain, error) {
 		}
 	}
 
+	if interruptRequested(config.Interrupt) {
+		return nil, errInterruptRequested
+	}
 	// Initialize rule change threshold state caches.
 	if err := b.initThresholdCaches(); err != nil {
 		return nil, err

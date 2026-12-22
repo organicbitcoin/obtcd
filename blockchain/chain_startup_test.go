@@ -22,7 +22,7 @@ func reloadChainIndex(chain *BlockChain, db database.DB) (*BlockChain, error) {
 		index:       newBlockIndex(db, chain.chainParams),
 		bestChain:   newChainView(nil),
 	}
-	return b, b.initChainState()
+	return b, b.initChainState(nil)
 }
 
 type failMigrationDB struct{ database.DB }

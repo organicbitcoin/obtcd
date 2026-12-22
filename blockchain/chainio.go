@@ -1211,7 +1211,10 @@ func (b *BlockChain) createChainState() error {
 // initChainState attempts to load and initialize the chain state from the
 // database.  When the db does not yet contain any chain state, both it and the
 // chain state are initialized to the genesis block.
-func (b *BlockChain) initChainState() error {
+func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
 	// Determine the state of the chain database. We may need to initialize
 	// everything from scratch or upgrade certain buckets.
 	var initialized, hasBlockIndex bool
@@ -1224,6 +1227,9 @@ func (b *BlockChain) initChainState() error {
 		return err
 	}
 
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
 	if !initialized {
 		// At this point the database has not already been initialized, so
 		// initialize both it and the chain state to the genesis block.
@@ -1262,6 +1268,9 @@ func (b *BlockChain) initChainState() error {
 		var lastNode *blockNode
 		cursor := blockIndexBucket.Cursor()
 		for ok := cursor.First(); ok; ok = cursor.Next() {
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			header, status, err := deserializeBlockRow(cursor.Value())
 			if err != nil {
 				return err
@@ -1331,6 +1340,9 @@ func (b *BlockChain) initChainState() error {
 			// Earlier versions stored the work of the child being
 			// disconnected. Only repair that specific legacy record.
 			for _, child := range b.index.index {
+				if interruptRequested(interrupt) {
+					return errInterruptRequested
+				}
 				if child.parent == tip && child.workSum.Cmp(state.workSum) == 0 {
 					repairWork = true
 					break
@@ -1353,6 +1365,9 @@ func (b *BlockChain) initChainState() error {
 		// is a safe assumption as all the block before the current tip
 		// are valid by definition.
 		for iterNode := tip; iterNode != nil; iterNode = iterNode.parent {
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			if iterNode.status.KnownInvalid() {
 				return corruptBlockIndex("active block %s at height %d is marked invalid", iterNode.hash, iterNode.height)
 			}
@@ -1382,6 +1397,9 @@ func (b *BlockChain) initChainState() error {
 		return err
 	}
 
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
 	if repairWork {
 		err := b.db.Update(func(tx database.Tx) error {
 			return dbPutBestState(tx, b.stateSnapshot, b.bestChain.Tip().workSum)
