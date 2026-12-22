@@ -4424,6 +4424,7 @@ type rpcServer struct {
 	started                bool
 	shutdown               int32 // Read atomically by request handlers.
 	shutdownErr            error
+	serveErrors            []error // One writer per listener. Read after wg.Wait.
 	cfg                    rpcserverConfig
 	authsha                [sha256.Size]byte
 	limitauthsha           [sha256.Size]byte
@@ -4516,6 +4517,7 @@ func (s *rpcServer) Stop() error {
 	s.ntfnMgr.WaitForShutdown()
 	close(s.quit)
 	s.wg.Wait()
+	err = errors.Join(err, errors.Join(s.serveErrors...))
 	rpcsLog.Infof("RPC server shutdown complete")
 	s.shutdownErr = err
 	return err
@@ -5022,14 +5024,22 @@ func (s *rpcServer) Start() {
 		s.WebsocketHandler(ws, r.RemoteAddr, authenticated, isAdmin)
 	})
 
-	for _, listener := range s.cfg.Listeners {
+	s.serveErrors = make([]error, len(s.cfg.Listeners))
+	for i, listener := range s.cfg.Listeners {
 		s.wg.Add(1)
-		go func(listener net.Listener) {
+		go func() {
+			defer s.wg.Done()
 			rpcsLog.Infof("RPC server listening on %s", listener.Addr())
-			httpServer.Serve(listener)
+			err := httpServer.Serve(listener)
+			stopping := atomic.LoadInt32(&s.shutdown) != 0
+			if err != nil && !errors.Is(err, http.ErrServerClosed) &&
+				!(stopping && errors.Is(err, net.ErrClosed)) {
+
+				s.serveErrors[i] = fmt.Errorf("serve RPC on %v: %w", listener.Addr(), err)
+				rpcsLog.Error(s.serveErrors[i])
+			}
 			rpcsLog.Tracef("RPC listener done for %s", listener.Addr())
-			s.wg.Done()
-		}(listener)
+		}()
 	}
 
 	s.ntfnMgr.Start()

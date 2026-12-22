@@ -20,6 +20,7 @@ type rpcLifecycleListener struct {
 	entered   chan struct{}
 	accepts   atomic.Int32
 	closeOnce sync.Once
+	acceptErr error
 	err       error
 }
 
@@ -28,6 +29,9 @@ func (l *rpcLifecycleListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv
 func (l *rpcLifecycleListener) Accept() (net.Conn, error) {
 	if l.accepts.Add(1) == 1 {
 		close(l.entered)
+	}
+	if l.acceptErr != nil {
+		return nil, l.acceptErr
 	}
 	<-l.closed
 	return nil, net.ErrClosed
@@ -99,5 +103,36 @@ func TestRPCConcurrentLifecycle(t *testing.T) {
 			t.Fatal("RPC quit signal missing")
 		}
 		require.LessOrEqual(t, l.accepts.Load(), int32(1))
+	}
+}
+
+func TestRPCUnexpectedListenerExit(t *testing.T) {
+	s, first := newLifecycleRPC(t)
+	first.acceptErr = errors.New("first listener failed during accept")
+	second := &rpcLifecycleListener{
+		closed: make(chan struct{}), entered: make(chan struct{}),
+		acceptErr: errors.New("second listener failed during accept"),
+	}
+	healthy := &rpcLifecycleListener{closed: make(chan struct{}), entered: make(chan struct{})}
+	s.cfg.Listeners = append(s.cfg.Listeners, second, healthy)
+	s.Start()
+	for _, ch := range []<-chan struct{}{first.closed, second.closed, healthy.entered} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("listener did not reach expected state")
+		}
+	}
+	select {
+	case <-healthy.closed:
+		t.Fatal("an unrelated listener was stopped")
+	default:
+	}
+	for range 2 {
+		err := s.Stop()
+		require.ErrorIs(t, err, first.acceptErr)
+		require.ErrorIs(t, err, second.acceptErr)
+		require.ErrorIs(t, err, first.err)
+		require.NotErrorIs(t, err, net.ErrClosed)
 	}
 }
