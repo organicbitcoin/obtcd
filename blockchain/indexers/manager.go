@@ -6,6 +6,7 @@ package indexers
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
@@ -252,7 +253,7 @@ func (m *Manager) maybeFinishDrops(interrupt <-chan struct{}) error {
 
 // maybeCreateIndexes determines if each of the enabled indexes have already
 // been created and creates them if not.
-func (m *Manager) maybeCreateIndexes(dbTx database.Tx) error {
+func (m *Manager) maybeCreateIndexes(dbTx database.Tx, interrupt <-chan struct{}) error {
 	indexesBucket := dbTx.Metadata().Bucket(indexTipsBucketName)
 	for _, indexer := range m.enabledIndexes {
 		// Nothing to do if the index tip already exists.
@@ -267,6 +268,11 @@ func (m *Manager) maybeCreateIndexes(dbTx database.Tx) error {
 		if err := indexer.Create(dbTx); err != nil {
 			return err
 		}
+		// Creation of all enabled indexes is a single transaction.
+		// Abort it before publishing an incomplete set of tips.
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 
 		// Set the tip for the index to values which represent an
 		// uninitialized index.
@@ -279,9 +285,24 @@ func (m *Manager) maybeCreateIndexes(dbTx database.Tx) error {
 	return nil
 }
 
+// checkTipHeight compares known blocks on either branch before changing
+// manager state. Older offline blocks without an index node still use
+// the stored block and the active ancestor check during rollback.
+func checkTipHeight(chain *blockchain.BlockChain, indexer Indexer, hash *chainhash.Hash, height int32) error {
+	info, err := chain.BlockInfoByHash(hash)
+	if err != nil || info.Height == height {
+		return nil
+	}
+	return database.Error{
+		ErrorCode: database.ErrCorruption,
+		Description: fmt.Sprintf("%s tip %v at height %d belongs to branch height %d",
+			indexer.Name(), hash, height, info.Height),
+	}
+}
+
 // syncIndexerTip updates the manager bookkeeping for an index that reports an
 // authoritative tip after performing its own initialization.
-func (m *Manager) syncIndexerTip(indexer Indexer) error {
+func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer) error {
 	tipSource, ok := indexer.(TipSource)
 	if !ok {
 		return nil
@@ -289,17 +310,21 @@ func (m *Manager) syncIndexerTip(indexer Indexer) error {
 
 	hash, height, err := tipSource.IndexTip()
 	if err != nil {
-		return fmt.Errorf("failed to fetch %s tip: %v", indexer.Name(), err)
+		return fmt.Errorf("failed to fetch %s tip: %w", indexer.Name(), err)
 	}
 	if hash == nil {
 		return fmt.Errorf("failed to fetch %s tip: nil hash", indexer.Name())
+	}
+
+	if err := checkTipHeight(chain, indexer, hash, height); err != nil {
+		return err
 	}
 
 	err = m.db.Update(func(dbTx database.Tx) error {
 		return dbPutIndexerTip(dbTx, indexer.Key(), hash, height)
 	})
 	if err != nil {
-		return fmt.Errorf("failed to synchronize %s tip: %v",
+		return fmt.Errorf("failed to synchronize %s tip: %w",
 			indexer.Name(), err)
 	}
 	return nil
@@ -323,7 +348,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		return errInterruptRequested
 	}
 
-	// Finish and drops that were previously interrupted.
+	// Finish any drops that were previously interrupted.
 	if err := m.maybeFinishDrops(interrupt); err != nil {
 		return err
 	}
@@ -337,7 +362,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 			return err
 		}
 
-		return m.maybeCreateIndexes(dbTx)
+		return m.maybeCreateIndexes(dbTx, interrupt)
 	})
 	if err != nil {
 		return err
@@ -345,17 +370,23 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 
 	// Initialize each of the enabled indexes.
 	for _, indexer := range m.enabledIndexes {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 		if interruptible, ok := indexer.(InterruptibleIndexer); ok {
 			interruptible.SetInterrupt(interrupt)
 		}
 		if err := indexer.Init(); err != nil {
 			return err
 		}
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 
 		// Some indexes can initialize from a current-state snapshot instead
 		// of replaying every historical block.  Keep the manager's tip in
 		// sync with the authoritative tip produced by that initialization.
-		if err := m.syncIndexerTip(indexer); err != nil {
+		if err := m.syncIndexerTip(chain, indexer); err != nil {
 			return err
 		}
 	}
@@ -365,6 +396,9 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	// reorganized while the index is disabled.  This has to be done in
 	// reverse order because later indexes can depend on earlier ones.
 	for i := len(m.enabledIndexes); i > 0; i-- {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 		indexer := m.enabledIndexes[i-1]
 
 		// Fetch the current tip for the index.
@@ -389,6 +423,9 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		for !chain.MainChainHasBlock(hash) {
 			if interruptRequested(interrupt) {
 				return errInterruptRequested
+			}
+			if err := checkTipHeight(chain, indexer, hash, height); err != nil {
+				return err
 			}
 			block, err := m.offlineBlock(hash, height)
 			if err != nil {
@@ -495,13 +532,14 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 			return err
 		}
 
-		if interruptRequested(interrupt) {
-			return errInterruptRequested
-		}
-
 		// Connect the block for all indexes that need it.
 		var spentTxos []blockchain.SpentTxOut
 		for i, indexer := range m.enabledIndexes {
+			// Each successful transaction has its own durable tip, so
+			// a restart can resume between indexes at the same height.
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			// Skip indexes that don't need to be updated with this
 			// block.
 			if indexerHeights[i] >= height {
@@ -590,13 +628,13 @@ func (m *Manager) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	return nil
 }
 
-// NewManager returns a new index manager with the provided indexes enabled.
+// NewManager snapshots the list of enabled indexes in dependency order.
 //
 // The manager returned satisfies the blockchain.IndexManager interface and thus
 // cleanly plugs into the normal blockchain processing path.
 func NewManager(db database.DB, enabledIndexes []Indexer) *Manager {
 	return &Manager{
 		db:             db,
-		enabledIndexes: enabledIndexes,
+		enabledIndexes: slices.Clone(enabledIndexes),
 	}
 }

@@ -31,7 +31,7 @@ func computeEntryData(op *wire.OutPoint, expiryKey uint64) []byte {
 func dbGetAccumulatorState(dbTx database.Tx) (*MuHash, error) {
 	data, err := dbGetIndexMeta(dbTx, keyAccumulatorState)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read accumulator state: %v", err)
+		return nil, fmt.Errorf("failed to read accumulator state: %w", err)
 	}
 
 	mh := NewMuHash()
@@ -46,7 +46,7 @@ func dbGetAccumulatorState(dbTx database.Tx) (*MuHash, error) {
 	}
 
 	if err := mh.Deserialize(data); err != nil {
-		return nil, fmt.Errorf("failed to deserialize accumulator: %v", err)
+		return nil, fmt.Errorf("failed to deserialize accumulator: %w", err)
 	}
 	return mh, nil
 }
@@ -68,7 +68,7 @@ func dbGetAccumulatorTipHash(dbTx database.Tx) (chainhash.Hash, error) {
 
 	data, err := dbGetIndexMeta(dbTx, keyAccumulatorTipHash)
 	if err != nil {
-		return hash, fmt.Errorf("failed to read accumulator tip hash: %v", err)
+		return hash, fmt.Errorf("failed to read accumulator tip hash: %w", err)
 	}
 	if data == nil {
 		height, err := checkedTipHeight(dbTx)

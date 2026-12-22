@@ -43,7 +43,7 @@ Usage:
   scripts/ci-validate.sh [--quick|--full] [--release] [--docker-only] [--help]
 
 Options:
-  --quick        Run the default local profile (build + coverage + race + OBTC smoke + rpctest + quality + build-matrix).
+  --quick        Run the default profile (build, coverage, race, recovery, OBTC smoke, rpctest, quality and build matrix).
   --full         Run the full main workflow simulation (default).
   --release      Include the release/tag workflow local simulation.
   --docker-only  Run only the release/tag workflow local simulation.
@@ -171,6 +171,10 @@ job_unit_race() {
     run_cmd "Running make unit-race" make unit-race || return 1
 }
 
+job_recovery() {
+    run_cmd "Running full chain reorganization and expiry rollback" make check-chain-recovery || return 1
+}
+
 job_obtc_tests() {
     run_cmd "Running OBTC network tests" go test ./chaincfg ./wire -v -run "OBTC" || return 1
 
@@ -219,7 +223,7 @@ EOF
 
     local target
     for target in check-doc-links check-obtc-parameters check-obtc-parameters-tests \
-        check-go-modules check-ci-runner; do
+        check-go-modules check-ci-runner check-operator-tests; do
         run_cmd "Running make ${target}" make "${target}" || return 1
     done
 
@@ -247,21 +251,23 @@ job_quality() {
 }
 
 job_build_matrix() {
-    local build_dir os suffix
+    local build_dir target os arch suffix
     build_dir="${tmp_root}/build-matrix"
     mkdir -p "${build_dir}" || return 1
 
-    for os in linux windows darwin; do
+    for target in linux/amd64 windows/amd64 darwin/amd64 darwin/arm64; do
+        os="${target%/*}"
+        arch="${target#*/}"
         suffix=""
         if [[ "${os}" == "windows" ]]; then
             suffix=".exe"
         fi
 
-        print_status "Cross-building btcd for ${os}/amd64"
-        GOOS="${os}" GOARCH=amd64 go build -o "${build_dir}/btcd-${os}-amd64${suffix}" . || return 1
+        print_status "Cross-building btcd for ${target}"
+        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcd-${os}-${arch}${suffix}" . || return 1
 
-        print_status "Cross-building btcctl for ${os}/amd64"
-        GOOS="${os}" GOARCH=amd64 go build -o "${build_dir}/btcctl-${os}-amd64${suffix}" ./cmd/btcctl || return 1
+        print_status "Cross-building btcctl for ${target}"
+        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcctl-${os}-${arch}${suffix}" ./cmd/btcctl || return 1
     done
 }
 
@@ -320,6 +326,7 @@ main() {
         run_job "Build" job_build
         run_job "Unit coverage" job_unit_cover
         run_job "Unit race" job_unit_race
+        run_job "Chain recovery" job_recovery
         run_job "OBTC smoke" job_obtc_tests
         run_job "RPC integration (rpctest)" job_rpctest
         run_job "Code quality" job_quality

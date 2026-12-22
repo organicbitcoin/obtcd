@@ -10,12 +10,15 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"math/big"
 	"net"
+	"net/netip"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,9 +74,6 @@ var (
 	// identify ourselves to other bitcoin peers.
 	userAgentVersion = fmt.Sprintf("%d.%d.%d", appMajor, appMinor, appPatch)
 )
-
-// zeroHash is the zero value hash (all zeros).  It is defined as a convenience.
-var zeroHash chainhash.Hash
 
 // onionAddr implements the net.Addr interface and represents a tor address.
 type onionAddr struct {
@@ -132,12 +132,12 @@ type broadcastInventoryAdd relayMsg
 
 // broadcastInventoryDel is a type used to declare that the InvVect it contains
 // needs to be removed from the rebroadcast map
-type broadcastInventoryDel *wire.InvVect
+type broadcastInventoryDel wire.InvVect
 
 // relayMsg packages an inventory vector along with the newly discovered
 // inventory so the relay has access to that information.
 type relayMsg struct {
-	invVect *wire.InvVect
+	invVect wire.InvVect
 	data    interface{}
 }
 
@@ -148,7 +148,7 @@ type relayMsg struct {
 // updates, peer heights will be kept up to date, allowing for fresh data when
 // selecting sync peer candidacy.
 type updatePeerHeightsMsg struct {
-	newHash    *chainhash.Hash
+	newHash    chainhash.Hash
 	newHeight  int32
 	originPeer *peer.Peer
 }
@@ -167,6 +167,27 @@ type peerState struct {
 func (ps *peerState) Count() int {
 	return len(ps.inboundPeers) + len(ps.outboundPeers) +
 		len(ps.persistentPeers)
+}
+
+// expireBans releases addresses even when the host never reconnects.
+// Admission also checks the exact deadline between maintenance ticks.
+func (ps *peerState) expireBans(now time.Time) {
+	for host, until := range ps.banned {
+		if !now.Before(until) {
+			delete(ps.banned, host)
+		}
+	}
+}
+
+// releaseOutboundGroup balances the increment in handleAddPeerMsg.
+// Remove idle groups so the map tracks active peers across reconnects.
+func (ps *peerState) releaseOutboundGroup(sp *serverPeer) {
+	key := addrmgr.GroupKey(sp.NA())
+	if ps.outboundGroups[key] <= 1 {
+		delete(ps.outboundGroups, key)
+		return
+	}
+	ps.outboundGroups[key]--
 }
 
 // forAllOutboundPeers is a helper function that runs closure on all outbound
@@ -205,10 +226,12 @@ type server struct {
 	bytesSent     uint64 // Total bytes sent by all peers since start.
 	started       int32
 	shutdown      int32
-	shutdownSched int32
+
+	// Serializes startup and worker registration with shutdown.
+	lifecycleMu   sync.Mutex
+	shutdownSched bool
 	startupTime   int64
 
-	lifecycleMu          sync.Mutex // Serializes Start and Stop.
 	chainParams          *chaincfg.Params
 	addrManager          *addrmgr.AddrManager
 	connManager          *connmgr.ConnManager
@@ -231,6 +254,9 @@ type server struct {
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
 	shutdownDone         chan struct{}
+	shutdownErr          error // Published by closing shutdownDone.
+	peerStopErr          error // Set by peerHandler before wg.Done, read after wg.Wait.
+	mappingStopErr       error // Set by upnpUpdateThread before wg.Done.
 	nat                  NAT
 	db                   database.DB
 	timeSource           blockchain.MedianTimeSource
@@ -289,6 +315,12 @@ type serverPeer struct {
 	knownAddresses lru.Cache
 	banScore       connmgr.DynamicBanScore
 	quit           chan struct{}
+
+	// Only the peer handler changes syncRegistered. Closing admitted
+	// releases negotiation once NewPeer is ahead of any data messages.
+	syncRegistered bool
+	admitted       chan struct{}
+
 	// The following chans are used to sync blockmanager and server.
 	txProcessed    chan struct{}
 	blockProcessed chan struct{}
@@ -302,6 +334,7 @@ func newServerPeer(s *server, isPersistent bool) *serverPeer {
 		persistent:     isPersistent,
 		filter:         bloom.LoadFilter(nil),
 		knownAddresses: lru.NewCache(5000),
+		admitted:       make(chan struct{}),
 		quit:           make(chan struct{}),
 		txProcessed:    make(chan struct{}, 1),
 		blockProcessed: make(chan struct{}, 1),
@@ -325,14 +358,6 @@ func (sp *serverPeer) addKnownAddresses(addresses []*wire.NetAddressV2) {
 	sp.addressesMtx.Unlock()
 }
 
-// addressKnown true if the given address is already known to the peer.
-func (sp *serverPeer) addressKnown(na *wire.NetAddressV2) bool {
-	sp.addressesMtx.RLock()
-	exists := sp.knownAddresses.Contains(addrmgr.NetAddressKey(na))
-	sp.addressesMtx.RUnlock()
-	return exists
-}
-
 // setDisableRelayTx toggles relaying of transactions for the given peer.
 // It is safe for concurrent access.
 func (sp *serverPeer) setDisableRelayTx(disable bool) {
@@ -352,73 +377,64 @@ func (sp *serverPeer) relayTxDisabled() bool {
 	return isDisabled
 }
 
-// pushAddrMsg sends a legacy addr message to the connected peer using the
-// provided addresses.
-func (sp *serverPeer) pushAddrMsg(addresses []*wire.NetAddressV2) {
-	if sp.WantsAddrV2() {
-		// If the peer supports addrv2, we'll be pushing an addrv2
-		// message instead. The logic is otherwise identical to the
-		// addr case below.
-		addrs := make([]*wire.NetAddressV2, 0, len(addresses))
-		for _, addr := range addresses {
-			// Filter addresses already known to the peer.
-			if sp.addressKnown(addr) {
-				continue
-			}
-
-			addrs = append(addrs, addr)
+// addressesToSend removes known and repeated endpoints before sampling.
+// Legacy addr cannot carry Tor v3. BIP155 retires Tor v2 in both formats.
+func (sp *serverPeer) addressesToSend(addresses []*wire.NetAddressV2, v2 bool) []*wire.NetAddressV2 {
+	seen := make(map[string]struct{}, len(addresses))
+	addrs := make([]*wire.NetAddressV2, 0, len(addresses))
+	sp.addressesMtx.RLock()
+	defer sp.addressesMtx.RUnlock()
+	for _, addr := range addresses {
+		key := addrmgr.NetAddressKey(addr)
+		if key == "" || addr.IsTorV2() || (!v2 && addr.IsTorV3()) {
+			continue
 		}
+		if _, ok := seen[key]; ok || sp.knownAddresses.Contains(key) {
+			continue
+		}
+		seen[key] = struct{}{}
+		addrs = append(addrs, addr)
+	}
+	return addrs
+}
 
+// pushAddrMsg marks only the addresses selected for the outgoing message.
+func (sp *serverPeer) pushAddrMsg(addresses []*wire.NetAddressV2) {
+	v2 := sp.WantsAddrV2()
+	addrs := sp.addressesToSend(addresses, v2)
+	if len(addrs) == 0 {
+		return
+	}
+
+	if v2 {
 		known, err := sp.PushAddrV2Msg(addrs)
 		if err != nil {
-			peerLog.Errorf("Can't push addrv2 message to %s: %v",
-				sp.Peer, err)
+			peerLog.Errorf("Can't push addrv2 message to %s: %v", sp.Peer, err)
 			sp.Disconnect()
 			return
 		}
-
-		// Add the final set of addresses sent to the set the peer
-		// knows of.
 		sp.addKnownAddresses(known)
 		return
 	}
 
-	addrs := make([]*wire.NetAddress, 0, len(addresses))
-	for _, addr := range addresses {
-		// Filter addresses already known to the peer.
-		if sp.addressKnown(addr) {
-			continue
-		}
-
-		// Must skip the V3 addresses for legacy ADDR messages.
-		if addr.IsTorV3() {
-			continue
-		}
-
-		// Convert the NetAddressV2 to a legacy address.
-		addrs = append(addrs, addr.ToLegacy())
+	legacy := make([]*wire.NetAddress, 0, len(addrs))
+	for _, addr := range addrs {
+		legacy = append(legacy, addr.ToLegacy())
 	}
-
-	known, err := sp.PushAddrMsg(addrs)
+	known, err := sp.PushAddrMsg(legacy)
 	if err != nil {
-		peerLog.Errorf(
-			"Can't push address message to %s: %v", sp.Peer, err,
-		)
+		peerLog.Errorf("Can't push address message to %s: %v", sp.Peer, err)
 		sp.Disconnect()
 		return
 	}
 
-	// Convert all of the known addresses to NetAddressV2 to add them to
-	// the set of known addresses.
-	knownAddrs := make([]*wire.NetAddressV2, 0, len(known))
-	for _, knownAddr := range known {
-		currentKna := wire.NetAddressV2FromBytes(
-			knownAddr.Timestamp, knownAddr.Services,
-			knownAddr.IP, knownAddr.Port,
-		)
-		knownAddrs = append(knownAddrs, currentKna)
+	addrs = addrs[:0]
+	for _, addr := range known {
+		addrs = append(addrs, wire.NetAddressV2FromBytes(
+			addr.Timestamp, addr.Services, addr.IP, addr.Port,
+		))
 	}
-	sp.addKnownAddresses(knownAddrs)
+	sp.addKnownAddresses(addrs)
 }
 
 // addBanScore increases the persistent and decaying ban score fields by the
@@ -549,17 +565,39 @@ func (sp *serverPeer) OnVersion(_ *peer.Peer, msg *wire.MsgVersion) *wire.MsgRej
 // to kick start communication with them.
 func (sp *serverPeer) OnVerAck(_ *peer.Peer, _ *wire.MsgVerAck) {
 	sp.server.AddPeer(sp)
+
+	// A buffered handoff is not an admission decision. Rejected peers
+	// are disconnected and shutdown may abandon the handoff entirely.
+	select {
+	case <-sp.admitted:
+	case <-sp.DisconnectNotify():
+	case <-sp.server.quit:
+	}
 }
 
-// matchesTxFilters applies the peer's fee threshold before a bloom
-// match can update the filter. Announced and requested transaction
-// inventories use the same criteria. Explicit getdata requests do not.
-func (sp *serverPeer) matchesTxFilters(desc *mempool.TxDesc) bool {
-	minimum := atomic.LoadInt64(&sp.feeFilter)
-	if minimum > 0 && desc.FeePerKB < minimum {
+// txRelayFilters holds the fee minimum and the active bloom filter for
+// one inventory response. The filter itself still tracks matching outputs.
+type txRelayFilters struct {
+	minFee int64
+	filter *bloom.Filter
+}
+
+func (sp *serverPeer) txFilters() txRelayFilters {
+	f := txRelayFilters{minFee: atomic.LoadInt64(&sp.feeFilter)}
+	if sp.filter.IsLoaded() {
+		f.filter = sp.filter
+	}
+	return f
+}
+
+// Apply the fee threshold before a bloom match can update the filter.
+// Announced and requested transaction inventories use the same criteria.
+// Explicit getdata requests do not.
+func (f txRelayFilters) matches(desc *mempool.TxDesc) bool {
+	if f.minFee > 0 && desc.FeePerKB < f.minFee {
 		return false
 	}
-	return !sp.filter.IsLoaded() || sp.filter.MatchTxAndUpdate(desc.Tx)
+	return f.filter == nil || f.filter.MatchTxAndUpdate(desc.Tx)
 }
 
 // OnMemPool is invoked when a peer receives a mempool bitcoin message.
@@ -584,36 +622,52 @@ func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
 		return
 	}
 
-	// Generate inventory message with the available transactions in the
-	// transaction memory pool.  Limit it to the max allowed inventory
-	// per message.  The NewMsgInvSizeHint function automatically limits
-	// the passed hint to the maximum allowed, so it's safe to pass it
-	// without double checking it here.
-	txMemPool := sp.server.txMemPool
-	txDescs := txMemPool.TxDescs()
-	invMsg := wire.NewMsgInvSizeHint(uint(len(txDescs)))
-
-	for _, txDesc := range txDescs {
-		if !sp.matchesTxFilters(txDesc) {
-			continue
-		}
-		iv := wire.NewInvVect(wire.InvTypeTx, txDesc.Tx.Hash())
-		invMsg.AddInvVect(iv)
-		if len(invMsg.InvList) == wire.MaxInvPerMsg {
-			break
-		}
-	}
-
-	// Send the inventory message if there is anything to send.
+	invMsg := sp.mempoolInventory(sp.server.txMemPool.TxDescs())
 	if len(invMsg.InvList) > 0 {
 		sp.QueueMessage(invMsg, nil)
 	}
 }
 
-// OnTx is invoked when a peer receives a tx bitcoin message.  It blocks
-// until the bitcoin transaction has been fully processed.  Unlock the block
-// handler this does not serialize all transactions through a single thread
-// transactions don't rely on the previous one in a linear fashion like blocks.
+// inventoryWindow allocates the wire pointers and their values together
+// in two arrays. Both arrays live exactly as long as this response.
+func inventoryWindow(kind wire.InvType, count int) *wire.MsgInv {
+	items := make([]wire.InvVect, min(count, wire.MaxInvPerMsg))
+	inv := &wire.MsgInv{InvList: make([]*wire.InvVect, len(items))}
+	for i := range items {
+		items[i].Type = kind
+		inv.InvList[i] = &items[i]
+	}
+	return inv
+}
+
+// mempoolInventory owns the private slice returned by TxDescs. Compact
+// matches in place before allocating the response. A bloom match can update
+// the peer filter, so visit each entry only once and stop at the send limit.
+func (sp *serverPeer) mempoolInventory(txDescs []*mempool.TxDesc) *wire.MsgInv {
+	// Filter commands are processed serially with this request. A peer
+	// with no filters can use the snapshot directly.
+	matches := txDescs
+	filters := sp.txFilters()
+	if filters.minFee > 0 || filters.filter != nil {
+		matches = txDescs[:0]
+		for _, desc := range txDescs {
+			if !filters.matches(desc) {
+				continue
+			}
+			matches = append(matches, desc)
+			if len(matches) == wire.MaxInvPerMsg {
+				break
+			}
+		}
+	}
+	inv := inventoryWindow(wire.InvTypeTx, len(matches))
+	for i, iv := range inv.InvList {
+		iv.Hash = *matches[i].Tx.Hash()
+	}
+	return inv
+}
+
+// OnTx waits for the sync manager to finish processing a peer's transaction.
 func (sp *serverPeer) OnTx(_ *peer.Peer, msg *wire.MsgTx) {
 	if cfg.BlocksOnly {
 		peerLog.Tracef("Ignoring tx %v from %v - blocksonly enabled",
@@ -709,11 +763,10 @@ func (sp *serverPeer) OnHeaders(_ *peer.Peer, msg *wire.MsgHeaders) {
 // OnGetData is invoked when a peer receives a getdata bitcoin message and is
 // used to deliver block and transaction information.
 func (sp *serverPeer) OnGetData(_ *peer.Peer, msg *wire.MsgGetData) {
-	// failedMsg is an inventory that stores all the failed msgs - either
-	// the msg is an unknown type, or there's an error processing it.
-	failedMsg := wire.NewMsgNotFound()
-
 	length := len(msg.InvList)
+	if length == 0 {
+		return
+	}
 
 	// A decaying ban score increase is applied to prevent exhausting
 	// resources with unusually large inventory queries.
@@ -728,81 +781,69 @@ func (sp *serverPeer) OnGetData(_ *peer.Peer, msg *wire.MsgGetData) {
 		return
 	}
 
-	// We wait on this wait channel periodically to prevent queuing far
-	// more data than we can send in a reasonable time, wasting memory. The
-	// waiting occurs after the database fetch for the next one to provide
-	// a little pipelining.
-
-	// We now create a doneChans with a size of 5, which essentially
-	// behaves like a semaphore that allows 5 goroutines to be running at
-	// the same time.
-	const numBuffered = 5
-	doneChans := make([]chan struct{}, 0, numBuffered)
-
-	for i, iv := range msg.InvList {
-		// doneChan behaves like a semaphore - every time a msg is
-		// processed, either succeeded or failed, a signal is sent to
-		// this doneChan.
-		doneChan := make(chan struct{}, 1)
-
-		// Add this doneChan for tracking.
-		doneChans = append(doneChans, doneChan)
-
-		err := sp.server.pushInventory(sp, iv, doneChan)
-		if err != nil {
-			failedMsg.AddInvVect(iv)
-		}
-
-		// Move to the next item if we haven't processed 5 times yet.
-		if (i+1)%numBuffered != 0 {
-			continue
-		}
-
-		// Empty all the slots.
-		for _, dc := range doneChans {
+	// Each request completes exactly once, including lookup failures
+	// and filtered blocks with no response. A single buffered channel has
+	// room for every outstanding completion even if shutdown ends the wait.
+	const window = 5
+	done := make(chan struct{}, window)
+	disconnected := sp.DisconnectNotify()
+	pending := 0
+	wait := func() bool {
+		for pending > 0 {
+			// A synchronous lookup failure or filtered request
+			// already completed before we entered the wait.
 			select {
-			// NOTE: We always expect am empty struct to be sent to
-			// this doneChan, even when `pushInventory` failed.
-			case <-dc:
+			case <-done:
+				pending--
+				continue
+			default:
+			}
 
-			// Exit if the server is shutting down.
+			select {
+			case <-done:
+				pending--
+			case <-disconnected:
+				return false
 			case <-sp.quit:
-				peerLog.Debug("Server shutting down in " +
-					"OnGetData")
+				return false
+			case <-sp.server.quit:
+				return false
+			}
+		}
+		return true
+	}
 
+	stopped := func() bool {
+		return interruptRequested(disconnected) || interruptRequested(sp.quit) ||
+			interruptRequested(sp.server.quit)
+	}
+	var failed *wire.MsgNotFound
+	for _, iv := range msg.InvList {
+		// Avoid opening more database transactions for a closed peer.
+		if stopped() {
+			return
+		}
+		if err := sp.server.pushInventory(sp, iv, done); err != nil {
+			if failed == nil {
+				failed = &wire.MsgNotFound{}
+			}
+			if err := failed.AddInvVect(iv); err != nil {
+				peerLog.Warnf("Cannot build notfound response: %v", err)
 				return
 			}
 		}
-
-		// Re-initialize the done chans.
-		doneChans = make([]chan struct{}, 0, numBuffered)
-	}
-
-	if len(failedMsg.InvList) != 0 {
-		doneChan := make(chan struct{}, 1)
-
-		// Add this doneChan for tracking.
-		doneChans = append(doneChans, doneChan)
-
-		// Send the failed msgs.
-		sp.QueueMessage(failedMsg, doneChan)
-	}
-
-	// Wait for messages to be sent. We can send quite a lot of data at
-	// this point and this will keep the peer busy for a decent amount of
-	// time. We don't process anything else by them in this time so that we
-	// have an idea of when we should hear back from them - else the idle
-	// timeout could fire when we were only half done sending the blocks.
-	for _, dc := range doneChans {
-		select {
-		case <-dc:
-
-		// Exit if the server is shutting down.
-		case <-sp.quit:
-			peerLog.Debug("Server shutting down in OnGetData")
+		pending++
+		if pending == window && !wait() {
 			return
 		}
 	}
+
+	// A partial window always has room for the final notfound reply.
+	if failed != nil && !stopped() {
+		sp.QueueMessage(failed, done)
+		pending++
+	}
+	wait()
 }
 
 // pushInventory sends the requested inventory to the given peer.
@@ -862,11 +903,15 @@ func (sp *serverPeer) OnGetBlocks(_ *peer.Peer, msg *wire.MsgGetBlocks) {
 		last := hashes[len(hashes)-1]
 		sp.continueHash = &last
 	}
-	inv := wire.NewMsgInvSizeHint(uint(len(hashes)))
-	for i := range hashes {
-		inv.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &hashes[i]))
+	sp.QueueMessage(blockInventory(hashes), nil)
+}
+
+func blockInventory(hashes []chainhash.Hash) *wire.MsgInv {
+	inv := inventoryWindow(wire.InvTypeBlock, len(hashes))
+	for i, iv := range inv.InvList {
+		iv.Hash = hashes[i]
 	}
-	sp.QueueMessage(inv, nil)
+	return inv
 }
 
 // OnGetHeaders is invoked when a peer receives a getheaders bitcoin
@@ -1168,7 +1213,7 @@ func (sp *serverPeer) OnFilterClear(_ *peer.Peer, msg *wire.MsgFilterClear) {
 }
 
 // OnFilterLoad is invoked when a peer receives a filterload bitcoin
-// message and it used to load a bloom filter that should be used for
+// message. The loaded filter is used for
 // delivering merkle blocks and associated transactions that match the filter.
 // The peer will be disconnected if the server is not configured to allow bloom
 // filters.
@@ -1179,9 +1224,10 @@ func (sp *serverPeer) OnFilterLoad(_ *peer.Peer, msg *wire.MsgFilterLoad) {
 		return
 	}
 
-	sp.setDisableRelayTx(false)
-
+	// Install the filter before enabling relay. An announcement that
+	// observes enabled relay must already be subject to this filter.
 	sp.filter.Reload(msg)
+	sp.setDisableRelayTx(false)
 }
 
 // OnGetAddr is invoked when a peer receives a getaddr bitcoin message
@@ -1246,35 +1292,17 @@ func (sp *serverPeer) OnAddr(_ *peer.Peer, msg *wire.MsgAddr) {
 
 	addrs := make([]*wire.NetAddressV2, 0, len(msg.AddrList))
 	for _, na := range msg.AddrList {
-		// Don't add more address if we're disconnecting.
 		if !sp.Connected() {
 			return
 		}
-
-		// Set the timestamp to 5 days ago if it's more than 24 hours
-		// in the future so this address is one of the first to be
-		// removed when space is needed.
-		now := time.Now()
-		if na.Timestamp.After(now.Add(time.Minute * 10)) {
-			na.Timestamp = now.Add(-1 * time.Hour * 24 * 5)
+		if na == nil {
+			continue
 		}
-
-		// Add address to known addresses for this peer. This is
-		// converted to NetAddressV2 since that's what the address
-		// manager uses.
-		currentNa := wire.NetAddressV2FromBytes(
+		addrs = append(addrs, wire.NetAddressV2FromBytes(
 			na.Timestamp, na.Services, na.IP, na.Port,
-		)
-		addrs = append(addrs, currentNa)
-		sp.addKnownAddresses([]*wire.NetAddressV2{currentNa})
+		))
 	}
-
-	// Add addresses to server address manager.  The address manager handles
-	// the details of things such as preventing duplicate addresses, max
-	// addresses, and last seen updates.
-	// XXX bitcoind gives a 2 hour time penalty here, do we want to do the
-	// same?
-	sp.server.addrManager.AddAddresses(addrs, sp.NA())
+	sp.recordAddresses(addrs, time.Now())
 }
 
 // OnAddrV2 is invoked when a peer receives an addrv2 bitcoin message and is
@@ -1293,27 +1321,32 @@ func (sp *serverPeer) OnAddrV2(_ *peer.Peer, msg *wire.MsgAddrV2) {
 		return
 	}
 
-	for _, na := range msg.AddrList {
-		// Don't add more to the set of known addresses if we're
-		// disconnecting.
+	sp.recordAddresses(msg.AddrList, time.Now())
+}
+
+// recordAddresses applies the same timestamp and address policy to both
+// formats without modifying the decoded announcement.
+func (sp *serverPeer) recordAddresses(received []*wire.NetAddressV2, now time.Time) {
+	cutoff := now.Add(10 * time.Minute)
+	addrs := make([]*wire.NetAddressV2, 0, len(received))
+	for _, na := range received {
 		if !sp.Connected() {
 			return
 		}
-
-		// Set the timestamp to 5 days ago if the timestamp received is
-		// more than 10 minutes in the future so this address is one of
-		// the first to be removed.
-		now := time.Now()
-		if na.Timestamp.After(now.Add(time.Minute * 10)) {
-			na.Timestamp = now.Add(-1 * time.Hour * 24 * 5)
+		if na == nil || na.Addr == nil || na.IsTorV2() {
+			continue
 		}
-
-		// Add to the set of known addresses.
-		sp.addKnownAddresses([]*wire.NetAddressV2{na})
+		if na.Timestamp.After(cutoff) {
+			corrected := *na
+			corrected.Timestamp = now.Add(-5 * 24 * time.Hour)
+			na = &corrected
+		}
+		addrs = append(addrs, na)
 	}
-
-	// Add the addresses to the addrmanager.
-	sp.server.addrManager.AddAddresses(msg.AddrList, sp.NA())
+	if len(addrs) > 0 {
+		sp.addKnownAddresses(addrs)
+		sp.server.addrManager.AddAddresses(addrs, sp.NA())
+	}
 }
 
 // OnRead is invoked when a peer receives a message and it is used to update
@@ -1370,34 +1403,29 @@ func (sp *serverPeer) OnNotFound(p *peer.Peer, msg *wire.MsgNotFound) {
 	sp.server.syncManager.QueueNotFound(msg, p)
 }
 
-// randomUint16Number returns a random uint16 in a specified input range.  Note
-// that the range is in zeroth ordering; if you pass it 1800, you will get
-// values from 0 to 1800.
-func randomUint16Number(max uint16) uint16 {
-	// In order to avoid modulo bias and ensure every possible outcome in
-	// [0, max) has equal probability, the random number must be sampled
-	// from a random source that has a range limited to a multiple of the
-	// modulus.
-	var randomNumber uint16
-	var limitRange = (math.MaxUint16 / max) * max
-	for {
-		binary.Read(rand.Reader, binary.LittleEndian, &randomNumber)
-		if randomNumber < limitRange {
-			return (randomNumber % max)
-		}
+const firstRebroadcastDelay = 5 * time.Minute
+
+// rebroadcastDelay schedules the next attempt in 1 to 1800 seconds.
+// A failed read must not reset the timer to zero in a tight loop.
+func rebroadcastDelay(r io.Reader) time.Duration {
+	seconds, err := rand.Int(r, big.NewInt(1800))
+	if err != nil {
+		srvrLog.Warnf("Unable to choose rebroadcast interval: %v", err)
+		return firstRebroadcastDelay
 	}
+	return (1 + time.Duration(seconds.Int64())) * time.Second
 }
 
 // AddRebroadcastInventory adds 'iv' to the list of inventories to be
 // rebroadcasted at random intervals until they show up in a block.
 func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data interface{}) {
-	// Ignore if shutting down.
-	if atomic.LoadInt32(&s.shutdown) != 0 {
+	// Ignore empty keys and requests during shutdown.
+	if iv == nil || atomic.LoadInt32(&s.shutdown) != 0 {
 		return
 	}
 
 	select {
-	case s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: iv, data: data}:
+	case s.modifyRebroadcastInv <- broadcastInventoryAdd{invVect: *iv, data: data}:
 	case <-s.quit:
 	}
 }
@@ -1405,13 +1433,13 @@ func (s *server) AddRebroadcastInventory(iv *wire.InvVect, data interface{}) {
 // RemoveRebroadcastInventory removes 'iv' from the list of items to be
 // rebroadcasted if present.
 func (s *server) RemoveRebroadcastInventory(iv *wire.InvVect) {
-	// Ignore if shutting down.
-	if atomic.LoadInt32(&s.shutdown) != 0 {
+	// Ignore empty keys and requests during shutdown.
+	if iv == nil || atomic.LoadInt32(&s.shutdown) != 0 {
 		return
 	}
 
 	select {
-	case s.modifyRebroadcastInv <- broadcastInventoryDel(iv):
+	case s.modifyRebroadcastInv <- broadcastInventoryDel(*iv):
 	case <-s.quit:
 	}
 }
@@ -1518,10 +1546,7 @@ func (s *server) pushBlockMsg(sp *serverPeer, hash *chainhash.Hash,
 	// batch of inventory.
 	if sendInv {
 		best := sp.server.chain.BestSnapshot()
-		invMsg := wire.NewMsgInvSizeHint(1)
-		iv := wire.NewInvVect(wire.InvTypeBlock, &best.Hash)
-		invMsg.AddInvVect(iv)
-		sp.QueueMessage(invMsg, doneChan)
+		sp.QueueMessage(blockInventory([]chainhash.Hash{best.Hash}), doneChan)
 		sp.continueHash = nil
 	}
 	return nil
@@ -1592,22 +1617,8 @@ func (s *server) handleUpdatePeerHeights(state *peerState, umsg updatePeerHeight
 			return
 		}
 
-		// This is a pointer to the underlying memory which doesn't
-		// change.
-		latestBlkHash := sp.LastAnnouncedBlock()
-
-		// Skip this peer if it hasn't recently announced any new blocks.
-		if latestBlkHash == nil {
-			return
-		}
-
-		// If the peer has recently announced a block, and this block
-		// matches our newly accepted block, then update their block
-		// height.
-		if *latestBlkHash == *umsg.newHash {
-			sp.UpdateLastBlockHeight(umsg.newHeight)
-			sp.UpdateLastAnnouncedBlock(nil)
-		}
+		// The sync manager may already have recorded a newer block.
+		sp.ConfirmAnnouncedBlock(umsg.newHash, umsg.newHeight)
 	})
 }
 
@@ -1616,6 +1627,10 @@ func (s *server) handleUpdatePeerHeights(state *peerState, umsg updatePeerHeight
 func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 	if sp == nil || !sp.Connected() {
 		return false
+	}
+
+	if sp.syncRegistered {
+		return true
 	}
 
 	// A handshake may finish after an operator removed and even
@@ -1692,6 +1707,8 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 
 	// Signal the sync manager this peer is a new sync candidate.
 	s.syncManager.NewPeer(sp.Peer)
+	sp.syncRegistered = true
+	close(sp.admitted)
 
 	// Update the address manager and request known addresses from the
 	// remote peer for outbound connections. This is skipped when running on
@@ -1730,6 +1747,13 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 // handleDonePeerMsg deals with peers that have signalled they are done.  It is
 // invoked from the peerHandler goroutine.
 func (s *server) handleDonePeerMsg(state *peerState, sp *serverPeer) {
+	// An RPC disconnect can remove the map entry first. Conversely,
+	// rejected handshakes have verack but were never sync candidates.
+	if sp.syncRegistered {
+		sp.syncRegistered = false
+		s.syncManager.DonePeer(sp.Peer)
+	}
+
 	var list map[int32]*serverPeer
 	if sp.persistent {
 		list = state.persistentPeers
@@ -1765,13 +1789,12 @@ func (s *server) handleDonePeerMsg(state *peerState, sp *serverPeer) {
 		}
 	}
 
-	if _, ok := list[sp.ID()]; ok {
-		if !sp.Inbound() && sp.VersionKnown() {
-			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
+	if id := sp.ID(); list[id] == sp {
+		if !sp.Inbound() {
+			state.releaseOutboundGroup(sp)
 		}
-		delete(list, sp.ID())
+		delete(list, id)
 		srvrLog.Debugf("Removed peer %s", sp)
-		return
 	}
 }
 
@@ -1832,7 +1855,7 @@ func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 				return
 			}
 
-			if !sp.matchesTxFilters(txD) {
+			if !sp.txFilters().matches(txD) {
 				return
 			}
 		}
@@ -1840,7 +1863,7 @@ func (s *server) handleRelayInvMsg(state *peerState, msg relayMsg) {
 		// Queue the inventory to be relayed with the next batch.
 		// It will be ignored if the peer is already known to
 		// have the inventory.
-		sp.QueueInventory(msg.invVect)
+		sp.QueueInventory(&msg.invVect)
 	})
 }
 
@@ -1924,7 +1947,7 @@ func (s *server) connectOutbound(addr string, dst net.Addr, permanent bool) {
 		}
 		s.persistentRequests[req] = addr
 	}
-	go s.connManager.Connect(req)
+	s.connManager.ConnectAsync(req)
 }
 
 // submitPeerQuery hands a query to the peer handler or stops waiting when
@@ -1995,18 +2018,12 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 		s.connManager.RemoveRequest(req)
 		disconnectPeer(state.persistentPeers, func(sp *serverPeer) bool {
 			return sp.connReq == req
-		}, func(sp *serverPeer) {
-			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
-		})
+		}, state.releaseOutboundGroup)
 		msg.reply <- nil
 
 	case getOutboundGroup:
-		count, ok := state.outboundGroups[msg.key]
-		if ok {
-			msg.reply <- count
-		} else {
-			msg.reply <- 0
-		}
+		msg.reply <- state.outboundGroups[msg.key]
+
 	// Request a list of the persistent (added) peers.
 	case getAddedNodesMsg:
 		online := make(map[*connmgr.ConnReq]bool, len(state.persistentPeers))
@@ -2031,21 +2048,17 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			return
 		}
 
-		// Check outbound peers.
-		found = disconnectPeer(state.outboundPeers, msg.cmp, func(sp *serverPeer) {
-			// Keep group counts ok since we remove from
-			// the list now.
-			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
-		})
-		if found {
-			// If there are multiple outbound connections to the same
-			// ip:port, continue disconnecting them all until no such
-			// peers are found.
-			for found {
-				found = disconnectPeer(state.outboundPeers, msg.cmp, func(sp *serverPeer) {
-					state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
-				})
+		// Disconnect every matching outbound peer in a single pass.
+		// Later done notifications will find them absent from the map.
+		for id, sp := range state.outboundPeers {
+			if msg.cmp(sp) {
+				found = true
+				state.releaseOutboundGroup(sp)
+				delete(state.outboundPeers, id)
+				sp.Disconnect()
 			}
+		}
+		if found {
 			msg.reply <- nil
 			return
 		}
@@ -2122,16 +2135,46 @@ func newPeerConfig(sp *serverPeer) *peer.Config {
 	}
 }
 
+// beginPeer registers a socket handoff before shutdown can wait for peers.
+// An accept or dial callback may arrive after the manager itself has stopped.
+func (s *server) beginPeer(conn net.Conn) bool {
+	s.lifecycleMu.Lock()
+	accepted := atomic.LoadInt32(&s.shutdown) == 0
+	if accepted {
+		s.wg.Add(1)
+	}
+	s.lifecycleMu.Unlock()
+
+	if !accepted {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			srvrLog.Debugf("Closing late peer connection: %v", err)
+		}
+	}
+	return accepted
+}
+
+// associatePeer keeps the handoff registered until disconnect cleanup has
+// finished, including peers that never reach the active maps.
+func (s *server) associatePeer(sp *serverPeer, conn net.Conn) {
+	sp.AssociateConnection(conn)
+	go func() {
+		defer s.wg.Done()
+		s.peerDoneHandler(sp)
+	}()
+}
+
 // inboundPeerConnected is invoked by the connection manager when a new inbound
 // connection is established.  It initializes a new inbound server peer
 // instance, associates it with the connection, and starts a goroutine to wait
 // for disconnection.
 func (s *server) inboundPeerConnected(conn net.Conn) {
+	if !s.beginPeer(conn) {
+		return
+	}
 	sp := newServerPeer(s, false)
 	sp.isWhitelisted = isWhitelisted(conn.RemoteAddr())
 	sp.Peer = peer.NewInboundPeer(newPeerConfig(sp))
-	sp.AssociateConnection(conn)
-	go s.peerDoneHandler(sp)
+	s.associatePeer(sp, conn)
 }
 
 // outboundPeerConnected is invoked by the connection manager when a new
@@ -2140,7 +2183,9 @@ func (s *server) inboundPeerConnected(conn net.Conn) {
 // request instance and the connection itself, and finally notifies the address
 // manager of the attempt.
 func (s *server) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) {
-	// Just an alias.
+	if !s.beginPeer(conn) {
+		return
+	}
 	peerAddr := c.Addr.String()
 	sp := newServerPeer(s, c.Permanent)
 
@@ -2157,6 +2202,7 @@ func (s *server) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) {
 
 	p, err := peer.NewOutboundPeer(peerCfg, peerAddr)
 	if err != nil {
+		defer s.wg.Done()
 		srvrLog.Debugf("Cannot create outbound peer %s: %v",
 			c.Addr, err)
 
@@ -2172,19 +2218,23 @@ func (s *server) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) {
 	sp.Peer = p
 	sp.connReq = c
 	sp.isWhitelisted = isWhitelisted(conn.RemoteAddr())
-	sp.AssociateConnection(conn)
-	go s.peerDoneHandler(sp)
+	s.associatePeer(sp, conn)
 }
 
-// peerDoneHandler handles peer disconnects by notifying the server that it's
-// done along with other performing other desirable cleanup.
+// peerDoneHandler closes pending handshakes at shutdown and notifies the
+// server of disconnection. Disconnect can also be in progress elsewhere.
 func (s *server) peerDoneHandler(sp *serverPeer) {
-	sp.WaitForDisconnect()
+	select {
+	case <-sp.DisconnectNotify():
+	case <-s.quit:
+		sp.Disconnect()
+		sp.WaitForDisconnect()
+	}
 
 	// If this is an outbound peer and the shouldDowngradeToV1 bool is set
 	// on the underlying Peer, trigger a reconnect using the OG v1
 	// connection scheme.
-	if !sp.Inbound() && sp.Peer.ShouldDowngradeToV1() {
+	if !sp.Inbound() && sp.ShouldDowngradeToV1() {
 		srvrLog.Infof("Peer %s indicated v2->v1 downgrade. "+
 			"Marking for next attempt as v1.", sp.Addr())
 
@@ -2197,18 +2247,6 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 	case <-s.quit:
 	}
 
-	// Only tell sync manager we are gone if we ever told it we existed.
-	if sp.VerAckReceived() {
-		s.syncManager.DonePeer(sp.Peer)
-
-		// Evict any remaining orphans that were sent by the peer.
-		numEvicted := s.txMemPool.RemoveOrphansByTag(mempool.Tag(sp.ID()))
-		if numEvicted > 0 {
-			txmpLog.Debugf("Evicted %d %s from peer %v (id %d)",
-				numEvicted, pickNoun(numEvicted, "orphan",
-					"orphans"), sp, sp.ID())
-		}
-	}
 	close(sp.quit)
 }
 
@@ -2216,13 +2254,8 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 // peers to and from the server, banning peers, and broadcasting messages to
 // peers.  It must be run in a goroutine.
 func (s *server) peerHandler() {
-	// Start the address manager and sync manager, both of which are needed
-	// by peers.  This is done here since their lifecycle is closely tied
-	// to this handler and rather than adding more channels to synchronize
-	// things, it's easier and slightly faster to simply start and stop them
-	// in this handler.
+	// Load known addresses before processing any peer callbacks.
 	s.addrManager.Start()
-	s.syncManager.Start()
 
 	srvrLog.Tracef("Starting peer handler")
 
@@ -2248,6 +2281,8 @@ func (s *server) peerHandler() {
 	}
 	// Register the handlers before shutdown can wait for them.
 	s.connManager.Start()
+	banCleanup := time.NewTicker(time.Minute)
+	defer banCleanup.Stop()
 
 out:
 	for {
@@ -2267,6 +2302,9 @@ out:
 		// Peer to ban.
 		case p := <-s.banPeers:
 			s.handleBanPeerMsg(state, p)
+
+		case now := <-banCleanup.C:
+			state.expireBans(now)
 
 		// New inventory to potentially be relayed to other peers.
 		case invMsg := <-s.relayInv:
@@ -2292,8 +2330,9 @@ out:
 
 	s.connManager.Stop()
 	s.connManager.Wait()
-	s.syncManager.Stop()
-	s.addrManager.Stop()
+	if err := s.addrManager.Stop(); err != nil {
+		s.peerStopErr = fmt.Errorf("save peer addresses: %w", err)
+	}
 
 	// Handshakes that completed before the shutdown signal may still
 	// own a socket in the queue, outside the active peer maps.
@@ -2337,18 +2376,22 @@ func (s *server) BanPeer(sp *serverPeer) {
 // RelayInventory relays the passed inventory vector to all connected peers
 // that are not already known to have it.
 func (s *server) RelayInventory(invVect *wire.InvVect, data interface{}) {
+	if invVect == nil {
+		return
+	}
 	select {
-	case s.relayInv <- relayMsg{invVect: invVect, data: data}:
+	case s.relayInv <- relayMsg{invVect: *invVect, data: data}:
 	case <-s.quit:
 	}
 }
 
 // BroadcastMessage sends msg to all peers currently connected to the server
-// except those in the passed peers to exclude.
+// except the excluded peers. The caller may reuse the exclusion slice, but
+// the shared message must remain immutable.
 func (s *server) BroadcastMessage(msg wire.Message, exclPeers ...*serverPeer) {
 	// XXX: Need to determine if this is an alert that has already been
 	// broadcast and refrain from broadcasting again.
-	bmsg := broadcastMsg{message: msg, excludePeers: exclPeers}
+	bmsg := broadcastMsg{message: msg, excludePeers: slices.Clone(exclPeers)}
 	select {
 	case s.broadcast <- bmsg:
 	case <-s.quit:
@@ -2400,9 +2443,12 @@ func (s *server) NetTotals() (uint64, uint64) {
 // updates allow us to dynamically refresh peer heights, ensuring sync peer
 // selection has access to the latest block heights for each peer.
 func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight int32, updateSource *peer.Peer) {
+	if latestBlkHash == nil {
+		return
+	}
 	select {
 	case s.peerHeightsUpdate <- updatePeerHeightsMsg{
-		newHash:    latestBlkHash,
+		newHash:    *latestBlkHash,
 		newHeight:  latestHeight,
 		originPeer: updateSource,
 	}:
@@ -2414,46 +2460,69 @@ func (s *server) UpdatePeerHeights(latestBlkHash *chainhash.Hash, latestHeight i
 // sent out but have not yet made it into a block. We periodically rebroadcast
 // them in case our peers restarted or otherwise lost track of them.
 func (s *server) rebroadcastHandler() {
-	// Wait 5 min before first tx rebroadcast.
-	timer := time.NewTimer(5 * time.Minute)
-	pendingInvs := make(map[wire.InvVect]interface{})
+	defer s.wg.Done()
+	timer := time.NewTimer(firstRebroadcastDelay)
+	defer timer.Stop()
+	s.rebroadcast(timer.C, func() {
+		timer.Reset(rebroadcastDelay(rand.Reader))
+	})
+}
 
-out:
-	for {
+// Schedule each round after the previous round finishes. A slow relay
+// should not cause the next timer to fire during the current batch.
+func (s *server) rebroadcast(ticks <-chan time.Time, schedule func()) {
+	pending := make(map[wire.InvVect]interface{})
+	var batch []wire.InvVect
+	for !interruptRequested(s.quit) {
+		// Enable a send only for an item still pending in this round.
+		// Keep accepting confirmations while the relay queue is full.
+		var send chan<- relayMsg
+		var next relayMsg
+		if len(batch) != 0 {
+			iv := batch[0]
+			data, ok := pending[iv]
+			// A confirmation can precede an RPC add, and evictions do
+			// not send confirmations. Only relay transactions we have.
+			if ok && iv.Type&^wire.InvWitnessFlag == wire.InvTypeTx &&
+				!s.txMemPool.IsTransactionInPool(&iv.Hash) {
+				delete(pending, iv)
+				ok = false
+			}
+			if !ok {
+				batch = batch[1:]
+				continue
+			}
+			send = s.relayInv
+			next = relayMsg{invVect: iv, data: data}
+		} else if batch != nil {
+			batch = nil
+			schedule()
+		}
+
 		select {
 		case riv := <-s.modifyRebroadcastInv:
 			switch msg := riv.(type) {
-			// Incoming InvVects are added to our map of RPC txs.
 			case broadcastInventoryAdd:
-				pendingInvs[*msg.invVect] = msg.data
-
-			// When an InvVect has been added to a block, we can
-			// now remove it, if it was present.
+				pending[msg.invVect] = msg.data
 			case broadcastInventoryDel:
-				delete(pendingInvs, *msg)
+				delete(pending, wire.InvVect(msg))
 			}
 
-		case <-timer.C:
-			// Any inventory we have has not made it into a block
-			// yet. We periodically resubmit them until they have.
-			for iv, data := range pendingInvs {
-				ivCopy := iv
-				s.RelayInventory(&ivCopy, data)
+		case <-ticks:
+			// Snapshot just the keys. New submissions join the next
+			// round, and deleted entries release their payloads now.
+			batch = make([]wire.InvVect, 0, len(pending))
+			for iv := range pending {
+				batch = append(batch, iv)
 			}
 
-			// Process at a random time up to 30mins (in seconds)
-			// in the future.
-			timer.Reset(time.Second *
-				time.Duration(randomUint16Number(1800)))
+		case send <- next:
+			batch = batch[1:]
 
 		case <-s.quit:
-			break out
+			return
 		}
 	}
-
-	timer.Stop()
-
-	s.wg.Done()
 }
 
 // Start begins accepting connections from peers.
@@ -2470,8 +2539,9 @@ func (s *server) Start() {
 	// Server startup time. Used for the uptime command for uptime calculation.
 	s.startupTime = time.Now().Unix()
 
-	// Start the peer handler which in turn starts the address and block
-	// managers.
+	// Manage sync independently. The peer handler can block on a
+	// paused or full sync queue and must not own its shutdown.
+	s.syncManager.Start()
 	s.wg.Add(1)
 	go s.peerHandler()
 
@@ -2510,36 +2580,44 @@ func (s *server) Start() {
 }
 
 // Stop gracefully shuts down the server by stopping and disconnecting all
-// peers and the main listener.
+// peers and the main listener. Repeated calls return the original result.
 func (s *server) Stop() error {
+	// No new workers can register after this transition. Release the
+	// lock before waiting on I/O so late handoffs can close promptly.
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
-	if !atomic.CompareAndSwapInt32(&s.shutdown, 0, 1) {
-		srvrLog.Infof("Server is already in the process of shutting down")
-		return nil
+	first := atomic.CompareAndSwapInt32(&s.shutdown, 0, 1)
+	s.lifecycleMu.Unlock()
+	if !first {
+		<-s.shutdownDone
+		return s.shutdownErr
 	}
 
 	defer close(s.shutdownDone)
 	srvrLog.Warnf("Server shutting down")
 
-	// Stop the CPU miner if needed
-	s.cpuMiner.Stop()
-
+	close(s.quit)
 	var stopErr error
 	if s.rpcServer != nil {
-		stopErr = s.rpcServer.Stop()
+		stopErr = s.rpcServer.stopAccepting()
 	}
 
-	close(s.quit)
+	// Release queued peer notifications and mining requests before
+	// waiting for either of their producers.
+	if err := s.syncManager.Stop(); err != nil {
+		stopErr = errors.Join(stopErr, fmt.Errorf("stop sync manager: %w", err))
+	}
+	if s.rpcServer != nil {
+		s.rpcServer.requests.Wait()
+	}
+	s.cpuMiner.Stop()
 	if atomic.LoadInt32(&s.started) == 0 {
 		// No peer handler is running to release the bound listeners.
 		s.connManager.Stop()
 	}
-	// Wait for the sync manager to finish updating the estimator before
-	// taking the shutdown snapshot. Avoid holding a database transaction
-	// while serializing the estimator.
+	// Take the estimator snapshot after the last update, outside
+	// the database transaction.
 	s.wg.Wait()
+	stopErr = errors.Join(stopErr, s.peerStopErr, s.mappingStopErr)
 	state := s.feeEstimator.Save()
 	err := s.db.Update(func(tx database.Tx) error {
 		return tx.Metadata().Put(mempool.EstimateFeeDatabaseKey, state)
@@ -2547,6 +2625,7 @@ func (s *server) Stop() error {
 	if err != nil {
 		stopErr = errors.Join(stopErr, fmt.Errorf("save fee estimator: %w", err))
 	}
+	s.shutdownErr = stopErr
 	return stopErr
 }
 
@@ -2556,47 +2635,54 @@ func (s *server) WaitForShutdown() {
 	<-s.shutdownDone
 }
 
-// ScheduleShutdown schedules a server shutdown after the specified duration.
-// It also dynamically adjusts how often to warn the server is going down based
-// on remaining duration.
+// ScheduleShutdown schedules the first requested deadline. Stopping the
+// server cancels any remaining warnings and prevents new timers.
 func (s *server) ScheduleShutdown(duration time.Duration) {
-	// Don't schedule shutdown more than once.
-	if atomic.AddInt32(&s.shutdownSched, 1) != 1 {
+	deadline := time.Now().Add(duration)
+	s.lifecycleMu.Lock()
+	if s.shutdownSched || atomic.LoadInt32(&s.shutdown) != 0 {
+		s.lifecycleMu.Unlock()
 		return
 	}
+	s.shutdownSched = true
+	s.wg.Add(1)
+	s.lifecycleMu.Unlock()
+
 	srvrLog.Warnf("Server shutdown in %v", duration)
 	go func() {
-		remaining := duration
-		tickDuration := dynamicTickDuration(remaining)
-		done := time.NewTimer(remaining)
-		defer done.Stop()
-		ticker := time.NewTicker(tickDuration)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.quit:
-				return
-			case <-done.C:
-				if err := s.Stop(); err != nil {
-					srvrLog.Errorf("Scheduled shutdown: %v", err)
-				}
-				return
-			case <-ticker.C:
-				remaining = remaining - tickDuration
-				if remaining < time.Second {
-					continue
-				}
-
-				// Change tick duration dynamically based on remaining time.
-				newDuration := dynamicTickDuration(remaining)
-				if tickDuration != newDuration {
-					tickDuration = newDuration
-					ticker.Reset(tickDuration)
-				}
-				srvrLog.Warnf("Server shutdown in %v", remaining)
+		expired := s.waitForShutdownDeadline(deadline)
+		// Stop waits on the worker group, including the timer above.
+		s.wg.Done()
+		if expired {
+			if err := s.Stop(); err != nil {
+				srvrLog.Errorf("Scheduled shutdown: %v", err)
 			}
 		}
 	}()
+}
+
+// waitForShutdownDeadline reports whether the deadline expired before
+// cancellation. Recompute the time left after each wakeup so a delayed
+// warning cannot move the deadline or report missed intervals as time left.
+func (s *server) waitForShutdownDeadline(deadline time.Time) bool {
+	remaining := time.Until(deadline)
+	timer := time.NewTimer(min(remaining, dynamicTickDuration(remaining)))
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.quit:
+			return false
+		case <-timer.C:
+			remaining = time.Until(deadline)
+			if remaining <= 0 {
+				return true
+			}
+			timer.Reset(min(remaining, dynamicTickDuration(remaining)))
+			if remaining >= time.Second {
+				srvrLog.Warnf("Server shutdown in %v", remaining.Round(time.Second))
+			}
+		}
+	}
 }
 
 // parseListeners determines whether each listen address is IPv4 and IPv6 and
@@ -2643,58 +2729,103 @@ func parseListeners(addrs []string) ([]net.Addr, error) {
 	return netAddrs, nil
 }
 
+// upnpUpdateThread maintains the existing 20-minute lease. A failed
+// address lookup or registration must not stop subsequent renewals.
 func (s *server) upnpUpdateThread() {
-	// Go off immediately to prevent code duplication, thereafter we renew
-	// lease every 15 minutes.
-	timer := time.NewTimer(0 * time.Second)
-	lport, _ := strconv.ParseInt(activeNetParams.DefaultPort, 10, 16)
-	first := true
-out:
-	for {
-		select {
-		case <-timer.C:
-			// TODO: pick external port  more cleverly
-			// TODO: know which ports we are listening to on an external net.
-			// TODO: if specific listen port doesn't work then ask for wildcard
-			// listen port?
-			// XXX this assumes timeout is in seconds.
-			listenPort, err := s.nat.AddPortMapping("tcp", int(lport), int(lport),
-				"btcd listen port", 20*60)
-			if err != nil {
-				srvrLog.Warnf("can't add UPnP port mapping: %v", err)
-			}
-			if first && err == nil {
-				// TODO: look this up periodically to see if upnp domain changed
-				// and so did ip.
-				externalip, err := s.nat.GetExternalAddress()
-				if err != nil {
-					srvrLog.Warnf("UPnP can't get external address: %v", err)
-					continue out
-				}
-				na := wire.NetAddressV2FromBytes(time.Now(), s.services,
-					externalip, uint16(listenPort))
-				err = s.addrManager.AddLocalAddress(na, addrmgr.UpnpPrio)
-				if err != nil {
-					// XXX DeletePortMapping?
-				}
-				srvrLog.Warnf("Successfully bound via UPnP to %s", addrmgr.NetAddressKey(na))
-				first = false
-			}
-			timer.Reset(time.Minute * 15)
-		case <-s.quit:
-			break out
+	defer s.wg.Done()
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	s.mappingStopErr = s.maintainPortMapping(ticker.C)
+}
+
+// maintainPortMapping acquires a lease immediately and renews it until
+// shutdown. Only remove mappings the gateway actually granted to this node.
+func (s *server) maintainPortMapping(renew <-chan time.Time) error {
+	port, err := strconv.ParseUint(s.chainParams.DefaultPort, 10, 16)
+	if err != nil || port == 0 {
+		return fmt.Errorf("invalid UPnP port %q", s.chainParams.DefaultPort)
+	}
+	internal := int(port)
+	var external int
+	var advertised bool
+	var cleanupErr error
+	release := func() {
+		if external == 0 {
+			return
+		}
+		if advertised {
+			s.addrManager.SetMappedLocalAddress(nil)
+			advertised = false
+		}
+		err := s.nat.DeletePortMapping("tcp", external, internal)
+		if err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf(
+				"remove UPnP mapping %d: %w", external, err))
 		}
 	}
 
-	timer.Stop()
+out:
+	for atomic.LoadInt32(&s.shutdown) == 0 {
+		select {
+		case <-s.quit:
+			break out
+		default:
+		}
 
-	if err := s.nat.DeletePortMapping("tcp", int(lport), int(lport)); err != nil {
-		srvrLog.Warnf("unable to remove UPnP port mapping: %v", err)
-	} else {
-		srvrLog.Debugf("successfully disestablished UPnP port mapping")
+		mapped, err := s.nat.AddPortMapping("tcp", internal, internal,
+			"btcd listen port", 20*60)
+		switch {
+		case err != nil:
+			srvrLog.Warnf("Can't add UPnP port mapping: %v", err)
+		case mapped <= 0 || mapped > math.MaxUint16:
+			srvrLog.Warnf("Invalid UPnP external port %d", mapped)
+		default:
+			if mapped != external {
+				release()
+				external = mapped
+			}
+			select {
+			case <-s.quit:
+				break out
+			default:
+			}
+			if atomic.LoadInt32(&s.shutdown) != 0 {
+				break out
+			}
+			if !advertised {
+				advertised = s.advertiseMappedAddress(uint16(mapped))
+			}
+		}
+
+		select {
+		case <-s.quit:
+			break out
+		case <-renew:
+		}
 	}
+	release()
+	return cleanupErr
+}
 
-	s.wg.Done()
+// advertiseMappedAddress reports success only after the address manager
+// has accepted a routable address.
+func (s *server) advertiseMappedAddress(port uint16) bool {
+	ip, err := s.nat.GetExternalAddress()
+	if err != nil {
+		srvrLog.Warnf("UPnP can't get external address: %v", err)
+		return false
+	}
+	if ip.To16() == nil {
+		srvrLog.Warn("Invalid UPnP external address")
+		return false
+	}
+	na := wire.NetAddressV2FromBytes(time.Now(), s.services, ip, port)
+	if !s.addrManager.SetMappedLocalAddress(na) {
+		srvrLog.Warnf("Skipping unroutable UPnP address %v", ip)
+		return false
+	}
+	srvrLog.Infof("Bound via UPnP to %s", addrmgr.NetAddressKey(na))
+	return true
 }
 
 // closeListeners attempts every close even when one listener fails.
@@ -2820,8 +2951,8 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		sigCache:             txscript.NewSigCache(cfg.SigCacheMaxSize),
 		hashCache:            txscript.NewHashCache(cfg.SigCacheMaxSize),
 		cfCheckptCaches:      make(map[wire.FilterType][]cfHeaderKV),
-		agentBlacklist:       agentBlacklist,
-		agentWhitelist:       agentWhitelist,
+		agentBlacklist:       slices.Clone(agentBlacklist),
+		agentWhitelist:       slices.Clone(agentWhitelist),
 	}
 
 	// Until construction completes, a failed index, peer, or RPC setup
@@ -3043,45 +3174,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	// network.
 	var newAddressFunc func() (net.Addr, error)
 	if !cfg.SimNet && len(cfg.ConnectPeers) == 0 {
-		newAddressFunc = func() (net.Addr, error) {
-			for tries := 0; tries < 100; tries++ {
-				addr := s.addrManager.GetAddress()
-				if addr == nil {
-					break
-				}
-
-				// Address will not be invalid, local or unroutable
-				// because addrmanager rejects those on addition.
-				// Just check that we don't already have an address
-				// in the same group so that we are not connecting
-				// to the same network segment at the expense of
-				// others.
-				key := addrmgr.GroupKey(addr.NetAddress())
-				if s.OutboundGroupCount(key) != 0 {
-					continue
-				}
-
-				// only allow recent nodes (10mins) after we failed 30
-				// times
-				if tries < 30 && time.Since(addr.LastAttempt()) < 10*time.Minute {
-					continue
-				}
-
-				// allow nondefault ports after 50 failed tries.
-				if tries < 50 && fmt.Sprintf("%d", addr.NetAddress().Port) !=
-					activeNetParams.DefaultPort {
-					continue
-				}
-
-				// Mark an attempt for the valid address.
-				s.addrManager.Attempt(addr.NetAddress())
-
-				addrString := addrmgr.NetAddressKey(addr.NetAddress())
-				return addrStringToNetAddr(addrString)
-			}
-
-			return nil, errors.New("no valid connect address")
-		}
+		newAddressFunc = s.newOutboundAddress
 	}
 
 	// Create a connection manager.
@@ -3195,27 +3288,21 @@ func initListeners(amgr *addrmgr.AddrManager, listenAddrs []string, services wir
 
 	var nat NAT
 	if len(cfg.ExternalIPs) != 0 {
-		defaultPort, err := strconv.ParseUint(activeNetParams.DefaultPort, 10, 16)
-		if err != nil {
-			srvrLog.Errorf("Can not parse default port %s for active chain: %v",
-				activeNetParams.DefaultPort, err)
+		defaultPort := activeNetParams.DefaultPort
+		if _, err := advertisedPort(defaultPort); err != nil {
 			return nil, nil, errors.Join(err, closeListeners(listeners))
 		}
 
 		for _, sip := range cfg.ExternalIPs {
-			eport := uint16(defaultPort)
-			host, portstr, err := net.SplitHostPort(sip)
+			host, portstr, err := net.SplitHostPort(normalizeAddress(sip, defaultPort))
 			if err != nil {
-				// no port, use default.
-				host = sip
-			} else {
-				port, err := strconv.ParseUint(portstr, 10, 16)
-				if err != nil {
-					srvrLog.Warnf("Can not parse port from %s for "+
-						"externalip: %v", sip, err)
-					continue
-				}
-				eport = uint16(port)
+				srvrLog.Warnf("Skipping external address %q: %v", sip, err)
+				continue
+			}
+			eport, err := advertisedPort(portstr)
+			if err != nil {
+				srvrLog.Warnf("Skipping external address %q: %v", sip, err)
+				continue
 			}
 			na, err := amgr.HostToNetAddress(host, eport, services)
 			if err != nil {
@@ -3251,6 +3338,49 @@ func initListeners(amgr *addrmgr.AddrManager, listenAddrs []string, services wir
 	return listeners, nat, nil
 }
 
+// newOutboundAddress selects an automatic connection target, preserving
+// group diversity and gradually relaxing recency and port preferences.
+func (s *server) newOutboundAddress() (net.Addr, error) {
+	for tries := 0; tries < 100; tries++ {
+		if atomic.LoadInt32(&s.shutdown) != 0 {
+			break
+		}
+		addr := s.addrManager.GetAddress()
+		if addr == nil {
+			break
+		}
+
+		// Check group diversity first. The peer handler can exit while
+		// the query is outstanding, which also yields a count of zero.
+		na := addr.NetAddress()
+		if na.Port == 0 || s.OutboundGroupCount(addrmgr.GroupKey(na)) != 0 {
+			continue
+		}
+		if atomic.LoadInt32(&s.shutdown) != 0 {
+			break
+		}
+
+		// Allow recently tried nodes after 30 misses, and alternate
+		// ports after 50 misses.
+		if tries < 30 && time.Since(addr.LastAttempt()) < 10*time.Minute {
+			continue
+		}
+		if tries < 50 && strconv.Itoa(int(na.Port)) != s.chainParams.DefaultPort {
+			continue
+		}
+
+		// An unusable destination should not affect the retry history.
+		target, err := addrStringToNetAddr(addrmgr.NetAddressKey(na))
+		if err != nil {
+			return nil, err
+		}
+		s.addrManager.Attempt(na)
+		return target, nil
+	}
+
+	return nil, errors.New("no valid connect address")
+}
+
 // addrStringToNetAddr takes an address in the form of 'host:port' and returns
 // a net.Addr which maps to the original address with any host names resolved
 // to IP addresses.  It also handles tor addresses properly by returning a
@@ -3259,6 +3389,10 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 	host, strPort, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
+	}
+
+	if host == "" {
+		return nil, errors.New("missing outbound host")
 	}
 
 	// A remote endpoint needs a nonzero TCP port. Reject unusable
@@ -3291,61 +3425,80 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no addresses found for %s", host)
+	// Match the address manager's first valid result and retain a
+	// private copy for subsequent retries of a persistent request.
+	for _, ip := range ips {
+		if ip.To16() != nil {
+			return &net.TCPAddr{IP: bytes.Clone(ip), Port: int(port)}, nil
+		}
 	}
+	return nil, fmt.Errorf("no addresses found for %s", host)
+}
 
-	return &net.TCPAddr{
-		IP:   ips[0],
-		Port: int(port),
-	}, nil
+// advertisedPort validates a port after binding. Port zero may request
+// an ephemeral listener, but cannot identify a reachable endpoint.
+func advertisedPort(value string) (uint16, error) {
+	port, err := strconv.ParseUint(value, 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid advertised port %q: %w", value, err)
+	}
+	if port == 0 {
+		return 0, errors.New("advertised port must be positive")
+	}
+	return uint16(port), nil
 }
 
 // addLocalAddress adds an address that this node is listening on to the
 // address manager so that it may be relayed to peers.
 func addLocalAddress(addrMgr *addrmgr.AddrManager, addr string, services wire.ServiceFlag) error {
-	host, portStr, err := net.SplitHostPort(addr)
+	return registerBoundAddress(addrMgr, addr, services, net.InterfaceAddrs)
+}
+
+func registerBoundAddress(addrMgr *addrmgr.AddrManager, addr string, services wire.ServiceFlag,
+	interfaces func() ([]net.Addr, error)) error {
+
+	// A bound listener supplies a numeric endpoint, possibly with an
+	// IPv6 zone. It never needs a hostname lookup.
+	listener, err := netip.ParseAddrPort(addr)
 	if err != nil {
 		return err
 	}
-	port, err := strconv.ParseUint(portStr, 10, 16)
+	if listener.Port() == 0 {
+		return errors.New("bound listener has no assigned port")
+	}
+	host := listener.Addr().Unmap()
+	add := func(ip net.IP) {
+		na := wire.NetAddressV2FromBytes(time.Now(), services, ip, listener.Port())
+		// Loopback, private and link-local bindings are normal. They
+		// can accept connections without being advertised to peers.
+		if err := addrMgr.AddLocalAddress(na, addrmgr.BoundPrio); err != nil {
+			amgrLog.Debugf("Skipping interface address: %v", err)
+		}
+	}
+	if !host.IsUnspecified() {
+		add(host.AsSlice())
+		return nil
+	}
+
+	addrs, err := interfaces()
 	if err != nil {
 		return err
 	}
-
-	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-		// If bound to unspecified address, advertise all local interfaces
-		addrs, err := net.InterfaceAddrs()
-		if err != nil {
-			return err
+	for _, addr := range addrs {
+		var ip net.IP
+		switch v := addr.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		default:
+			continue
 		}
-
-		for _, addr := range addrs {
-			ifaceIP, _, err := net.ParseCIDR(addr.String())
-			if err != nil {
-				continue
-			}
-
-			// If bound to 0.0.0.0, do not add IPv6 interfaces and if bound to
-			// ::, do not add IPv4 interfaces.
-			if (ip.To4() == nil) != (ifaceIP.To4() == nil) {
-				continue
-			}
-
-			netAddr := wire.NetAddressV2FromBytes(
-				time.Now(), services, ifaceIP, uint16(port),
-			)
-			addrMgr.AddLocalAddress(netAddr, addrmgr.BoundPrio)
+		value, ok := netip.AddrFromSlice(ip)
+		if ok && value.Unmap().Is4() == host.Is4() {
+			add(value.Unmap().AsSlice())
 		}
-	} else {
-		netAddr, err := addrMgr.HostToNetAddress(host, uint16(port), services)
-		if err != nil {
-			return err
-		}
-
-		addrMgr.AddLocalAddress(netAddr, addrmgr.BoundPrio)
 	}
-
 	return nil
 }
 

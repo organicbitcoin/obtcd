@@ -44,8 +44,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Test
-        run: make unit-cover
+      - name: Test all modules with coverage
+        shell: bash
+        run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 
       - name: Send top-level coverage
         uses: coverallsapp/github-action@v2
@@ -103,8 +104,30 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Test
-        run: make unit-race
+      - name: Test all modules with the race detector
+        shell: bash
+        run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
+
+  test-recovery:
+    name: Chain recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Exercise large reorgs and expiry index rollback
+        shell: bash
+        run: |
+          make check-chain-recovery GOTEST='go test -json' |
+            python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure
 
   test-obtc:
     name: OBTC Integration Tests
@@ -187,6 +210,9 @@ jobs:
       - name: Check DevNet, validation and Phase6 scripts
         run: bash scripts/check_script_entrypoints.sh
 
+      - name: Run offline operator tests
+        run: make check-operator-tests
+
   test-rpctest:
     name: RPC Integration (rpctest)
     runs-on: ubuntu-latest
@@ -206,7 +232,8 @@ jobs:
         run: go build -o btcd .
 
       - name: Run rpctest integration
-        run: go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -v
+        shell: bash
+        run: go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -v -json | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC
 
   vet:
     name: Code Quality
@@ -237,8 +264,11 @@ jobs:
   build-matrix:
     name: Build Matrix
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2025-vs2026, macos-latest]
+        # Hosted macOS arm64 jobs can expire before acquiring a runner.
+        # Build both Darwin targets on one Intel host.
+        os: [ubuntu-latest, windows-2025-vs2026, macos-26-intel]
         go-version: [1.24.0]
     runs-on: ${{ matrix.os }}
     steps:
@@ -259,3 +289,15 @@ jobs:
         run: |
           cd cmd/btcctl
           go build
+
+      - name: Build for Apple Silicon and check both macOS architectures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          arm="$RUNNER_TEMP/arm64"
+          mkdir -p "$arm"
+          CGO_ENABLED=1 GOARCH=arm64 go build -mod=readonly -o "$arm/" . ./cmd/btcctl
+          for binary in btcd cmd/btcctl/btcctl; do
+            test "$(lipo -archs "$binary")" = x86_64
+            test "$(lipo -archs "$arm/$(basename "$binary")")" = arm64
+          done

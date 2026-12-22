@@ -108,7 +108,7 @@ func TestSupersededRetry(t *testing.T) {
 			case "cancel":
 				c.updateState(ConnCanceled)
 			case "manual-dial":
-				require.True(t, c.beginDial())
+				require.True(t, cm.beginDial(c))
 				cm.scheduleRetry(c, time.Hour, true)
 				require.Nil(t, c.retry)
 			}

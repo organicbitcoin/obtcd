@@ -105,6 +105,30 @@ go test ./mempool -run 'REAP|RejectREAPSystemTxFromMempool' -count=1
 go test ./mining -run 'REAP|Accounting|Witness' -count=1
 ```
 
+For the same test inventory checks as Linux CI, run these commands from
+the repository root with Bash, Python 3 and a Go toolchain that supports
+the race detector. The RPC tests start temporary nodes on loopback.
+
+```bash
+set -eo pipefail
+make check-go-modules check-ci-runner check-operator-tests
+make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
+make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
+go build -o ./btcd .
+go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -json |
+  python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC
+```
+
+The reporter matches passing top-level tests to `go test -list` for each
+module or tagged package. Skipped tests, skipped subtests and unfinished
+runs fail the job. The normal Go run includes fuzz seeds and examples with
+expected output. Benchmarks and sustained fuzzing are separate activities.
+
+Run `make check-chain-recovery` separately to exercise the 1,088-block
+competing branch and an expiry bucket with 100,000 outputs. Allow several
+GiB of temporary disk space. The build matrix also checks the node and
+command-line client for Linux, Windows and both macOS architectures.
+
 For a public test node, follow the [testnet setup](testnet-join.md)
 and [daily checks](../NODE_OPERATOR_RUNBOOK.md#daily-checks).
 Keep credentials in private files. For an isolated example, reproduce the

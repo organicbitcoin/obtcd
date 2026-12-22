@@ -1,7 +1,8 @@
 package addrmgr
 
 import (
-	"math/rand"
+	"encoding/binary"
+	"math/rand/v2"
 	"net"
 	"testing"
 	"time"
@@ -11,27 +12,19 @@ import (
 
 // randAddr generates a *wire.NetAddressV2 backed by a random IPv4/IPv6
 // address.  Some of the returned addresses may not be routable.
-func randAddr(t *testing.T) *wire.NetAddressV2 {
+func randAddr(t *testing.T, rng *rand.Rand) *wire.NetAddressV2 {
 	t.Helper()
 
-	ipv4 := rand.Intn(2) == 0
-	var ip net.IP
-	if ipv4 {
-		var b [4]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			t.Fatal(err)
-		}
-		ip = b[:]
-	} else {
-		var b [16]byte
-		if _, err := rand.Read(b[:]); err != nil {
-			t.Fatal(err)
-		}
-		ip = b[:]
+	size := net.IPv4len
+	if rng.IntN(2) == 1 {
+		size = net.IPv6len
 	}
-
-	services := wire.ServiceFlag(rand.Uint64())
-	port := uint16(rand.Uint32())
+	ip := make(net.IP, size)
+	for i := 0; i < size; i += 4 {
+		binary.BigEndian.PutUint32(ip[i:], rng.Uint32())
+	}
+	services := wire.ServiceFlag(rng.Uint64())
+	port := uint16(rng.Uint32())
 
 	return wire.NetAddressV2FromBytes(
 		time.Now(), services, ip, port,
@@ -40,7 +33,7 @@ func randAddr(t *testing.T) *wire.NetAddressV2 {
 
 // routableRandAddr generates a *wire.NetAddressV2 backed by a random IPv4/IPv6
 // address that is always routable.
-func routableRandAddr(t *testing.T) *wire.NetAddressV2 {
+func routableRandAddr(t *testing.T, rng *rand.Rand) *wire.NetAddressV2 {
 	t.Helper()
 
 	var addr *wire.NetAddressV2
@@ -48,7 +41,7 @@ func routableRandAddr(t *testing.T) *wire.NetAddressV2 {
 	// If the address is not routable, try again.
 	routable := false
 	for !routable {
-		addr = randAddr(t)
+		addr = randAddr(t, rng)
 		routable = IsRoutable(addr)
 	}
 
@@ -109,15 +102,16 @@ func TestAddrManagerSerialization(t *testing.T) {
 	tempDir := t.TempDir()
 
 	addrMgr := New(tempDir, nil)
+	rng := rand.New(rand.NewPCG(1234, 5678))
 
 	// We'll be adding 5 random addresses to the manager.
 	const numAddrs = 5
 
 	expectedAddrs := make(map[string]*wire.NetAddressV2, numAddrs)
 	for i := 0; i < numAddrs; i++ {
-		addr := routableRandAddr(t)
+		addr := routableRandAddr(t, rng)
 		expectedAddrs[NetAddressKey(addr)] = addr
-		addrMgr.AddAddress(addr, routableRandAddr(t))
+		addrMgr.AddAddress(addr, routableRandAddr(t, rng))
 	}
 
 	// Now that the addresses have been added, we should be able to retrieve
@@ -126,12 +120,16 @@ func TestAddrManagerSerialization(t *testing.T) {
 
 	// Then, we'll persist these addresses to disk and restart the address
 	// manager.
-	addrMgr.savePeers()
+	if err := addrMgr.savePeers(); err != nil {
+		t.Fatalf("saving peers: %v", err)
+	}
 	addrMgr = New(tempDir, nil)
 
 	// Finally, we'll read all of the addresses from disk and ensure they
 	// match as expected.
-	addrMgr.loadPeers()
+	if err := addrMgr.loadPeers(); err != nil {
+		t.Fatalf("loading peers: %v", err)
+	}
 	assertAddrs(t, addrMgr, expectedAddrs)
 }
 
@@ -145,6 +143,7 @@ func TestAddrManagerV1ToV2(t *testing.T) {
 	tempDir := t.TempDir()
 
 	addrMgr := New(tempDir, nil)
+	rng := rand.New(rand.NewPCG(1234, 5678))
 
 	// As we're interested in testing the upgrade path from v1 to v2, we'll
 	// override the manager's current version.
@@ -156,14 +155,16 @@ func TestAddrManagerV1ToV2(t *testing.T) {
 
 	expectedAddrs := make(map[string]*wire.NetAddressV2, numAddrs)
 	for i := 0; i < numAddrs; i++ {
-		addr := routableRandAddr(t)
+		addr := routableRandAddr(t, rng)
 		expectedAddrs[NetAddressKey(addr)] = addr
-		addrMgr.AddAddress(addr, routableRandAddr(t))
+		addrMgr.AddAddress(addr, routableRandAddr(t, rng))
 	}
 
 	// Then, we'll persist these addresses to disk and restart the address
 	// manager - overriding its version back to v1.
-	addrMgr.savePeers()
+	if err := addrMgr.savePeers(); err != nil {
+		t.Fatalf("saving peers: %v", err)
+	}
 	addrMgr = New(tempDir, nil)
 	addrMgr.version = 1
 
@@ -172,7 +173,9 @@ func TestAddrManagerV1ToV2(t *testing.T) {
 	// SFNodeNetwork since they were not previously stored. After ensuring
 	// that this default is set, we'll override each addresses' services
 	// with the original value from when they were created.
-	addrMgr.loadPeers()
+	if err := addrMgr.loadPeers(); err != nil {
+		t.Fatalf("loading peers: %v", err)
+	}
 	addrs := addrMgr.getAddresses()
 	if len(addrs) != len(expectedAddrs) {
 		t.Fatalf("expected to find %d addresses, found %d",
@@ -197,11 +200,34 @@ func TestAddrManagerV1ToV2(t *testing.T) {
 	// that it should include the address services when persisting its
 	// state.
 	addrMgr.version = 2
-	addrMgr.savePeers()
+	if err := addrMgr.savePeers(); err != nil {
+		t.Fatalf("saving peers: %v", err)
+	}
 
 	// Finally, we'll recreate the manager and ensure that the services were
 	// persisted correctly.
 	addrMgr = New(tempDir, nil)
-	addrMgr.loadPeers()
+	if err := addrMgr.loadPeers(); err != nil {
+		t.Fatalf("loading peers: %v", err)
+	}
 	assertAddrs(t, addrMgr, expectedAddrs)
+}
+
+// getAddresses returns all of the addresses currently found within the
+// manager's address cache.
+func (a *AddrManager) getAddresses() []*wire.NetAddressV2 {
+	a.mtx.RLock()
+	defer a.mtx.RUnlock()
+
+	addrIndexLen := len(a.addrIndex)
+	if addrIndexLen == 0 {
+		return nil
+	}
+
+	addrs := make([]*wire.NetAddressV2, 0, addrIndexLen)
+	for _, v := range a.addrIndex {
+		addrs = append(addrs, v.na)
+	}
+
+	return addrs
 }

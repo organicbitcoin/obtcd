@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	randv2 "math/rand/v2"
 	"net"
 	"path/filepath"
 	"strconv"
@@ -48,6 +49,7 @@ type AddrManager struct {
 	nNew           int
 	lamtx          sync.Mutex
 	localAddresses map[string]*localAddress
+	mappedAddress  *wire.NetAddressV2 // Current gateway lease, protected by lamtx.
 	version        int
 }
 
@@ -146,9 +148,9 @@ const (
 // updateAddress is a helper function to either update an address already known
 // to the address manager, or to add the address if not already known.
 func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
-	// Filter out non-routable addresses. Note that non-routable
-	// also includes invalid and local addresses.
-	if !IsRoutable(netAddr) {
+	// A source is part of every serialized address record. Reject
+	// missing sources before changing either the index or a bucket.
+	if srcAddr == nil || srcAddr.Addr == nil || !IsRoutable(netAddr) {
 		return
 	}
 
@@ -157,10 +159,8 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 	if ka != nil {
 		// TODO: only update addresses periodically.
 		// Update the last seen time and services.
-		// note that to prevent causing excess garbage on getaddr
-		// messages the netaddresses in addrmanager are *immutable*,
-		// if we need to change them then we replace the pointer with a
-		// new copy so that we don't have to copy every na for getaddr.
+		// Keep indexed addresses immutable. AddressCache can then
+		// finish copying the sample after releasing the read lock.
 		newer := netAddr.Timestamp.After(ka.na.Timestamp)
 		if newer || ka.na.Services&netAddr.Services != netAddr.Services {
 
@@ -469,45 +469,61 @@ func (a *AddrManager) NeedMoreAddresses() bool {
 	return a.numAddresses() < needAddressThreshold
 }
 
-// AddressCache returns the current address cache.  It must be treated as
-// read-only (but since it is a copy now, this is not as dangerous).
+// AddressCache returns a random sample of known addresses. Callers may
+// edit the returned records without changing the manager's index.
 func (a *AddrManager) AddressCache() []*wire.NetAddressV2 {
-	allAddr := a.getAddresses()
-
-	numAddresses := len(allAddr) * getAddrPercent / 100
-	if numAddresses > getAddrMax {
-		numAddresses = getAddrMax
-	}
-
-	// Fisher-Yates shuffle the array. We only need to do the first
-	// `numAddresses' since we are throwing the rest.
-	for i := 0; i < numAddresses; i++ {
-		// pick a number between current index and the end
-		j := rand.Intn(len(allAddr)-i) + i
-		allAddr[i], allAddr[j] = allAddr[j], allAddr[i]
-	}
-
-	// slice off the limit we are willing to share.
-	return allAddr[0:numAddresses]
-}
-
-// getAddresses returns all of the addresses currently found within the
-// manager's address cache.
-func (a *AddrManager) getAddresses() []*wire.NetAddressV2 {
-	a.mtx.RLock()
-	defer a.mtx.RUnlock()
-
-	addrIndexLen := len(a.addrIndex)
-	if addrIndexLen == 0 {
+	selected := a.sampleAddresses()
+	if len(selected) == 0 {
 		return nil
 	}
 
-	addrs := make([]*wire.NetAddressV2, 0, addrIndexLen)
-	for _, v := range a.addrIndex {
-		addrs = append(addrs, v.na)
+	// Copy only the chosen records after releasing the read lock.
+	values := make([]wire.NetAddressV2, len(selected))
+	for i, addr := range selected {
+		values[i] = *addr
+		selected[i] = &values[i]
+	}
+	randv2.Shuffle(len(selected), func(i, j int) {
+		selected[i], selected[j] = selected[j], selected[i]
+	})
+	return selected
+}
+
+// sampleAddresses picks a uniform subset of the index while holding the
+// read lock. One bit per entry and at most getAddrMax draws suffice.
+// Indexed addresses are immutable once published.
+func (a *AddrManager) sampleAddresses() []*wire.NetAddressV2 {
+	a.mtx.RLock()
+	defer a.mtx.RUnlock()
+
+	n := min(len(a.addrIndex)*getAddrPercent/100, getAddrMax)
+	if n == 0 {
+		return nil
+	}
+	total := len(a.addrIndex)
+	// Floyd's sampling algorithm chooses n distinct map iteration
+	// positions with one random draw per position.
+	chosen := make([]uint64, (total+63)/64)
+	has := func(i int) bool {
+		return chosen[i/64]&(uint64(1)<<(i%64)) != 0
+	}
+	for i := total - n; i < total; i++ {
+		j := randv2.IntN(i + 1)
+		if has(j) {
+			j = i
+		}
+		chosen[j/64] |= uint64(1) << (j % 64)
 	}
 
-	return addrs
+	selected := make([]*wire.NetAddressV2, 0, n)
+	i := 0
+	for _, ka := range a.addrIndex {
+		if has(i) {
+			selected = append(selected, ka.na)
+		}
+		i++
+	}
+	return selected
 }
 
 // initBuckets allocates the address index and its empty bucket tables.
@@ -575,7 +591,11 @@ func (a *AddrManager) HostToNetAddress(host string, port uint16,
 
 // NetAddressKey returns a string key in the form of ip:port for IPv4 addresses
 // or [ip]:port for IPv6 addresses. It also handles onion v2 and v3 addresses.
+// An incomplete address has no lookup key and returns the empty string.
 func NetAddressKey(na *wire.NetAddressV2) string {
+	if na == nil || na.Addr == nil {
+		return ""
+	}
 	port := strconv.FormatUint(uint64(na.Port), 10)
 
 	return net.JoinHostPort(na.Addr.String(), port)
@@ -677,7 +697,7 @@ func (a *AddrManager) Attempt(addr *wire.NetAddressV2) {
 	ka.mtx.Unlock()
 }
 
-// Connected Marks the given address as currently connected and working at the
+// Connected marks the given address as currently connected and working at the
 // current time.  The address must already be known to AddrManager else it will
 // be ignored.
 func (a *AddrManager) Connected(addr *wire.NetAddressV2) {
@@ -695,7 +715,7 @@ func (a *AddrManager) Connected(addr *wire.NetAddressV2) {
 	if now.After(ka.na.Timestamp.Add(time.Minute * 20)) {
 		// ka.na is immutable, so replace it.
 		naCopy := *ka.na
-		naCopy.Timestamp = time.Now()
+		naCopy.Timestamp = now
 		ka.mtx.Lock()
 		ka.na = &naCopy
 		ka.mtx.Unlock()
@@ -793,7 +813,7 @@ func (a *AddrManager) Good(addr *wire.NetAddressV2) {
 	a.addrNew[newBucket][rmkey] = rmka
 }
 
-// SetServices sets the services for the giiven address to the provided value.
+// SetServices replaces the service flags for a known address.
 func (a *AddrManager) SetServices(addr *wire.NetAddressV2, services wire.ServiceFlag) {
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
@@ -817,6 +837,9 @@ func (a *AddrManager) SetServices(addr *wire.NetAddressV2, services wire.Service
 // AddLocalAddress adds na to the list of known local addresses to advertise
 // with the given priority.
 func (a *AddrManager) AddLocalAddress(na *wire.NetAddressV2, priority AddressPriority) error {
+	if na == nil || na.Addr == nil {
+		return fmt.Errorf("missing local network address")
+	}
 	if !IsRoutable(na) {
 		return fmt.Errorf(
 			"address %s is not routable", na.Addr.String(),
@@ -841,6 +864,25 @@ func (a *AddrManager) AddLocalAddress(na *wire.NetAddressV2, priority AddressPri
 		}
 	}
 	return nil
+}
+
+// SetMappedLocalAddress replaces the one gateway address advertised while
+// a port mapping is active. Passing nil withdraws it without changing
+// configured or interface addresses. Invalid replacements leave the
+// existing address untouched and return false.
+func (a *AddrManager) SetMappedLocalAddress(na *wire.NetAddressV2) bool {
+	var next *wire.NetAddressV2
+	if na != nil {
+		if na.Addr == nil || na.Port == 0 || !IsRoutable(na) {
+			return false
+		}
+		snapshot := *na
+		next = &snapshot
+	}
+	a.lamtx.Lock()
+	a.mappedAddress = next
+	a.lamtx.Unlock()
+	return true
 }
 
 // getReachabilityFrom returns the relative reachability of the provided local
@@ -902,6 +944,12 @@ func getReachabilityFrom(localAddr, remoteAddr *wire.NetAddressV2) int {
 		return Default
 	}
 
+	// The onion address uses an IPv6 container for legacy encoding.
+	// It does not provide a native or tunneled IPv6 route.
+	if IsOnionCatTor(localLna) && !IsIPv4(remoteLna) {
+		return Default
+	}
+
 	if IsRFC4380(remoteLna) {
 		if !IsRoutable(localAddr) {
 			return Default
@@ -955,12 +1003,20 @@ func getReachabilityFrom(localAddr, remoteAddr *wire.NetAddressV2) int {
 // GetBestLocalAddress returns the most appropriate local address to use
 // for the given remote address.
 func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.NetAddressV2 {
+	if remoteAddr == nil || remoteAddr.Addr == nil {
+		return unspecifiedLocalAddress(net.IPv4zero)
+	}
 	a.lamtx.Lock()
 	defer a.lamtx.Unlock()
 
 	bestreach := 0
 	var bestscore AddressPriority
 	var bestAddress *wire.NetAddressV2
+	if mapped := a.mappedAddress; mapped != nil {
+		if reach := getReachabilityFrom(mapped, remoteAddr); reach > 0 {
+			bestreach, bestscore, bestAddress = reach, UpnpPrio, mapped
+		}
+	}
 	for _, la := range a.localAddresses {
 		reach := getReachabilityFrom(la.na, remoteAddr)
 		if reach == 0 {
@@ -993,14 +1049,16 @@ func (a *AddrManager) GetBestLocalAddress(remoteAddr *wire.NetAddressV2) *wire.N
 				ip = net.IPv4zero
 			}
 		}
-		services := wire.SFNodeNetwork | wire.SFNodeWitness | wire.SFNodeBloom
-		bestAddress = wire.NetAddressV2FromBytes(
-			time.Now(), services, ip, 0,
-		)
+		return unspecifiedLocalAddress(ip)
 	}
 
 	result := *bestAddress
 	return &result
+}
+
+func unspecifiedLocalAddress(ip net.IP) *wire.NetAddressV2 {
+	services := wire.SFNodeNetwork | wire.SFNodeWitness | wire.SFNodeBloom
+	return wire.NetAddressV2FromBytes(time.Now(), services, ip, 0)
 }
 
 // New returns a new bitcoin address manager.

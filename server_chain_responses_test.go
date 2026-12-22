@@ -84,6 +84,11 @@ type responsePeer struct {
 
 func connectResponsePeer(t *testing.T, s *server) *responsePeer {
 	t.Helper()
+	return connectResponsePeerVersion(t, s, peer.MaxProtocolVersion)
+}
+
+func connectResponsePeerVersion(t *testing.T, s *server, version uint32) *responsePeer {
+	t.Helper()
 	sp := newServerPeer(s, false)
 	local := newPeerConfig(sp)
 	local.AllowSelfConns = true
@@ -94,6 +99,8 @@ func connectResponsePeer(t *testing.T, s *server) *responsePeer {
 	fixture := &responsePeer{local: sp, events: make(chan wire.Message, wire.MaxGetCFiltersReqRange+16)}
 	stopped := make(chan struct{})
 	remote := &peer.Config{ChainParams: s.chainParams, UserAgentName: "chain-response-test",
+		ProtocolVersion:  version,
+		UsingV2Conn:      local.UsingV2Conn,
 		UserAgentVersion: "1.0", Services: s.services, AllowSelfConns: true,
 		TrickleInterval: time.Millisecond, DisableStallHandler: true,
 		Listeners: peer.MessageListeners{OnRead: func(_ *peer.Peer, _ int, m wire.Message, err error) {
@@ -101,7 +108,7 @@ func connectResponsePeer(t *testing.T, s *server) *responsePeer {
 				return
 			}
 			switch m.(type) {
-			case *wire.MsgInv, *wire.MsgHeaders, *wire.MsgBlock, *wire.MsgNotFound, *wire.MsgTx,
+			case *wire.MsgAddr, *wire.MsgAddrV2, *wire.MsgInv, *wire.MsgHeaders, *wire.MsgBlock, *wire.MsgNotFound, *wire.MsgTx,
 				*wire.MsgMerkleBlock, *wire.MsgCFilter, *wire.MsgCFHeaders, *wire.MsgCFCheckpt, *wire.MsgPong:
 				select {
 				case fixture.events <- m:
@@ -111,13 +118,17 @@ func connectResponsePeer(t *testing.T, s *server) *responsePeer {
 		}}}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer ln.Close()
+	defer func() { require.NoError(t, ln.Close()) }()
 	sp.Peer = peer.NewInboundPeer(local)
 	fixture.request, err = peer.NewOutboundPeer(remote, ln.Addr().String())
 	require.NoError(t, err)
 	dial, err := net.DialTimeout("tcp4", ln.Addr().String(), 5*time.Second)
 	require.NoError(t, err)
-	t.Cleanup(func() { dial.Close() })
+	t.Cleanup(func() {
+		if err := dial.Close(); err != nil {
+			require.ErrorIs(t, err, net.ErrClosed)
+		}
+	})
 	incoming, err := ln.Accept()
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -151,6 +162,8 @@ func (c *responsePeer) exchange(t *testing.T, msg wire.Message) []wire.Message {
 				continue
 			}
 			replies = append(replies, got)
+		case <-c.request.DisconnectNotify():
+			t.Fatalf("peer disconnected after %s", msg.Command())
 		case <-timer.C:
 			t.Fatalf("%s timed out after %d replies", msg.Command(), len(replies))
 		}

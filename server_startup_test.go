@@ -172,5 +172,8 @@ func TestNodeStartupRPCShutdown(t *testing.T) {
 	default:
 		t.Error("rpc was not shut down")
 	}
-	require.NoError(t, s.Stop())
+	// Repeated shutdown also reports both original listener failures.
+	err = s.Stop()
+	require.ErrorIs(t, err, first)
+	require.ErrorIs(t, err, last)
 }

@@ -1,0 +1,112 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package expiryindex
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+	"github.com/stretchr/testify/require"
+)
+
+func failReindexPut(db database.DB, key []byte, failure error) database.DB {
+	return reindexInterceptDB{
+		DB: db,
+		wrapMetadata: func(meta database.Bucket) database.Bucket {
+			return newReindexInterceptBucket(meta, nil,
+				map[string]error{string(key): failure}, nil)
+		},
+	}
+}
+
+// Resetting the schema version alone would make the old tip appear usable
+// under the new layout after a failed explicit reindex.
+func TestReindexExpiryIndexAtomicStart(t *testing.T) {
+	for _, key := range [][]byte{
+		keyIndexVersion, keyAccumulatorState, keyAccumulatorTipHash,
+		keyTipHeightIndexed, keyStatsClearing,
+	} {
+		t.Run(string(key), func(t *testing.T) {
+			db, idx, cleanup := setupSafetyIndex(t)
+			defer cleanup()
+			block, _, _ := buildSafetyBlock(t, 12, chainhash.Hash{}, true)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := idx.ConnectBlock(tx, block, nil); err != nil {
+					return err
+				}
+				return dbPutIndexVersion(tx, CurrentIndexVersion-1)
+			}))
+			records := readExpiryRecords(t, db)
+			cause := errors.New("reset failed")
+			err := ReindexExpiryIndex(failReindexPut(db, key, cause))
+			require.Error(t, err)
+			require.Equal(t, records, readExpiryRecords(t, db))
+			require.ErrorIs(t, err, cause)
+			require.NoError(t, ReindexExpiryIndex(db))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.EqualValues(t, -1, stats.TipHeight)
+			require.Zero(t, stats.TotalUTXOs)
+		})
+	}
+}
+
+// The first data batch may roll back after the reset transaction commits.
+// Startup must finish the clear before treating any old rows as current.
+func TestReindexExpiryIndexRestartAfterReset(t *testing.T) {
+	path := t.TempDir()
+	params := &chaincfg.ObtcRegTestParams
+	cause := errors.New("cannot publish empty index")
+	func() {
+		db, err := database.Create("ffldb", path, params.Net)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		idx, err := NewExpiryIndex(db, params)
+		require.NoError(t, err)
+		require.NoError(t, db.Update(idx.Create))
+		op := statsTestOutPoint("pre-reset", 7)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			if err := putTxOutMapping(tx, &op, 54, 75); err != nil {
+				return err
+			}
+			return dbPutIndexVersion(tx, CurrentIndexVersion-1)
+		}))
+		err = ReindexExpiryIndex(failReindexPut(db, keyStatsTotalExpiryKeys, cause))
+		require.Error(t, err)
+		_, statErr := idx.GetStats()
+		require.ErrorIs(t, statErr, errIndexClearing)
+		require.ErrorIs(t, err, cause)
+		require.Len(t, readExpiryRecords(t, db)[string(bktOutpoint2Expiry)], 1)
+	}()
+
+	db, err := database.Open("ffldb", path, params.Net)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	idx, err := NewExpiryIndex(db, params)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(idx.Create))
+	require.NoError(t, idx.Init())
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+	state, err := idx.GetAccumulatorSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, AccumulatorSnapshot{TipHeight: -1, Root: NewMuHash().Digest()}, state)
+	records := readExpiryRecords(t, db)
+	for _, name := range expiryDataBuckets {
+		require.Empty(t, records[string(name)])
+	}
+	require.NotContains(t, records[string(bktExpiryMeta)], string(keyStatsClearing))
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		version, err := dbGetIndexVersion(tx)
+		if err == nil && version != CurrentIndexVersion {
+			return errors.New("reindex did not update the schema version")
+		}
+		return err
+	}))
+}

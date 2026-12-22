@@ -77,7 +77,7 @@ func (s *DynamicBanScore) String() string {
 }
 
 // Int returns the current ban score, the sum of the persistent and decaying
-// scores.
+// scores. Results above the uint32 range saturate at its maximum.
 //
 // This function is safe for concurrent access.
 func (s *DynamicBanScore) Int() uint32 {
@@ -88,7 +88,8 @@ func (s *DynamicBanScore) Int() uint32 {
 }
 
 // Increase increases both the persistent and decaying scores by the values
-// passed as parameters. The resulting score is returned.
+// passed as parameters. The result is capped at math.MaxUint32. The
+// transient component continues to decay even when the sum is capped.
 //
 // This function is safe for concurrent access.
 func (s *DynamicBanScore) Increase(persistent, transient uint32) uint32 {
@@ -115,11 +116,19 @@ func (s *DynamicBanScore) Reset() {
 // This function is not safe for concurrent access. It is intended to be used
 // internally and during testing.
 func (s *DynamicBanScore) int(t time.Time) uint32 {
+	// Cap the contribution before converting it to uint32.
+	remaining := math.MaxUint32 - s.persistent
+	return s.persistent + uint32(min(float64(remaining), s.transientAt(t)))
+}
+
+// transientAt retains the fractional part for subsequent updates.
+// Only convert to an integer when reporting the score.
+func (s *DynamicBanScore) transientAt(t time.Time) float64 {
 	dt := t.Unix() - s.lastUnix
-	if s.transient < 1 || dt < 0 || Lifetime < dt {
-		return s.persistent
+	if dt < 0 || dt > Lifetime {
+		return 0
 	}
-	return s.persistent + uint32(s.transient*decayFactor(dt))
+	return s.transient * decayFactor(dt)
 }
 
 // increase increases the persistent, the decaying or both scores by the values
@@ -129,18 +138,10 @@ func (s *DynamicBanScore) int(t time.Time) uint32 {
 //
 // This function is not safe for concurrent access.
 func (s *DynamicBanScore) increase(persistent, transient uint32, t time.Time) uint32 {
-	s.persistent += persistent
-	tu := t.Unix()
-	dt := tu - s.lastUnix
-
+	s.persistent += min(math.MaxUint32-s.persistent, persistent)
 	if transient > 0 {
-		if Lifetime < dt {
-			s.transient = 0
-		} else if s.transient > 1 && dt > 0 {
-			s.transient *= decayFactor(dt)
-		}
-		s.transient += float64(transient)
-		s.lastUnix = tu
+		s.transient = s.transientAt(t) + float64(transient)
+		s.lastUnix = t.Unix()
 	}
-	return s.persistent + uint32(s.transient)
+	return s.int(t)
 }

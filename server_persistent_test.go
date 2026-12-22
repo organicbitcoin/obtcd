@@ -121,7 +121,7 @@ func TestPersistentPeerLifecycle(t *testing.T) {
 
 			require.False(t, sp.Connected())
 			require.Empty(t, target())
-			require.Zero(t, state.outboundGroups[group])
+			require.NotContains(t, state.outboundGroups, group)
 			require.Empty(t, state.persistentPeers)
 			if event == "late-done" {
 				fresh := &connmgr.ConnReq{Addr: sp.connReq.Addr, Permanent: true}
@@ -132,7 +132,7 @@ func TestPersistentPeerLifecycle(t *testing.T) {
 				s.handleDonePeerMsg(state, sp)
 			}
 			require.Eventually(t, func() bool { return sp.connReq.State() == want }, time.Second, time.Millisecond)
-			require.Zero(t, state.outboundGroups[group])
+			require.NotContains(t, state.outboundGroups, group)
 		})
 	}
 }

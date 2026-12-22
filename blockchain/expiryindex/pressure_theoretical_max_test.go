@@ -21,14 +21,15 @@ func TestSingleExpiryKeyTheoreticalMaxPressure(t *testing.T) {
 	const blockHeight = 150
 	const scanPageSize = 1024
 
-	outputsText := os.Getenv("OBTC_EXPIRY_PRESSURE_OUTPUTS")
-	if outputsText == "" {
-		t.Skip("set OBTC_EXPIRY_PRESSURE_OUTPUTS to run the manual pressure test")
-	}
-
-	theoreticalMaxOutputs, err := strconv.Atoi(outputsText)
-	if err != nil || theoreticalMaxOutputs <= 0 {
-		t.Fatalf("invalid OBTC_EXPIRY_PRESSURE_OUTPUTS=%q", outputsText)
+	// Exercise full pages and a one-entry final page in ordinary runs.
+	// The separate recovery job uses a larger fixture.
+	theoreticalMaxOutputs := 4*scanPageSize + 1
+	if text := os.Getenv("OBTC_EXPIRY_PRESSURE_OUTPUTS"); text != "" {
+		count, err := strconv.Atoi(text)
+		if err != nil || count <= 0 {
+			t.Fatalf("invalid OBTC_EXPIRY_PRESSURE_OUTPUTS=%q", text)
+		}
+		theoreticalMaxOutputs = count
 	}
 
 	db, teardown, err := createCoreTestDB()
@@ -159,6 +160,25 @@ func TestSingleExpiryKeyTheoreticalMaxPressure(t *testing.T) {
 	}
 	if finalStats.TotalExpiryKeys != 0 {
 		t.Fatalf("unexpected expiry key count after disconnect: got %d want 0", finalStats.TotalExpiryKeys)
+	}
+	audited, err := idx.AuditStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *audited != *finalStats {
+		t.Fatalf("stats after disconnect: stored %+v, audited %+v", finalStats, audited)
+	}
+	restored, err := idx.GetAccumulatorSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Root != identityRoot || restored.TipHeight != blockHeight-1 ||
+		restored.TipHash != block.MsgBlock().Header.PrevBlock {
+		t.Fatalf("unexpected state after disconnect: %+v", restored)
+	}
+	remaining, more, err := idx.ScanExpiringUTXOs(expiryKey, expiryKey, 1, nil)
+	if err != nil || more || len(remaining) != 0 {
+		t.Fatalf("after disconnect: %d rows, more=%t, err=%v", len(remaining), more, err)
 	}
 
 	t.Logf("connect=%s scan=%s disconnect=%s stored_entries=%d total_value_bytes=%d composite_key_bytes=%d page_size=%d",

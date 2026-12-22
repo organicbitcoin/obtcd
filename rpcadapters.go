@@ -40,7 +40,7 @@ func (p *rpcPeer) ToPeer() *peer.Peer {
 // This function is safe for concurrent access and is part of the rpcserverPeer
 // interface implementation.
 func (p *rpcPeer) IsTxRelayDisabled() bool {
-	return (*serverPeer)(p).disableRelayTx
+	return (*serverPeer)(p).relayTxDisabled()
 }
 
 // BanScore returns the current integer value that represents how close the peer

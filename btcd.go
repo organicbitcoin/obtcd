@@ -57,6 +57,9 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	}()
 	tcfg, args, err := loadConfig()
 	if err != nil {
+		if err == errCommandComplete {
+			return nil
+		}
 		var parseErr *flags.Error
 		if errors.As(err, &parseErr) && parseErr.Type == flags.ErrHelp {
 			return nil
@@ -144,32 +147,26 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		return nil
 	}
 
-	// Drop indexes and exit if requested.
-	//
-	// NOTE: The order is important here because dropping the tx index also
-	// drops the address index since it relies on it.
-	if cfg.DropAddrIndex {
-		if err := indexers.DropAddrIndex(db, interrupt); err != nil {
-			btcdLog.Errorf("%v", err)
-			return err
-		}
-
-		return nil
-	}
+	// Complete every requested drop before reporting success. DropTxIndex
+	// already removes the dependent address index first.
 	if cfg.DropTxIndex {
 		if err := indexers.DropTxIndex(db, interrupt); err != nil {
 			btcdLog.Errorf("%v", err)
 			return err
 		}
-
-		return nil
+	} else if cfg.DropAddrIndex {
+		if err := indexers.DropAddrIndex(db, interrupt); err != nil {
+			btcdLog.Errorf("%v", err)
+			return err
+		}
 	}
 	if cfg.DropCfIndex {
 		if err := indexers.DropCfIndex(db, interrupt); err != nil {
 			btcdLog.Errorf("%v", err)
 			return err
 		}
-
+	}
+	if cfg.DropAddrIndex || cfg.DropTxIndex || cfg.DropCfIndex {
 		return nil
 	}
 
@@ -327,42 +324,15 @@ func verifyObtcMainNet72hDatabase(db database.DB) error {
 		return nil
 	}
 
-	snapshot, err := blockchain.BestSnapshotFromDB(db)
-	if err != nil {
-		return fmt.Errorf("verify obtcmainnet72h database state: %w", err)
-	}
-	forkHeight := chaincfg.ObtcMainNet72hForkHeight
-	if snapshot.Height < forkHeight {
-		return fmt.Errorf("obtcmainnet72h database height %d is below fork anchor %d",
-			snapshot.Height, forkHeight)
-	}
-
-	expectedHash, err := chainhash.NewHashFromStr(chaincfg.ObtcMainNet72hForkHash)
+	expected, err := chainhash.NewHashFromStr(chaincfg.ObtcMainNet72hForkHash)
 	if err != nil {
 		return fmt.Errorf("parse obtcmainnet72h fork hash: %w", err)
 	}
-	actualHash, err := blockchain.HashByHeightFromDB(db, forkHeight)
+	err = blockchain.VerifyForkAnchor(db, chaincfg.ObtcMainNet72hForkHeight,
+		*expected, chaincfg.ObtcMainNet72hParams.ForkDAAForkResetBits)
 	if err != nil {
-		return fmt.Errorf("read obtcmainnet72h fork anchor: %w", err)
+		return fmt.Errorf("verify obtcmainnet72h database: %w", err)
 	}
-	if !actualHash.IsEqual(expectedHash) {
-		return fmt.Errorf("obtcmainnet72h fork anchor mismatch at height %d: got %s want %s",
-			forkHeight, actualHash, expectedHash)
-	}
-
-	if snapshot.Height > forkHeight {
-		firstHeader, err := blockchain.HeaderByHeightFromDB(
-			db, chaincfg.ObtcMainNet72hFirstBlockHeight,
-		)
-		if err != nil {
-			return fmt.Errorf("read obtcmainnet72h first block header: %w", err)
-		}
-		if firstHeader.Bits != chaincfg.ObtcMainNet72hParams.ForkDAAForkResetBits {
-			return fmt.Errorf("obtcmainnet72h first block has bits %08x, want %08x",
-				firstHeader.Bits, chaincfg.ObtcMainNet72hParams.ForkDAAForkResetBits)
-		}
-	}
-
 	return nil
 }
 

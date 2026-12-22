@@ -20,34 +20,31 @@ const (
 // SetLimits raises some process limits to values which allow btcd and
 // associated utilities to run.
 func SetLimits() error {
-	var rLimit syscall.Rlimit
+	return setFileLimit(syscall.Getrlimit, syscall.Setrlimit)
+}
 
-	err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rLimit)
-	if err != nil {
+func setFileLimit(get, set func(int, *syscall.Rlimit) error) error {
+	var current syscall.Rlimit
+	if err := get(syscall.RLIMIT_NOFILE, &current); err != nil {
 		return err
 	}
-	if rLimit.Cur > fileLimitWant {
+	if current.Max < fileLimitMin {
+		return fmt.Errorf("need at least %v file descriptors", fileLimitMin)
+	}
+	request := current
+	request.Cur = min(fileLimitWant, current.Max)
+	if current.Cur >= request.Cur {
 		return nil
 	}
-	if rLimit.Max < fileLimitMin {
-		err = fmt.Errorf("need at least %v file descriptors",
-			fileLimitMin)
+	err := set(syscall.RLIMIT_NOFILE, &request)
+	if err == nil || current.Cur >= fileLimitMin {
+		// If the preferred raise failed, keep a usable limit. Retrying
+		// with the minimum could lower the existing soft limit.
+		return nil
+	}
+	if request.Cur == fileLimitMin {
 		return err
 	}
-	if rLimit.Max < fileLimitWant {
-		rLimit.Cur = rLimit.Max
-	} else {
-		rLimit.Cur = fileLimitWant
-	}
-	err = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &rLimit)
-	if err != nil {
-		// try min value
-		rLimit.Cur = fileLimitMin
-		err = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &rLimit)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	request.Cur = fileLimitMin
+	return set(syscall.RLIMIT_NOFILE, &request)
 }

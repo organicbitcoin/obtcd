@@ -6,6 +6,8 @@ package blockchain
 
 import (
 	"fmt"
+	"slices"
+	"sync"
 )
 
 // NotificationType represents the type of a notification message.
@@ -47,9 +49,10 @@ func (n NotificationType) String() string {
 	return fmt.Sprintf("Unknown Notification Type (%d)", int(n))
 }
 
-// Notification defines notification that is sent to the caller via the callback
-// function provided during the call to New and consists of a notification type
-// as well as associated data that depends on the type as follows:
+// Notification describes an event delivered by Subscribe or SubscribeWithCancel.
+// Each callback receives its own notification. The underlying block is shared
+// and must be treated as read-only.
+//
 //   - NTBlockAccepted:     *btcutil.Block
 //   - NTBlockConnected:    *btcutil.Block
 //   - NTBlockDisconnected: *btcutil.Block
@@ -58,24 +61,91 @@ type Notification struct {
 	Data interface{}
 }
 
-// Subscribe to block chain notifications. Registers a callback to be executed
-// when various events take place. See the documentation on Notification and
-// NotificationType for details on the types and contents of notifications.
-func (b *BlockChain) Subscribe(callback NotificationCallback) {
-	b.notificationsLock.Lock()
-	b.notifications = append(b.notifications, callback)
-	b.notificationsLock.Unlock()
+// NotificationSubscription tracks a single registration, even when the
+// same callback is registered multiple times. It must not be copied.
+type NotificationSubscription struct {
+	mu       sync.Mutex
+	chain    *BlockChain
+	callback NotificationCallback
+	running  int
+	done     chan struct{}
 }
 
-// sendNotification sends a notification with the passed type and data if the
-// caller requested notifications by providing a callback function in the call
-// to New.
+// Subscribe registers a callback for the lifetime of the chain.
+func (b *BlockChain) Subscribe(callback NotificationCallback) {
+	b.SubscribeWithCancel(callback)
+}
+
+// SubscribeWithCancel registers a callback and returns a handle for
+// retiring it. Registrations made during delivery start with the next
+// event. Callbacks for a single event run in registration order.
+func (b *BlockChain) SubscribeWithCancel(callback NotificationCallback) *NotificationSubscription {
+	if callback == nil {
+		return &NotificationSubscription{}
+	}
+	s := &NotificationSubscription{chain: b, callback: callback}
+	b.notificationsLock.Lock()
+	b.notifications = append(b.notifications, s)
+	b.notificationsLock.Unlock()
+	return s
+}
+
+// Cancel prevents new calls and returns a channel closed when all calls
+// already in progress have finished. It is safe to cancel repeatedly and
+// from a callback. A callback must return before waiting for its own
+// cancellation to complete.
+func (s *NotificationSubscription) Cancel() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done != nil {
+		return s.done
+	}
+
+	s.done = make(chan struct{})
+	if b := s.chain; b != nil {
+		b.notificationsLock.Lock()
+		if i := slices.Index(b.notifications, s); i >= 0 {
+			b.notifications = slices.Concat(b.notifications[:i], b.notifications[i+1:])
+		}
+		b.notificationsLock.Unlock()
+		s.chain = nil
+		s.callback = nil
+	}
+	if s.running == 0 {
+		close(s.done)
+	}
+	return s.done
+}
+
+func (s *NotificationSubscription) deliver(n Notification) {
+	s.mu.Lock()
+	callback := s.callback
+	if callback == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.running++
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.running--
+		if s.running == 0 && s.done != nil {
+			close(s.done)
+		}
+		s.mu.Unlock()
+	}()
+	callback(&n)
+}
+
+// sendNotification takes a snapshot of the subscriber list. Each
+// registration checks for cancellation before calling application code.
 func (b *BlockChain) sendNotification(typ NotificationType, data interface{}) {
-	// Generate and send the notification.
 	n := Notification{Type: typ, Data: data}
 	b.notificationsLock.RLock()
-	for _, callback := range b.notifications {
-		callback(&n)
-	}
+	list := b.notifications
 	b.notificationsLock.RUnlock()
+	for _, subscriber := range list {
+		subscriber.deliver(n)
+	}
 }

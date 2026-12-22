@@ -6,6 +6,8 @@ package blockchain
 
 import (
 	"sync"
+
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 )
 
 // approxNodesPerWeek is an approximation of the number of new blocks there are
@@ -375,11 +377,15 @@ func (c *chainView) blockLocator(node *blockNode) BlockLocator {
 		adjustedHeight := uint32(node.height) - 10
 		maxEntries = 12 + fastLog2Floor(adjustedHeight)
 	}
+	// Give callers independent hashes without allocating once per node.
+	hashes := make([]chainhash.Hash, maxEntries)
 	locator := make(BlockLocator, 0, maxEntries)
 
 	step := int32(1)
 	for node != nil {
-		locator = append(locator, &node.hash)
+		i := len(locator)
+		hashes[i] = node.hash
+		locator = append(locator, &hashes[i])
 
 		// Nothing more to add once the genesis block has been added.
 		if node.height == 0 {

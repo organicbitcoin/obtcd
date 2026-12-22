@@ -8,6 +8,7 @@ package blockchain
 import (
 	"container/list"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -138,15 +139,9 @@ type BlockChain struct {
 
 	// These fields are related to handling of orphan blocks.  They are
 	// protected by a combination of the chain lock and the orphan lock.
-	orphanLock   sync.RWMutex
-	orphans      map[chainhash.Hash]*orphanBlock
-	prevOrphans  map[chainhash.Hash][]*orphanBlock
-	oldestOrphan *orphanBlock
-
-	// These fields are related to checkpoint handling.  They are protected
-	// by the chain lock.
-	nextCheckpoint *chaincfg.Checkpoint
-	checkpointNode *blockNode
+	orphanLock  sync.RWMutex
+	orphans     map[chainhash.Hash]*orphanBlock
+	prevOrphans map[chainhash.Hash][]*orphanBlock
 
 	// The state is used as a fairly efficient way to cache information
 	// about the current best chain state that is returned to callers when
@@ -194,10 +189,10 @@ type BlockChain struct {
 	// activated.
 	unknownRulesWarned bool
 
-	// The notifications field stores a slice of callbacks to be executed on
-	// certain blockchain events.
+	// Published subscription lists are immutable for their current
+	// length. Removal builds a new list so delivery can run unlocked.
 	notificationsLock sync.RWMutex
-	notifications     []NotificationCallback
+	notifications     []*NotificationSubscription
 }
 
 // HaveBlock returns whether or not the chain instance has the block represented
@@ -234,7 +229,8 @@ func (b *BlockChain) IsKnownOrphan(hash *chainhash.Hash) bool {
 }
 
 // GetOrphanRoot returns the head of the chain for the provided hash from the
-// map of orphan blocks.
+// map of orphan blocks. The result is a copy of the root hash or of the
+// requested hash when it is not an orphan.
 //
 // This function is safe for concurrent access.
 func (b *BlockChain) GetOrphanRoot(hash *chainhash.Hash) *chainhash.Hash {
@@ -245,18 +241,18 @@ func (b *BlockChain) GetOrphanRoot(hash *chainhash.Hash) *chainhash.Hash {
 
 	// Keep looping while the parent of each orphaned block is
 	// known and is an orphan itself.
-	orphanRoot := hash
-	prevHash := hash
+	orphanRoot := *hash
+	prevHash := orphanRoot
 	for {
-		orphan, exists := b.orphans[*prevHash]
+		orphan, exists := b.orphans[prevHash]
 		if !exists {
 			break
 		}
 		orphanRoot = prevHash
-		prevHash = &orphan.block.MsgBlock().Header.PrevBlock
+		prevHash = orphan.block.MsgBlock().Header.PrevBlock
 	}
 
-	return orphanRoot
+	return &orphanRoot
 }
 
 // removeOrphanBlock removes the passed orphan block from the orphan pool and
@@ -301,25 +297,25 @@ func (b *BlockChain) removeOrphanBlock(orphan *orphanBlock) {
 // blocks and will remove the oldest received orphan block if the limit is
 // exceeded.
 func (b *BlockChain) addOrphanBlock(block *btcutil.Block) {
-	// Remove expired orphan blocks.
+	// A previously selected oldest orphan may have been accepted or
+	// expired since the last insertion. Only consider current entries.
+	now := time.Now()
+	var oldest *orphanBlock
 	for _, oBlock := range b.orphans {
-		if time.Now().After(oBlock.expiration) {
+		if !now.Before(oBlock.expiration) {
 			b.removeOrphanBlock(oBlock)
 			continue
 		}
 
-		// Update the oldest orphan block pointer so it can be discarded
-		// in case the orphan pool fills up.
-		if b.oldestOrphan == nil || oBlock.expiration.Before(b.oldestOrphan.expiration) {
-			b.oldestOrphan = oBlock
+		if oldest == nil || oBlock.expiration.Before(oldest.expiration) {
+			oldest = oBlock
 		}
 	}
 
 	// Limit orphan blocks to prevent memory exhaustion.
 	if len(b.orphans)+1 > maxOrphanBlocks {
 		// Remove the oldest orphan to make room for the new one.
-		b.removeOrphanBlock(b.oldestOrphan)
-		b.oldestOrphan = nil
+		b.removeOrphanBlock(oldest)
 	}
 
 	// Protect concurrent access.  This is intentionally done here instead
@@ -330,7 +326,7 @@ func (b *BlockChain) addOrphanBlock(block *btcutil.Block) {
 
 	// Insert the block into the orphan map with an expiration time
 	// 1 hour from now.
-	expiration := time.Now().Add(time.Hour)
+	expiration := now.Add(time.Hour)
 	oBlock := &orphanBlock{
 		block:      block,
 		expiration: expiration,
@@ -743,11 +739,12 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 }
 
 // disconnectBlock handles disconnecting the passed node/block from the end of
-// the main (best) chain.
+// the main (best) chain. The journal must be the one used by
+// disconnectTransactions, including any recovered legacy output metadata.
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
-	view *UtxoViewpoint, updates branchUpdates) error {
+	view *UtxoViewpoint, stxos []SpentTxOut, updates branchUpdates) error {
 	// Make sure the node being disconnected is the end of the best chain.
 	if !node.hash.IsEqual(&b.bestChain.Tip().hash) {
 		return AssertError("disconnectBlock must be called with the " +
@@ -811,13 +808,6 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
 		// entails restoring all of the utxos spent and removing the new
 		// ones created by the block.
 		err = dbPutUtxoView(dbTx, view)
-		if err != nil {
-			return err
-		}
-
-		// Before we delete the spend journal entry for this back,
-		// we'll fetch it as is so the indexers can utilize if needed.
-		stxos, err := dbFetchSpendJournalEntry(dbTx, block)
 		if err != nil {
 			return err
 		}
@@ -946,9 +936,8 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 
 		// Update the view to unspend all of the spent txos and remove
 		// the utxos created by the block.
-		err = view.disconnectTransactions(
-			b.db, block, detachSpentTxOuts[i],
-		)
+		stxos := detachSpentTxOuts[i]
+		err = view.disconnectTransactions(b.db, block, stxos)
 		if err != nil {
 			return err
 		}
@@ -960,7 +949,7 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 		if n == invalidate {
 			updates = b.branchStatuses(n, b.index.InactiveTips(b.bestChain), true)
 		}
-		err = b.disconnectBlock(n, block, view, updates)
+		err = b.disconnectBlock(n, block, view, stxos, updates)
 		if err != nil {
 			return err
 		}
@@ -1311,7 +1300,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 func (b *BlockChain) isCurrent() bool {
 	// Not current if the latest main (best) chain height is before the
 	// latest known good checkpoint (when checkpoints are enabled).
-	checkpoint := b.LatestCheckpoint()
+	checkpoint := b.latestCheckpoint()
 	if checkpoint != nil && b.bestChain.Tip().height < checkpoint.Height {
 		return false
 	}
@@ -1539,7 +1528,7 @@ func (b *BlockChain) MainChainHasBlock(hash *chainhash.Hash) bool {
 func (b *BlockChain) BlockLocatorFromHash(hash *chainhash.Hash) BlockLocator {
 	b.chainLock.RLock()
 	node := b.index.LookupNode(hash)
-	locator := b.bestChain.blockLocator(node)
+	locator := b.bestChain.BlockLocator(node)
 	b.chainLock.RUnlock()
 	return locator
 }
@@ -1581,7 +1570,8 @@ func (b *BlockChain) BlockHashByHeight(blockHeight int32) (*chainhash.Hash, erro
 
 	}
 
-	return &node.hash, nil
+	hash := node.hash
+	return &hash, nil
 }
 
 // HeightRange returns a range of block hashes for the given start and end
@@ -1993,6 +1983,9 @@ type Config struct {
 // New returns a BlockChain instance using the provided configuration details.
 func New(config *Config) (*BlockChain, error) {
 	// Enforce required config fields.
+	if config == nil {
+		return nil, AssertError("blockchain.New config is nil")
+	}
 	if config.DB == nil {
 		return nil, AssertError("blockchain.New database is nil")
 	}
@@ -2002,31 +1995,53 @@ func New(config *Config) (*BlockChain, error) {
 	if config.TimeSource == nil {
 		return nil, AssertError("blockchain.New timesource is nil")
 	}
-
-	// Generate a checkpoint by height map from the provided checkpoints
-	// and assert the provided checkpoints are sorted by height as required.
-	var checkpointsByHeight map[int32]*chaincfg.Checkpoint
-	var prevCheckpointHeight int32
-	if len(config.Checkpoints) > 0 {
-		checkpointsByHeight = make(map[int32]*chaincfg.Checkpoint)
-		for i := range config.Checkpoints {
-			checkpoint := &config.Checkpoints[i]
-			if checkpoint.Height <= prevCheckpointHeight {
-				return nil, AssertError("blockchain.New " +
-					"checkpoints are not sorted by height")
-			}
-
-			checkpointsByHeight[checkpoint.Height] = checkpoint
-			prevCheckpointHeight = checkpoint.Height
-		}
+	params := config.ChainParams
+	if params.GenesisBlock == nil || params.GenesisHash == nil ||
+		params.GenesisBlock.BlockHash() != *params.GenesisHash {
+		return nil, AssertError("blockchain.New missing or inconsistent genesis block")
+	}
+	if params.PowLimit == nil || params.PowLimit.Sign() <= 0 {
+		return nil, AssertError("blockchain.New invalid proof of work limit")
 	}
 
-	params := config.ChainParams
+	// Target times are used in whole seconds. Reject empty, truncated or
+	// overflowing windows before writing any state to a fresh database.
 	targetTimespan := int64(params.TargetTimespan / time.Second)
 	targetTimePerBlock := int64(params.TargetTimePerBlock / time.Second)
 	adjustmentFactor := params.RetargetAdjustmentFactor
+	if targetTimePerBlock <= 0 || targetTimespan < targetTimePerBlock ||
+		targetTimespan/targetTimePerBlock > math.MaxInt32 {
+		return nil, AssertError("blockchain.New invalid retarget interval")
+	}
+	if adjustmentFactor <= 0 || targetTimespan > math.MaxInt64/adjustmentFactor {
+		return nil, AssertError("blockchain.New invalid retarget adjustment factor")
+	}
+	if params.MinerConfirmationWindow == 0 || params.MinerConfirmationWindow > math.MaxInt32 {
+		return nil, AssertError("blockchain.New invalid miner confirmation window")
+	}
+
+	// Generate a checkpoint by height map from the provided checkpoints
+	// and assert the provided checkpoints are sorted by height as required.
+	checkpoints := cloneCheckpoints(config.Checkpoints)
+	var checkpointsByHeight map[int32]*chaincfg.Checkpoint
+	if len(checkpoints) > 0 {
+		checkpointsByHeight = make(map[int32]*chaincfg.Checkpoint, len(checkpoints))
+		var previous int32
+		for i := range checkpoints {
+			cp := &checkpoints[i]
+			if cp.Hash == nil {
+				return nil, AssertError("blockchain.New checkpoint hash is nil")
+			}
+			if cp.Height <= previous {
+				return nil, AssertError("blockchain.New checkpoints are not sorted by height")
+			}
+			checkpointsByHeight[cp.Height] = cp
+			previous = cp.Height
+		}
+	}
+
 	b := BlockChain{
-		checkpoints:         config.Checkpoints,
+		checkpoints:         checkpoints,
 		checkpointsByHeight: checkpointsByHeight,
 		db:                  config.DB,
 		chainParams:         params,
@@ -2055,6 +2070,20 @@ func New(config *Config) (*BlockChain, error) {
 	// will be initialized to contain only the genesis block.
 	if err := b.initChainState(); err != nil {
 		return nil, err
+	}
+
+	// A user may add checkpoints after syncing. Validate every reached
+	// height before migrating UTXOs or starting any optional index.
+	for _, cp := range b.checkpoints {
+		node := b.bestChain.NodeByHeight(cp.Height)
+		if node == nil {
+			break
+		}
+		if node.hash != *cp.Hash {
+			return nil, ruleError(ErrBadCheckpoint, fmt.Sprintf(
+				"active block %s at height %d does not match checkpoint %s",
+				node.hash, cp.Height, cp.Hash))
+		}
 	}
 
 	// Perform any upgrades to the various chain-specific buckets as needed.

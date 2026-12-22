@@ -35,9 +35,12 @@ type MsgCFHeaders struct {
 
 // AddCFHash adds a new filter hash to the message.
 func (msg *MsgCFHeaders) AddCFHash(hash *chainhash.Hash) error {
-	if len(msg.FilterHashes)+1 > MaxCFHeadersPerMsg {
-		str := fmt.Sprintf("too many block headers in message [max %v]",
-			MaxBlockHeadersPerMsg)
+	if hash == nil {
+		return messageError("MsgCFHeaders.AddCFHash", "nil filter hash")
+	}
+	if len(msg.FilterHashes) >= MaxCFHeadersPerMsg {
+		str := fmt.Sprintf("too many filter hashes in message [max %v]",
+			MaxCFHeadersPerMsg)
 		return messageError("MsgCFHeaders.AddCFHash", str)
 	}
 
@@ -45,9 +48,24 @@ func (msg *MsgCFHeaders) AddCFHash(hash *chainhash.Hash) error {
 	return nil
 }
 
+// readCFHashes allocates one backing array for an already bounded list
+// and publishes it only after every hash has arrived.
+func readCFHashes(r io.Reader, count uint64) ([]*chainhash.Hash, error) {
+	hashes := make([]chainhash.Hash, count)
+	result := make([]*chainhash.Hash, count)
+	for i := range hashes {
+		if _, err := io.ReadFull(r, hashes[i][:]); err != nil {
+			return nil, err
+		}
+		result[i] = &hashes[i]
+	}
+	return result, nil
+}
+
 // BtcDecode decodes r using the bitcoin protocol encoding into the receiver.
 // This is part of the Message interface implementation.
 func (msg *MsgCFHeaders) BtcDecode(r io.Reader, pver uint32, _ MessageEncoding) error {
+	var next MsgCFHeaders
 	buf := binarySerializer.Borrow()
 	defer binarySerializer.Return(buf)
 
@@ -55,15 +73,15 @@ func (msg *MsgCFHeaders) BtcDecode(r io.Reader, pver uint32, _ MessageEncoding) 
 	if _, err := io.ReadFull(r, buf[:1]); err != nil {
 		return err
 	}
-	msg.FilterType = FilterType(buf[0])
+	next.FilterType = FilterType(buf[0])
 
 	// Read stop hash
-	if _, err := io.ReadFull(r, msg.StopHash[:]); err != nil {
+	if _, err := io.ReadFull(r, next.StopHash[:]); err != nil {
 		return err
 	}
 
 	// Read prev filter header
-	if _, err := io.ReadFull(r, msg.PrevFilterHeader[:]); err != nil {
+	if _, err := io.ReadFull(r, next.PrevFilterHeader[:]); err != nil {
 		return err
 	}
 
@@ -77,22 +95,15 @@ func (msg *MsgCFHeaders) BtcDecode(r io.Reader, pver uint32, _ MessageEncoding) 
 	if count > MaxCFHeadersPerMsg {
 		str := fmt.Sprintf("too many committed filter headers for "+
 			"message [count %v, max %v]", count,
-			MaxBlockHeadersPerMsg)
+			MaxCFHeadersPerMsg)
 		return messageError("MsgCFHeaders.BtcDecode", str)
 	}
 
-	// Create a contiguous slice of hashes to deserialize into in order to
-	// reduce the number of allocations.
-	msg.FilterHashes = make([]*chainhash.Hash, 0, count)
-	for i := uint64(0); i < count; i++ {
-		var cfh chainhash.Hash
-		_, err := io.ReadFull(r, cfh[:])
-		if err != nil {
-			return err
-		}
-		msg.AddCFHash(&cfh)
+	next.FilterHashes, err = readCFHashes(r, count)
+	if err != nil {
+		return err
 	}
-
+	*msg = next
 	return nil
 }
 
@@ -103,8 +114,14 @@ func (msg *MsgCFHeaders) BtcEncode(w io.Writer, pver uint32, _ MessageEncoding) 
 	if count > MaxCFHeadersPerMsg {
 		str := fmt.Sprintf("too many committed filter headers for "+
 			"message [count %v, max %v]", count,
-			MaxBlockHeadersPerMsg)
+			MaxCFHeadersPerMsg)
 		return messageError("MsgCFHeaders.BtcEncode", str)
+	}
+
+	for _, hash := range msg.FilterHashes {
+		if hash == nil {
+			return messageError("MsgCFHeaders.BtcEncode", "nil filter hash")
+		}
 	}
 
 	buf := binarySerializer.Borrow()

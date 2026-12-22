@@ -82,17 +82,20 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 	if opts.ChainTipHeight < 0 || opts.ChainTipHash == nil || *opts.ChainTipHash == (chainhash.Hash{}) {
 		return nil, fmt.Errorf("shadow index requires a valid snapshot height and tip hash")
 	}
+	if opts.SkipImmatureCoinbase && opts.CoinbaseMaturity < 0 {
+		return nil, fmt.Errorf("negative coinbase maturity %d", opts.CoinbaseMaturity)
+	}
 	tipHash := *opts.ChainTipHash
 	batchSize := opts.BatchSize
 	if batchSize <= 0 {
 		batchSize = DefaultBatchSize
 	}
 
-	startedAt := time.Now().UTC()
+	startedAt := time.Now()
 	stats := &ShadowBuildStats{
 		ChainTipHeight: opts.ChainTipHeight,
 		BatchSize:      batchSize,
-		StartedAt:      startedAt,
+		StartedAt:      startedAt.UTC(),
 	}
 	stats.ChainTipHash = tipHash.String()
 
@@ -174,20 +177,34 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		})
 		stats.IndexedUTXOs++
 		if len(batch) >= batchSize {
-			if err := flush(); err != nil {
-				return err
-			}
+			return flush()
 		}
+		return nil
+	}
+
+	var visitErr error
+	visit := func(utxo ShadowUTXO) error {
+		if visitErr != nil {
+			return visitErr
+		}
+		visitErr = process(utxo)
+		if visitErr != nil {
+			return visitErr
+		}
+		// Report progress by source rows, including skipped outputs.
 		if opts.OnProgress != nil && opts.ProgressInterval > 0 &&
 			stats.SeenUTXOs%opts.ProgressInterval == 0 {
 
 			elapsed := time.Since(startedAt)
-			opts.OnProgress(ShadowBuildProgress{
+			progress := ShadowBuildProgress{
 				SeenUTXOs:    stats.SeenUTXOs,
 				IndexedUTXOs: stats.IndexedUTXOs,
 				Elapsed:      elapsed,
-				RatePerSec:   float64(stats.SeenUTXOs) / elapsed.Seconds(),
-			})
+			}
+			if elapsed > 0 {
+				progress.RatePerSec = float64(stats.SeenUTXOs) / elapsed.Seconds()
+			}
+			opts.OnProgress(progress)
 		}
 		return nil
 	}
@@ -198,7 +215,8 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		}
 		return cause
 	}
-	if err := source(process); err != nil {
+	sourceErr := source(visit)
+	if err := scanResult(visitErr, sourceErr); err != nil {
 		return nil, abort(err)
 	}
 	if err := flush(); err != nil {
@@ -227,8 +245,8 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		return nil, abort(err)
 	}
 
-	finishedAt := time.Now().UTC()
-	stats.FinishedAt = finishedAt
+	finishedAt := time.Now()
+	stats.FinishedAt = finishedAt.UTC()
 	stats.DurationSeconds = finishedAt.Sub(startedAt).Seconds()
 	if stats.DurationSeconds > 0 {
 		stats.RatePerSec = float64(stats.SeenUTXOs) / stats.DurationSeconds

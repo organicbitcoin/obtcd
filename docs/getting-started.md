@@ -43,6 +43,13 @@ go install -v . ./cmd/...
 
 ## Startup
 
+Run `./btcd --version` or `./btcd --debuglevel=show` to check the build
+and list logging subsystems without creating a node home. When using
+`--configfile`, point it at a readable file. If the file is absent, the
+node tries to create it from the bundled sample. Startup stops if the
+selected file still cannot be read. The default `btcd.conf` is optional
+on a fresh installation without the sample.
+
 Choose a [local regtest lab](../RUN_LOCAL_DEMO.md) or
 [public testnet configuration](testnet-join.md). The testnet guide includes
 explicit peers and [node troubleshooting](testnet-join.md#node-troubleshooting). Use the [OBTC handbook](index.md) for wallet pairing, service

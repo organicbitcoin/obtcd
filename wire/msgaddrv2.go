@@ -34,7 +34,7 @@ func (m *MsgAddrV2) BtcDecode(r io.Reader, pver uint32,
 	}
 
 	addrList := make([]NetAddressV2, count)
-	m.AddrList = make([]*NetAddressV2, 0, count)
+	decoded := make([]*NetAddressV2, 0, count)
 	for i := uint64(0); i < count; i++ {
 		na := &addrList[i]
 		err := readNetAddressV2(r, pver, na)
@@ -49,8 +49,9 @@ func (m *MsgAddrV2) BtcDecode(r io.Reader, pver uint32,
 			return err
 		}
 
-		m.AddrList = append(m.AddrList, na)
+		decoded = append(decoded, na)
 	}
+	m.AddrList = decoded
 
 	return nil
 }
@@ -64,6 +65,12 @@ func (m *MsgAddrV2) BtcEncode(w io.Writer, pver uint32,
 		str := fmt.Sprintf("too many addresses for message: "+
 			"got %v, max %v", count, MaxV2AddrPerMsg)
 		return messageError("MsgAddrV2.BtcEncode", str)
+	}
+
+	for _, na := range m.AddrList {
+		if _, address := na.wireAddress(); address == nil {
+			return messageError("MsgAddrV2.BtcEncode", "missing or unsupported address")
+		}
 	}
 
 	err := WriteVarInt(w, pver, uint64(count))

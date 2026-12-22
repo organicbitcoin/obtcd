@@ -147,12 +147,12 @@ type customDeploymentChecker struct {
 	minerWindow         uint32
 }
 
-func (c customDeploymentChecker) HasStarted(_ *blockNode) bool {
-	return c.started
+func (c customDeploymentChecker) HasStarted(_ *blockNode) (bool, error) {
+	return c.started, nil
 }
 
-func (c customDeploymentChecker) HasEnded(_ *blockNode) bool {
-	return c.ended
+func (c customDeploymentChecker) HasEnded(_ *blockNode) (bool, error) {
+	return c.ended, nil
 }
 
 func (c customDeploymentChecker) RuleChangeActivationThreshold() uint32 {

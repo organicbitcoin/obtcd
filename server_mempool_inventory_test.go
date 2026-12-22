@@ -159,7 +159,7 @@ func TestServerPeerRelay(t *testing.T) {
 	filter.Add(low.Tx.Hash()[:])
 	require.Empty(t, b.exchange(t, filter.MsgFilterLoad()))
 	for _, desc := range []*mempool.TxDesc{low, high} {
-		s.handleRelayInvMsg(state, relayMsg{wire.NewInvVect(wire.InvTypeTx, desc.Tx.Hash()), desc})
+		s.handleRelayInvMsg(state, relayMsg{*wire.NewInvVect(wire.InvTypeTx, desc.Tx.Hash()), desc})
 	}
 	for client, desc := range map[*responsePeer]*mempool.TxDesc{a: high, b: low} {
 		expected := wire.NewInvVect(wire.InvTypeTx, desc.Tx.Hash())
@@ -171,7 +171,7 @@ func TestServerPeerRelay(t *testing.T) {
 	block, err := s.chain.BlockByHash(&tip.Hash)
 	require.NoError(t, err)
 	inv := wire.NewInvVect(wire.InvTypeBlock, &tip.Hash)
-	s.handleRelayInvMsg(state, relayMsg{inv, block.MsgBlock().Header})
+	s.handleRelayInvMsg(state, relayMsg{*inv, block.MsgBlock().Header})
 	headers := next(a).(*wire.MsgHeaders)
 	require.Len(t, headers.Headers, 1)
 	require.Equal(t, tip.Hash, headers.Headers[0].BlockHash())
@@ -187,7 +187,7 @@ func TestServerPeerRelay(t *testing.T) {
 	a.local.UpdateLastAnnouncedBlock(&tip.Hash)
 	b.local.UpdateLastAnnouncedBlock(&earlier)
 	previous := a.local.LastBlock()
-	update := updatePeerHeightsMsg{newHash: &tip.Hash, newHeight: tip.Height, originPeer: a.local.Peer}
+	update := updatePeerHeightsMsg{newHash: tip.Hash, newHeight: tip.Height, originPeer: a.local.Peer}
 	s.handleUpdatePeerHeights(state, update)
 	require.Equal(t, previous, a.local.LastBlock())
 	require.Equal(t, &earlier, b.local.LastAnnouncedBlock())

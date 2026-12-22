@@ -360,7 +360,7 @@ func (view *UtxoViewpoint) fetchEntryByHash(db database.DB, hash *chainhash.Hash
 	}
 
 	// Check the database since it doesn't exist in the view.  This will
-	// often by the case since only specifically referenced utxos are loaded
+	// often be the case since only specifically referenced utxos are loaded
 	// into the view.
 	var entry *UtxoEntry
 	err := db.View(func(dbTx database.Tx) error {
@@ -444,40 +444,17 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 			stxo := &stxos[stxoIdx]
 			stxoIdx--
 
-			// When there is not already an entry for the referenced
-			// output in the view, it means it was previously spent,
-			// so create a new utxo entry in order to resurrect it.
+			// A legacy v1 journal only recorded the height and coinbase
+			// flag on the last spend. Recover them from another output
+			// of the originating transaction before inserting an empty
+			// entry for the output that is being restored.
 			originOut := &tx.MsgTx().TxIn[txInIdx].PreviousOutPoint
-			entry := view.entries[*originOut]
-			if entry == nil {
-				entry = new(UtxoEntry)
-				view.entries[*originOut] = entry
-			}
-
-			// The legacy v1 spend journal format only stored the
-			// coinbase flag and height when the output was the last
-			// unspent output of the transaction.  As a result, when
-			// the information is missing, search for it by scanning
-			// all possible outputs of the transaction since it must
-			// be in one of them.
-			//
-			// It should be noted that this is quite inefficient,
-			// but it realistically will almost never run since all
-			// new entries include the information for all outputs
-			// and thus the only way this will be hit is if a long
-			// enough reorg happens such that a block with the old
-			// spend data is being disconnected.  The probability of
-			// that in practice is extremely low to begin with and
-			// becomes vanishingly small the more new blocks are
-			// connected.  In the case of a fresh database that has
-			// only ever run with the new v2 format, this code path
-			// will never run.
 			if stxo.Height == 0 {
-				utxo, err := view.fetchEntryByHash(db, txHash)
+				utxo, err := view.fetchEntryByHash(db, &originOut.Hash)
 				if err != nil {
 					return err
 				}
-				if utxo == nil {
+				if utxo == nil || utxo.BlockHeight() == 0 {
 					return AssertError(fmt.Sprintf("unable "+
 						"to resurrect legacy stxo %v",
 						*originOut))
@@ -485,6 +462,15 @@ func (view *UtxoViewpoint) disconnectTransactions(db database.DB, block *btcutil
 
 				stxo.Height = utxo.BlockHeight()
 				stxo.IsCoinBase = utxo.IsCoinBase()
+			}
+
+			// When there is not already an entry for the referenced
+			// output in the view, it means it was previously spent,
+			// so create a new utxo entry in order to resurrect it.
+			entry := view.entries[*originOut]
+			if entry == nil {
+				entry = new(UtxoEntry)
+				view.entries[*originOut] = entry
 			}
 
 			// Restore the utxo using the stxo data from the spend

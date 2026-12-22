@@ -16,7 +16,8 @@ import (
 
 // PeerNotifier exposes methods to notify peers of status changes to
 // transactions, blocks, etc. Currently server (in the main package) implements
-// this interface.
+// this interface. The manager waits for callbacks during shutdown.
+// Implementations must not wait on Stop from inside a callback.
 type PeerNotifier interface {
 	AnnounceNewTransactions(newTxs []*mempool.TxDesc)
 
@@ -29,13 +30,13 @@ type PeerNotifier interface {
 
 // Config is a configuration struct used to initialize a new SyncManager.
 type Config struct {
-	PeerNotifier PeerNotifier
-	Chain        *blockchain.BlockChain
-	TxMemPool    *mempool.TxPool
-	ChainParams  *chaincfg.Params
+	PeerNotifier PeerNotifier           // Optional peer updates and announcements.
+	Chain        *blockchain.BlockChain // Required.
+	TxMemPool    *mempool.TxPool        // Nil skips transaction downloads and pool updates.
+	ChainParams  *chaincfg.Params       // Defaults to Chain.ChainParams().
 
 	DisableCheckpoints bool
-	MaxPeers           int
+	MaxPeers           int // 0 (unbuffered) through MaxPeerCount.
 
 	FeeEstimator *mempool.FeeEstimator
 }

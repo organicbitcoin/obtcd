@@ -4,11 +4,15 @@
 package addrmgr
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/btcsuite/btcd/wire"
@@ -196,7 +200,7 @@ func TestPeerSnapshotMalformed(t *testing.T) {
 		t.Run(data, func(t *testing.T) {
 			a := New(t.TempDir(), nil)
 			require.NoError(t, os.WriteFile(a.peersFile, []byte(data), 0600))
-			a.loadPeers()
+			require.Error(t, a.loadPeers())
 			require.Zero(t, a.NumAddresses())
 			require.Error(t, a.savePeers())
 			after, err := os.ReadFile(a.peersFile)
@@ -209,7 +213,7 @@ func TestPeerSnapshotMalformed(t *testing.T) {
 		data := writeFixture(t, a, peerFixture())
 		data = append(data, []byte("\n{}")...)
 		require.NoError(t, os.WriteFile(a.peersFile, data, 0600))
-		a.loadPeers()
+		require.ErrorContains(t, a.loadPeers(), "unexpected data after peer snapshot")
 		require.Zero(t, a.NumAddresses())
 		require.Error(t, a.savePeers())
 		after, err := os.ReadFile(a.peersFile)
@@ -247,7 +251,12 @@ func TestPeerSnapshotBucketCapacity(t *testing.T) {
 				f.NewBuckets = [][]string{keys}
 			}
 			data := writeFixture(t, a, f)
-			a.loadPeers()
+			err := a.loadPeers()
+			if tc.want == 0 {
+				require.ErrorContains(t, err, "oversized")
+			} else {
+				require.NoError(t, err)
+			}
 			require.Equal(t, tc.want, a.NumAddresses())
 			require.Equal(t, tc.want, len(a.addrIndex))
 			if tc.want == 0 {
@@ -261,6 +270,81 @@ func TestPeerSnapshotBucketCapacity(t *testing.T) {
 				require.Equal(t, tc.want, len(a.addrNew[0]))
 				require.Equal(t, tc.want == tc.size, a.addrIndex[keys[0]] != nil)
 			}
+		})
+	}
+}
+
+// A failed reload must leave both the old in-memory index and the exact
+// unreadable on-disk snapshot available to the operator.
+func TestPeerSnapshotTrailingError(t *testing.T) {
+	a := New(t.TempDir(), nil)
+	original := peerFixture()
+	writeFixture(t, a, original)
+	require.NoError(t, a.loadPeers())
+	replacement := peerFixture()
+	replacement.Key[0]++
+	data := append(writeFixture(t, a, replacement), []byte("\n?")...)
+	require.NoError(t, os.WriteFile(a.peersFile, data, 0600))
+	err := a.loadPeers()
+	var syntax *json.SyntaxError
+	require.ErrorAs(t, err, &syntax)
+	require.Equal(t, int64(len(data)), syntax.Offset)
+	checkPeerState(t, a, original)
+	require.ErrorIs(t, a.savePeers(), syntax)
+	after, err := os.ReadFile(a.peersFile)
+	require.NoError(t, err)
+	require.Equal(t, data, after)
+
+	writeFixture(t, a, replacement)
+	require.NoError(t, a.loadPeers())
+	checkPeerState(t, a, replacement)
+	require.NoError(t, a.savePeers())
+}
+
+type peerFileReader struct {
+	io.Reader
+	closes int
+	err    error
+}
+
+func (r *peerFileReader) Close() error {
+	r.closes++
+	return r.err
+}
+
+func TestPeerSnapshotIOErrors(t *testing.T) {
+	data, err := json.Marshal(peerFixture())
+	require.NoError(t, err)
+	readErr := errors.New("incomplete peer file read")
+	closeErr := errors.New("peer file close failed")
+	for _, test := range []struct {
+		name      string
+		reader    io.Reader
+		wantRead  bool
+		wantClose bool
+	}{
+		{"complete", bytes.NewReader(append(data, '\n')), false, false},
+		{"read failure", iotest.ErrReader(readErr), true, false},
+		{"after record", io.MultiReader(bytes.NewReader(data), iotest.ErrReader(readErr)), true, false},
+		{"close failure", bytes.NewReader(data), false, true},
+		{"both failures", iotest.ErrReader(readErr), true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := &peerFileReader{Reader: test.reader}
+			if test.wantClose {
+				r.err = closeErr
+			}
+			result, err := readPeerSnapshot(r)
+			require.Equal(t, 1, r.closes)
+			require.Equal(t, test.wantRead, errors.Is(err, readErr))
+			require.Equal(t, test.wantClose, errors.Is(err, closeErr))
+			if test.wantRead || test.wantClose {
+				require.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, peerFixture().Addresses, result.Addresses)
 		})
 	}
 }

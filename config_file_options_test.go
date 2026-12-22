@@ -1,0 +1,168 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestConfigFileReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(blocker, []byte("existing"), 0600))
+	for _, tc := range []struct{ name, path string }{
+		{"directory", dir},
+		{"file as parent", filepath.Join(blocker, "btcd.conf")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := activeNetParams
+			logs := filepath.Join(dir, "logs")
+			c, network, err := startupConfig(t, "", "--configfile="+tc.path, "--logdir="+logs, "--obtcregtest")
+			require.ErrorContains(t, err, tc.path)
+			require.Nil(t, c)
+			require.Same(t, before, network)
+			require.NoDirExists(t, logs)
+			data, err := os.ReadFile(blocker)
+			require.NoError(t, err)
+			require.Equal(t, "existing", string(data))
+		})
+	}
+}
+
+func TestNodeConfigFileOptions(t *testing.T) {
+	for _, tc := range []struct{ name, ini, flag, problem string }{
+		{"unknown ini", "unknown-node-setting=yes\n", "--obtcregtest", "unknown-node-setting"},
+		{"non-numeric ini", "maxpeers=abc\n", "--obtcregtest", "test.conf:1:"},
+		{"debug level", "", "--debuglevel=loud", "debug level"},
+		{"unsupported store", "", "--dbtype=other", "database type"},
+		{"subsystem", "", "--debuglevel=SRVR=debug,TESTING=trace", "subsystem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, err := startupConfig(t, tc.ini, tc.flag)
+			require.ErrorContains(t, err, tc.problem)
+			require.Nil(t, c)
+		})
+	}
+	t.Run("relay overrides", func(t *testing.T) {
+		cfg, _, err := startupConfig(t, "", "--obtcmainnet", "--relaynonstd")
+		require.NoError(t, err)
+		require.True(t, cfg.RelayNonStd)
+		cfg, _, err = startupConfig(t, "rejectnonstd=1\n", "--obtcregtest")
+		require.NoError(t, err)
+		require.False(t, cfg.RelayNonStd)
+	})
+	t.Run("connect only", func(t *testing.T) {
+		cfg, p, err := startupConfig(t, "connect=127.0.0.1\n", "--obtcregtest", "--connect=127.0.0.1")
+		require.NoError(t, err)
+		require.True(t, cfg.DisableListen)
+		require.True(t, cfg.DisableDNSSeed)
+		require.Equal(t, []string{"127.0.0.1:" + p.DefaultPort}, cfg.ConnectPeers)
+		cfg, _, err = startupConfig(t, "", "--obtcregtest", "--connect=127.0.0.1", "--listen=127.0.0.1:12349")
+		require.NoError(t, err)
+		require.False(t, cfg.DisableListen)
+		require.Equal(t, []string{"127.0.0.1:12349"}, cfg.Listeners)
+	})
+	t.Run("regtest overrides ini peers", func(t *testing.T) {
+		cfg, _, err := startupConfig(t, "addpeer=127.0.0.1:12346\n", "--regtest", "--addpeer=127.0.0.1:12347")
+		require.NoError(t, err)
+		require.Equal(t, []string{"127.0.0.1:12347"}, cfg.AddPeers)
+	})
+	t.Run("expand directories", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("BTCD_TEST_DIR", root)
+		c, network, err := startupConfig(t, "", "--obtcregtest", "--datadir=$BTCD_TEST_DIR/extra/../data", "--logdir=${BTCD_TEST_DIR}/logs")
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(root, "data", netName(network)), c.DataDir)
+		require.Equal(t, filepath.Join(root, "logs", netName(network)), c.LogDir)
+	})
+}
+
+func TestNodeInfoCommands(t *testing.T) {
+	for _, tc := range []struct{ name, arg, want string }{
+		{"version", "--version", "obtcd version " + version()},
+		{"short version", "-V", "obtcd version " + version()},
+		{"subsystems", "--debuglevel=show", "Supported subsystems"},
+		{"short subsystems", "-d=show", "Supported subsystems"},
+		{"subsystems from file", "", "Supported subsystems"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := legacyFixture(t)
+			previousArgs, previousOut, previousLog := os.Args, os.Stdout, logRotator
+			previousNet, previousConfig := activeNetParams, cfg
+			defer func() {
+				os.Args, os.Stdout, logRotator = previousArgs, previousOut, previousLog
+				activeNetParams, cfg = previousNet, previousConfig
+			}()
+			logRotator = nil
+			output, err := os.CreateTemp(p.root, "out")
+			require.NoError(t, err)
+			os.Stdout = output
+			if tc.arg != "" {
+				os.Args = []string{"obtcd.exe", tc.arg}
+			} else {
+				path := filepath.Join(p.root, "existing.conf")
+				require.NoError(t, os.WriteFile(path, []byte("debuglevel=show\n"), 0600))
+				os.Args = []string{"obtcd", "--configfile=" + path}
+			}
+			err = btcdMain(nil)
+			require.NoError(t, output.Close())
+			require.NoError(t, err)
+			result, err := os.ReadFile(output.Name())
+			require.NoError(t, err)
+			require.Contains(t, string(result), tc.want)
+			require.ErrorIs(t, btcdMain(nil), os.ErrClosed)
+			require.NoDirExists(t, p.home)
+			require.Same(t, previousNet, activeNetParams)
+			require.Same(t, previousConfig, cfg)
+			require.Nil(t, logRotator)
+		})
+	}
+}
+
+func TestNodeConfigFirstRun(t *testing.T) {
+	for _, tc := range []string{"optional default", "explicit path", "unavailable home"} {
+		t.Run(tc, func(t *testing.T) {
+			p := legacyFixture(t)
+			prevArgs, prevLog, prevNet := os.Args, logRotator, activeNetParams
+			logRotator = nil
+			defer func() {
+				require.NoError(t, closeLogRotator())
+				os.Args, logRotator, activeNetParams = prevArgs, prevLog, prevNet
+			}()
+			for _, logger := range subsystemLoggers {
+				defer logger.SetLevel(logger.Level())
+			}
+			// No sample configuration is installed next to this binary.
+			os.Args = []string{filepath.Join(p.root, "bin", "obtcd"), "--norpc", "--nodnsseed", "--obtcregtest", "--logdir=" + filepath.Join(p.root, "logs")}
+			custom := filepath.Join(p.root, "operator.conf")
+			switch tc {
+			case "explicit path":
+				os.Args = append(os.Args, "--configfile="+custom)
+			case "unavailable home":
+				legacyFile(t, p.home, "existing file")
+				legacyFile(t, custom, "")
+				os.Args = append(os.Args, "--configfile="+custom)
+			}
+			c, _, err := loadConfig()
+			switch tc {
+			case "optional default":
+				require.NoError(t, err)
+				require.True(t, c.ObtcRegTest)
+				require.NoFileExists(t, defaultConfigFile)
+			case "explicit path":
+				require.ErrorContains(t, err, custom)
+				require.Nil(t, c)
+			case "unavailable home":
+				require.ErrorContains(t, err, "home directory")
+				require.Nil(t, c)
+				checkLegacyFile(t, p.home, "existing file")
+			}
+		})
+	}
+}

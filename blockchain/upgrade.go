@@ -457,138 +457,119 @@ func deserializeUtxoEntryV0(serialized []byte) (map[uint32]*UtxoEntry, error) {
 	return entries, nil
 }
 
-// upgradeUtxoSetToV2 migrates the utxo set entries from version 1 to 2 in
-// batches.  It is guaranteed to updated if this returns without failure.
-func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
-	// Hardcoded bucket names so updates to the global values do not affect
-	// old upgrades.
-	var (
-		v1BucketName = []byte("utxoset")
-		v2BucketName = []byte("utxosetv2")
-	)
+// migrateLegacyUTXO converts all the outputs of a single transaction.
+// Existing identical entries are harmless on resume. A conflicting value
+// must abort the batch before removing the source row.
+func migrateLegacyUTXO(cursor database.Cursor, dest database.Bucket) (int, error) {
+	key := cursor.Key()
+	if len(key) != chainhash.HashSize {
+		return 0, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid legacy UTXO key length %d", len(key))}
+	}
+	var hash chainhash.Hash
+	copy(hash[:], key)
+	outputs, err := deserializeUtxoEntryV0(cursor.Value())
+	if err != nil || len(outputs) == 0 {
+		return 0, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid legacy UTXO record for %s", hash), Err: err}
+	}
+	for index, entry := range outputs {
+		serialized, err := serializeUtxoEntry(entry)
+		if err != nil {
+			return 0, err
+		}
+		outpoint := wire.OutPoint{Hash: hash, Index: index}
+		destKey := outpointKey(outpoint)
+		if existing := dest.Get(*destKey); existing != nil {
+			recycleOutpointKey(destKey)
+			if !bytes.Equal(existing, serialized) {
+				return 0, database.Error{ErrorCode: database.ErrCorruption,
+					Description: fmt.Sprintf("conflicting UTXO during migration of %s", outpoint)}
+			}
+			continue
+		}
+		// Put may retain the key for the life of this transaction.
+		if err := dest.Put(*destKey, serialized); err != nil {
+			return 0, err
+		}
+	}
 
+	// Only Cursor.Delete preserves the current iterator position.
+	if err := cursor.Delete(); err != nil {
+		return 0, err
+	}
+	return len(outputs), nil
+}
+
+// upgradeUtxoSetToV2 migrates the UTXO set in bounded transactions. Each
+// completed source row and all its outputs commit together, including on an
+// orderly interrupt. A restart can continue from the first remaining row.
+func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
+	// Use the original names even if a future version renames the buckets.
+	v1BucketName := []byte("utxoset")
+	v2BucketName := []byte("utxosetv2")
+	const maxUtxos = 200000
 	log.Infof("Upgrading utxo set to v2.  This will take a while...")
 	start := time.Now()
-
-	// Create the new utxo set bucket as needed.
-	err := db.Update(func(dbTx database.Tx) error {
-		_, err := dbTx.Metadata().CreateBucketIfNotExists(v2BucketName)
-		return err
-	})
-	if err != nil {
-		return err
-	}
-
-	// doBatch contains the primary logic for upgrading the utxo set from
-	// version 1 to 2 in batches.  This is done because the utxo set can be
-	// huge and thus attempting to migrate in a single database transaction
-	// would result in massive memory usage and could potentially crash on
-	// many systems due to ulimits.
-	//
-	// It returns the number of utxos processed.
-	const maxUtxos = 200000
-	doBatch := func(dbTx database.Tx) (uint32, error) {
-		v1Bucket := dbTx.Metadata().Bucket(v1BucketName)
-		v2Bucket := dbTx.Metadata().Bucket(v2BucketName)
-		v1Cursor := v1Bucket.Cursor()
-
-		// Migrate utxos so long as the max number of utxos for this
-		// batch has not been exceeded.
-		var numUtxos uint32
-		for ok := v1Cursor.First(); ok && numUtxos < maxUtxos; ok =
-			v1Cursor.Next() {
-
-			// Old key was the transaction hash.
-			oldKey := v1Cursor.Key()
-			var txHash chainhash.Hash
-			copy(txHash[:], oldKey)
-
-			// Deserialize the old entry which included all utxos
-			// for the given transaction.
-			utxos, err := deserializeUtxoEntryV0(v1Cursor.Value())
-			if err != nil {
-				return 0, err
-			}
-
-			// Add an entry for each utxo into the new bucket using
-			// the new format.
-			for txOutIdx, utxo := range utxos {
-				reserialized, err := serializeUtxoEntry(utxo)
-				if err != nil {
-					return 0, err
-				}
-
-				key := outpointKey(wire.OutPoint{
-					Hash:  txHash,
-					Index: txOutIdx,
-				})
-				err = v2Bucket.Put(*key, reserialized)
-				// NOTE: The key is intentionally not recycled
-				// here since the database interface contract
-				// prohibits modifications.  It will be garbage
-				// collected normally when the database is done
-				// with it.
-				if err != nil {
-					return 0, err
-				}
-			}
-
-			// Remove old entry.
-			err = v1Bucket.Delete(oldKey)
-			if err != nil {
-				return 0, err
-			}
-
-			numUtxos += uint32(len(utxos))
-
-			if interruptRequested(interrupt) {
-				// No error here so the database transaction
-				// is not cancelled and therefore outstanding
-				// work is written to disk.
-				break
-			}
-		}
-
-		return numUtxos, nil
-	}
-
-	// Migrate all entries in batches for the reasons mentioned above.
 	var totalUtxos uint64
 	for {
-		var numUtxos uint32
-		err := db.Update(func(dbTx database.Tx) error {
-			var err error
-			numUtxos, err = doBatch(dbTx)
-			return err
-		})
-		if err != nil {
-			return err
-		}
-
 		if interruptRequested(interrupt) {
 			return errInterruptRequested
 		}
 
-		if numUtxos == 0 {
-			break
-		}
+		var count int
+		var interrupted bool
+		err := db.Update(func(tx database.Tx) error {
+			meta := tx.Metadata()
+			old := meta.Bucket(v1BucketName)
+			if old == nil {
+				return database.Error{ErrorCode: database.ErrCorruption,
+					Description: "missing legacy UTXO bucket"}
+			}
+			dest, err := meta.CreateBucketIfNotExists(v2BucketName)
+			if err != nil {
+				return err
+			}
 
-		totalUtxos += uint64(numUtxos)
-		log.Infof("Migrated %d utxos (%d total)", numUtxos, totalUtxos)
-	}
-
-	// Remove the old bucket and update the utxo set version once it has
-	// been fully migrated.
-	err = db.Update(func(dbTx database.Tx) error {
-		err := dbTx.Metadata().DeleteBucket(v1BucketName)
+			cursor := old.Cursor()
+			if !cursor.First() {
+				// Certify completion and retire the source in the same
+				// transaction that observes it is empty.
+				if err := meta.DeleteBucket(v1BucketName); err != nil {
+					return err
+				}
+				return dbPutVersion(tx, utxoSetVersionKeyName, 2)
+			}
+			if meta.Get(utxoSetVersionKeyName) == nil {
+				if err := dbPutVersion(tx, utxoSetVersionKeyName, 1); err != nil {
+					return err
+				}
+			}
+			for {
+				n, err := migrateLegacyUTXO(cursor, dest)
+				if err != nil {
+					return err
+				}
+				count += n
+				interrupted = interruptRequested(interrupt)
+				if interrupted || count >= maxUtxos || !cursor.Next() {
+					break
+				}
+			}
+			return nil
+		})
 		if err != nil {
 			return err
 		}
+		if interrupted {
+			return errInterruptRequested
+		}
+		if count == 0 {
+			break
+		}
 
-		return dbPutVersion(dbTx, utxoSetVersionKeyName, 2)
-	})
-	if err != nil {
-		return err
+		totalUtxos += uint64(count)
+		log.Infof("Migrated %d utxos (%d total)", count, totalUtxos)
 	}
 
 	seconds := int64(time.Since(start) / time.Second)
@@ -597,32 +578,31 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 	return nil
 }
 
-// maybeUpgradeDbBuckets checks the database version of the buckets used by this
-// package and performs any needed upgrades to bring them to the latest version.
-//
-// All buckets used by this package are guaranteed to be the latest version if
-// this function returns without error.
+// maybeUpgradeDbBuckets verifies the UTXO schema before the cache and optional
+// indexes start reading it. Unversioned chain databases used the legacy bucket.
 func (b *BlockChain) maybeUpgradeDbBuckets(interrupt <-chan struct{}) error {
-	// Load or create bucket versions as needed.
-	var utxoSetVersion uint32
-	err := b.db.Update(func(dbTx database.Tx) error {
-		// Load the utxo set version from the database or create it and
-		// initialize it to version 1 if it doesn't exist.
+	var version uint32
+	err := b.db.View(func(tx database.Tx) error {
 		var err error
-		utxoSetVersion, err = dbFetchOrCreateVersion(dbTx,
-			utxoSetVersionKeyName, 1)
-		return err
+		version, err = dbFetchVersion(tx, utxoSetVersionKeyName)
+		if err != nil {
+			return err
+		}
+		if version > latestUtxoSetBucketVersion {
+			return database.Error{ErrorCode: database.ErrInvalid,
+				Description: fmt.Sprintf("unsupported UTXO set version %d", version)}
+		}
+		if version == latestUtxoSetBucketVersion && tx.Metadata().Bucket(utxoSetBucketName) == nil {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: "missing current UTXO bucket"}
+		}
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-
-	// Update the utxo set to v2 if needed.
-	if utxoSetVersion < 2 {
-		if err := upgradeUtxoSetToV2(b.db, interrupt); err != nil {
-			return err
-		}
+	if version < 2 {
+		return upgradeUtxoSetToV2(b.db, interrupt)
 	}
-
 	return nil
 }

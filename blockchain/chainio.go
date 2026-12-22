@@ -119,13 +119,16 @@ func isDbBucketNotFoundErr(err error) bool {
 // dbFetchVersion fetches an individual version with the given key from the
 // metadata bucket.  It is primarily used to track versions on entities such as
 // buckets.  It returns zero if the provided key does not exist.
-func dbFetchVersion(dbTx database.Tx, key []byte) uint32 {
+func dbFetchVersion(dbTx database.Tx, key []byte) (uint32, error) {
 	serialized := dbTx.Metadata().Get(key)
 	if serialized == nil {
-		return 0
+		return 0, nil
 	}
-
-	return byteOrder.Uint32(serialized)
+	if len(serialized) != 4 || byteOrder.Uint32(serialized) == 0 {
+		return 0, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid version record for %s", key)}
+	}
+	return byteOrder.Uint32(serialized), nil
 }
 
 // dbPutVersion uses an existing database transaction to update the provided
@@ -135,24 +138,6 @@ func dbPutVersion(dbTx database.Tx, key []byte, version uint32) error {
 	var serialized [4]byte
 	byteOrder.PutUint32(serialized[:], version)
 	return dbTx.Metadata().Put(key, serialized[:])
-}
-
-// dbFetchOrCreateVersion uses an existing database transaction to attempt to
-// fetch the provided key from the metadata bucket as a version and in the case
-// it doesn't exist, it adds the entry with the provided default version and
-// returns that.  This is useful during upgrades to automatically handle loading
-// and adding version keys as necessary.
-func dbFetchOrCreateVersion(dbTx database.Tx, key []byte, defaultVersion uint32) (uint32, error) {
-	version := dbFetchVersion(dbTx, key)
-	if version == 0 {
-		version = defaultVersion
-		err := dbPutVersion(dbTx, key, version)
-		if err != nil {
-			return 0, err
-		}
-	}
-
-	return version, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -719,17 +704,48 @@ func deserializeUtxoEntry(serialized []byte) (*UtxoEntry, error) {
 	return entry, nil
 }
 
+// decodeUTXORow checks both halves of a cursor result before it can
+// supply metadata to a legacy undo record or a full snapshot.
+func decodeUTXORow(key, value []byte) (wire.OutPoint, *UtxoEntry, error) {
+	if len(key) < chainhash.HashSize+1 || len(key) > chainhash.HashSize+5 {
+		return wire.OutPoint{}, nil, database.Error{
+			ErrorCode: database.ErrCorruption, Description: "invalid UTXO key length",
+		}
+	}
+	suffix := key[chainhash.HashSize:]
+	index, n := deserializeVLQ(suffix)
+	if n != len(suffix) || suffix[n-1]&0x80 != 0 || index > uint64(^uint32(0)) {
+		return wire.OutPoint{}, nil, database.Error{
+			ErrorCode: database.ErrCorruption, Description: "invalid UTXO index encoding",
+		}
+	}
+	op := wire.OutPoint{Index: uint32(index)}
+	copy(op.Hash[:], key[:chainhash.HashSize])
+	entry, err := deserializeUtxoEntry(value)
+	if err != nil {
+		return wire.OutPoint{}, nil, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("invalid UTXO %s: %v", op, err),
+			Err:         err,
+		}
+	}
+	return op, entry, nil
+}
+
 // dbFetchUtxoEntryByHash attempts to find and fetch a utxo for the given hash.
 // It uses a cursor and seek to try and do this as efficiently as possible.
 //
-// When there are no entries for the provided hash, nil will be returned for the
-// both the entry and the error.
+// When there are no entries for the provided hash, both results are nil.
 func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry, error) {
 	// Attempt to find an entry by seeking for the hash along with a zero
 	// index.  Due to the fact the keys are serialized as <hash><index>,
 	// where the index uses an MSB encoding, if there are any entries for
 	// the hash at all, one will be found.
-	cursor := dbTx.Metadata().Bucket(utxoSetBucketName).Cursor()
+	bucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	if bucket == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
+	}
+	cursor := bucket.Cursor()
 	key := outpointKey(wire.OutPoint{Hash: *hash, Index: 0})
 	ok := cursor.Seek(*key)
 	recycleOutpointKey(key)
@@ -741,14 +757,12 @@ func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry,
 	// highest hash after the requested one, so make sure the hashes
 	// actually match.
 	cursorKey := cursor.Key()
-	if len(cursorKey) < chainhash.HashSize {
-		return nil, nil
-	}
-	if !bytes.Equal(hash[:], cursorKey[:chainhash.HashSize]) {
+	if !bytes.HasPrefix(cursorKey, hash[:]) {
 		return nil, nil
 	}
 
-	return deserializeUtxoEntry(cursor.Value())
+	_, entry, err := decodeUTXORow(cursorKey, cursor.Value())
+	return entry, err
 }
 
 // dbFetchUtxoEntry uses an existing database transaction to fetch the specified
@@ -1440,7 +1454,26 @@ func dbFetchHeaderByHeight(dbTx database.Tx, height int32) (*wire.BlockHeader, e
 		return nil, err
 	}
 
-	return dbFetchHeaderByHash(dbTx, hash)
+	// Pruning removes block bodies but preserves blockheaderidx. A
+	// pre-migration database may only have the original block files.
+	var header *wire.BlockHeader
+	if index := dbTx.Metadata().Bucket(blockIndexBucketName); index != nil {
+		key := blockIndexKey(hash, uint32(height))
+		var status blockStatus
+		header, status, err = deserializeBlockRow(index.Get(key))
+		if err == nil && status.KnownInvalid() {
+			return nil, corruptBlockIndex("invalid active block at height %d", height)
+		}
+	} else {
+		header, err = dbFetchHeaderByHash(dbTx, hash)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if header.BlockHash() != *hash {
+		return nil, corruptBlockIndex("block header does not match height index at %d", height)
+	}
+	return header, nil
 }
 
 // dbFetchBlockByNode uses an existing database transaction to retrieve the

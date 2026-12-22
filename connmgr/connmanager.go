@@ -19,15 +19,12 @@ import (
 // be delayed by the configured retry duration.
 const maxFailedAttempts = 25
 
-var (
-	//ErrDialNil is used to indicate that Dial cannot be nil in the configuration.
-	ErrDialNil = errors.New("Config: Dial cannot be nil")
+// ErrDialNil indicates that the connection manager has no dial function.
+var ErrDialNil = errors.New("Config: Dial cannot be nil")
 
-	// maxRetryDuration is the max duration of time retrying of a persistent
-	// connection is allowed to grow to.  This is necessary since the retry
-	// logic uses a backoff mechanism which increases the interval base times
-	// the number of retries that have been done.
-	maxRetryDuration = time.Minute * 5
+const (
+	// maxRetryDuration bounds the linear backoff of a persistent peer.
+	maxRetryDuration = 5 * time.Minute
 
 	// defaultRetryDuration is the default duration of time for retrying
 	// persistent connections.
@@ -54,7 +51,8 @@ const (
 )
 
 // ConnReq is the connection request to a network address. If permanent, the
-// connection will be retried on disconnection.
+// connection will be retried on disconnection. A request belongs to one
+// manager. Use a fresh request when changing managers.
 type ConnReq struct {
 	// The following variables must only be used atomically.
 	id uint64
@@ -66,9 +64,12 @@ type ConnReq struct {
 	state      ConnState
 	dialing    bool
 	registered bool
+	// A manager's unique quit channel identifies the owner without
+	// retaining its listeners or callbacks for the request's lifetime.
+	owner      <-chan struct{}
 	retry      *retryRequest
 	stateMtx   sync.RWMutex
-	retryCount uint32
+	retryDelay time.Duration
 }
 
 // updateState updates the state of the connection request.
@@ -86,13 +87,17 @@ func (c *ConnReq) updateState(state ConnState) {
 
 // beginDial reserves the request before assigning an ID so concurrent
 // calls cannot register or dial it twice. Failed attempts can be retried.
-func (c *ConnReq) beginDial() bool {
+func (cm *ConnManager) beginDial(c *ConnReq) bool {
 	c.stateMtx.Lock()
 	defer c.stateMtx.Unlock()
+	if c.owner != nil && c.owner != cm.quit {
+		return false
+	}
 	if c.dialing || (c.state != ConnPending && c.state != ConnFailing) {
 		return false
 	}
 	c.stopRetry()
+	c.owner = cm.quit
 	c.dialing = true
 	return true
 }
@@ -106,13 +111,22 @@ func (c *ConnReq) stopRetry() {
 	}
 }
 
+// closeSocket releases a socket even if delivery was canceled. A peer can
+// already have closed its side of an established connection.
+func closeSocket(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Debugf("Closing connection: %v", err)
+	}
+}
+
 // closeConn releases an established connection. Only the connection
 // handler owns this field.
 func (c *ConnReq) closeConn() {
-	if c.conn != nil {
-		c.conn.Close()
-		c.conn = nil
-	}
+	closeSocket(c.conn)
+	c.conn = nil
 }
 
 // ID returns a unique identifier for the connection request.
@@ -130,10 +144,16 @@ func (c *ConnReq) State() ConnState {
 
 // String returns a human-readable string for the connection request.
 func (c *ConnReq) String() string {
-	if c.Addr == nil || c.Addr.String() == "" {
-		return fmt.Sprintf("reqid %d", atomic.LoadUint64(&c.id))
+	// An automatic address may still be resolving during cancellation.
+	c.stateMtx.RLock()
+	addr := c.Addr
+	c.stateMtx.RUnlock()
+	if addr != nil {
+		if name := addr.String(); name != "" {
+			return fmt.Sprintf("%s (reqid %d)", name, c.ID())
+		}
 	}
-	return fmt.Sprintf("%s (reqid %d)", c.Addr, atomic.LoadUint64(&c.id))
+	return fmt.Sprintf("reqid %d", c.ID())
 }
 
 // Config holds the configuration options related to the connection manager.
@@ -182,6 +202,8 @@ type Config struct {
 	GetNewAddress func() (net.Addr, error)
 
 	// Dial connects to the address on the named network. It cannot be nil.
+	// The manager owns any returned connection, including one returned
+	// alongside an error. Success requires a non-nil connection.
 	Dial func(net.Addr) (net.Conn, error)
 }
 
@@ -191,7 +213,14 @@ type Config struct {
 // longer wanted.
 type registerPending struct {
 	c    *ConnReq
-	done chan struct{}
+	done chan struct{} // nil for a staged asynchronous dial.
+}
+
+func (r registerPending) cancel() {
+	r.c.updateState(ConnCanceled)
+	if r.done != nil {
+		close(r.done)
+	}
 }
 
 // ConnOption is a functional option type for various connection operations.
@@ -232,9 +261,14 @@ type handleFailed struct {
 // ConnManager provides a manager to handle network connections.
 type ConnManager struct {
 	// The following variables must only be used atomically.
-	connReqCount uint64
-	start        int32
-	stop         int32
+	stop int32
+
+	// Serialize handler registration with Stop. After Stop returns no
+	// concurrent Start can add a handler to the wait group.
+	lifecycleMu sync.Mutex
+	started     bool
+	nextID      uint64
+	initial     map[uint64]registerPending // Only populated before Start.
 
 	cfg            Config
 	wg             sync.WaitGroup
@@ -287,16 +321,19 @@ func (r *retryRequest) take() bool {
 	return true
 }
 
+// nextRetryDelay runs on the handler. Limit each increment before adding
+// it so even the largest configured duration cannot wrap to an immediate retry.
+func (c *ConnReq) nextRetryDelay(interval time.Duration) time.Duration {
+	c.retryDelay += min(interval, maxRetryDuration-c.retryDelay)
+	return c.retryDelay
+}
+
 // retryConn schedules another dial for the same registered request.
 func (cm *ConnManager) retryConn(c *ConnReq) {
 	if atomic.LoadInt32(&cm.stop) != 0 {
 		return
 	}
-	c.retryCount++
-	d := time.Duration(c.retryCount) * cm.cfg.RetryDuration
-	if d > maxRetryDuration {
-		d = maxRetryDuration
-	}
+	d := c.nextRetryDelay(cm.cfg.RetryDuration)
 	log.Debugf("Retrying connection to %v in %v", c, d)
 	cm.scheduleRetry(c, d, false)
 }
@@ -328,16 +365,17 @@ func (cm *ConnManager) handleFailedConn(c *ConnReq) {
 // The connection handler makes sure that we maintain a pool of active outbound
 // connections so that we remain connected to the network.  Connection requests
 // are processed and mapped by their assigned ids.
-func (cm *ConnManager) connHandler() {
-
-	var (
-		// pending holds all registered conn requests that have yet to
-		// succeed.
-		pending = make(map[uint64]*ConnReq)
-
-		// conns represents the set of all actively connected peers.
-		conns = make(map[uint64]*ConnReq, cm.cfg.TargetOutbound)
-	)
+func (cm *ConnManager) connHandler(initial map[uint64]registerPending) {
+	pending := make(map[uint64]*ConnReq, len(initial))
+	conns := make(map[uint64]*ConnReq, cm.cfg.TargetOutbound)
+	for id, reg := range initial {
+		pending[id] = reg.c
+		if reg.done == nil {
+			go cm.dial(reg.c)
+		} else {
+			close(reg.done)
+		}
+	}
 
 out:
 	for {
@@ -346,13 +384,9 @@ out:
 			switch msg := req.(type) {
 
 			case registerPending:
-				connReq := msg.c
-				connReq.stateMtx.Lock()
-				if connReq.state != ConnCanceled {
-					connReq.registered = true
-					pending[connReq.ID()] = connReq
+				if cm.acceptRequest(msg.c) {
+					pending[msg.c.ID()] = msg.c
 				}
-				connReq.stateMtx.Unlock()
 				close(msg.done)
 
 			case *retryRequest:
@@ -369,10 +403,9 @@ out:
 			case handleConnected:
 				connReq := msg.c
 
-				if pending[connReq.id] != connReq || atomic.LoadInt32(&cm.stop) != 0 {
-					if msg.conn != nil {
-						msg.conn.Close()
-					}
+				id := connReq.ID()
+				if pending[id] != connReq || atomic.LoadInt32(&cm.stop) != 0 {
+					closeSocket(msg.conn)
 					log.Debugf("Ignoring connection for "+
 						"canceled connreq=%v", connReq)
 					continue
@@ -380,12 +413,12 @@ out:
 
 				connReq.updateState(ConnEstablished)
 				connReq.conn = msg.conn
-				conns[connReq.id] = connReq
+				conns[id] = connReq
 				log.Debugf("Connected to %v", connReq)
-				connReq.retryCount = 0
+				connReq.retryDelay = 0
 				cm.failedAttempts = 0
 
-				delete(pending, connReq.id)
+				delete(pending, id)
 
 				if cm.cfg.OnConnection != nil {
 					go cm.cfg.OnConnection(connReq, msg.conn)
@@ -444,7 +477,7 @@ out:
 			case handleFailed:
 				connReq := msg.c
 
-				if _, ok := pending[connReq.id]; !ok {
+				if pending[connReq.ID()] != connReq {
 					log.Debugf("Ignoring connection for "+
 						"canceled conn req: %v", connReq)
 					continue
@@ -472,53 +505,96 @@ out:
 		c.updateState(ConnDisconnected)
 	}
 
-	cm.wg.Done()
 	log.Trace("Connection handler done")
+	cm.wg.Done()
+}
+
+// acceptRequest publishes the ID only when the owner of the pending
+// table accepts a request. Before Start this runs under lifecycleMu.
+// Afterwards only the connection handler assigns IDs.
+func (cm *ConnManager) acceptRequest(c *ConnReq) bool {
+	c.stateMtx.Lock()
+	defer c.stateMtx.Unlock()
+	if atomic.LoadInt32(&cm.stop) != 0 || c.state == ConnCanceled {
+		c.state, c.dialing = ConnCanceled, false
+		return false
+	}
+	cm.nextID++
+	c.owner, c.registered = cm.quit, true
+	atomic.StoreUint64(&c.id, cm.nextID)
+	return true
+}
+
+// register reserves an ID before resolving the address or dialing. Both
+// operations can block, so the handler must be able to cancel them first.
+func (cm *ConnManager) register(c *ConnReq) bool {
+	reg := registerPending{c: c, done: make(chan struct{})}
+	cm.lifecycleMu.Lock()
+	started := cm.started
+	if !started {
+		if !cm.acceptRequest(c) {
+			cm.lifecycleMu.Unlock()
+			return false
+		}
+		cm.initial[c.ID()] = reg
+	}
+	cm.lifecycleMu.Unlock()
+
+	if started {
+		select {
+		case cm.requests <- reg:
+		case <-cm.quit:
+			c.updateState(ConnCanceled)
+			return false
+		}
+	}
+
+	select {
+	case <-reg.done:
+		return atomic.LoadInt32(&cm.stop) == 0 && c.State() != ConnCanceled
+	case <-cm.quit:
+		// Once accepted, the handler also owns shutdown cleanup.
+		return false
+	}
+}
+
+// reportFailure hands an address or dial failure to the handler so it
+// can decide whether to retry a still active request.
+func (cm *ConnManager) reportFailure(c *ConnReq, err error) {
+	select {
+	case cm.requests <- handleFailed{c, err}:
+	case <-cm.quit:
+	}
 }
 
 // NewConnReq creates a new connection request and connects to the
 // corresponding address.
 func (cm *ConnManager) NewConnReq() {
-	if atomic.LoadInt32(&cm.stop) != 0 {
-		return
-	}
-	if cm.cfg.GetNewAddress == nil {
+	if atomic.LoadInt32(&cm.stop) != 0 || cm.cfg.GetNewAddress == nil {
 		return
 	}
 
 	c := &ConnReq{}
-	atomic.StoreUint64(&c.id, atomic.AddUint64(&cm.connReqCount, 1))
-
-	// Submit a request of a pending connection attempt to the connection
-	// manager. By registering the id before the connection is even
-	// established, we'll be able to later cancel the connection via the
-	// Remove method.
-	done := make(chan struct{})
-	select {
-	case cm.requests <- registerPending{c, done}:
-	case <-cm.quit:
-		return
-	}
-
-	// Wait for the registration to successfully add the pending conn req to
-	// the conn manager's internal state.
-	select {
-	case <-done:
-	case <-cm.quit:
+	if !cm.register(c) {
 		return
 	}
 
 	addr, err := cm.cfg.GetNewAddress()
+	if err == nil && addr == nil {
+		err = errors.New("address lookup returned no address")
+	}
 	if err != nil {
-		select {
-		case cm.requests <- handleFailed{c, err}:
-		case <-cm.quit:
-		}
+		cm.reportFailure(c, err)
 		return
 	}
 
+	c.stateMtx.Lock()
+	if c.state == ConnCanceled {
+		c.stateMtx.Unlock()
+		return
+	}
 	c.Addr = addr
-
+	c.stateMtx.Unlock()
 	cm.Connect(c)
 }
 
@@ -530,56 +606,62 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 		return
 	}
 
-	if !c.beginDial() {
+	if !cm.beginDial(c) {
 		return
 	}
 
-	if atomic.LoadUint64(&c.id) == 0 {
-		atomic.StoreUint64(&c.id, atomic.AddUint64(&cm.connReqCount, 1))
-
-		// Submit a request of a pending connection attempt to the
-		// connection manager. By registering the id before the
-		// connection is even established, we'll be able to later
-		// cancel the connection via the Remove method.
-		done := make(chan struct{})
-		select {
-		case cm.requests <- registerPending{c, done}:
-		case <-cm.quit:
-			c.updateState(ConnCanceled)
-			return
-		}
-
-		// Wait for the registration to successfully add the pending
-		// conn req to the conn manager's internal state.
-		select {
-		case <-done:
-		case <-cm.quit:
-			return
-		}
+	if c.ID() == 0 && !cm.register(c) {
+		return
 	}
+	cm.dial(c)
+}
 
-	// A caller can withdraw the request before registration.
-	if c.State() == ConnCanceled {
+// ConnectAsync requests a connection without waiting for network I/O.
+// Before Start, reserve the slot synchronously without launching a worker.
+// Use RemoveRequest to withdraw an asynchronous request at any point.
+func (cm *ConnManager) ConnectAsync(c *ConnReq) {
+	cm.lifecycleMu.Lock()
+	defer cm.lifecycleMu.Unlock()
+	if atomic.LoadInt32(&cm.stop) != 0 {
+		return
+	}
+	if cm.started {
+		go cm.Connect(c)
+		return
+	}
+	if cm.beginDial(c) && cm.acceptRequest(c) {
+		cm.initial[c.ID()] = registerPending{c: c}
+	}
+}
+
+// dial runs only after a request has a slot in the pending table.
+func (cm *ConnManager) dial(c *ConnReq) {
+	if atomic.LoadInt32(&cm.stop) != 0 || c.State() == ConnCanceled {
+		return
+	}
+	if c.Addr == nil {
+		cm.reportFailure(c, errors.New("connection request has no address"))
 		return
 	}
 
 	log.Debugf("Attempting to connect to %v", c)
 
 	conn, err := cm.cfg.Dial(c.Addr)
+	if err == nil && conn == nil {
+		err = errors.New("dial returned no connection")
+	}
 	if err != nil {
-		select {
-		case cm.requests <- handleFailed{c, err}:
-		case <-cm.quit:
-		}
+		// A dial adapter can fail during setup after opening its socket.
+		// Release it even if the request has already been canceled.
+		closeSocket(conn)
+		cm.reportFailure(c, err)
 		return
 	}
 
 	select {
 	case cm.requests <- handleConnected{c, conn}:
 	case <-cm.quit:
-		if conn != nil {
-			conn.Close()
-		}
+		closeSocket(conn)
 	}
 }
 
@@ -588,7 +670,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 // duration. Functional options can be used to modify behavior, such as forcing
 // a reconnect attempt via WithTriggerReconnect.
 func (cm *ConnManager) Disconnect(id uint64, options ...ConnOption) {
-	if atomic.LoadInt32(&cm.stop) != 0 {
+	if cm.cancelBeforeStart(id) {
 		return
 	}
 	opts := connOptions{}
@@ -609,6 +691,10 @@ func (cm *ConnManager) Disconnect(id uint64, options ...ConnOption) {
 // owns cancellation and socket cleanup as it does for Remove.
 func (cm *ConnManager) RemoveRequest(c *ConnReq) {
 	c.stateMtx.Lock()
+	if c.owner != nil && c.owner != cm.quit {
+		c.stateMtx.Unlock()
+		return
+	}
 	if !c.registered {
 		c.state = ConnCanceled
 		c.dialing = false
@@ -619,13 +705,31 @@ func (cm *ConnManager) RemoveRequest(c *ConnReq) {
 	cm.Remove(c.ID())
 }
 
+// cancelBeforeStart handles removals while no handler can receive them.
+// It returns false once the handler owns the request table.
+func (cm *ConnManager) cancelBeforeStart(id uint64) bool {
+	cm.lifecycleMu.Lock()
+	defer cm.lifecycleMu.Unlock()
+	if atomic.LoadInt32(&cm.stop) != 0 {
+		return true
+	}
+	if cm.started {
+		return false
+	}
+	if reg, ok := cm.initial[id]; ok {
+		delete(cm.initial, id)
+		reg.cancel()
+	}
+	return true
+}
+
 // Remove removes the connection corresponding to the given connection id from
 // known connections.
 //
 // NOTE: This method can also be used to cancel a lingering connection attempt
 // that hasn't yet succeeded.
 func (cm *ConnManager) Remove(id uint64) {
-	if atomic.LoadInt32(&cm.stop) != 0 {
+	if cm.cancelBeforeStart(id) {
 		return
 	}
 
@@ -638,47 +742,77 @@ func (cm *ConnManager) Remove(id uint64) {
 // listenHandler accepts incoming connections on a given listener.  It must be
 // run as a goroutine.
 func (cm *ConnManager) listenHandler(listener net.Listener) {
-	log.Infof("Server listening on %s", listener.Addr())
+	defer cm.wg.Done()
+	if atomic.LoadInt32(&cm.stop) != 0 {
+		return
+	}
+	addr := listener.Addr()
+	log.Infof("Server listening on %s", addr)
+	var delay time.Duration
 	for atomic.LoadInt32(&cm.stop) == 0 {
 		conn, err := listener.Accept()
+		if conn == nil && err == nil {
+			err = errors.New("accept returned no connection")
+		}
 		if err != nil {
-			// Only log the error if not forcibly shutting down.
-			if atomic.LoadInt32(&cm.stop) == 0 {
-				log.Errorf("Can't accept connection: %v", err)
+			closeSocket(conn)
+			if atomic.LoadInt32(&cm.stop) != 0 || errors.Is(err, net.ErrClosed) {
+				break
+			}
+
+			// Back off on repeated errors (for example, exhausted file
+			// descriptors) without delaying shutdown or other listeners.
+			if delay == 0 {
+				delay = 5 * time.Millisecond
+			} else {
+				delay = min(2*delay, time.Second)
+			}
+			log.Errorf("Can't accept connection: %v (retry in %v)", err, delay)
+			select {
+			case <-time.After(delay):
+			case <-cm.quit:
 			}
 			continue
 		}
+		delay = 0
 		// A listener can complete an accept concurrently with Close.
 		// Do not hand a new socket to the caller during shutdown.
 		if atomic.LoadInt32(&cm.stop) != 0 {
-			conn.Close()
+			closeSocket(conn)
 			break
 		}
 		go cm.cfg.OnAccept(conn)
 	}
 
-	cm.wg.Done()
-	log.Tracef("Listener handler done for %s", listener.Addr())
+	log.Tracef("Listener handler done for %s", addr)
 }
 
 // Start launches the connection manager and begins connecting to the network.
 func (cm *ConnManager) Start() {
-	// Already started?
-	if atomic.AddInt32(&cm.start, 1) != 1 {
+	cm.lifecycleMu.Lock()
+	if cm.started || atomic.LoadInt32(&cm.stop) != 0 {
+		cm.lifecycleMu.Unlock()
 		return
 	}
+	cm.started = true
+	initial := cm.initial
+	reserved := len(initial)
+	cm.initial = nil
+	cm.wg.Add(1 + len(cm.cfg.Listeners))
+	cm.lifecycleMu.Unlock()
 
 	log.Trace("Connection manager started")
-	cm.wg.Add(1)
-	go cm.connHandler()
+	go cm.connHandler(initial)
 
 	// New retains listeners only when OnAccept is configured.
 	for _, listener := range cm.cfg.Listeners {
-		cm.wg.Add(1)
 		go cm.listenHandler(listener)
 	}
 
-	for i := atomic.LoadUint64(&cm.connReqCount); i < uint64(cm.cfg.TargetOutbound); i++ {
+	if cm.cfg.GetNewAddress == nil {
+		return
+	}
+	for i := uint64(reserved); i < uint64(cm.cfg.TargetOutbound); i++ {
 		go cm.NewConnReq()
 	}
 }
@@ -690,46 +824,62 @@ func (cm *ConnManager) Wait() {
 
 // Stop gracefully shuts down the connection manager.
 func (cm *ConnManager) Stop() {
-	if atomic.AddInt32(&cm.stop, 1) != 1 {
+	cm.lifecycleMu.Lock()
+	stopping := atomic.SwapInt32(&cm.stop, 1) != 0
+	for _, reg := range cm.initial {
+		reg.cancel()
+	}
+	cm.initial = nil
+	cm.lifecycleMu.Unlock()
+	if stopping {
 		log.Warnf("Connection manager already stopped")
 		return
 	}
 
+	// Wake registration, retry and dial waiters before calling into
+	// listeners. A listener's Close may itself wait for other activity.
+	close(cm.quit)
+
 	// Stop all the listeners.  There will not be any listeners if
 	// listening is disabled.
 	for _, listener := range cm.cfg.Listeners {
-		// Ignore the error since this is shutdown and there is no way
-		// to recover anyways.
-		_ = listener.Close()
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Warnf("Closing listener: %v", err)
+		}
 	}
 
-	close(cm.quit)
 	log.Trace("Connection manager stopped")
 }
 
-// New returns a new connection manager.
-// Use Start to start connecting to the network.
+// New returns a new connection manager without changing cfg. Ownership of
+// enabled listeners transfers only on success. Use Start to start connecting.
 func New(cfg *Config) (*ConnManager, error) {
-	if cfg.Dial == nil {
+	if cfg == nil || cfg.Dial == nil {
 		return nil, ErrDialNil
 	}
-	// Default to sane values
-	if cfg.RetryDuration <= 0 {
-		cfg.RetryDuration = defaultRetryDuration
-	}
-	if cfg.TargetOutbound == 0 {
-		cfg.TargetOutbound = defaultTargetOutbound
-	}
 	cm := ConnManager{
-		cfg:      *cfg, // Copy so caller can't mutate
+		cfg:      *cfg,
+		initial:  make(map[uint64]registerPending),
 		requests: make(chan interface{}),
 		quit:     make(chan struct{}),
 	}
+	if cm.cfg.RetryDuration <= 0 {
+		cm.cfg.RetryDuration = defaultRetryDuration
+	}
+	if cm.cfg.TargetOutbound == 0 {
+		cm.cfg.TargetOutbound = defaultTargetOutbound
+	}
+
 	// Own only the listeners that will be served. The caller may
 	// reuse its configuration slice immediately after New returns.
 	if cm.cfg.OnAccept == nil {
 		cm.cfg.Listeners = nil
 	} else {
+		for i, listener := range cfg.Listeners {
+			if listener == nil {
+				return nil, fmt.Errorf("connmgr: listener %d is nil", i)
+			}
+		}
 		cm.cfg.Listeners = slices.Clone(cfg.Listeners)
 	}
 	return &cm, nil

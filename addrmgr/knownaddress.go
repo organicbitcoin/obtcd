@@ -24,12 +24,16 @@ type KnownAddress struct {
 	refs        int // reference count of new buckets
 }
 
-// NetAddress returns the underlying wire.NetAddressV2 associated with the
-// known address.
+// NetAddress returns a snapshot of the current peer address. Callers may
+// edit the result without changing the address manager's index.
 func (ka *KnownAddress) NetAddress() *wire.NetAddressV2 {
 	ka.mtx.RLock()
 	defer ka.mtx.RUnlock()
-	return ka.na
+	if ka.na == nil {
+		return nil
+	}
+	na := *ka.na
+	return &na
 }
 
 // LastAttempt returns the last time the known address was attempted.

@@ -23,14 +23,14 @@ var expiryDataBuckets = [][]byte{
 
 func resetExpiryIndexMetadata(dbTx database.Tx) error {
 	if err := dbPutAccumulatorState(dbTx, NewMuHash()); err != nil {
-		return fmt.Errorf("failed to reset accumulator: %v", err)
+		return fmt.Errorf("failed to reset accumulator: %w", err)
 	}
 	var zero chainhash.Hash
 	if err := dbPutAccumulatorTipHash(dbTx, &zero); err != nil {
-		return fmt.Errorf("failed to reset accumulator tip hash: %v", err)
+		return fmt.Errorf("failed to reset accumulator tip hash: %w", err)
 	}
 	if err := dbPutTipHeightIndexed(dbTx, -1); err != nil {
-		return fmt.Errorf("failed to reset indexed tip height: %v", err)
+		return fmt.Errorf("failed to reset indexed tip height: %w", err)
 	}
 	return dbPutBIP30Stage(dbTx, -1)
 }
@@ -116,6 +116,12 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 	if err := db.Update(resetExpiryIndexMetadata); err != nil {
 		return err
 	}
+	return clearExpiryDataBatches(db, interrupt, batchSize)
+}
+
+// clearExpiryDataBatches deletes rows only after the caller has invalidated
+// the published tip. Each batch either commits in full or can be retried.
+func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize int) error {
 	if isInterruptRequested(interrupt) {
 		return errRebuildInterrupted
 	}
@@ -148,14 +154,7 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 			if totalDeleted == 0 {
 				// Bucket-by-bucket deletion temporarily breaks the forward and
 				// reverse mapping invariant. Hide counters until clearing finishes.
-				metaBucket := meta.Bucket(bktExpiryMeta)
-				if err := metaBucket.Delete(keyStatsTotalUTXOs); err != nil {
-					return err
-				}
-				if err := metaBucket.Delete(keyStatsTotalExpiryKeys); err != nil {
-					return err
-				}
-				return metaBucket.Put(keyStatsClearing, []byte{1})
+				return beginClearingStats(dbTx)
 			}
 			return nil
 		})
@@ -183,6 +182,19 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 			totalDeleted, elapsed.Seconds(), float64(totalDeleted)/elapsed.Seconds())
 	}
 	return nil
+}
+
+// beginClearingStats also tells Init to resume an interrupted clear before
+// interpreting existing rows or migrating counters.
+func beginClearingStats(dbTx database.Tx) error {
+	meta := dbTx.Metadata().Bucket(bktExpiryMeta)
+	if err := meta.Delete(keyStatsTotalUTXOs); err != nil {
+		return err
+	}
+	if err := meta.Delete(keyStatsTotalExpiryKeys); err != nil {
+		return err
+	}
+	return meta.Put(keyStatsClearing, []byte{1})
 }
 
 // finishClearingStats publishes an empty index in the transaction that verifies
@@ -214,19 +226,24 @@ func ReindexExpiryIndex(db database.DB) error {
 	}
 
 	log.Warnf("ExpiryIndex: explicit reindex requested, clearing persisted state")
+	// A crash can happen before the very first deletion batch. Never
+	// commit a new version above a live tip or expose old rows as current.
 	if err := db.Update(func(dbTx database.Tx) error {
 		if err := createExpiryIndexBuckets(dbTx); err != nil {
-			return fmt.Errorf("failed to ensure expiry buckets: %v", err)
+			return fmt.Errorf("failed to ensure expiry buckets: %w", err)
 		}
 		if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
-			return fmt.Errorf("failed to reset expiry index version: %v", err)
+			return fmt.Errorf("failed to reset expiry index version: %w", err)
 		}
-		return nil
+		if err := resetExpiryIndexMetadata(dbTx); err != nil {
+			return fmt.Errorf("failed to clear expiry index buckets: %w", err)
+		}
+		return beginClearingStats(dbTx)
 	}); err != nil {
 		return err
 	}
-	if err := clearExpiryIndexBucketsBatched(db, nil); err != nil {
-		return fmt.Errorf("failed to clear expiry index buckets: %v", err)
+	if err := clearExpiryDataBatches(db, nil, defaultClearBatchSize); err != nil {
+		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
 	}
 	return nil
 }

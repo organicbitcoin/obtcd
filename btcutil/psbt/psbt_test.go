@@ -6,6 +6,7 @@ package psbt
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -249,100 +250,73 @@ func TestReadInvalidPsbt(t *testing.T) {
 }
 
 func TestSanityCheck(t *testing.T) {
-	// TODO(guggero): Remove when checks for segwit v1 are implemented.
-	t.Skip("Skipping PSBT sanity checks for segwit v0.")
+	// BIP174 permits both UTXO fields for one witness input. Use a
+	// matching transaction and output so either update order describes
+	// exactly the same prevout.
+	script := []byte{txscript.OP_TRUE}
+	digest := sha256.Sum256(script)
+	program := append([]byte{txscript.OP_0, txscript.OP_DATA_32}, digest[:]...)
+	prev := wire.NewMsgTx(2)
+	prev.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: math.MaxUint32}, []byte{1, 1}, nil))
+	prev.AddTxOut(wire.NewTxOut(100, program))
 
-	// Test strategy:
-	// 1. Create an invalid PSBT from a serialization
-	// Then ensure that the sanity check fails.
-	// 2. Create a valid PSBT from a serialization
-	// Then create an updater, add a witness utxo to a non-witness
-	// utxo.
-	// Then ensure that the sanity check fails.
-	// Then add a witnessScript field to a non-witness utxo.
-	// Then ensure that the sanity check fails.
-
-	// index 1 contains a psbt with two inputs, first non-witness,
-	// second witness.
-	psbtraw1, err := hex.DecodeString(validPsbtHex[1])
-	if err != nil {
-		t.Fatalf("Unable to decode hex: %v", err)
+	packet := func(t *testing.T) *Packet {
+		t.Helper()
+		unsigned := wire.NewMsgTx(2)
+		unsigned.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: prev.TxHash()}, nil, nil))
+		unsigned.AddTxOut(wire.NewTxOut(90, []byte{txscript.OP_TRUE}))
+		p, err := NewFromUnsignedTx(unsigned)
+		require.NoError(t, err)
+		require.NoError(t, p.SanityCheck())
+		return p
 	}
-	psbt1, err := NewFromRawBytes(bytes.NewReader(psbtraw1), false)
-	if err != nil {
-		t.Fatalf("Unable to create Psbt struct: %v", err)
-	}
-
-	// Add a non-witness utxo field to input2 using raw insertion function,
-	// so that it becomes invalid, then NewUpdater should fail.
-	nonWitnessUtxoRaw, err := hex.DecodeString(
-		CUTestHexData["NonWitnessUtxo"],
-	)
-	if err != nil {
-		t.Fatalf("Unable to decode hex: %v", err)
-	}
-	nonWitnessUtxo := wire.NewMsgTx(2)
-	err = nonWitnessUtxo.Deserialize(bytes.NewReader(nonWitnessUtxoRaw))
-	if err != nil {
-		t.Fatalf("Unable to deserialize: %v", err)
-	}
-	inputs1 := &psbt1.Inputs[1]
-	inputs1.NonWitnessUtxo = nonWitnessUtxo
-
-	// The PSBT is now in an inconsistent state; Updater creation should
-	// fail.
-	updater, err := NewUpdater(psbt1)
-	if err == nil {
-		t.Fatalf("Failed to identify invalid PSBT state ( " +
-			"witness, non-witness fields)")
-	}
-
-	// Overwrite back with the correct psbt
-	psbtraw1, err = hex.DecodeString(validPsbtHex[1])
-	if err != nil {
-		t.Fatalf("Unable to decode hex: %v", err)
-	}
-	psbt1, err = NewFromRawBytes(bytes.NewReader(psbtraw1), false)
-	updater, err = NewUpdater(psbt1)
-	if err != nil {
-		t.Fatalf("Unable to create Updater: %v", err)
+	for _, first := range []string{"full transaction", "witness output"} {
+		t.Run(first, func(t *testing.T) {
+			p := packet(t)
+			updater, err := NewUpdater(p)
+			require.NoError(t, err)
+			if first == "full transaction" {
+				require.NoError(t, updater.AddInNonWitnessUtxo(prev, 0))
+				require.NoError(t, updater.AddInWitnessScript(script, 0))
+				require.NoError(t, updater.AddInWitnessUtxo(prev.TxOut[0], 0))
+			} else {
+				require.NoError(t, updater.AddInWitnessUtxo(prev.TxOut[0], 0))
+				require.NoError(t, updater.AddInNonWitnessUtxo(prev, 0))
+				require.NoError(t, updater.AddInWitnessScript(script, 0))
+			}
+			require.NoError(t, p.SanityCheck())
+			var buf bytes.Buffer
+			require.NoError(t, p.Serialize(&buf))
+			decoded, err := NewFromRawBytes(&buf, false)
+			require.NoError(t, err)
+			require.NoError(t, decoded.SanityCheck())
+			require.Len(t, decoded.Inputs, 1)
+			input := decoded.Inputs[0]
+			require.NotNil(t, input.NonWitnessUtxo)
+			require.Equal(t, prev.TxHash(), input.NonWitnessUtxo.TxHash())
+			require.Equal(t, prev.TxOut[0], input.WitnessUtxo)
+			require.Equal(t, script, input.WitnessScript)
+		})
 	}
 
-	// Create a fake non-witness utxo field to overlap with
-	// the existing witness input at index 1.
-	tx := wire.NewMsgTx(2)
-	err = tx.Deserialize(bytes.NewReader(nonWitnessUtxoRaw))
-	if err != nil {
-		t.Fatalf("Error deserializing transaction: %v", err)
-	}
-	err = updater.AddInNonWitnessUtxo(tx, 1)
-	if err == nil {
-		t.Fatalf("Incorrectly accepted Psbt with conflicting witness " +
-			"and non-witness utxo entries in the same input.")
-	}
-
-	// Now we try again; this time we try to add a witnessScript
-	// key-value pair to an input which is non-witness, which should
-	// also be rejected.
-	psbt2, err := NewFromRawBytes(
-		bytes.NewReader(psbtraw1), false,
-	)
-	if err != nil {
-		t.Fatalf("Unable to create Psbt struct: %v", err)
-	}
-	updater2, err := NewUpdater(psbt2)
-	if err != nil {
-		t.Fatalf("Got error creating  updater2: %v", err)
-	}
-	witnessScript, err := hex.DecodeString(
-		CUTestHexData["Input2WitnessScript"])
-	if err != nil {
-		t.Fatalf("Unable to decode hex: %v", err)
-	}
-	err = updater2.AddInWitnessScript(witnessScript, 0)
-	if err == nil {
-		t.Fatalf("Incorrectly accepted adding witness script field " +
-			"to non-witness utxo")
+	// The global transaction must remain unsigned, even when the input
+	// maps themselves are empty.
+	for _, field := range []string{"scriptSig", "witness"} {
+		t.Run(field, func(t *testing.T) {
+			p := packet(t)
+			in := p.UnsignedTx.TxIn[0]
+			if field == "scriptSig" {
+				in.SignatureScript = []byte{txscript.OP_0}
+			} else {
+				in.Witness = wire.TxWitness{{0}}
+			}
+			require.ErrorIs(t, p.SanityCheck(), ErrInvalidRawTxSigned)
+			updater, err := NewUpdater(p)
+			require.ErrorIs(t, err, ErrInvalidRawTxSigned)
+			require.Nil(t, updater)
+			_, err = NewFromUnsignedTx(p.UnsignedTx)
+			require.ErrorIs(t, err, ErrInvalidRawTxSigned)
+		})
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"slices"
@@ -44,7 +45,7 @@ const (
 	// outputBufferSize is the number of elements the output channels use.
 	outputBufferSize = 50
 
-	// invTrickleSize is the maximum amount of inventory to send in a single
+	// maxInvTrickleSize is the maximum amount of inventory to send in a single
 	// message when trickling inventory to remote peers.
 	maxInvTrickleSize = 1000
 
@@ -307,39 +308,43 @@ func minUint32(a, b uint32) uint32 {
 // net.Addr interface and create a bitcoin NetAddress structure using that
 // information.
 func newNetAddress(addr net.Addr, services wire.ServiceFlag) (*wire.NetAddress, error) {
-	// addr will be a net.TCPAddr when not using a proxy.
-	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
-		ip := tcpAddr.IP
-		port := uint16(tcpAddr.Port)
-		na := wire.NewNetAddressIPPort(ip, port, services)
-		return na, nil
-	}
-
-	// addr will be a socks.ProxiedAddr when using a proxy.
-	if proxiedAddr, ok := addr.(*socks.ProxiedAddr); ok {
-		ip := net.ParseIP(proxiedAddr.Host)
-		if ip == nil {
-			ip = net.ParseIP("0.0.0.0")
+	var ip net.IP
+	var port int
+	switch a := addr.(type) {
+	case nil:
+		return nil, errors.New("missing peer address")
+	case *net.TCPAddr:
+		if a == nil {
+			return nil, errors.New("missing TCP peer address")
 		}
-		port := uint16(proxiedAddr.Port)
-		na := wire.NewNetAddressIPPort(ip, port, services)
-		return na, nil
+		ip, port = a.IP, a.Port
+	case *socks.ProxiedAddr:
+		if a == nil {
+			return nil, errors.New("missing proxied peer address")
+		}
+		ip, port = net.ParseIP(a.Host), a.Port
+		if ip == nil {
+			// A proxy can resolve a name without returning its IP.
+			ip = net.IPv4zero
+		}
+	default:
+		host, portStr, err := net.SplitHostPort(addr.String())
+		if err != nil {
+			return nil, err
+		}
+		n, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil {
+			return nil, err
+		}
+		ip, port = net.ParseIP(host), int(n)
 	}
-
-	// For the most part, addr should be one of the two above cases, but
-	// to be safe, fall back to trying to parse the information from the
-	// address string as a last resort.
-	host, portStr, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return nil, err
+	if ip.To16() == nil {
+		return nil, errors.New("invalid peer IP address")
 	}
-	ip := net.ParseIP(host)
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
-		return nil, err
+	if port < 0 || port > math.MaxUint16 {
+		return nil, fmt.Errorf("invalid peer port %d", port)
 	}
-	na := wire.NewNetAddressIPPort(ip, uint16(port), services)
-	return na, nil
+	return wire.NewNetAddressIPPort(ip, uint16(port), services), nil
 }
 
 // outMsg is used to house a message to be sent along with a channel to signal
@@ -445,16 +450,15 @@ type Peer struct {
 	lastSend      int64
 	connected     int32
 	disconnect    int32
+	usingV2       atomic.Bool // Negotiated transport may change during setup.
 
-	conn net.Conn
-
-	// These fields are set at creation time and never modified, so they are
-	// safe to read from concurrently without a mutex.
-	addr    string
+	// Configuration and direction are fixed at creation.
 	cfg     Config
 	inbound bool
 
-	flagsMtx             sync.Mutex // protects the peer flags below
+	flagsMtx             sync.Mutex // protects connection setup and the peer flags below
+	conn                 net.Conn   // immutable once connected is set
+	addr                 string
 	na                   *wire.NetAddressV2
 	id                   int32
 	userAgent            string
@@ -483,7 +487,8 @@ type Peer struct {
 	timeConnected      time.Time
 	startingHeight     int32
 	lastBlock          int32
-	lastAnnouncedBlock *chainhash.Hash
+	lastAnnouncedBlock chainhash.Hash
+	hasAnnouncement    bool
 	lastPingNonce      uint64    // Set to nonce if we have a pending ping.
 	lastPingTime       time.Time // Time we sent last ping.
 	lastPingMicros     int64     // Time for last ping to return.
@@ -505,7 +510,7 @@ type Peer struct {
 //
 // This function is safe for concurrent access.
 func (p *Peer) String() string {
-	return fmt.Sprintf("%s (%s)", p.addr, directionString(p.inbound))
+	return fmt.Sprintf("%s (%s)", p.Addr(), directionString(p.inbound))
 }
 
 // UpdateLastBlockHeight updates the last known block for the peer.
@@ -513,25 +518,45 @@ func (p *Peer) String() string {
 // This function is safe for concurrent access.
 func (p *Peer) UpdateLastBlockHeight(newHeight int32) {
 	p.statsMtx.Lock()
-	if newHeight <= p.lastBlock {
-		p.statsMtx.Unlock()
-		return
-	}
-	log.Tracef("Updating last block height of peer %v from %v to %v",
-		p.addr, p.lastBlock, newHeight)
-	p.lastBlock = newHeight
+	p.updateLastBlockHeight(newHeight)
 	p.statsMtx.Unlock()
 }
 
-// UpdateLastAnnouncedBlock updates meta-data about the last block hash this
-// peer is known to have announced.
+// updateLastBlockHeight requires statsMtx for writing.
+func (p *Peer) updateLastBlockHeight(newHeight int32) {
+	if newHeight <= p.lastBlock {
+		return
+	}
+	log.Tracef("Updating last block height of peer %v from %v to %v",
+		p.Addr(), p.lastBlock, newHeight)
+	p.lastBlock = newHeight
+}
+
+// ConfirmAnnouncedBlock advances the peer height and clears the announcement
+// if it still matches hash. A later announcement for another block is left
+// untouched. This function is safe for concurrent access.
+func (p *Peer) ConfirmAnnouncedBlock(hash chainhash.Hash, height int32) {
+	p.statsMtx.Lock()
+	defer p.statsMtx.Unlock()
+	if p.hasAnnouncement && p.lastAnnouncedBlock == hash {
+		p.updateLastBlockHeight(height)
+		p.hasAnnouncement = false
+	}
+}
+
+// UpdateLastAnnouncedBlock records a copy of the last announced block hash.
+// Passing nil clears the announcement. The source may belong to a large
+// inventory message and is never retained.
 //
 // This function is safe for concurrent access.
 func (p *Peer) UpdateLastAnnouncedBlock(blkHash *chainhash.Hash) {
-	log.Tracef("Updating last blk for peer %v, %v", p.addr, blkHash)
+	log.Tracef("Updating last blk for peer %v, %v", p.Addr(), blkHash)
 
 	p.statsMtx.Lock()
-	p.lastAnnouncedBlock = blkHash
+	p.hasAnnouncement = blkHash != nil
+	if blkHash != nil {
+		p.lastAnnouncedBlock = *blkHash
+	}
 	p.statsMtx.Unlock()
 }
 
@@ -584,7 +609,7 @@ func (p *Peer) StatsSnapshot() *StatsSnap {
 		LastPingNonce:  p.lastPingNonce,
 		LastPingMicros: p.lastPingMicros,
 		LastPingTime:   p.lastPingTime,
-		V2Connection:   p.cfg.UsingV2Conn,
+		V2Connection:   p.usingV2.Load(),
 	}
 
 	p.statsMtx.RUnlock()
@@ -602,24 +627,28 @@ func (p *Peer) ID() int32 {
 	return id
 }
 
-// NA returns the peer network address.
+// NA returns a snapshot of the peer network address, or nil while
+// an inbound connection is still being initialized.
 //
 // This function is safe for concurrent access.
 func (p *Peer) NA() *wire.NetAddressV2 {
 	p.flagsMtx.Lock()
-	na := p.na
-	p.flagsMtx.Unlock()
-
-	return na
+	defer p.flagsMtx.Unlock()
+	if p.na == nil {
+		return nil
+	}
+	na := *p.na
+	return &na
 }
 
 // Addr returns the peer address.
 //
 // This function is safe for concurrent access.
 func (p *Peer) Addr() string {
-	// The address doesn't change after initialization, therefore it is not
-	// protected by a mutex.
-	return p.addr
+	p.flagsMtx.Lock()
+	addr := p.addr
+	p.flagsMtx.Unlock()
+	return addr
 }
 
 // Inbound returns whether the peer is inbound.
@@ -651,15 +680,18 @@ func (p *Peer) UserAgent() string {
 	return userAgent
 }
 
-// LastAnnouncedBlock returns the last announced block of the remote peer.
+// LastAnnouncedBlock returns a copy of the last announcement, or nil
+// if there is no outstanding announcement.
 //
 // This function is safe for concurrent access.
 func (p *Peer) LastAnnouncedBlock() *chainhash.Hash {
 	p.statsMtx.RLock()
-	lastAnnouncedBlock := p.lastAnnouncedBlock
-	p.statsMtx.RUnlock()
-
-	return lastAnnouncedBlock
+	defer p.statsMtx.RUnlock()
+	if !p.hasAnnouncement {
+		return nil
+	}
+	hash := p.lastAnnouncedBlock
+	return &hash
 }
 
 // LastPingNonce returns the last ping nonce of the remote peer.
@@ -850,6 +882,34 @@ func (p *Peer) WantsAddrV2() bool {
 	return wantsAddrV2
 }
 
+// sampleAddresses takes a partial Fisher-Yates shuffle of a private
+// slice. Keep the original order when the addresses fit in one message.
+func sampleAddresses[T any](addresses []T, limit int) []T {
+	sample := slices.Clone(addresses)
+	if len(sample) <= limit {
+		return sample
+	}
+	for i := range limit {
+		j := i + rand.Intn(len(sample)-i)
+		sample[i], sample[j] = sample[j], sample[i]
+	}
+	// Do not retain references to peers outside the message.
+	clear(sample[limit:])
+	return sample[:limit:limit]
+}
+
+// queuedAddresses keeps the queued message independent of the selected
+// records returned to the caller. Allocate one contiguous set of values.
+func queuedAddresses[T any](selected []*T) []*T {
+	values := make([]T, len(selected))
+	queued := make([]*T, len(selected))
+	for i, addr := range selected {
+		values[i] = *addr
+		queued[i] = &values[i]
+	}
+	return queued
+}
+
 // PushAddrMsg sends an addr message to the connected peer using the provided
 // addresses.  This function is useful over manually sending the message via
 // QueueMessage since it automatically limits the addresses to the maximum
@@ -859,31 +919,29 @@ func (p *Peer) WantsAddrV2() bool {
 //
 // This function is safe for concurrent access.
 func (p *Peer) PushAddrMsg(addresses []*wire.NetAddress) ([]*wire.NetAddress, error) {
-	addressCount := len(addresses)
-
-	// Nothing to send.
-	if addressCount == 0 {
+	if len(addresses) == 0 {
 		return nil, nil
 	}
 
-	msg := wire.NewMsgAddr()
-	msg.AddrList = make([]*wire.NetAddress, addressCount)
-	copy(msg.AddrList, addresses)
-
-	// Randomize the addresses sent if there are more than the maximum allowed.
-	if addressCount > wire.MaxAddrPerMsg {
-		// Shuffle the address list.
-		for i := 0; i < wire.MaxAddrPerMsg; i++ {
-			j := i + rand.Intn(addressCount-i)
-			msg.AddrList[i], msg.AddrList[j] = msg.AddrList[j], msg.AddrList[i]
+	for _, addr := range addresses {
+		if addr == nil {
+			return nil, errors.New("missing address in addr message")
 		}
-
-		// Truncate it to the maximum size.
-		msg.AddrList = msg.AddrList[:wire.MaxAddrPerMsg]
 	}
-
-	p.QueueMessage(msg, nil)
-	return msg.AddrList, nil
+	selected := sampleAddresses(addresses, wire.MaxAddrPerMsg)
+	queued := queuedAddresses(selected)
+	// Legacy IPs are mutable slices. Store the bytes for a whole
+	// message together while keeping each slice's capacity private.
+	ips := make([]byte, 0, len(queued)*net.IPv6len)
+	for _, addr := range queued {
+		if addr.IP != nil {
+			start := len(ips)
+			ips = append(ips, addr.IP...)
+			addr.IP = ips[start:len(ips):len(ips)]
+		}
+	}
+	p.QueueMessage(&wire.MsgAddr{AddrList: queued}, nil)
+	return selected, nil
 }
 
 // PushAddrV2Msg is used to push an addrv2 message to the remote peer.
@@ -892,30 +950,18 @@ func (p *Peer) PushAddrMsg(addresses []*wire.NetAddress) ([]*wire.NetAddress, er
 func (p *Peer) PushAddrV2Msg(addrs []*wire.NetAddressV2) (
 	[]*wire.NetAddressV2, error) {
 
-	count := len(addrs)
-
-	// Nothing to send.
-	if count == 0 {
+	if len(addrs) == 0 {
 		return nil, nil
 	}
 
-	m := wire.NewMsgAddrV2()
-	m.AddrList = make([]*wire.NetAddressV2, count)
-	copy(m.AddrList, addrs)
-
-	// Randomize the addresses sent if there are more than the maximum.
-	if count > wire.MaxV2AddrPerMsg {
-		rand.Shuffle(count, func(i, j int) {
-			m.AddrList[i] = m.AddrList[j]
-			m.AddrList[j] = m.AddrList[i]
-		})
-
-		// Truncate it to the maximum size.
-		m.AddrList = m.AddrList[:wire.MaxV2AddrPerMsg]
+	for _, addr := range addrs {
+		if addr == nil || addr.Addr == nil {
+			return nil, errors.New("missing address in addrv2 message")
+		}
 	}
-
-	p.QueueMessage(m, nil)
-	return m.AddrList, nil
+	selected := sampleAddresses(addrs, wire.MaxV2AddrPerMsg)
+	p.QueueMessage(&wire.MsgAddrV2{AddrList: queuedAddresses(selected)}, nil)
+	return selected, nil
 }
 
 // locatorRequest records the last validated request of one kind.
@@ -1085,7 +1131,7 @@ func (p *Peer) readMessage(encoding wire.MessageEncoding, partial bool) (
 		err       error
 	)
 
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		plaintext, err = p.V2Transport.V2ReceivePacket(nil)
 		if err != nil {
 			return nil, nil, err
@@ -1148,7 +1194,7 @@ func (p *Peer) writeMessage(msg wire.Message, enc wire.MessageEncoding) error {
 		err error
 	)
 
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		_, err = wire.WriteV2MessageN(&buf, msg, p.ProtocolVersion(), enc)
 		if err != nil {
 			return err
@@ -1529,6 +1575,12 @@ out:
 			}
 
 		case *wire.MsgAddrV2:
+			// A nonzero CompactSize count followed entirely by skipped
+			// networks has nothing to deliver. Preserve the listener's
+			// handling of an actual zero count.
+			if len(msg.AddrList) == 0 && len(buf) > 0 && buf[0] != 0 {
+				break
+			}
 			if p.cfg.Listeners.OnAddrV2 != nil {
 				p.cfg.Listeners.OnAddrV2(p, msg)
 			}
@@ -1679,10 +1731,16 @@ out:
 // handlers will not block on us sending a message.  That data is then passed on
 // to outHandler to be actually written.
 func (p *Peer) queueHandler() {
-	pendingMsgs := list.New()
-	invSendQueue := list.New()
 	trickleTicker := time.NewTicker(p.cfg.TrickleInterval)
 	defer trickleTicker.Stop()
+	p.queueMessages(trickleTicker.C)
+}
+
+// queueMessages serializes packets for the writer and flushes transaction
+// inventory at each trickle tick.
+func (p *Peer) queueMessages(trickle <-chan time.Time) {
+	pendingMsgs := list.New()
+	var invSendQueue []*wire.InvVect
 
 	// We keep the waiting flag so that we know if we have a message queued
 	// to the outHandler or not.  We could use the presence of a head of
@@ -1693,21 +1751,19 @@ func (p *Peer) queueHandler() {
 	// passed to outHandler.
 	waiting := false
 
-	// To avoid duplication below.
-	queuePacket := func(msg outMsg, list *list.List, waiting bool) bool {
-		if !waiting {
-			p.sendQueue <- msg
-		} else {
-			list.PushBack(msg)
+	queuePacket := func(msg outMsg) {
+		if waiting {
+			pendingMsgs.PushBack(msg)
+			return
 		}
-		// we are always waiting now.
-		return true
+		p.sendQueue <- msg
+		waiting = true
 	}
 out:
 	for {
 		select {
 		case msg := <-p.outputQueue:
-			waiting = queuePacket(msg, pendingMsgs, waiting)
+			queuePacket(msg)
 
 		// This channel is notified when a message has been sent across
 		// the network socket.
@@ -1739,51 +1795,54 @@ out:
 						continue
 					}
 					p.AddKnownInventory(iv)
-					invMsg := wire.NewMsgInvSizeHint(1)
-					invMsg.AddInvVect(iv)
-					waiting = queuePacket(outMsg{msg: invMsg},
-						pendingMsgs, waiting)
+					invMsg := &wire.MsgInv{InvList: []*wire.InvVect{iv}}
+					queuePacket(outMsg{msg: invMsg})
 				} else {
-					invSendQueue.PushBack(iv)
+					invSendQueue = append(invSendQueue, iv)
 				}
 			}
 
-		case <-trickleTicker.C:
+		case <-trickle:
 			// Don't send anything if we're disconnecting or there
 			// is no queued inventory.
 			// version is known if send queue has any entries.
 			if atomic.LoadInt32(&p.disconnect) != 0 ||
-				invSendQueue.Len() == 0 {
+				len(invSendQueue) == 0 {
 				continue
 			}
 
-			// Create and send as many inv messages as needed to
-			// drain the inventory send queue.
-			invMsg := wire.NewMsgInvSizeHint(uint(invSendQueue.Len()))
-			for e := invSendQueue.Front(); e != nil; e = invSendQueue.Front() {
-				iv := invSendQueue.Remove(e).(*wire.InvVect)
-
-				// Don't send inventory that became known after
-				// the initial check.
+			// Allocate at most one batch at a time, even if the
+			// trickle interval accumulated many batches of inventory.
+			var invMsg *wire.MsgInv
+			for i, iv := range invSendQueue {
+				// Skip inventory that became known after enqueue.
 				if p.knownInventory.Contains(inventoryKey(*iv)) {
 					continue
 				}
-
-				invMsg.AddInvVect(iv)
-				if len(invMsg.InvList) >= maxInvTrickleSize {
-					waiting = queuePacket(
-						outMsg{msg: invMsg},
-						pendingMsgs, waiting)
-					invMsg = wire.NewMsgInvSizeHint(uint(invSendQueue.Len()))
+				if invMsg == nil {
+					size := min(len(invSendQueue)-i, maxInvTrickleSize)
+					invMsg = wire.NewMsgInvSizeHint(uint(size))
 				}
-
-				// Add the inventory that is being relayed to
-				// the known inventory for the peer.
+				if err := invMsg.AddInvVect(iv); err != nil {
+					log.Errorf("Unable to queue inventory: %v", err)
+					continue
+				}
 				p.AddKnownInventory(iv)
+				if len(invMsg.InvList) == maxInvTrickleSize {
+					queuePacket(outMsg{msg: invMsg})
+					invMsg = nil
+				}
 			}
-			if len(invMsg.InvList) > 0 {
-				waiting = queuePacket(outMsg{msg: invMsg},
-					pendingMsgs, waiting)
+			if invMsg != nil && len(invMsg.InvList) > 0 {
+				queuePacket(outMsg{msg: invMsg})
+			}
+			// Retain only a small reusable buffer. Drop references
+			// to inventory that has already been sent.
+			if cap(invSendQueue) > maxInvTrickleSize {
+				invSendQueue = nil
+			} else {
+				clear(invSendQueue)
+				invSendQueue = invSendQueue[:0]
 			}
 
 		case <-p.quit:
@@ -2012,13 +2071,19 @@ func (p *Peer) Connected() bool {
 // function when the peer is already disconnected or in the process of
 // disconnecting will have no effect.
 func (p *Peer) Disconnect() {
-	if atomic.AddInt32(&p.disconnect, 1) != 1 {
+	p.flagsMtx.Lock()
+	if !atomic.CompareAndSwapInt32(&p.disconnect, 0, 1) {
+		p.flagsMtx.Unlock()
 		return
 	}
+	conn := p.conn
+	p.flagsMtx.Unlock()
 
 	log.Tracef("Disconnecting %s", p)
-	if atomic.LoadInt32(&p.connected) != 0 {
-		p.conn.Close()
+	if conn != nil {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Debugf("Closing peer connection: %v", err)
+		}
 	}
 	close(p.quit)
 }
@@ -2184,16 +2249,16 @@ func (p *Peer) localVersionMsg() (*wire.MsgVersion, error) {
 		Services: p.cfg.Services,
 	}
 
-	// Generate a unique nonce for this peer so self connections can be
-	// detected.  This is accomplished by adding it to a size-limited map of
-	// recently seen nonces.
+	// Only register nonces for messages we can send. Invalid user agent
+	// comments must not silently fall back to the default agent.
 	nonce := uint64(rand.Int63())
-	sentNonces.Add(nonce)
-
-	// Version message.
 	msg := wire.NewMsgVersion(ourNA, theirNA, nonce, blockNum)
-	msg.AddUserAgent(p.cfg.UserAgentName, p.cfg.UserAgentVersion,
+	err := msg.AddUserAgent(p.cfg.UserAgentName, p.cfg.UserAgentVersion,
 		p.cfg.UserAgentComments...)
+	if err != nil {
+		return nil, err
+	}
+	sentNonces.Add(nonce)
 
 	// Advertise local services.
 	msg.Services = p.cfg.Services
@@ -2288,7 +2353,7 @@ func (p *Peer) negotiateInboundProtocol() error {
 	// downgraded the connection internally.
 	downgradedConn := false
 
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		garbageLen := rand.Intn(v2transport.MaxGarbageLen + 1)
 		err := p.V2Transport.RespondV2Handshake(
 			garbageLen,
@@ -2300,7 +2365,7 @@ func (p *Peer) negotiateInboundProtocol() error {
 				"downgraded to v1 (peer sent v1 version "+
 				"message)", p.addr)
 
-			p.cfg.UsingV2Conn = false
+			p.usingV2.Store(false)
 			downgradedConn = true
 
 		case err != nil:
@@ -2358,7 +2423,7 @@ func (p *Peer) negotiateInboundProtocol() error {
 //     in the inbound case.
 //  6. If sendaddrv2 was received, wait for receipt of verack.
 func (p *Peer) negotiateOutboundProtocol() error {
-	if p.cfg.UsingV2Conn {
+	if p.usingV2.Load() {
 		// Note that it's possible that the v2 handshake fails because
 		// the peer does not support v2 connections. In this case, we
 		// should detect that and reconnect using a v1 connection. This
@@ -2450,41 +2515,67 @@ func (p *Peer) start() error {
 	return nil
 }
 
-// AssociateConnection associates the given conn to the peer.   Calling this
-// function when the peer is already connected will have no effect.
+// AssociateConnection associates the given conn to the peer. Repeated
+// calls on an associated peer have no effect. If Disconnect wins before
+// the first handoff, the supplied socket is closed without negotiation.
 func (p *Peer) AssociateConnection(conn net.Conn) {
-	// Already connected?
-	if !atomic.CompareAndSwapInt32(&p.connected, 0, 1) {
+	if conn == nil {
 		return
 	}
 
-	p.conn = conn
-	p.timeConnected = time.Now()
-
-	if p.cfg.UsingV2Conn {
-		p.V2Transport.UseReadWriter(conn)
+	// Reserve the socket before calling its methods. Disconnect can
+	// interrupt initialization even if a connection method blocks.
+	p.flagsMtx.Lock()
+	if p.conn != nil {
+		p.flagsMtx.Unlock()
+		return
 	}
+	if atomic.LoadInt32(&p.disconnect) != 0 {
+		p.flagsMtx.Unlock()
+		_ = conn.Close()
+		return
+	}
+	p.conn = conn
+	p.flagsMtx.Unlock()
 
+	var addr string
+	var na *wire.NetAddressV2
 	if p.inbound {
-		p.addr = p.conn.RemoteAddr().String()
-
-		// Set up a NetAddress for the peer to be used with AddrManager.  We
-		// only do this inbound because outbound set this up at connection time
-		// and no point recomputing.
-		na, err := newNetAddress(p.conn.RemoteAddr(), p.services)
+		remote := conn.RemoteAddr()
+		legacy, err := newNetAddress(remote, p.Services())
 		if err != nil {
 			log.Errorf("Cannot create remote net address: %v", err)
 			p.Disconnect()
 			go p.drainOutput()
 			return
 		}
-
-		// Convert the NetAddress created above into NetAddressV2.
-		currentNa := wire.NetAddressV2FromBytes(
-			na.Timestamp, na.Services, na.IP, na.Port,
+		addr = remote.String()
+		na = wire.NetAddressV2FromBytes(
+			legacy.Timestamp, legacy.Services, legacy.IP, legacy.Port,
 		)
-		p.na = currentNa
 	}
+
+	if p.usingV2.Load() {
+		p.V2Transport.UseReadWriter(conn)
+	}
+
+	// Publish one complete snapshot, using the same lock order as
+	// StatsSnapshot. No callbacks or socket operations run under either lock.
+	p.statsMtx.Lock()
+	p.flagsMtx.Lock()
+	if atomic.LoadInt32(&p.disconnect) != 0 {
+		p.flagsMtx.Unlock()
+		p.statsMtx.Unlock()
+		go p.drainOutput()
+		return
+	}
+	if p.inbound {
+		p.addr, p.na = addr, na
+	}
+	p.timeConnected = time.Now()
+	atomic.StoreInt32(&p.connected, 1)
+	p.flagsMtx.Unlock()
+	p.statsMtx.Unlock()
 
 	go func() {
 		if err := p.start(); err != nil {
@@ -2495,12 +2586,17 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 	}()
 }
 
-// WaitForDisconnect waits until the peer has completely disconnected and all
-// resources are cleaned up.  This will happen if either the local or remote
-// side has been disconnected or the peer is forcibly disconnected via
-// Disconnect.
+// DisconnectNotify returns a channel closed once the peer has disconnected
+// and any associated socket has been closed. Message callbacks and output
+// queue cleanup may still be running. Use this to select between a peer
+// disconnect and an application shutdown signal.
+func (p *Peer) DisconnectNotify() <-chan struct{} {
+	return p.quit
+}
+
+// WaitForDisconnect blocks until DisconnectNotify is closed.
 func (p *Peer) WaitForDisconnect() {
-	<-p.quit
+	<-p.DisconnectNotify()
 }
 
 // ShouldDowngradeToV1 is called when we try to connect to a peer via v2 BIP324
@@ -2511,7 +2607,7 @@ func (p *Peer) WaitForDisconnect() {
 func (p *Peer) ShouldDowngradeToV1() bool {
 	// If we weren't attempting a V2 connection with a V2 transport,
 	// or have no V2 transport instance, then no downgrade is indicated.
-	if !p.cfg.UsingV2Conn || p.V2Transport == nil {
+	if !p.usingV2.Load() || p.V2Transport == nil {
 		return false
 	}
 	return p.V2Transport.ShouldDowngradeToV1()
@@ -2524,6 +2620,7 @@ func newPeerBase(origCfg *Config, inbound bool) *Peer {
 	// Default to the max supported protocol version if not specified by the
 	// caller.
 	cfg := *origCfg // Copy to avoid mutating caller.
+	cfg.UserAgentComments = slices.Clone(origCfg.UserAgentComments)
 	if cfg.ProtocolVersion == 0 {
 		cfg.ProtocolVersion = MaxProtocolVersion
 	}
@@ -2556,30 +2653,24 @@ func newPeerBase(origCfg *Config, inbound bool) *Peer {
 		protocolVersion: cfg.ProtocolVersion,
 	}
 
-	if p.cfg.UsingV2Conn && p.Services()&wire.SFNodeP2PV2 == wire.SFNodeP2PV2 {
+	if cfg.UsingV2Conn && cfg.Services&wire.SFNodeP2PV2 != 0 {
 		p.V2Transport = v2transport.NewPeer()
-	} else {
-		// TODO: Hack, change.
-		p.cfg.UsingV2Conn = false
+		p.usingV2.Store(true)
 	}
 
 	return &p
 }
 
-// NewInboundPeer returns a new inbound bitcoin peer. Use Start to begin
-// processing incoming and outgoing messages.
+// NewInboundPeer returns an inbound peer. Pass its socket to
+// AssociateConnection to begin negotiation.
 func NewInboundPeer(cfg *Config) *Peer {
 	return newPeerBase(cfg, true)
 }
 
-// NewOutboundPeer returns a new outbound bitcoin peer. If the Config argument
-// does not set HostToNetAddress, connecting to anything other than an ipv4 or
-// ipv6 address will fail and may cause a nil-pointer-dereference. This
-// includes hostnames and onion services.
+// NewOutboundPeer returns a new outbound bitcoin peer. Hostnames and
+// onion services require a HostToNetAddress callback. Without one, addr
+// must contain an IPv4 or IPv6 literal and port.
 func NewOutboundPeer(cfg *Config, addr string) (*Peer, error) {
-	p := newPeerBase(cfg, false)
-	p.addr = addr
-
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -2590,19 +2681,28 @@ func NewOutboundPeer(cfg *Config, addr string) (*Peer, error) {
 		return nil, err
 	}
 
+	if host == "" || port == 0 {
+		return nil, fmt.Errorf("invalid outbound endpoint %q", addr)
+	}
+
+	p := newPeerBase(cfg, false)
+	p.addr = addr
 	if cfg.HostToNetAddress != nil {
 		na, err := cfg.HostToNetAddress(host, uint16(port), 0)
 		if err != nil {
 			return nil, err
 		}
-		p.na = na
+		if na == nil || na.Addr == nil {
+			return nil, errors.New("HostToNetAddress returned no address")
+		}
+		snapshot := *na
+		p.na = &snapshot
 	} else {
-		// If host is an onion hidden service or a hostname, it is
-		// likely that a nil-pointer-dereference will occur. The caller
-		// should set HostToNetAddress if connecting to these.
-		p.na = wire.NetAddressV2FromBytes(
-			time.Now(), 0, net.ParseIP(host), uint16(port),
-		)
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return nil, errors.New("non-IP peer address requires HostToNetAddress")
+		}
+		p.na = wire.NetAddressV2FromBytes(time.Now(), 0, ip, uint16(port))
 	}
 
 	return p, nil
