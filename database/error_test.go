@@ -6,6 +6,7 @@ package database_test
 
 import (
 	"errors"
+	"syscall"
 	"testing"
 
 	"github.com/btcsuite/btcd/database"
@@ -25,6 +26,19 @@ func TestIsCorruption(t *testing.T) {
 		if !database.IsCorruption(err) {
 			t.Errorf("missed corruption for %#v", err)
 		}
+	}
+}
+
+func TestIsStorageUnavailable(t *testing.T) {
+	var absent *database.Error
+	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT, database.Error{ErrorCode: database.ErrCorruption}} {
+		wrapped := &database.Error{ErrorCode: database.ErrDriverSpecific, Err: errors.Join(absent, cause)}
+		if !database.IsStorageUnavailable(wrapped) {
+			t.Errorf("missed terminal error %v", cause)
+		}
+	}
+	if database.IsStorageUnavailable(errors.Join(absent, errors.New("temporary read error"))) {
+		t.Fatal("temporary error classified as terminal")
 	}
 }
 

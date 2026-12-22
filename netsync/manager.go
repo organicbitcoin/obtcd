@@ -13,7 +13,6 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -1679,21 +1678,10 @@ func (sm *SyncManager) StorageFailed() <-chan struct{} {
 	return sm.storageFailed
 }
 
-var diskSpaceErrors = []error{syscall.ENOSPC, syscall.EDQUOT}
-
-func storageUnavailable(err error) bool {
-	for _, cause := range diskSpaceErrors {
-		if errors.Is(err, cause) {
-			return true
-		}
-	}
-	return database.IsCorruption(err)
-}
-
 // recordStorageFailure is called only from the block handler. Local
 // database errors are independent of block and transaction validity.
 func (sm *SyncManager) recordStorageFailure(err error) bool {
-	if !storageUnavailable(err) {
+	if !database.IsStorageUnavailable(err) {
 		return false
 	}
 	sm.stopErr = fmt.Errorf("block storage failure: %w", err)

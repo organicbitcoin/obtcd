@@ -20,6 +20,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/mining"
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/txscript"
@@ -1019,6 +1020,17 @@ func (mp *TxPool) TakeOrphanFailures() []OrphanFailure {
 	return failures
 }
 
+// Keep reports bounded even without a sync manager. A full queue
+// must not mask a shutdown condition. Caller holds the pool lock.
+func (mp *TxPool) recordOrphanFailure(hash chainhash.Hash, err error) {
+	failure := OrphanFailure{Hash: hash, Tag: mp.orphans[hash].tag, Err: err}
+	if len(mp.orphanFailures) < mp.cfg.Policy.MaxOrphanTxs {
+		mp.orphanFailures = append(mp.orphanFailures, failure)
+	} else if len(mp.orphanFailures) > 0 && database.IsStorageUnavailable(err) {
+		mp.orphanFailures[0] = failure
+	}
+}
+
 // processOrphans is the internal function which implements the public
 // ProcessOrphans.  See the comment for ProcessOrphans for more details.
 //
@@ -1062,13 +1074,8 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 					// read failure only needs this transaction to be
 					// delivered again. Keep its descendants queued.
 					_, rejected := extractRejectCode(err)
-					// Bound undelivered reports by the pool limit, even
-					// for callers running without a sync manager.
-					if !rejected && len(mp.orphanFailures) < mp.cfg.Policy.MaxOrphanTxs {
-						hash := *tx.Hash()
-						mp.orphanFailures = append(mp.orphanFailures, OrphanFailure{
-							Hash: hash, Tag: mp.orphans[hash].tag, Err: err,
-						})
+					if !rejected {
+						mp.recordOrphanFailure(*tx.Hash(), err)
 					}
 					mp.removeOrphan(tx, rejected)
 					continue
