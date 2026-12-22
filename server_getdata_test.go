@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -121,6 +122,64 @@ func BenchmarkGetDataCompletion(b *testing.B) {
 			for range b.N {
 				sp.OnGetData(sp.Peer, batch)
 			}
+		})
+	}
+}
+
+// Hold negotiation open so four replies remain in the output
+// queue alongside a synchronous miss. Cancel the request without closing the writer first, then
+// ensure all late completions still fit in the abandoned window.
+func TestGetDataAbandonedWindow(t *testing.T) {
+	s, tx, _ := inventoryServer(t)
+	for _, source := range []string{"node", "handler", "socket"} {
+		t.Run(source, func(t *testing.T) {
+			s.quit = make(chan struct{})
+			sp := newServerPeer(s, false)
+			started, release := make(chan struct{}), make(chan struct{})
+			defer close(release)
+			p, err := peer.NewOutboundPeer(&peer.Config{NewestBlock: func() (*chainhash.Hash, int32, error) {
+				close(started)
+				<-release
+				return nil, 0, errors.New("test finished")
+			}}, "127.0.0.1:18555")
+			require.NoError(t, err)
+			sp.Peer = p
+			defer sp.Disconnect()
+			sp.AssociateConnection(newHandoffConn(t))
+			await := func(done <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("completion window stalled")
+				}
+			}
+			await(started)
+			ready := make(chan struct{})
+			s.db = &getDataDB{onView: func(int) { close(ready) }}
+			req := wire.NewMsgGetData()
+			for range 4 {
+				require.NoError(t, req.AddInvVect(wire.NewInvVect(wire.InvTypeTx, tx.Tx.Hash())))
+			}
+			// A synchronous miss supplies the fifth completion and
+			// marks the point where four sends are already queued.
+			require.NoError(t, req.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &chainhash.Hash{})))
+			finished := make(chan struct{})
+			go func() { defer close(finished); sp.OnGetData(p, req) }()
+			await(ready)
+			drained := make(chan struct{}, 1)
+			sp.QueueMessage(wire.NewMsgPing(123), drained)
+			switch source {
+			case "node":
+				close(s.quit)
+			case "handler":
+				close(sp.quit)
+			case "socket":
+				sp.Disconnect()
+			}
+			await(finished)
+			sp.Disconnect()
+			await(drained)
 		})
 	}
 }
