@@ -185,7 +185,7 @@ type blockStore struct {
 	// default, but are exposed here to allow the whitebox tests to replace
 	// them when working with mock files.
 	openFileFunc      func(fileNum uint32) (*lockableFile, error)
-	openWriteFileFunc func(fileNum uint32) (filer, error)
+	openWriteFileFunc func(fileNum, minimum uint32) (filer, error)
 	deleteFileFunc    func(fileNum uint32) error
 }
 
@@ -239,19 +239,39 @@ func blockFilePath(dbPath string, fileNum uint32) string {
 }
 
 // openWriteFile returns a file handle for the passed flat file number in
-// read/write mode.  The file will be created if needed.  It is typically used
+// read/write mode. Only a new file may be created. It is typically used
 // for the current file that will have all new data appended.  Unlike openFile,
 // this function does not keep track of the open file and it is not subject to
 // the maxOpenFiles limit.
-func (s *blockStore) openWriteFile(fileNum uint32) (filer, error) {
+func (s *blockStore) openWriteFile(fileNum, minimum uint32) (filer, error) {
 	// The current block file needs to be read-write so it is possible to
 	// append to it.  Also, it shouldn't be part of the least recently used
 	// file.
 	filePath := blockFilePath(s.basePath, fileNum)
-	file, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE, 0666)
+	flags := os.O_RDWR
+	if minimum == 0 {
+		flags |= os.O_CREATE
+	}
+	file, err := os.OpenFile(filePath, flags, 0666)
 	if err != nil {
+		if minimum != 0 && os.IsNotExist(err) {
+			return nil, makeDbErr(database.ErrCorruption, "missing block file at write cursor", err)
+		}
 		str := fmt.Sprintf("failed to open file %q: %v", filePath, err)
 		return nil, makeDbErr(database.ErrDriverSpecific, str, err)
+	}
+	// Never fill a lost prefix with zeroes via WriteAt or Truncate.
+	if minimum != 0 {
+		info, err := file.Stat()
+		if err != nil {
+			_ = file.Close()
+			return nil, makeDbErr(database.ErrDriverSpecific, "stat block file at write cursor", err)
+		}
+		if info.Size() < int64(minimum) {
+			_ = file.Close()
+			desc := fmt.Sprintf("block file %d has %d bytes, need %d", fileNum, info.Size(), minimum)
+			return nil, makeDbErr(database.ErrCorruption, desc, nil)
+		}
 	}
 
 	return file, nil
@@ -472,6 +492,17 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 		// any readers currently reading from it.
 		wc.Lock()
 		wc.curFile.Lock()
+		// After reopening, the first append can already be in the
+		// next file. Verify the committed tail before moving past it.
+		if wc.curFile.file == nil && wc.curOffset != 0 {
+			file, err := s.openWriteFileFunc(wc.curFileNum, wc.curOffset)
+			if err != nil {
+				wc.curFile.Unlock()
+				wc.Unlock()
+				return blockLocation{}, err
+			}
+			wc.curFile.file = file
+		}
 		if wc.curFile.file != nil {
 			// A later commit syncs the current file only. Flush this one
 			// before advancing the write cursor across the file boundary.
@@ -507,7 +538,7 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	// load.  However, it might also be the case if rollbacks happened after
 	// file writes started during a transaction commit.
 	if wc.curFile.file == nil {
-		file, err := s.openWriteFileFunc(wc.curFileNum)
+		file, err := s.openWriteFileFunc(wc.curFileNum, wc.curOffset)
 		if err != nil {
 			return blockLocation{}, err
 		}
@@ -728,7 +759,7 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) erro
 	wc.curFile.Lock()
 	defer wc.curFile.Unlock()
 	if wc.curFile.file == nil {
-		file, err := s.openWriteFileFunc(wc.curFileNum)
+		file, err := s.openWriteFileFunc(wc.curFileNum, oldBlockOffset)
 		if err != nil {
 			return fmt.Errorf("open block file %d: %w", wc.curFileNum, err)
 		}

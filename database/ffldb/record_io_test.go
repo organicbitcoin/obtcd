@@ -42,8 +42,8 @@ func TestDiskFullRollback(t *testing.T) {
 			f.db.cache.maxSize = 0
 			store := f.db.store
 			open := store.openWriteFileFunc
-			store.openWriteFileFunc = func(n uint32) (filer, error) {
-				file, err := open(n)
+			store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
+				file, err := open(n, minimum)
 				if err != nil || n != recoveryBlocks {
 					return file, err
 				}
@@ -97,8 +97,8 @@ func TestFlatFileShortWrite(t *testing.T) {
 			f := newPruneRecoveryFixture(t)
 			store := f.db.store
 			open := store.openWriteFileFunc
-			store.openWriteFileFunc = func(n uint32) (filer, error) {
-				file, err := open(n)
+			store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
+				file, err := open(n, minimum)
 				if err != nil {
 					return nil, err
 				}
@@ -295,7 +295,7 @@ func TestFlatFileReaderBoundary(t *testing.T) {
 	f := newPruneRecoveryFixture(t)
 	block := f.blocks[recoveryBlocks-1]
 	wc := f.db.store.writeCursor
-	file, err := f.db.store.openWriteFileFunc(wc.curFileNum)
+	file, err := f.db.store.openWriteFileFunc(wc.curFileNum, wc.curOffset)
 	require.NoError(t, err)
 	wc.curFile.file = file
 	raw, err := block.Bytes()
@@ -332,4 +332,56 @@ func TestFlatFileReaderBoundary(t *testing.T) {
 	}
 	wc.curFile.file = file
 	f.checkCurrent(t, false)
+}
+
+func TestFlatFileFirstAppend(t *testing.T) {
+	for _, mode := range []string{"missing", "short", "missing-rollover", "short-rollover"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			file := blockFilePath(f.path, recoveryBlocks-1)
+			require.NoError(t, os.Rename(file, file+".saved"))
+			short := mode == "short" || mode == "short-rollover"
+			if short {
+				require.NoError(t, os.WriteFile(file, []byte("short"), 0600))
+			}
+			if mode == "missing" || mode == "short" {
+				f.db.store.maxBlockFileSize = maxBlockFileSize
+			}
+			msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+			msg.Header.Nonce = recoveryBlocks
+			extra := btcutil.NewBlock(msg)
+			write := func(tx database.Tx) error {
+				if err := tx.Metadata().Put([]byte("checkpoint"), []byte("next")); err != nil {
+					return err
+				}
+				return tx.StoreBlock(extra)
+			}
+			err := f.db.Update(write)
+			require.True(t, database.IsCorruption(err), "accepted append at lost cursor: %v", err)
+			require.NoFileExists(t, blockFilePath(f.path, recoveryBlocks))
+			if short {
+				contents, err := os.ReadFile(file)
+				require.NoError(t, err)
+				require.Equal(t, []byte("short"), contents)
+				require.NoError(t, os.Rename(file, file+".short"))
+			} else {
+				require.NoFileExists(t, file)
+			}
+			require.NoError(t, os.Rename(file+".saved", file))
+			f.checkCurrent(t, false)
+			require.NoError(t, f.db.Update(write))
+			f.reopen(t)
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				require.Equal(t, []byte("next"), tx.Metadata().Get([]byte("checkpoint")))
+				for _, b := range []*btcutil.Block{f.blocks[recoveryBlocks-1], extra} {
+					want, err := b.Bytes()
+					require.NoError(t, err)
+					got, err := tx.FetchBlock(b.Hash())
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+				}
+				return nil
+			}))
+		})
+	}
 }

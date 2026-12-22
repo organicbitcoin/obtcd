@@ -184,11 +184,11 @@ func TestReconcileIOErrors(t *testing.T) {
 			require.Nil(t, wc.curFile.file)
 			injected := errors.New("injected " + op)
 			open := store.openWriteFileFunc
-			store.openWriteFileFunc = func(n uint32) (filer, error) {
+			store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
 				if op == "open" {
 					return nil, injected
 				}
-				file, err := open(n)
+				file, err := open(n, minimum)
 				if err != nil {
 					return nil, err
 				}
@@ -198,7 +198,7 @@ func TestReconcileIOErrors(t *testing.T) {
 				wc.curFileNum++
 				require.NoError(t, os.WriteFile(blockFilePath(f.path, wc.curFileNum), []byte("tail"), 0600))
 				if op == "close" {
-					file, err := store.openWriteFileFunc(wc.curFileNum)
+					file, err := store.openWriteFileFunc(wc.curFileNum, 0)
 					require.NoError(t, err)
 					wc.curFile.file = file
 				} else {
@@ -229,11 +229,11 @@ func TestReconcileCommitErrors(t *testing.T) {
 	open, remove := store.openWriteFileFunc, store.deleteFileFunc
 	writeFailure := errors.New("open for write")
 	cleanupFailure := errors.New("clean up after write")
-	store.openWriteFileFunc = func(n uint32) (filer, error) {
+	store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
 		if n == recoveryBlocks {
 			return nil, writeFailure
 		}
-		return open(n)
+		return open(n, minimum)
 	}
 	store.deleteFileFunc = func(uint32) error { return cleanupFailure }
 	msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()

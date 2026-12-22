@@ -176,11 +176,11 @@ func TestPruneRecoveryCommitFailure(t *testing.T) {
 	// deletion and an append to a new file.
 	fail := errors.New("injected block file open failure")
 	open := f.db.store.openWriteFileFunc
-	f.db.store.openWriteFileFunc = func(n uint32) (filer, error) {
+	f.db.store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
 		if n == recoveryBlocks {
 			return nil, fail
 		}
-		return open(n)
+		return open(n, minimum)
 	}
 	msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
 	msg.Header.Nonce = recoveryBlocks
