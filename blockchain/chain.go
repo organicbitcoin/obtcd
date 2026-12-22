@@ -143,11 +143,6 @@ type BlockChain struct {
 	prevOrphans  map[chainhash.Hash][]*orphanBlock
 	oldestOrphan *orphanBlock
 
-	// These fields are related to checkpoint handling.  They are protected
-	// by the chain lock.
-	nextCheckpoint *chaincfg.Checkpoint
-	checkpointNode *blockNode
-
 	// The state is used as a fairly efficient way to cache information
 	// about the current best chain state that is returned to callers when
 	// requested.  It operates on the principle of MVCC such that any time a
@@ -1311,7 +1306,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 func (b *BlockChain) isCurrent() bool {
 	// Not current if the latest main (best) chain height is before the
 	// latest known good checkpoint (when checkpoints are enabled).
-	checkpoint := b.LatestCheckpoint()
+	checkpoint := b.latestCheckpoint()
 	if checkpoint != nil && b.bestChain.Tip().height < checkpoint.Height {
 		return false
 	}
@@ -2005,19 +2000,21 @@ func New(config *Config) (*BlockChain, error) {
 
 	// Generate a checkpoint by height map from the provided checkpoints
 	// and assert the provided checkpoints are sorted by height as required.
+	checkpoints := cloneCheckpoints(config.Checkpoints)
 	var checkpointsByHeight map[int32]*chaincfg.Checkpoint
-	var prevCheckpointHeight int32
-	if len(config.Checkpoints) > 0 {
-		checkpointsByHeight = make(map[int32]*chaincfg.Checkpoint)
-		for i := range config.Checkpoints {
-			checkpoint := &config.Checkpoints[i]
-			if checkpoint.Height <= prevCheckpointHeight {
-				return nil, AssertError("blockchain.New " +
-					"checkpoints are not sorted by height")
+	if len(checkpoints) > 0 {
+		checkpointsByHeight = make(map[int32]*chaincfg.Checkpoint, len(checkpoints))
+		var previous int32
+		for i := range checkpoints {
+			cp := &checkpoints[i]
+			if cp.Hash == nil {
+				return nil, AssertError("blockchain.New checkpoint hash is nil")
 			}
-
-			checkpointsByHeight[checkpoint.Height] = checkpoint
-			prevCheckpointHeight = checkpoint.Height
+			if cp.Height <= previous {
+				return nil, AssertError("blockchain.New checkpoints are not sorted by height")
+			}
+			checkpointsByHeight[cp.Height] = cp
+			previous = cp.Height
 		}
 	}
 
@@ -2026,7 +2023,7 @@ func New(config *Config) (*BlockChain, error) {
 	targetTimePerBlock := int64(params.TargetTimePerBlock / time.Second)
 	adjustmentFactor := params.RetargetAdjustmentFactor
 	b := BlockChain{
-		checkpoints:         config.Checkpoints,
+		checkpoints:         checkpoints,
 		checkpointsByHeight: checkpointsByHeight,
 		db:                  config.DB,
 		chainParams:         params,
@@ -2055,6 +2052,20 @@ func New(config *Config) (*BlockChain, error) {
 	// will be initialized to contain only the genesis block.
 	if err := b.initChainState(); err != nil {
 		return nil, err
+	}
+
+	// A user may add checkpoints after syncing. Validate every reached
+	// height before migrating UTXOs or starting any optional index.
+	for _, cp := range b.checkpoints {
+		node := b.bestChain.NodeByHeight(cp.Height)
+		if node == nil {
+			break
+		}
+		if node.hash != *cp.Hash {
+			return nil, ruleError(ErrBadCheckpoint, fmt.Sprintf(
+				"active block %s at height %d does not match checkpoint %s",
+				node.hash, cp.Height, cp.Hash))
+		}
 	}
 
 	// Perform any upgrades to the various chain-specific buckets as needed.
