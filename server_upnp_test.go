@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/addrmgr"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -104,4 +105,76 @@ func TestMappingStartup(t *testing.T) {
 			require.Empty(t, n.deleted)
 		})
 	}
+}
+
+func TestMappingRenewal(t *testing.T) {
+	n := &testMapping{}
+	s := mappingServer(t, "18555", n)
+	failure := errors.New("temporary gateway failure")
+	const mapped = 41555
+	remote := wire.NetAddressV2FromBytes(time.Now(), 0, net.IPv4(9, 9, 9, 9), 18555)
+	var local *wire.NetAddressV2
+	// Supply a tick for each retry. A failed renewal must preserve
+	// ownership of the previous mapping for shutdown.
+	ticks := make(chan time.Time, 6)
+	for i := 0; i < cap(ticks); i++ {
+		ticks <- time.Now()
+	}
+	n.add = func() (int, error) {
+		switch len(n.added) {
+		case 1:
+			return 0, failure
+		case 7:
+			local = s.addrManager.GetBestLocalAddress(remote)
+			close(s.quit)
+			return 0, failure
+		default:
+			return mapped, nil
+		}
+	}
+	ip := net.IPv4(8, 8, 2, 2)
+	n.lookup = func() (net.IP, error) {
+		switch n.lookups {
+		case 1:
+			return nil, failure
+		case 2:
+			return net.IP{1, 2}, nil
+		case 3:
+			return net.IPv4(127, 0, 0, 1), nil
+		default:
+			return ip, nil
+		}
+	}
+	require.NoError(t, s.maintainPortMapping(ticks))
+	require.Len(t, n.added, 7)
+	require.Equal(t, 4, n.lookups)
+	require.Equal(t, []mappingCall{{"tcp", mapped, 18555}}, n.deleted)
+	require.NotNil(t, local)
+	require.Equal(t, "8.8.2.2:41555", addrmgr.NetAddressKey(local))
+	require.Equal(t, s.services, local.Services)
+}
+
+func TestMappingCleanupResult(t *testing.T) {
+	db := startupDB(t)
+	cfg.DisableListen, cfg.DisableRPC = true, true
+	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	failure := errors.New("could not remove lease")
+	n := &testMapping{removeErr: failure}
+	ready := make(chan struct{})
+	n.add = func() (int, error) { return 41234, nil }
+	n.lookup = func() (net.IP, error) { close(ready); return nil, errors.New("lookup failed") }
+	s.nat = n
+	s.Start()
+	t.Cleanup(func() { _ = s.Stop(); s.WaitForShutdown() })
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no initial mapping")
+	}
+	require.ErrorIs(t, s.Stop(), failure)
+	s.WaitForShutdown()
+	require.ErrorIs(t, s.Stop(), failure)
+	require.Len(t, n.deleted, 1)
+	require.Equal(t, 41234, n.deleted[0].external)
 }
