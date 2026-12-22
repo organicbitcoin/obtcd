@@ -54,6 +54,33 @@ func TestUTXOValueIntegrity(t *testing.T) {
 	}
 }
 
+func TestMissingSpendJournalBucket(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	block := btcutil.NewBlock(p.GenesisBlock)
+	spent, err := chain.FetchSpendJournal(block)
+	require.NoError(t, err)
+	require.Empty(t, spent)
+	check := func(err error) {
+		t.Helper()
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		require.ErrorContains(t, err, "spend journal")
+	}
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		require.NoError(t, tx.Metadata().DeleteBucket(spendJournalBucketName))
+		check(dbPutSpendJournalEntry(tx, block.Hash(), nil))
+		check(dbRemoveSpendJournalEntry(tx, block.Hash()))
+		check(dbPruneSpendJournalEntry(tx, []chainhash.Hash{*block.Hash()}))
+		return nil
+	}))
+	_, err = chain.FetchSpendJournal(block)
+	check(err)
+	_, err = reloadChainIndex(chain, chain.db)
+	check(err)
+}
+
 func TestJournalValueIntegrity(t *testing.T) {
 	one := []*wire.MsgTx{{TxIn: []*wire.TxIn{{}}}}
 	stxo := SpentTxOut{Amount: btcutil.MaxSatoshi, Height: math.MaxInt32, IsCoinBase: true, PkScript: []byte{0x51}}

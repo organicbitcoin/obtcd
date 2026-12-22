@@ -440,6 +440,16 @@ func serializeSpendJournalEntry(stxos []SpentTxOut) []byte {
 	return serialized
 }
 
+// A block with no spends has an empty journal entry. The table itself is
+// mandatory even on a pruned node.
+func dbSpendJournalBucket(dbTx database.Tx) (database.Bucket, error) {
+	bucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	if bucket == nil {
+		return nil, corruptBlockIndex("missing spend journal bucket")
+	}
+	return bucket, nil
+}
+
 // dbFetchSpendJournalEntry fetches the spend journal entry for the passed block
 // and deserializes it into a slice of spent txout entries.
 //
@@ -447,8 +457,11 @@ func serializeSpendJournalEntry(stxos []SpentTxOut) []byte {
 // was the final output spend in the containing transaction.  It is up to the
 // caller to handle this properly by looking the information up in the utxo set.
 func dbFetchSpendJournalEntry(dbTx database.Tx, block *btcutil.Block) ([]SpentTxOut, error) {
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return nil, err
+	}
 	// Exclude the coinbase transaction since it can't spend anything.
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
 	serialized := spendBucket.Get(block.Hash()[:])
 	blockTxns := block.MsgBlock().Transactions[1:]
 	stxos, err := deserializeSpendJournalEntry(serialized, blockTxns)
@@ -475,7 +488,10 @@ func dbFetchSpendJournalEntry(dbTx database.Tx, block *btcutil.Block) ([]SpentTx
 // spent txouts.   The spent txouts slice must contain an entry for every txout
 // the transactions in the block spend in the order they are spent.
 func dbPutSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash, stxos []SpentTxOut) error {
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	serialized := serializeSpendJournalEntry(stxos)
 	return spendBucket.Put(blockHash[:], serialized)
 }
@@ -483,14 +499,20 @@ func dbPutSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash, stxos [
 // dbRemoveSpendJournalEntry uses an existing database transaction to remove the
 // spend journal entry for the passed block hash.
 func dbRemoveSpendJournalEntry(dbTx database.Tx, blockHash *chainhash.Hash) error {
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return err
+	}
 	return spendBucket.Delete(blockHash[:])
 }
 
 // dbPruneSpendJournalEntry uses an existing database transaction to remove all
 // the spend journal entries for the pruned blocks.
 func dbPruneSpendJournalEntry(dbTx database.Tx, blockHashes []chainhash.Hash) error {
-	spendBucket := dbTx.Metadata().Bucket(spendJournalBucketName)
+	spendBucket, err := dbSpendJournalBucket(dbTx)
+	if err != nil {
+		return err
+	}
 
 	for _, blockHash := range blockHashes {
 		err := spendBucket.Delete(blockHash[:])
@@ -1251,6 +1273,10 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	err := b.db.View(func(dbTx database.Tx) error {
 		initialized = dbTx.Metadata().Get(chainStateKeyName) != nil
 		hasBlockIndex = dbTx.Metadata().Bucket(blockIndexBucketName) != nil
+		if initialized {
+			_, err := dbSpendJournalBucket(dbTx)
+			return err
+		}
 		return nil
 	})
 	if err != nil {
