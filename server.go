@@ -304,6 +304,12 @@ type serverPeer struct {
 	knownAddresses lru.Cache
 	banScore       connmgr.DynamicBanScore
 	quit           chan struct{}
+
+	// Only the peer handler changes syncRegistered. Closing admitted
+	// releases negotiation once NewPeer is ahead of any data messages.
+	syncRegistered bool
+	admitted       chan struct{}
+
 	// The following chans are used to sync blockmanager and server.
 	txProcessed    chan struct{}
 	blockProcessed chan struct{}
@@ -317,6 +323,7 @@ func newServerPeer(s *server, isPersistent bool) *serverPeer {
 		persistent:     isPersistent,
 		filter:         bloom.LoadFilter(nil),
 		knownAddresses: lru.NewCache(5000),
+		admitted:       make(chan struct{}),
 		quit:           make(chan struct{}),
 		txProcessed:    make(chan struct{}, 1),
 		blockProcessed: make(chan struct{}, 1),
@@ -564,6 +571,14 @@ func (sp *serverPeer) OnVersion(_ *peer.Peer, msg *wire.MsgVersion) *wire.MsgRej
 // to kick start communication with them.
 func (sp *serverPeer) OnVerAck(_ *peer.Peer, _ *wire.MsgVerAck) {
 	sp.server.AddPeer(sp)
+
+	// A buffered handoff is not an admission decision. Rejected peers
+	// are disconnected and shutdown may abandon the handoff entirely.
+	select {
+	case <-sp.admitted:
+	case <-sp.DisconnectNotify():
+	case <-sp.server.quit:
+	}
 }
 
 // matchesTxFilters applies the peer's fee threshold before a bloom
@@ -1604,6 +1619,10 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		return false
 	}
 
+	if sp.syncRegistered {
+		return true
+	}
+
 	// A handshake may finish after an operator removed and even
 	// re-added the same address. Only the current request may join.
 	if sp.persistent {
@@ -1678,6 +1697,8 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 
 	// Signal the sync manager this peer is a new sync candidate.
 	s.syncManager.NewPeer(sp.Peer)
+	sp.syncRegistered = true
+	close(sp.admitted)
 
 	// Update the address manager and request known addresses from the
 	// remote peer for outbound connections. This is skipped when running on
@@ -1716,6 +1737,13 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 // handleDonePeerMsg deals with peers that have signalled they are done.  It is
 // invoked from the peerHandler goroutine.
 func (s *server) handleDonePeerMsg(state *peerState, sp *serverPeer) {
+	// An RPC disconnect can remove the map entry first. Conversely,
+	// rejected handshakes have verack but were never sync candidates.
+	if sp.syncRegistered {
+		sp.syncRegistered = false
+		s.syncManager.DonePeer(sp.Peer)
+	}
+
 	var list map[int32]*serverPeer
 	if sp.persistent {
 		list = state.persistentPeers
@@ -2196,7 +2224,7 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 	// If this is an outbound peer and the shouldDowngradeToV1 bool is set
 	// on the underlying Peer, trigger a reconnect using the OG v1
 	// connection scheme.
-	if !sp.Inbound() && sp.Peer.ShouldDowngradeToV1() {
+	if !sp.Inbound() && sp.ShouldDowngradeToV1() {
 		srvrLog.Infof("Peer %s indicated v2->v1 downgrade. "+
 			"Marking for next attempt as v1.", sp.Addr())
 
@@ -2209,10 +2237,7 @@ func (s *server) peerDoneHandler(sp *serverPeer) {
 	case <-s.quit:
 	}
 
-	// Only tell sync manager we are gone if we ever told it we existed.
 	if sp.VerAckReceived() {
-		s.syncManager.DonePeer(sp.Peer)
-
 		// Evict any remaining orphans that were sent by the peer.
 		numEvicted := s.txMemPool.RemoveOrphansByTag(mempool.Tag(sp.ID()))
 		if numEvicted > 0 {

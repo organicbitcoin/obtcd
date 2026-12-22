@@ -5,6 +5,7 @@ package main
 
 import (
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -143,6 +144,59 @@ func TestPeerAdmissionPolicySnapshot(t *testing.T) {
 				c.waitClosed(t)
 				require.Zero(t, s.ConnectedCount())
 			}
+		})
+	}
+}
+
+// Hold the handoff so the handshake is complete but admission is pending.
+// No application messages should flow until the server has registered the
+// peer with the sync manager.
+func TestPeerAdmissionOrdering(t *testing.T) {
+	for _, outcome := range []string{"accept", "reject", "shutdown"} {
+		t.Run(outcome, func(t *testing.T) {
+			db := startupDB(t)
+			cfg.MaxPeers = 1
+			cfg.DisableListen, cfg.DisableRPC = true, true
+			s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+			c := openPeerPipe(t, s, false)
+			var sp *serverPeer
+			select {
+			case sp = <-s.newPeers:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no admission request")
+			}
+			require.True(t, sp.VerAckReceived())
+			require.NoError(t, c.remote.SetReadDeadline(time.Now().Add(20*time.Millisecond)))
+			sp.QueueMessage(wire.NewMsgPing(7), nil)
+			n, err := c.remote.Read(make([]byte, 1))
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Zero(t, n)
+			switch outcome {
+			case "accept":
+				s.syncManager.Start()
+				t.Cleanup(func() { require.NoError(t, s.syncManager.Stop()) })
+				state := &peerState{inboundPeers: make(map[int32]*serverPeer)}
+				require.True(t, s.handleAddPeerMsg(state, sp))
+				require.Equal(t, wire.NewMsgPing(7), c.read(t))
+				// Repeating a registration at capacity must leave it live.
+				require.True(t, s.handleAddPeerMsg(state, sp))
+				require.Equal(t, 1, state.Count())
+				c.ping(t, 99)
+				sp.Disconnect()
+				<-sp.quit
+				s.handleDonePeerMsg(state, sp)
+				require.Zero(t, state.Count())
+			case "reject":
+				sp.Disconnect()
+				<-sp.quit
+				require.False(t, s.handleAddPeerMsg(&peerState{}, sp))
+			case "shutdown":
+				require.NoError(t, s.Stop())
+				s.WaitForShutdown()
+			}
+			c.waitClosed(t)
 		})
 	}
 }
