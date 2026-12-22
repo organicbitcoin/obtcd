@@ -3301,27 +3301,21 @@ func initListeners(amgr *addrmgr.AddrManager, listenAddrs []string, services wir
 
 	var nat NAT
 	if len(cfg.ExternalIPs) != 0 {
-		defaultPort, err := strconv.ParseUint(activeNetParams.DefaultPort, 10, 16)
-		if err != nil {
-			srvrLog.Errorf("Can not parse default port %s for active chain: %v",
-				activeNetParams.DefaultPort, err)
+		defaultPort := activeNetParams.DefaultPort
+		if _, err := advertisedPort(defaultPort); err != nil {
 			return nil, nil, errors.Join(err, closeListeners(listeners))
 		}
 
 		for _, sip := range cfg.ExternalIPs {
-			eport := uint16(defaultPort)
-			host, portstr, err := net.SplitHostPort(sip)
+			host, portstr, err := net.SplitHostPort(normalizeAddress(sip, defaultPort))
 			if err != nil {
-				// no port, use default.
-				host = sip
-			} else {
-				port, err := strconv.ParseUint(portstr, 10, 16)
-				if err != nil {
-					srvrLog.Warnf("Can not parse port from %s for "+
-						"externalip: %v", sip, err)
-					continue
-				}
-				eport = uint16(port)
+				srvrLog.Warnf("Skipping external address %q: %v", sip, err)
+				continue
+			}
+			eport, err := advertisedPort(portstr)
+			if err != nil {
+				srvrLog.Warnf("Skipping external address %q: %v", sip, err)
+				continue
 			}
 			na, err := amgr.HostToNetAddress(host, eport, services)
 			if err != nil {
@@ -3452,6 +3446,19 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 		}
 	}
 	return nil, fmt.Errorf("no addresses found for %s", host)
+}
+
+// advertisedPort validates a port after binding. Port zero may request
+// an ephemeral listener, but cannot identify a reachable endpoint.
+func advertisedPort(value string) (uint16, error) {
+	port, err := strconv.ParseUint(value, 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid advertised port %q: %w", value, err)
+	}
+	if port == 0 {
+		return 0, errors.New("advertised port must be positive")
+	}
+	return uint16(port), nil
 }
 
 // addLocalAddress adds an address that this node is listening on to the
