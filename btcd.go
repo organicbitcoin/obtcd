@@ -9,14 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
-	_ "net/http/pprof"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"runtime/pprof"
-	"runtime/trace"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
@@ -54,11 +50,9 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	// Some checks run after log initialization. Close the log on those
 	// failures too, even when loadConfig does not return a configuration.
 	defer func() {
-		if logRotator != nil {
-			if err := logRotator.Close(); err != nil {
-				fmt.Fprintln(os.Stderr, "Closing log file:", err)
-				result = errors.Join(result, fmt.Errorf("close log file: %w", err))
-			}
+		if err := closeLogRotator(); err != nil {
+			fmt.Fprintln(os.Stderr, "Closing log file:", err)
+			result = errors.Join(result, fmt.Errorf("close log file: %w", err))
 		}
 	}()
 	tcfg, args, err := loadConfig()
@@ -79,58 +73,40 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	// Get a channel that will be closed when a shutdown signal has been
 	// triggered either from an OS signal such as SIGINT (Ctrl+C) or from
 	// another subsystem such as the RPC server.
-	interrupt := interruptListener()
+	interrupt, stopInterrupts := interruptListener()
+	defer stopInterrupts()
 	defer btcdLog.Info("Shutdown complete")
 
 	// Show version at startup.
 	btcdLog.Infof("Version %s", version())
 
-	// Enable http profiling server if requested.
+	// Profiling is optional. A busy port must not prevent node startup.
 	if cfg.Profile != "" {
-		go func() {
-			listenAddr := net.JoinHostPort("", cfg.Profile)
-			btcdLog.Infof("Profile server listening on %s", listenAddr)
-			profileRedirect := http.RedirectHandler("/debug/pprof",
-				http.StatusSeeOther)
-			http.Handle("/", profileRedirect)
-			btcdLog.Errorf("%v", http.ListenAndServe(listenAddr, nil))
-		}()
+		addr := net.JoinHostPort("", cfg.Profile)
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			btcdLog.Errorf("Unable to start profile server: %v", err)
+		} else {
+			stop := serveProfile(listener)
+			defer func() {
+				if err := stop(); err != nil {
+					btcdLog.Errorf("Closing profile server: %v", err)
+					result = errors.Join(result, fmt.Errorf("close profile server: %w", err))
+				}
+			}()
+		}
 	}
 
-	// Write cpu profile if requested.
-	if cfg.CPUProfile != "" {
-		f, err := os.Create(cfg.CPUProfile)
-		if err != nil {
-			btcdLog.Errorf("Unable to create cpu profile: %v", err)
-			return err
+	var profiles fileProfiles
+	defer func() {
+		if err := profiles.stop(); err != nil {
+			btcdLog.Errorf("Closing profile outputs: %v", err)
+			result = errors.Join(result, fmt.Errorf("close profile outputs: %w", err))
 		}
-		pprof.StartCPUProfile(f)
-		defer f.Close()
-		defer pprof.StopCPUProfile()
-	}
-
-	// Write mem profile if requested.
-	if cfg.MemoryProfile != "" {
-		f, err := os.Create(cfg.MemoryProfile)
-		if err != nil {
-			btcdLog.Errorf("Unable to create memory profile: %v", err)
-			return err
-		}
-		defer f.Close()
-		defer pprof.WriteHeapProfile(f)
-		defer runtime.GC()
-	}
-
-	// Write execution trace if requested.
-	if cfg.TraceProfile != "" {
-		f, err := os.Create(cfg.TraceProfile)
-		if err != nil {
-			btcdLog.Errorf("Unable to create execution trace: %v", err)
-			return err
-		}
-		trace.Start(f)
-		defer f.Close()
-		defer trace.Stop()
+	}()
+	if err := profiles.start(cfg); err != nil {
+		btcdLog.Errorf("Unable to start profiling: %v", err)
+		return err
 	}
 
 	// Perform upgrades to btcd as new versions require it.
@@ -247,7 +223,11 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	}()
 	server.Start()
 	if serverChan != nil {
-		serverChan <- server
+		select {
+		case serverChan <- server:
+		case <-interrupt:
+			return nil
+		}
 	}
 
 	// Wait until the interrupt signal is received from an OS signal or

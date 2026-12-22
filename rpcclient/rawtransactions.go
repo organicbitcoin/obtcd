@@ -7,12 +7,12 @@ package rpcclient
 import (
 	"bytes"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -65,6 +65,100 @@ func (s SigHashType) String() string {
 	return string(s)
 }
 
+// checkRPCTransaction checks pointers before SerializeSize walks them.
+func checkRPCTransaction(tx *wire.MsgTx) error {
+	if tx == nil {
+		return fmt.Errorf("%w: missing transaction", ErrInvalidParam)
+	}
+	for i, in := range tx.TxIn {
+		if in == nil {
+			return fmt.Errorf("%w: missing input %d", ErrInvalidParam, i)
+		}
+	}
+	for i, out := range tx.TxOut {
+		if out == nil {
+			return fmt.Errorf("%w: missing output %d", ErrInvalidParam, i)
+		}
+	}
+	return nil
+}
+
+func serializeRPCTransaction(tx *wire.MsgTx) ([]byte, error) {
+	if err := checkRPCTransaction(tx); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(tx.SerializeSize())
+	if err := tx.Serialize(&buf); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidParam, err)
+	}
+	return buf.Bytes(), nil
+}
+
+func rpcTransactionHex(tx *wire.MsgTx) (string, error) {
+	data, err := serializeRPCTransaction(tx)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(data), nil
+}
+
+func receiveTxBytes(future chan *Response) ([]byte, error) {
+	encoded, err := receiveJSON[string](future)
+	if err != nil {
+		return nil, err
+	}
+	return hex.DecodeString(encoded)
+}
+
+func decodeRequestedTx(encoded, requested string) (*wire.MsgTx, error) {
+	data, err := hex.DecodeString(encoded)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := rpcwire.DecodeTx(data)
+	if err != nil {
+		return nil, err
+	}
+	if requested != "" && tx.TxHash().String() != requested {
+		return nil, fmt.Errorf("transaction data does not match %s", requested)
+	}
+	return tx, nil
+}
+
+func receiveTxDetails(future chan *Response) (*btcjson.TxRawResult, error) {
+	reply, err := receiveResponse(future)
+	if err != nil {
+		return nil, err
+	}
+	result, err := decodeJSON[*btcjson.TxRawResult](reply.result)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTxDetails(result, reply.requestedHash); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// Both verbose replies and txacceptedverbose events may carry a serialized
+// transaction. If present, it must agree with the reported non-witness ID.
+func checkTxDetails(result *btcjson.TxRawResult, requested string) error {
+	id, err := decodeChainHash(result.Txid)
+	if err != nil {
+		return fmt.Errorf("invalid transaction identifier: %w", err)
+	}
+	if requested != "" && id.String() != requested {
+		return fmt.Errorf("getrawtransaction returned a different transaction than %s", requested)
+	}
+	if result.Hex != "" {
+		if _, err := decodeRequestedTx(result.Hex, id.String()); err != nil {
+			return fmt.Errorf("invalid transaction hex: %w", err)
+		}
+	}
+	return nil
+}
+
 // FutureGetRawTransactionResult is a future promise to deliver the result of a
 // GetRawTransactionAsync RPC invocation (or an applicable error).
 type FutureGetRawTransactionResult chan *Response
@@ -72,30 +166,19 @@ type FutureGetRawTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns a
 // transaction given its hash.
 func (r FutureGetRawTransactionResult) Receive() (*btcutil.Tx, error) {
-	res, err := ReceiveFuture(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var txHex string
-	err = json.Unmarshal(res, &txHex)
+	encoded, err := decodeJSON[string](reply.result)
 	if err != nil {
 		return nil, err
 	}
-
-	// Decode the serialized transaction hex to raw bytes.
-	serializedTx, err := hex.DecodeString(txHex)
+	tx, err := decodeRequestedTx(encoded, reply.requestedHash)
 	if err != nil {
 		return nil, err
 	}
-
-	// Deserialize the transaction and return it.
-	var msgTx wire.MsgTx
-	if err := msgTx.Deserialize(bytes.NewReader(serializedTx)); err != nil {
-		return nil, err
-	}
-	return btcutil.NewTx(&msgTx), nil
+	return btcutil.NewTx(tx), nil
 }
 
 // GetRawTransactionAsync returns an instance of a type that can be used to get
@@ -129,19 +212,7 @@ type FutureGetRawTransactionVerboseResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about a transaction given its hash.
 func (r FutureGetRawTransactionVerboseResult) Receive() (*btcjson.TxRawResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a gettrawtransaction result object.
-	var rawTxResult btcjson.TxRawResult
-	err = json.Unmarshal(res, &rawTxResult)
-	if err != nil {
-		return nil, err
-	}
-
-	return &rawTxResult, nil
+	return receiveTxDetails(r)
 }
 
 // GetRawTransactionVerboseAsync returns an instance of a type that can be used
@@ -174,19 +245,7 @@ type FutureDecodeRawTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about a transaction given its serialized bytes.
 func (r FutureDecodeRawTransactionResult) Receive() (*btcjson.TxRawResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a decoderawtransaction result object.
-	var rawTxResult btcjson.TxRawResult
-	err = json.Unmarshal(res, &rawTxResult)
-	if err != nil {
-		return nil, err
-	}
-
-	return &rawTxResult, nil
+	return receiveTxDetails(r)
 }
 
 // DecodeRawTransactionAsync returns an instance of a type that can be used to
@@ -213,17 +272,7 @@ type FutureFundRawTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about a funding attempt
 func (r FutureFundRawTransactionResult) Receive() (*btcjson.FundRawTransactionResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	var marshalled btcjson.FundRawTransactionResult
-	if err := json.Unmarshal(res, &marshalled); err != nil {
-		return nil, err
-	}
-
-	return &marshalled, nil
+	return receiveJSON[*btcjson.FundRawTransactionResult](r)
 }
 
 // FundRawTransactionAsync returns an instance of a type that can be used to
@@ -232,12 +281,11 @@ func (r FutureFundRawTransactionResult) Receive() (*btcjson.FundRawTransactionRe
 //
 // See FundRawTransaction for the blocking version and more details.
 func (c *Client) FundRawTransactionAsync(tx *wire.MsgTx, opts btcjson.FundRawTransactionOpts, isWitness *bool) FutureFundRawTransactionResult {
-	var txBuf bytes.Buffer
-	if err := tx.Serialize(&txBuf); err != nil {
+	data, err := serializeRPCTransaction(tx)
+	if err != nil {
 		return newFutureError(err)
 	}
-
-	cmd := btcjson.NewFundRawTransactionCmd(txBuf.Bytes(), opts, isWitness)
+	cmd := btcjson.NewFundRawTransactionCmd(data, opts, isWitness)
 	return c.SendCmd(cmd)
 }
 
@@ -255,35 +303,11 @@ type FutureCreateRawTransactionResult chan *Response
 // transaction spending the provided inputs and sending to the provided
 // addresses.
 func (r FutureCreateRawTransactionResult) Receive() (*wire.MsgTx, error) {
-	res, err := ReceiveFuture(r)
+	data, err := receiveTxBytes(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var txHex string
-	err = json.Unmarshal(res, &txHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Decode the serialized transaction hex to raw bytes.
-	serializedTx, err := hex.DecodeString(txHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Deserialize the transaction and return it.
-	var msgTx wire.MsgTx
-	// we try both the new and old encoding format
-	witnessErr := msgTx.Deserialize(bytes.NewReader(serializedTx))
-	if witnessErr != nil {
-		legacyErr := msgTx.DeserializeNoWitness(bytes.NewReader(serializedTx))
-		if legacyErr != nil {
-			return nil, legacyErr
-		}
-	}
-	return &msgTx, nil
+	return rpcwire.DecodeDraft(data)
 }
 
 // CreateRawTransactionAsync returns an instance of a type that can be used to
@@ -294,9 +318,9 @@ func (r FutureCreateRawTransactionResult) Receive() (*wire.MsgTx, error) {
 func (c *Client) CreateRawTransactionAsync(inputs []btcjson.TransactionInput,
 	amounts map[btcutil.Address]btcutil.Amount, lockTime *int64) FutureCreateRawTransactionResult {
 
-	convertedAmts := make(map[string]float64, len(amounts))
-	for addr, amount := range amounts {
-		convertedAmts[addr.String()] = amount.ToBTC()
+	convertedAmts, err := outputAmounts(amounts, btcutil.Address.String)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewCreateRawTransactionCmd(inputs, convertedAmts, lockTime)
 	return c.SendCmd(cmd)
@@ -319,19 +343,7 @@ type FutureSendRawTransactionResult chan *Response
 // of submitting the encoded transaction to the server which then relays it to
 // the network.
 func (r FutureSendRawTransactionResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var txHashStr string
-	err = json.Unmarshal(res, &txHashStr)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHashStr)
+	return receiveHash(r)
 }
 
 // SendRawTransactionAsync returns an instance of a type that can be used to get
@@ -340,14 +352,9 @@ func (r FutureSendRawTransactionResult) Receive() (*chainhash.Hash, error) {
 //
 // See SendRawTransaction for the blocking version and more details.
 func (c *Client) SendRawTransactionAsync(tx *wire.MsgTx, allowHighFees bool) FutureSendRawTransactionResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	// Due to differences in the sendrawtransaction API for different
@@ -384,6 +391,24 @@ func (c *Client) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (*chainh
 	return c.SendRawTransactionAsync(tx, allowHighFees).Receive()
 }
 
+// Both signing methods return the same envelope. A partial result
+// explicitly reports complete=false, which differs from a missing flag.
+func receiveSignedTransaction(future chan *Response) (*wire.MsgTx, bool, error) {
+	result, err := receiveJSON[btcjson.SignRawTransactionResult](future, "hex", "complete")
+	if err != nil {
+		return nil, false, err
+	}
+	data, err := hex.DecodeString(result.Hex)
+	if err != nil {
+		return nil, false, err
+	}
+	tx, err := rpcwire.DecodeTx(data)
+	if err != nil {
+		return nil, false, err
+	}
+	return tx, result.Complete, nil
+}
+
 // FutureSignRawTransactionResult is a future promise to deliver the result
 // of one of the SignRawTransactionAsync family of RPC invocations (or an
 // applicable error).
@@ -392,31 +417,7 @@ type FutureSignRawTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // signed transaction as well as whether or not all inputs are now signed.
 func (r FutureSignRawTransactionResult) Receive() (*wire.MsgTx, bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Unmarshal as a signrawtransaction result.
-	var signRawTxResult btcjson.SignRawTransactionResult
-	err = json.Unmarshal(res, &signRawTxResult)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Decode the serialized transaction hex to raw bytes.
-	serializedTx, err := hex.DecodeString(signRawTxResult.Hex)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Deserialize the transaction and return it.
-	var msgTx wire.MsgTx
-	if err := msgTx.Deserialize(bytes.NewReader(serializedTx)); err != nil {
-		return nil, false, err
-	}
-
-	return &msgTx, signRawTxResult.Complete, nil
+	return receiveSignedTransaction(r)
 }
 
 // SignRawTransactionAsync returns an instance of a type that can be used to get
@@ -425,14 +426,9 @@ func (r FutureSignRawTransactionResult) Receive() (*wire.MsgTx, bool, error) {
 //
 // See SignRawTransaction for the blocking version and more details.
 func (c *Client) SignRawTransactionAsync(tx *wire.MsgTx) FutureSignRawTransactionResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, nil, nil, nil)
@@ -456,14 +452,9 @@ func (c *Client) SignRawTransaction(tx *wire.MsgTx) (*wire.MsgTx, bool, error) {
 //
 // See SignRawTransaction2 for the blocking version and more details.
 func (c *Client) SignRawTransaction2Async(tx *wire.MsgTx, inputs []btcjson.RawTxInput) FutureSignRawTransactionResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, &inputs, nil, nil)
@@ -493,14 +484,9 @@ func (c *Client) SignRawTransaction3Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxInput,
 	privKeysWIF []string) FutureSignRawTransactionResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, &inputs, &privKeysWIF,
@@ -541,14 +527,9 @@ func (c *Client) SignRawTransaction4Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxInput, privKeysWIF []string,
 	hashType SigHashType) FutureSignRawTransactionResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionCmd(txHex, &inputs, &privKeysWIF,
@@ -591,31 +572,7 @@ type FutureSignRawTransactionWithWalletResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // signed transaction as well as whether or not all inputs are now signed.
 func (r FutureSignRawTransactionWithWalletResult) Receive() (*wire.MsgTx, bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Unmarshal as a signtransactionwithwallet result.
-	var signRawTxWithWalletResult btcjson.SignRawTransactionWithWalletResult
-	err = json.Unmarshal(res, &signRawTxWithWalletResult)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Decode the serialized transaction hex to raw bytes.
-	serializedTx, err := hex.DecodeString(signRawTxWithWalletResult.Hex)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Deserialize the transaction and return it.
-	var msgTx wire.MsgTx
-	if err := msgTx.Deserialize(bytes.NewReader(serializedTx)); err != nil {
-		return nil, false, err
-	}
-
-	return &msgTx, signRawTxWithWalletResult.Complete, nil
+	return receiveSignedTransaction(r)
 }
 
 // SignRawTransactionWithWalletAsync returns an instance of a type that can be used
@@ -624,14 +581,9 @@ func (r FutureSignRawTransactionWithWalletResult) Receive() (*wire.MsgTx, bool, 
 //
 // See SignRawTransactionWithWallet for the blocking version and more details.
 func (c *Client) SignRawTransactionWithWalletAsync(tx *wire.MsgTx) FutureSignRawTransactionWithWalletResult {
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionWithWalletCmd(txHex, nil, nil)
@@ -657,14 +609,9 @@ func (c *Client) SignRawTransactionWithWallet(tx *wire.MsgTx) (*wire.MsgTx, bool
 func (c *Client) SignRawTransactionWithWallet2Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxWitnessInput) FutureSignRawTransactionWithWalletResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionWithWalletCmd(txHex, &inputs, nil)
@@ -695,14 +642,9 @@ func (c *Client) SignRawTransactionWithWallet2(tx *wire.MsgTx,
 func (c *Client) SignRawTransactionWithWallet3Async(tx *wire.MsgTx,
 	inputs []btcjson.RawTxWitnessInput, hashType SigHashType) FutureSignRawTransactionWithWalletResult {
 
-	txHex := ""
-	if tx != nil {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-		if err := tx.Serialize(buf); err != nil {
-			return newFutureError(err)
-		}
-		txHex = hex.EncodeToString(buf.Bytes())
+	txHex, err := rpcTransactionHex(tx)
+	if err != nil {
+		return newFutureError(err)
 	}
 
 	cmd := btcjson.NewSignRawTransactionWithWalletCmd(txHex, &inputs, btcjson.String(string(hashType)))
@@ -733,37 +675,22 @@ type FutureSearchRawTransactionsResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // found raw transactions.
 func (r FutureSearchRawTransactionsResult) Receive() ([]*wire.MsgTx, error) {
-	res, err := ReceiveFuture(r)
+	values, err := receiveJSON[[]string](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of strings.
-	var searchRawTxnsResult []string
-	err = json.Unmarshal(res, &searchRawTxnsResult)
-	if err != nil {
-		return nil, err
-	}
-
-	// Decode and deserialize each transaction.
-	msgTxns := make([]*wire.MsgTx, 0, len(searchRawTxnsResult))
-	for _, hexTx := range searchRawTxnsResult {
-		// Decode the serialized transaction hex to raw bytes.
-		serializedTx, err := hex.DecodeString(hexTx)
+	txs := make([]*wire.MsgTx, len(values))
+	for i, value := range values {
+		data, err := hex.DecodeString(value)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("search result %d: %w", i, err)
 		}
-
-		// Deserialize the transaction and add it to the result slice.
-		var msgTx wire.MsgTx
-		err = msgTx.Deserialize(bytes.NewReader(serializedTx))
+		txs[i], err = rpcwire.DecodeTx(data)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("search result %d: %w", i, err)
 		}
-		msgTxns = append(msgTxns, &msgTx)
 	}
-
-	return msgTxns, nil
+	return txs, nil
 }
 
 // SearchRawTransactionsAsync returns an instance of a type that can be used to
@@ -798,19 +725,16 @@ type FutureSearchRawTransactionsVerboseResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // found raw transactions.
 func (r FutureSearchRawTransactionsVerboseResult) Receive() ([]*btcjson.SearchRawTransactionsResult, error) {
-	res, err := ReceiveFuture(r)
+	items, err := receiveItems[btcjson.SearchRawTransactionsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of raw transaction results.
-	var result []*btcjson.SearchRawTransactionsResult
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return nil, err
+	for i, item := range items {
+		if _, err := decodeChainHash(item.Txid); err != nil {
+			return nil, fmt.Errorf("search result %d: %w", i, err)
+		}
 	}
-
-	return result, nil
+	return items, nil
 }
 
 // SearchRawTransactionsVerboseAsync returns an instance of a type that can be
@@ -853,19 +777,7 @@ type FutureDecodeScriptResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about a script given its serialized bytes.
 func (r FutureDecodeScriptResult) Receive() (*btcjson.DecodeScriptResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a decodescript result object.
-	var decodeScriptResult btcjson.DecodeScriptResult
-	err = json.Unmarshal(res, &decodeScriptResult)
-	if err != nil {
-		return nil, err
-	}
-
-	return &decodeScriptResult, nil
+	return receiveJSON[*btcjson.DecodeScriptResult](r)
 }
 
 // DecodeScriptAsync returns an instance of a type that can be used to
@@ -892,21 +804,7 @@ type FutureTestMempoolAcceptResult chan *Response
 // response from TestMempoolAccept.
 func (r FutureTestMempoolAcceptResult) Receive() (
 	[]*btcjson.TestMempoolAcceptResult, error) {
-
-	response, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal as an array of TestMempoolAcceptResult items.
-	var results []*btcjson.TestMempoolAcceptResult
-
-	err = json.Unmarshal(response, &results)
-	if err != nil {
-		return nil, err
-	}
-
-	return results, nil
+	return receiveItems[btcjson.TestMempoolAcceptResult](r)
 }
 
 // TestMempoolAcceptAsync returns an instance of a type that can be used to get
@@ -964,33 +862,19 @@ func (c *Client) TestMempoolAcceptAsync(txns []*wire.MsgTx,
 		return newFutureError(err)
 	}
 
-	// Iterate all the transactions and turn them into hex strings.
-	rawTxns := make([]string, 0, len(txns))
-	for _, tx := range txns {
-		// Serialize the transaction and convert to hex string.
-		buf := bytes.NewBuffer(make([]byte, 0, tx.SerializeSize()))
-
-		// TODO(yy): add similar checks found in `BtcDecode` to
-		// `BtcEncode` - atm it just serializes bytes without any
-		// bitcoin-specific checks.
-		if err := tx.Serialize(buf); err != nil {
-			err = fmt.Errorf("%w: %v", ErrInvalidParam, err)
-			return newFutureError(err)
+	rawTxns := make([]string, len(txns))
+	for i, tx := range txns {
+		data, err := serializeRPCTransaction(tx)
+		if err != nil {
+			return newFutureError(fmt.Errorf("transaction %d: %w", i, err))
 		}
-
-		rawTx := hex.EncodeToString(buf.Bytes())
-		rawTxns = append(rawTxns, rawTx)
-
-		// Sanity check the provided tx is valid, which can be removed
-		// once we have similar checks added in `BtcEncode`.
-		//
-		// NOTE: must be performed after buf.Bytes is copied above.
-		//
-		// TODO(yy): remove it once the above TODO is addressed.
-		if err := tx.Deserialize(buf); err != nil {
-			err = fmt.Errorf("%w: %v", ErrInvalidParam, err)
-			return newFutureError(err)
+		// Serialization does not perform all the decoder's structural
+		// checks. Validate a fresh value, never the caller's transaction.
+		var decoded wire.MsgTx
+		if err := decoded.Deserialize(bytes.NewReader(data)); err != nil {
+			return newFutureError(fmt.Errorf("%w: transaction %d: %v", ErrInvalidParam, i, err))
 		}
+		rawTxns[i] = hex.EncodeToString(data)
 	}
 
 	cmd := btcjson.NewTestMempoolAcceptCmd(rawTxns, maxFeeRate)
@@ -1023,21 +907,21 @@ type FutureGetTxSpendingPrevOut chan *Response
 // response from GetTxSpendingPrevOut.
 func (r FutureGetTxSpendingPrevOut) Receive() (
 	[]*btcjson.GetTxSpendingPrevOutResult, error) {
-
-	response, err := ReceiveFuture(r)
+	items, err := receiveItems[btcjson.GetTxSpendingPrevOutResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of GetTxSpendingPrevOutResult items.
-	var results []*btcjson.GetTxSpendingPrevOutResult
-
-	err = json.Unmarshal(response, &results)
-	if err != nil {
-		return nil, err
+	for i, item := range items {
+		if _, err := decodeChainHash(item.Txid); err != nil {
+			return nil, fmt.Errorf("outpoint %d: %w", i, err)
+		}
+		if item.SpendingTxid != "" {
+			if _, err := decodeChainHash(item.SpendingTxid); err != nil {
+				return nil, fmt.Errorf("spending transaction %d: %w", i, err)
+			}
+		}
 	}
-
-	return results, nil
+	return items, nil
 }
 
 // GetTxSpendingPrevOutAsync returns an instance of a type that can be used to

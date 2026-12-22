@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sync"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -21,12 +20,6 @@ import (
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
-)
-
-var (
-	btcctlBuildOnce sync.Once
-	btcctlBinary    string
-	btcctlBuildErr  error
 )
 
 func TestBTCCTLSmoke(t *testing.T) {
@@ -127,27 +120,17 @@ func TestBTCCTLSmoke(t *testing.T) {
 func buildBTCCTLBinary(t *testing.T) string {
 	t.Helper()
 
-	btcctlBuildOnce.Do(func() {
-		repoRoot := repoRootFromIntegration(t)
-		outputPath := filepath.Join(t.TempDir(), "btcctl")
-		if runtime.GOOS == "windows" {
-			outputPath += ".exe"
-		}
-
-		cmd := exec.Command("go", "build", "-o", outputPath, "./cmd/btcctl")
-		cmd.Dir = repoRoot
-		output, err := cmd.CombinedOutput()
-		if err != nil {
-			btcctlBuildErr = err
-			btcctlBuildErr = execBuildError(err, output)
-			return
-		}
-
-		btcctlBinary = outputPath
-	})
-
-	require.NoError(t, btcctlBuildErr)
-	return btcctlBinary
+	// t.TempDir is removed after this invocation. A process-wide cache
+	// would point to a deleted binary on the next run with -count.
+	outputPath := filepath.Join(t.TempDir(), "btcctl")
+	if runtime.GOOS == "windows" {
+		outputPath += ".exe"
+	}
+	cmd := exec.Command("go", "build", "-o", outputPath, "./cmd/btcctl")
+	cmd.Dir = repoRootFromIntegration(t)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build btcctl: %s", output)
+	return outputPath
 }
 
 func runCLI(t *testing.T, binary string, args ...string) string {
@@ -169,22 +152,6 @@ func repoRootFromIntegration(t *testing.T) string {
 	_, err = os.Stat(filepath.Join(root, "go.mod"))
 	require.NoError(t, err)
 	return root
-}
-
-func execBuildError(err error, output []byte) error {
-	if len(output) == 0 {
-		return err
-	}
-	return &cliBuildError{cause: err, output: string(output)}
-}
-
-type cliBuildError struct {
-	cause  error
-	output string
-}
-
-func (e *cliBuildError) Error() string {
-	return e.cause.Error() + ": " + e.output
 }
 
 func jsonUint(v uint32) string {

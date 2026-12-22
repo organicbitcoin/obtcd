@@ -5,7 +5,7 @@
 package rpcclient
 
 import (
-	"encoding/json"
+	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
 )
@@ -104,19 +104,16 @@ type FutureGetAddedNodeInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about manually added (persistent) peers.
 func (r FutureGetAddedNodeInfoResult) Receive() ([]btcjson.GetAddedNodeInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
+	return receiveValues[btcjson.GetAddedNodeInfoResult](r)
+}
 
-	// Unmarshal as an array of getaddednodeinfo result objects.
-	var nodeInfo []btcjson.GetAddedNodeInfoResult
-	err = json.Unmarshal(res, &nodeInfo)
-	if err != nil {
-		return nil, err
+// An explicit empty string selects a peer with an empty host. Omit
+// the optional argument when asking the server for all added nodes.
+func addedNodeFilter(peer string) *string {
+	if peer == "" {
+		return nil
 	}
-
-	return nodeInfo, nil
+	return &peer
 }
 
 // GetAddedNodeInfoAsync returns an instance of a type that can be used to get
@@ -125,11 +122,12 @@ func (r FutureGetAddedNodeInfoResult) Receive() ([]btcjson.GetAddedNodeInfoResul
 //
 // See GetAddedNodeInfo for the blocking version and more details.
 func (c *Client) GetAddedNodeInfoAsync(peer string) FutureGetAddedNodeInfoResult {
-	cmd := btcjson.NewGetAddedNodeInfoCmd(true, &peer)
+	cmd := btcjson.NewGetAddedNodeInfoCmd(true, addedNodeFilter(peer))
 	return c.SendCmd(cmd)
 }
 
 // GetAddedNodeInfo returns information about manually added (persistent) peers.
+// Pass an empty string to list all added peers.
 //
 // See GetAddedNodeInfoNoDNS to retrieve only a list of the added (persistent)
 // peers.
@@ -144,19 +142,7 @@ type FutureGetAddedNodeInfoNoDNSResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // manually added (persistent) peers.
 func (r FutureGetAddedNodeInfoNoDNSResult) Receive() ([]string, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of strings.
-	var nodes []string
-	err = json.Unmarshal(res, &nodes)
-	if err != nil {
-		return nil, err
-	}
-
-	return nodes, nil
+	return receiveValues[string](r)
 }
 
 // GetAddedNodeInfoNoDNSAsync returns an instance of a type that can be used to
@@ -165,11 +151,12 @@ func (r FutureGetAddedNodeInfoNoDNSResult) Receive() ([]string, error) {
 //
 // See GetAddedNodeInfoNoDNS for the blocking version and more details.
 func (c *Client) GetAddedNodeInfoNoDNSAsync(peer string) FutureGetAddedNodeInfoNoDNSResult {
-	cmd := btcjson.NewGetAddedNodeInfoCmd(false, &peer)
+	cmd := btcjson.NewGetAddedNodeInfoCmd(false, addedNodeFilter(peer))
 	return c.SendCmd(cmd)
 }
 
 // GetAddedNodeInfoNoDNS returns a list of manually added (persistent) peers.
+// Pass an empty string to list all added peers.
 // This works by setting the dns flag to false in the underlying RPC.
 //
 // See GetAddedNodeInfo to obtain more information about each added (persistent)
@@ -185,18 +172,13 @@ type FutureGetConnectionCountResult chan *Response
 // Receive waits for the Response promised by the future and returns the number
 // of active connections to other peers.
 func (r FutureGetConnectionCountResult) Receive() (int64, error) {
-	res, err := ReceiveFuture(r)
+	count, err := receiveJSON[int64](r)
 	if err != nil {
 		return 0, err
 	}
-
-	// Unmarshal result as an int64.
-	var count int64
-	err = json.Unmarshal(res, &count)
-	if err != nil {
-		return 0, err
+	if count < 0 {
+		return 0, fmt.Errorf("negative connection count")
 	}
-
 	return count, nil
 }
 
@@ -251,19 +233,7 @@ type FutureGetNetworkInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns data about
 // the current network.
 func (r FutureGetNetworkInfoResult) Receive() (*btcjson.GetNetworkInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of getpeerinfo result objects.
-	var networkInfo btcjson.GetNetworkInfoResult
-	err = json.Unmarshal(res, &networkInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return &networkInfo, nil
+	return receiveJSON[*btcjson.GetNetworkInfoResult](r)
 }
 
 // GetNetworkInfoAsync returns an instance of a type that can be used to get the
@@ -288,19 +258,7 @@ type FutureGetNodeAddressesResult chan *Response
 // Receive waits for the Response promised by the future and returns data about
 // known node addresses.
 func (r FutureGetNodeAddressesResult) Receive() ([]btcjson.GetNodeAddressesResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of getnodeaddresses result objects.
-	var nodeAddresses []btcjson.GetNodeAddressesResult
-	err = json.Unmarshal(res, &nodeAddresses)
-	if err != nil {
-		return nil, err
-	}
-
-	return nodeAddresses, nil
+	return receiveValues[btcjson.GetNodeAddressesResult](r)
 }
 
 // GetNodeAddressesAsync returns an instance of a type that can be used to get the
@@ -325,19 +283,7 @@ type FutureGetPeerInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns  data about
 // each connected network peer.
 func (r FutureGetPeerInfoResult) Receive() ([]btcjson.GetPeerInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an array of getpeerinfo result objects.
-	var peerInfo []btcjson.GetPeerInfoResult
-	err = json.Unmarshal(res, &peerInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return peerInfo, nil
+	return receiveValues[btcjson.GetPeerInfoResult](r)
 }
 
 // GetPeerInfoAsync returns an instance of a type that can be used to get the
@@ -362,19 +308,7 @@ type FutureGetNetTotalsResult chan *Response
 // Receive waits for the Response promised by the future and returns network
 // traffic statistics.
 func (r FutureGetNetTotalsResult) Receive() (*btcjson.GetNetTotalsResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a getnettotals result object.
-	var totals btcjson.GetNetTotalsResult
-	err = json.Unmarshal(res, &totals)
-	if err != nil {
-		return nil, err
-	}
-
-	return &totals, nil
+	return receiveJSON[*btcjson.GetNetTotalsResult](r, "totalbytesrecv", "totalbytessent", "timemillis")
 }
 
 // GetNetTotalsAsync returns an instance of a type that can be used to get the

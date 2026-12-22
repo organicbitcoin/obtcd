@@ -67,6 +67,11 @@ func TestBatchIncompleteReplies(t *testing.T) {
 		{"duplicate second", `[{"id":1,"result":1},{"id":2,"result":2},{"id":2,"result":3}]`, true},
 		{"unknown second", `[{"id":1,"result":1},{"id":999,"result":2}]`, true},
 		{"empty second", `[{"id":1,"result":1},{"id":2}]`, true},
+		{"missing id", `[{"id":1,"result":1},{"result":3}]`, true},
+		{"unusable member", `[false,{"id":1,"result":1}]`, true},
+		{"malformed id", `[{"id":1,"result":1},{"id":"2","result":3}]`, true},
+		{"invalid error field", `[{"id":2,"error":"invalid"},{"id":1,"result":1}]`, true},
+		{"malformed duplicate", `[{"id":1,"result":1},{"id":2,"result":9},{"id":2,"error":"invalid"}]`, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := newPostClient(t, true, func(*http.Request) (*http.Response, error) {
@@ -259,7 +264,7 @@ func TestBatchVersionProbe(t *testing.T) {
 		case "getinfo":
 			return postResponse(`{"error":{"code":-32601,"message":"method not found"}}`), nil
 		case "getnetworkinfo":
-			return postResponse(`{"result":{"subversion":"/Satoshi:25.0.0/"}}`), nil
+			return postResponse(fmt.Sprintf(`{"id":%v,"result":{"subversion":"/Satoshi:25.0.0/"}}`, probe.ID)), nil
 		default:
 			return nil, errors.New("unexpected probe")
 		}
@@ -277,4 +282,109 @@ func TestBatchVersionProbe(t *testing.T) {
 	}()
 	require.NoError(t, awaitRPC(t, done))
 	require.ErrorIs(t, client.Send(), ErrEmptyBatch)
+}
+
+func TestBatchHTTPStatus(t *testing.T) {
+	for _, test := range []struct {
+		status   int
+		body     string
+		rpcError bool
+	}{
+		{503, `[{"id":1,"result":88}]`, false},
+		{502, `{"id":1,"result":88}`, false},
+		{400, `{"id":null,"error":{"code":-32700,"message":"parse error"}}`, true},
+		{200, `{"id":null,"error":{"code":-32600,"message":"invalid batch"}}`, true},
+	} {
+		t.Run(fmt.Sprint(test.status), func(t *testing.T) {
+			calls := 0
+			client := newPostClient(t, true, func(*http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					reply := postResponse(test.body)
+					reply.StatusCode = test.status
+					return reply, nil
+				}
+				return postResponse(`[{"id":3,"result":91}]`), nil
+			})
+			first := client.GetBlockCountAsync()
+			sendErr := client.Send()
+			count, err := first.Receive()
+			require.Error(t, sendErr)
+			require.Error(t, err)
+			require.Zero(t, count)
+			if test.rpcError {
+				var rpcErr *btcjson.RPCError
+				require.ErrorAs(t, sendErr, &rpcErr)
+				require.ErrorIs(t, err, rpcErr)
+			} else {
+				require.ErrorContains(t, err, fmt.Sprintf("status code: %d", test.status))
+			}
+			next := client.GetBlockCountAsync()
+			require.NoError(t, client.Send())
+			height, err := next.Receive()
+			require.NoError(t, err)
+			require.EqualValues(t, 91, height)
+		})
+	}
+}
+
+func TestBatchHTTPStructuredErrors(t *testing.T) {
+	client := newPostClient(t, true, func(*http.Request) (*http.Response, error) {
+		resp := postResponse(`[
+			{"id":2,"error":{"code":-8,"message":"invalid height"}},
+			{"id":1,"error":{"code":-1,"message":"unavailable"}}
+		]`)
+		resp.StatusCode = http.StatusInternalServerError
+		return resp, nil
+	})
+	count := client.GetBlockCountAsync()
+	hash := client.GetBlockHashAsync(-1)
+	require.NoError(t, client.Send())
+	var rpcErr *btcjson.RPCError
+	_, err := count.Receive()
+	require.ErrorAs(t, err, &rpcErr)
+	require.EqualValues(t, -1, rpcErr.Code)
+	_, err = hash.Receive()
+	require.ErrorAs(t, err, &rpcErr)
+	require.EqualValues(t, -8, rpcErr.Code)
+}
+
+// A malformed ID must not be interpreted as the zero value and make an
+// otherwise unambiguous numeric ID 0 look duplicated.
+func TestBatchExplicitZeroID(t *testing.T) {
+	for _, invalid := range []string{`null`, `"0"`, `0.5`, `-1`, `18446744073709551616`} {
+		replies := map[uint64]*Response{0: nil}
+		body := fmt.Sprintf(`[{"id":%s,"result":5},{"id":0,"result":7}]`, invalid)
+		require.Error(t, decodeBatch([]byte(body), replies))
+		require.NotNil(t, replies[0])
+		require.NoError(t, replies[0].err)
+		require.Equal(t, "7", string(replies[0].result))
+	}
+}
+
+func TestBulkReplyIDs(t *testing.T) {
+	future := FutureGetBulkResult(snapshotResult(`[
+		{"id":18446744073709551615,"result":7},
+		{"id":0,"result":null},
+		{"id":9,"error":{"code":-8,"message":"invalid"}}
+	]`))
+	got, err := future.Receive()
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, float64(7), got[^uint64(0)].Result)
+	require.Nil(t, got[0].Result)
+	require.EqualValues(t, -8, got[9].Error.Code)
+	empty, err := FutureGetBulkResult(snapshotResult(`[]`)).Receive()
+	require.NoError(t, err)
+	require.NotNil(t, empty)
+	require.Empty(t, empty)
+	for _, raw := range []string{
+		`null`, `{}`, `[null]`, `[{"result":1}]`, `[{"id":null,"result":1}]`,
+		`[{"id":"1","result":1}]`, `[{"id":0}]`, `[{"id":1,"result":1e500}]`,
+		`[{"id":1,"result":true},{"id":1,"error":{"code":-1,"message":"failed"}}]`,
+	} {
+		got, err := FutureGetBulkResult(snapshotResult(raw)).Receive()
+		require.Error(t, err, raw)
+		require.Nil(t, got)
+	}
 }

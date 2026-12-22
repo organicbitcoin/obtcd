@@ -15,7 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -28,8 +28,8 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/go-socks/socks"
 	"github.com/btcsuite/websocket"
+	"golang.org/x/net/proxy"
 )
 
 var (
@@ -50,10 +50,9 @@ var (
 	ErrClientNotConnected = errors.New("the client was never connected")
 
 	// ErrClientDisconnect is an error to describe the condition where the
-	// client has been disconnected from the RPC server.  When the
-	// DisableAutoReconnect option is not set, any outstanding futures
-	// when a client disconnect occurs will return this error as will
-	// any new requests.
+	// client has been disconnected from the RPC server. Outstanding
+	// requests return it if automatic reconnect is disabled or if the
+	// command cannot be replayed after a disconnect.
 	ErrClientDisconnect = errors.New("the client has been disconnected")
 
 	// ErrClientShutdown is an error to describe the condition where the
@@ -105,10 +104,14 @@ const (
 type jsonRequest struct {
 	id             uint64
 	method         string
-	cmd            interface{}
+	onAck          func(*notificationState)
 	marshalledJSON []byte
 	responseChan   chan *Response
-	isBatch        bool // HTTP envelope containing multiple RPCs
+	replyContext
+	isBatch          bool // HTTP envelope containing multiple RPCs
+	noReplay         bool // may allocate new resources or repeat a payment
+	restore          bool // connection-specific subscription restoration
+	failOnDisconnect bool // set under requestLock when a non-repeatable write begins
 }
 
 // Client represents a Bitcoin RPC client which allows easy access to the
@@ -133,32 +136,27 @@ type Client struct {
 	// and is used for many wallet methods.
 	chainParams *chaincfg.Params
 
-	// wsConn is the underlying websocket connection when not in HTTP POST
-	// mode.
-	wsConn *websocket.Conn
-
 	// httpClient is the underlying HTTP client to use when running in HTTP
 	// POST mode.
 	httpClient *http.Client
+	postURL    string
 
-	// backendVersion is the version of the backend the client is currently
-	// connected to. This should be retrieved through GetVersion.
-	backendVersionMu sync.Mutex
-	backendVersion   BackendVersion
+	// The version cache belongs to one connection. Only version probes
+	// acquire backendVersionMu, never the reconnect handler.
+	backendVersionMu    sync.Mutex
+	backendVersion      BackendVersion
+	backendVersionEpoch uint64
 
-	// mtx is a mutex to protect access to connection related fields.
-	mtx sync.Mutex
-
-	// disconnected indicated whether or not the server is disconnected.
-	disconnected bool
+	// requestLock protects the socket and pending requests together. A
+	// caller either uses the current socket or joins the next replay.
+	ws            *wsConnection
+	wsEpoch       uint64
+	connectedOnce bool
+	connecting    bool
 
 	// Batch clients keep unsent commands in requestList. Each Send
 	// detaches the current list so later requests form a new batch.
 	batch bool
-
-	// retryCount holds the number of times the client has tried to
-	// reconnect to the RPC server.
-	retryCount int64
 
 	// requestLock protects outstanding commands. Only WebSocket replies
 	// need the shared lookup by ID. HTTP batches match replies locally.
@@ -172,12 +170,9 @@ type Client struct {
 	ntfnState     *notificationState
 
 	// Networking infrastructure.
-	sendChan        chan []byte
-	sendPostChan    chan *jsonRequest
-	connEstablished chan struct{}
-	disconnect      chan struct{}
-	ctx             context.Context
-	cancel          context.CancelFunc
+	sendPostChan chan *jsonRequest
+	ctx          context.Context
+	cancel       context.CancelFunc
 
 	// postMu serializes enqueueing with closure of sendPostChan. Shutdown
 	// cancels ctx first so a sender blocked on a full queue can exit.
@@ -195,27 +190,35 @@ func (c *Client) NextID() uint64 {
 	return atomic.AddUint64(&c.id, 1)
 }
 
-// addRequest associates the passed jsonRequest with its id.  This allows the
-// response from the remote server to be unmarshalled to the appropriate type
-// and sent to the specified channel when it is received.
-//
-// If the client has already begun shutting down, ErrClientShutdown is returned
-// and the request is not added.
-//
-// This function is safe for concurrent access.
-func (c *Client) addRequest(jReq *jsonRequest) error {
+// addRequest tracks the command and selects its socket atomically. A nil
+// socket with no error leaves the command queued for a batch or reconnect.
+func (c *Client) addRequest(req *jsonRequest) (*wsConnection, error) {
 	c.requestLock.Lock()
 	defer c.requestLock.Unlock()
 
 	if c.ctx.Err() != nil {
-		return ErrClientShutdown
+		return nil, ErrClientShutdown
+	}
+	if c.batch {
+		c.requestList.PushBack(req)
+		return nil, nil
+	}
+	if !c.connectedOnce {
+		return nil, ErrClientNotConnected
+	}
+	if req.restore && c.ws == nil {
+		return nil, ErrClientDisconnect
 	}
 
-	element := c.requestList.PushBack(jReq)
-	if !c.batch {
-		c.requestMap[jReq.id] = element
+	c.requestMap[req.id] = c.requestList.PushBack(req)
+	if c.ws != nil && c.ws.replayTail != nil {
+		c.ws.replayTail = append(c.ws.replayTail, req)
+		return nil, nil
 	}
-	return nil
+	if c.ws != nil && (c.ws.restored || req.restore) {
+		return c.ws, nil
+	}
+	return nil, nil
 }
 
 // removeRequest returns and removes the jsonRequest which contains the response
@@ -246,69 +249,40 @@ func (c *Client) removeAllRequests() {
 	c.requestList.Init()
 }
 
-// trackRegisteredNtfns examines the passed command to see if it is one of
-// the notification commands and updates the notification state that is used
-// to automatically re-establish registered notifications on reconnects.
-func (c *Client) trackRegisteredNtfns(cmd interface{}) {
-	// Nothing to do if the caller is not interested in notifications.
-	if c.ntfnHandlers == nil {
-		return
-	}
-
-	c.ntfnStateLock.Lock()
-	defer c.ntfnStateLock.Unlock()
-
-	switch bcmd := cmd.(type) {
-	case *btcjson.NotifyBlocksCmd:
-		c.ntfnState.notifyBlocks = true
-
-	case *btcjson.NotifyNewTransactionsCmd:
-		if bcmd.Verbose != nil && *bcmd.Verbose {
-			c.ntfnState.notifyNewTxVerbose = true
-		} else {
-			c.ntfnState.notifyNewTx = true
-
-		}
-
-	case *btcjson.NotifySpentCmd:
-		for _, op := range bcmd.OutPoints {
-			c.ntfnState.notifySpent[op] = struct{}{}
-		}
-
-	case *btcjson.NotifyReceivedCmd:
-		for _, addr := range bcmd.Addresses {
-			c.ntfnState.notifyReceived[addr] = struct{}{}
-		}
-	}
-}
-
-// FutureGetBulkResult waits for the responses promised by the future
-// and returns them in a channel
+// FutureGetBulkResult is the legacy untyped bulk response API.
 type FutureGetBulkResult chan *Response
 
-// Receive waits for the response promised by the future and returns an map
-// of results by request id
+// Receive returns a map keyed by request ID. This API has no caller-provided
+// ID set, so a missing or ambiguous key invalidates the entire map.
 func (r FutureGetBulkResult) Receive() (BulkResult, error) {
-	m := make(BulkResult)
-	res, err := ReceiveFuture(r)
+	replies, err := receiveJSON[[]rpcReply](r)
 	if err != nil {
 		return nil, err
 	}
-	var arr []IndividualBulkResult
-	err = json.Unmarshal(res, &arr)
-	if err != nil {
-		return nil, err
+	results := make(BulkResult, len(replies))
+	for i, reply := range replies {
+		if reply.ID == nil {
+			return nil, fmt.Errorf("missing bulk response id at index %d", i)
+		}
+		id := *reply.ID
+		if _, ok := results[id]; ok {
+			return nil, fmt.Errorf("duplicate bulk response id %d", id)
+		}
+		entry := IndividualBulkResult{Id: id, Error: reply.Error}
+		if reply.Result != nil {
+			// Keep the legacy interface{} representation for callers.
+			if err := json.Unmarshal(reply.Result, &entry.Result); err != nil {
+				return nil, fmt.Errorf("bulk result for id %d: %w", id, err)
+			}
+		} else if reply.Error == nil {
+			return nil, fmt.Errorf("empty bulk response for id %d", id)
+		}
+		results[id] = entry
 	}
-
-	for _, results := range arr {
-		m[results.Id] = results
-	}
-
-	return m, nil
+	return results, nil
 }
 
-// IndividualBulkResult represents one result
-// from a bulk json rpc api
+// IndividualBulkResult represents one result from the bulk RPC API.
 type IndividualBulkResult struct {
 	Result interface{}       `json:"result"`
 	Error  *btcjson.RPCError `json:"error"`
@@ -323,7 +297,7 @@ type BulkResult = map[uint64]IndividualBulkResult
 // the embedded ID (from the response) is nil.  Otherwise, it is a
 // response.
 type inMessage struct {
-	ID *float64 `json:"id"`
+	ID *uint64 `json:"id"`
 	*rawNotification
 	*rawResponse
 }
@@ -341,11 +315,30 @@ type rawResponse struct {
 	Error  *btcjson.RPCError `json:"error"`
 }
 
+type rpcReply struct {
+	ID *uint64 `json:"id"`
+	rawResponse
+}
+
 // Response is the raw bytes of a JSON-RPC result, or the error if the response
 // error object was non-null.
 type Response struct {
 	result []byte
 	err    error
+	replyContext
+}
+
+// Channel-backed futures cannot store request parameters themselves.
+// Keep the values needed for typed decoding independent of transport and
+// reply order. Raw requests continue to receive the original JSON.
+type replyContext struct {
+	requestedHash string
+	proposal      bool
+}
+
+func (r *jsonRequest) deliver(response *Response) {
+	response.replyContext = r.replyContext
+	r.responseChan <- response
 }
 
 // result checks whether the unmarshaled response contains a non-nil error,
@@ -368,8 +361,13 @@ func (c *Client) handleMessage(msg []byte) {
 	in.rawNotification = new(rawNotification)
 	err := json.Unmarshal(msg, &in)
 	if err != nil {
-		log.Warnf("Remote server sent invalid message: %v", err)
-		return
+		// If the ID is valid we can still fail that one future. Leaving
+		// it queued could hang a caller or retry it on the next socket.
+		in.ID = decodeReplyID(msg)
+		if in.ID == nil {
+			log.Warnf("Remote server sent invalid message: %v", err)
+			return
+		}
 	}
 
 	// JSON-RPC 1.0 notifications are requests with a null id.
@@ -395,18 +393,7 @@ func (c *Client) handleMessage(msg []byte) {
 		return
 	}
 
-	// ensure that in.ID can be converted to an integer without loss of precision
-	if *in.ID < 0 || *in.ID != math.Trunc(*in.ID) {
-		log.Warn("Malformed response: invalid identifier")
-		return
-	}
-
-	if in.rawResponse == nil {
-		log.Warn("Malformed response: missing result and error")
-		return
-	}
-
-	id := uint64(*in.ID)
+	id := *in.ID
 	log.Tracef("Received response for id %d (result %s)", id, in.Result)
 	request := c.removeRequest(id)
 
@@ -417,14 +404,21 @@ func (c *Client) handleMessage(msg []byte) {
 		return
 	}
 
-	// Since the command was successful, examine it to see if it's a
-	// notification, and if is, add it to the notification state so it
-	// can automatically be re-established on reconnect.
-	c.trackRegisteredNtfns(request.cmd)
-
-	// Deliver the response.
-	result, err := in.rawResponse.result()
-	request.responseChan <- &Response{result: result, err: err}
+	var result []byte
+	if err != nil {
+		err = fmt.Errorf("invalid websocket RPC response for id %d: %w", id, err)
+	} else {
+		result, err = in.result()
+		if err == nil && result == nil {
+			err = errors.New("missing websocket RPC result")
+		}
+	}
+	if err == nil && request.onAck != nil {
+		c.ntfnStateLock.Lock()
+		request.onAck(c.ntfnState)
+		c.ntfnStateLock.Unlock()
+	}
+	request.deliver(&Response{result: result, err: err})
 }
 
 // shouldLogReadError returns whether or not the passed error, which is expected
@@ -449,318 +443,35 @@ func (c *Client) shouldLogReadError(err error) bool {
 	return true
 }
 
-// wsInHandler handles all incoming messages for the websocket connection
-// associated with the client.  It must be run as a goroutine.
-func (c *Client) wsInHandler() {
-out:
-	for {
-		// Break out of the loop once the shutdown channel has been
-		// closed.  Use a non-blocking select here so we fall through
-		// otherwise.
-		select {
-		case <-c.ctx.Done():
-			break out
-		default:
-		}
-
-		_, msg, err := c.wsConn.ReadMessage()
-		if err != nil {
-			// Log the error if it's not due to disconnecting.
-			if c.shouldLogReadError(err) {
-				log.Errorf("Websocket receive error from "+
-					"%s: %v", c.config.Host, err)
-			}
-			break out
-		}
-		c.handleMessage(msg)
+// noAutomaticReplay covers commands where executing the same arguments
+// twice can create additional payments, reserve more resources, or generate
+// more blocks. This policy applies equally to typed and raw RPC calls.
+// Custom methods retain their existing retry behavior.
+func noAutomaticReplay(method string) bool {
+	switch method {
+	case "generate", "generatetoaddress",
+		"getnewaddress", "getrawchangeaddress",
+		"move", "sendfrom", "sendmany", "sendtoaddress",
+		"fundrawtransaction", "walletcreatefundedpsbt":
+		return true
 	}
-
-	// Ensure the connection is closed.
-	c.Disconnect()
-	c.wg.Done()
-	log.Tracef("RPC client input handler done for %s", c.config.Host)
+	return false
 }
 
-// disconnectChan returns a copy of the current disconnect channel.  The channel
-// is read protected by the client mutex, and is safe to call while the channel
-// is being reassigned during a reconnect.
-func (c *Client) disconnectChan() <-chan struct{} {
-	c.mtx.Lock()
-	ch := c.disconnect
-	c.mtx.Unlock()
-	return ch
-}
-
-// wsOutHandler handles all outgoing messages for the websocket connection.  It
-// uses a buffered channel to serialize output messages while allowing the
-// sender to continue running asynchronously.  It must be run as a goroutine.
-func (c *Client) wsOutHandler() {
-out:
-	for {
-		// Send any messages ready for send until the client is
-		// disconnected closed.
-		select {
-		case msg := <-c.sendChan:
-			err := c.wsConn.WriteMessage(websocket.TextMessage, msg)
-			if err != nil {
-				c.Disconnect()
-				break out
-			}
-
-		case <-c.disconnectChan():
-			break out
-		}
-	}
-
-	// Drain any channels before exiting so nothing is left waiting around
-	// to send.
-cleanup:
-	for {
-		select {
-		case <-c.sendChan:
-		default:
-			break cleanup
-		}
-	}
-	c.wg.Done()
-	log.Tracef("RPC client output handler done for %s", c.config.Host)
-}
-
-// sendMessage sends the passed JSON to the connected server using the
-// websocket connection.  It is backed by a buffered channel, so it will not
-// block until the send channel is full.
-func (c *Client) sendMessage(marshalledJSON []byte) {
-	// Don't send the message if disconnected.
-	select {
-	case c.sendChan <- marshalledJSON:
-	case <-c.disconnectChan():
-		return
-	}
-}
-
-// reregisterNtfns creates and sends commands needed to re-establish the current
-// notification state associated with the client.  It should only be called on
-// on reconnect by the resendRequests function.
-func (c *Client) reregisterNtfns() error {
-	// Nothing to do if the caller is not interested in notifications.
-	if c.ntfnHandlers == nil {
-		return nil
-	}
-
-	// In order to avoid holding the lock on the notification state for the
-	// entire time of the potentially long running RPCs issued below, make a
-	// copy of it and work from that.
-	//
-	// Also, other commands will be running concurrently which could modify
-	// the notification state (while not under the lock of course) which
-	// also register it with the remote RPC server, so this prevents double
-	// registrations.
-	c.ntfnStateLock.Lock()
-	stateCopy := c.ntfnState.Copy()
-	c.ntfnStateLock.Unlock()
-
-	// Reregister notifyblocks if needed.
-	if stateCopy.notifyBlocks {
-		log.Debugf("Reregistering [notifyblocks]")
-		if err := c.NotifyBlocks(); err != nil {
-			return err
-		}
-	}
-
-	// Reregister notifynewtransactions if needed.
-	if stateCopy.notifyNewTx || stateCopy.notifyNewTxVerbose {
-		log.Debugf("Reregistering [notifynewtransactions] (verbose=%v)",
-			stateCopy.notifyNewTxVerbose)
-		err := c.NotifyNewTransactions(stateCopy.notifyNewTxVerbose)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Reregister the combination of all previously registered notifyspent
-	// outpoints in one command if needed.
-	nslen := len(stateCopy.notifySpent)
-	if nslen > 0 {
-		outpoints := make([]btcjson.OutPoint, 0, nslen)
-		for op := range stateCopy.notifySpent {
-			outpoints = append(outpoints, op)
-		}
-		log.Debugf("Reregistering [notifyspent] outpoints: %v", outpoints)
-		if err := c.notifySpentInternal(outpoints).Receive(); err != nil {
-			return err
-		}
-	}
-
-	// Reregister the combination of all previously registered
-	// notifyreceived addresses in one command if needed.
-	nrlen := len(stateCopy.notifyReceived)
-	if nrlen > 0 {
-		addresses := make([]string, 0, nrlen)
-		for addr := range stateCopy.notifyReceived {
-			addresses = append(addresses, addr)
-		}
-		log.Debugf("Reregistering [notifyreceived] addresses: %v", addresses)
-		if err := c.notifyReceivedInternal(addresses).Receive(); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// ignoreResends is a set of all methods for requests that are "long running"
-// are not be reissued by the client on reconnect.
-var ignoreResends = map[string]struct{}{
-	"rescan": {},
-}
-
-// resendRequests resends any requests that had not completed when the client
-// disconnected.  It is intended to be called once the client has reconnected as
-// a separate goroutine.
-func (c *Client) resendRequests() {
-	// Set the notification state back up.  If anything goes wrong,
-	// disconnect the client.
-	if err := c.reregisterNtfns(); err != nil {
-		log.Warnf("Unable to re-establish notification state: %v", err)
-		c.Disconnect()
-		return
-	}
-
-	// Since it's possible to block on send and more requests might be
-	// added by the caller while resending, make a copy of all of the
-	// requests that need to be resent now and work from the copy.  This
-	// also allows the lock to be released quickly.
-	c.requestLock.Lock()
-	resendReqs := make([]*jsonRequest, 0, c.requestList.Len())
-	var nextElem *list.Element
-	for e := c.requestList.Front(); e != nil; e = nextElem {
-		nextElem = e.Next()
-
-		jReq := e.Value.(*jsonRequest)
-		if _, ok := ignoreResends[jReq.method]; ok {
-			// If a request is not sent on reconnect, remove it
-			// from the request structures, since no reply is
-			// expected.
-			delete(c.requestMap, jReq.id)
-			c.requestList.Remove(e)
-		} else {
-			resendReqs = append(resendReqs, jReq)
-		}
-	}
-	c.requestLock.Unlock()
-
-	for _, jReq := range resendReqs {
-		// Stop resending commands if the client disconnected again
-		// since the next reconnect will handle them.
-		if c.Disconnected() {
-			return
-		}
-
-		log.Tracef("Sending command [%s] with id %d", jReq.method,
-			jReq.id)
-		c.sendMessage(jReq.marshalledJSON)
-	}
-}
-
-// wsReconnectHandler listens for client disconnects and automatically tries
-// to reconnect with retry interval that scales based on the number of retries.
-// It also resends any commands that had not completed when the client
-// disconnected so the disconnect/reconnect process is largely transparent to
-// the caller.  This function is not run when the DisableAutoReconnect config
-// options is set.
-//
-// This function must be run as a goroutine.
-func (c *Client) wsReconnectHandler() {
-out:
-	for {
-		select {
-		case <-c.disconnect:
-			// On disconnect, fallthrough to reestablish the
-			// connection.
-
-		case <-c.ctx.Done():
-			break out
-		}
-
-	reconnect:
-		for {
-			select {
-			case <-c.ctx.Done():
-				break out
-			default:
-			}
-
-			wsConn, err := dial(c.config)
-			if err != nil {
-				c.retryCount++
-				log.Infof("Failed to connect to %s: %v",
-					c.config.Host, err)
-
-				// Scale the retry interval by the number of
-				// retries so there is a backoff up to a max
-				// of 1 minute.
-				scaledInterval := connectionRetryInterval.Nanoseconds() * c.retryCount
-				scaledDuration := time.Duration(scaledInterval)
-				if scaledDuration > time.Minute {
-					scaledDuration = time.Minute
-				}
-				log.Infof("Retrying connection to %s in "+
-					"%s", c.config.Host, scaledDuration)
-				time.Sleep(scaledDuration)
-				continue reconnect
-			}
-
-			log.Infof("Reestablished connection to RPC server %s",
-				c.config.Host)
-
-			// Reset the version in case the backend was
-			// disconnected due to an upgrade.
-			c.backendVersionMu.Lock()
-			c.backendVersion = nil
-			c.backendVersionMu.Unlock()
-
-			// Reset the connection state and signal the reconnect
-			// has happened.
-			c.mtx.Lock()
-			c.wsConn = wsConn
-			c.retryCount = 0
-
-			c.disconnect = make(chan struct{})
-			c.disconnected = false
-			c.mtx.Unlock()
-
-			// Start processing input and output for the
-			// new connection.
-			c.start()
-
-			// Reissue pending requests in another goroutine since
-			// the send can block.
-			go c.resendRequests()
-
-			// Break out of the reconnect loop back to wait for
-			// disconnect again.
-			break reconnect
-		}
-	}
-	c.wg.Done()
-	log.Tracef("RPC client reconnect handler done for %s", c.config.Host)
-}
-
-// sendPost sends one HTTP request, retrying transport failures until the
-// client shuts down or the retry limit is reached.
+// sendPost retries eligible requests on transport failures until shutdown
+// or the retry limit. A missing reply does not tell us if the node ran it.
 func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
-	httpURL, err := c.config.httpURL()
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse address %w", err)
-	}
-
 	const tries = 10
 	var httpResponse *http.Response
 	for i := 0; i < tries; i++ {
 		body := bytes.NewReader(jReq.marshalledJSON)
-		httpReq, err := http.NewRequestWithContext(c.ctx, "POST", httpURL, body)
+		httpReq, err := http.NewRequestWithContext(c.ctx, "POST", c.postURL, body)
 		if err != nil {
 			return nil, err
+		}
+		if jReq.noReplay {
+			// Also prevent net/http from re-posting the body on 307/308.
+			httpReq.GetBody = nil
 		}
 		httpReq.Close = true
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -778,7 +489,7 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		if err == nil {
 			break
 		}
-		if i == tries-1 {
+		if jReq.noReplay || i == tries-1 {
 			return nil, err
 		}
 
@@ -798,17 +509,51 @@ func (c *Client) sendPost(jReq *jsonRequest) ([]byte, error) {
 		return nil, fmt.Errorf("error reading json reply: %w", err)
 	}
 
-	var resp rawResponse
+	var resp rpcReply
+	ok := httpResponse.StatusCode >= 200 && httpResponse.StatusCode < 300
 	if jReq.isBatch {
-		if json.Valid(respBytes) {
-			return respBytes, nil
+		body := bytes.TrimSpace(respBytes)
+		if len(body) > 0 && body[0] == '[' {
+			// A failed transport status cannot certify successful results.
+			// Preserve per-request RPC errors from error-only batches.
+			if ok || batchErrorsOnly(body) {
+				return body, nil
+			}
+		} else if json.Unmarshal(body, &resp) == nil && resp.ID == nil && resp.Error != nil {
+			// A single unattributed RPC error rejects the entire batch.
+			return nil, resp.Error
 		}
-	} else if err := json.Unmarshal(respBytes, &resp); err == nil &&
-		(resp.Result != nil || resp.Error != nil) {
-		return resp.result()
+	} else if err := json.Unmarshal(respBytes, &resp); err == nil {
+		if resp.ID != nil && *resp.ID != jReq.id {
+			return nil, fmt.Errorf("unexpected RPC response id %d, want %d", *resp.ID, jReq.id)
+		}
+		// Some servers report a parse error without an ID or use HTTP
+		// 500 for an RPC error. Preserve the structured error in both cases.
+		if resp.Error != nil {
+			return nil, resp.Error
+		}
+		if resp.Result != nil && ok {
+			if resp.ID == nil {
+				return nil, errors.New("missing RPC response id")
+			}
+			return resp.Result, nil
+		}
 	}
 	return nil, fmt.Errorf("status code: %d, response: %q",
 		httpResponse.StatusCode, string(respBytes))
+}
+
+func batchErrorsOnly(body []byte) bool {
+	var replies []rawResponse
+	if err := json.Unmarshal(body, &replies); err != nil || len(replies) == 0 {
+		return false
+	}
+	for _, reply := range replies {
+		if reply.Error == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // sendPostHandler owns every request accepted by the queue. Closing the
@@ -824,7 +569,7 @@ func (c *Client) sendPostHandler() {
 		if err != nil && c.ctx.Err() != nil {
 			err = ErrClientShutdown
 		}
-		req.responseChan <- &Response{result: result, err: err}
+		req.deliver(&Response{result: result, err: err})
 	}
 	log.Tracef("RPC client send handler done for %s", c.config.Host)
 }
@@ -865,34 +610,46 @@ func NewFutureError(err error) chan *Response {
 // futureResult and the error in the reply from the server.  This will block
 // until the result is available on the passed channel.
 func ReceiveFuture(f chan *Response) ([]byte, error) {
-	// Wait for a response on the returned channel.
+	r, err := receiveResponse(f)
+	if err != nil {
+		return nil, err
+	}
+	return r.result, nil
+}
+
+// Channel-backed futures are public types and can also be constructed by
+// callers. Neither a nil channel nor a closed one can deliver a response.
+func receiveResponse(f chan *Response) (*Response, error) {
+	if f == nil {
+		return nil, fmt.Errorf("%w: nil RPC future", ErrInvalidParam)
+	}
 	r := <-f
-	return r.result, r.err
+	if r == nil {
+		return nil, errors.New("RPC future has no response")
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r, nil
 }
 
 // sendRequest sends the passed json request to the associated server using the
 // provided response channel for the reply.  It handles both websocket and HTTP
 // POST mode depending on the configuration of the client.
 func (c *Client) sendRequest(jReq *jsonRequest, batch bool) {
+	jReq.noReplay = noAutomaticReplay(jReq.method)
 	if c.config.HTTPPostMode && !batch {
 		c.sendPostRequest(jReq)
 		return
 	}
 
-	select {
-	case <-c.connEstablished:
-	default:
-		jReq.responseChan <- &Response{err: ErrClientNotConnected}
-		return
-	}
-
-	if err := c.addRequest(jReq); err != nil {
+	ws, err := c.addRequest(jReq)
+	if err != nil {
 		jReq.responseChan <- &Response{err: err}
 		return
 	}
-	if !batch {
-		log.Tracef("Sending command [%s] with id %d", jReq.method, jReq.id)
-		c.sendMessage(jReq.marshalledJSON)
+	if ws != nil {
+		ws.send(jReq)
 	}
 }
 
@@ -914,32 +671,46 @@ func (c *Client) SendCmd(cmd interface{}) chan *Response {
 // Internal version probes must run immediately, even for a batch client.
 // Otherwise constructing or receiving a command can wait for its own Send.
 func (c *Client) sendCmd(cmd interface{}, batch bool) chan *Response {
+	req, err := c.newRequest(cmd, batch)
+	if err != nil {
+		return newFutureError(err)
+	}
+	if !c.config.HTTPPostMode && !c.config.DisableAutoReconnect {
+		req.onAck = subscriptionChange(cmd)
+	}
+	c.sendRequest(req, batch)
+	return req.responseChan
+}
+
+func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 	// Get the method associated with the command.
 	method, err := btcjson.CmdMethod(cmd)
 	if err != nil {
-		return newFutureError(err)
+		return nil, err
 	}
 
 	// Marshal the command.
 	id := c.NextID()
 	marshalledJSON, err := btcjson.MarshalCmd(rpcVersion(batch), id, cmd)
 	if err != nil {
-		return newFutureError(err)
+		return nil, err
 	}
 
-	// Generate the request and send it along with a channel to respond on.
-	responseChan := make(chan *Response, 1)
-	jReq := &jsonRequest{
+	req := &jsonRequest{
 		id:             id,
 		method:         method,
-		cmd:            cmd,
 		marshalledJSON: marshalledJSON,
-		responseChan:   responseChan,
+		responseChan:   make(chan *Response, 1),
 	}
-
-	c.sendRequest(jReq, batch)
-
-	return responseChan
+	switch query := cmd.(type) {
+	case *btcjson.GetBlockHeaderCmd:
+		req.requestedHash = query.Hash
+	case *btcjson.GetRawTransactionCmd:
+		req.requestedHash = query.Txid
+	case *btcjson.GetBlockTemplateCmd:
+		req.proposal = query.Request != nil && query.Request.Mode == "proposal"
+	}
+	return req, nil
 }
 
 // sendCmdAndWait sends the passed command to the associated server, waits
@@ -954,42 +725,9 @@ func (c *Client) sendCmdAndWait(cmd interface{}) (interface{}, error) {
 // Disconnected returns whether or not the server is disconnected.  If a
 // websocket client was created but never connected, this also returns false.
 func (c *Client) Disconnected() bool {
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-
-	select {
-	case <-c.connEstablished:
-		return c.disconnected
-	default:
-		return false
-	}
-}
-
-// doDisconnect disconnects the websocket associated with the client if it
-// hasn't already been disconnected.  It will return false if the disconnect is
-// not needed or the client is running in HTTP POST mode.
-//
-// This function is safe for concurrent access.
-func (c *Client) doDisconnect() bool {
-	if c.config.HTTPPostMode {
-		return false
-	}
-
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-
-	// Nothing to do if already disconnected.
-	if c.disconnected {
-		return false
-	}
-
-	log.Tracef("Disconnecting RPC client %s", c.config.Host)
-	close(c.disconnect)
-	if c.wsConn != nil {
-		c.wsConn.Close()
-	}
-	c.disconnected = true
-	return true
+	c.requestLock.Lock()
+	defer c.requestLock.Unlock()
+	return c.connectedOnce && c.ws == nil
 }
 
 // doShutdown cancels outstanding I/O once. The caller must hold requestLock.
@@ -1016,27 +754,9 @@ func (c *Client) doShutdown() bool {
 //
 // This function has no effect when the client is running in HTTP POST mode.
 func (c *Client) Disconnect() {
-	// Nothing to do if already disconnected or running in HTTP POST mode.
-	if !c.doDisconnect() {
-		return
-	}
-
 	c.requestLock.Lock()
 	defer c.requestLock.Unlock()
-
-	// When operating without auto reconnect, send errors to any pending
-	// requests and shutdown the client.
-	if c.config.DisableAutoReconnect {
-		for e := c.requestList.Front(); e != nil; e = e.Next() {
-			req := e.Value.(*jsonRequest)
-			req.responseChan <- &Response{
-				result: nil,
-				err:    ErrClientDisconnect,
-			}
-		}
-		c.removeAllRequests()
-		c.doShutdown()
-	}
+	c.disconnectLocked(c.ws)
 }
 
 // Shutdown shuts down the client by disconnecting any connections associated
@@ -1064,32 +784,7 @@ func (c *Client) Shutdown() {
 	}
 	c.removeAllRequests()
 
-	// Disconnect the client if needed.
-	c.doDisconnect()
-}
-
-// start begins processing input and output messages.
-func (c *Client) start() {
-	log.Tracef("Starting RPC client %s", c.config.Host)
-
-	// Start the I/O processing handlers depending on whether the client is
-	// in HTTP POST mode or the default websocket mode.
-	if c.config.HTTPPostMode {
-		c.wg.Add(1)
-		go c.sendPostHandler()
-	} else {
-		c.wg.Add(3)
-		go func() {
-			if c.ntfnHandlers != nil {
-				if c.ntfnHandlers.OnClientConnected != nil {
-					c.ntfnHandlers.OnClientConnected()
-				}
-			}
-			c.wg.Done()
-		}()
-		go c.wsInHandler()
-		go c.wsOutHandler()
-	}
+	c.disconnectLocked(c.ws)
 }
 
 // WaitForShutdown blocks until the client goroutines are stopped and the
@@ -1099,7 +794,8 @@ func (c *Client) WaitForShutdown() {
 }
 
 // ConnConfig describes the connection configuration parameters for the client.
-// This
+// New and NewBatch snapshot the configuration, including ExtraHeaders and
+// Certificates. Subsequent edits to the caller's copy affect future clients.
 type ConnConfig struct {
 	// Host is the IP address and port of the RPC server you want to connect
 	// to.
@@ -1245,57 +941,80 @@ func newHTTPClient(config *ConnConfig) (*http.Client, error) {
 		}
 	}
 
-	parsedDialAddr, err := ParseAddressString(config.Host)
-	if err != nil {
-		return nil, err
+	transport := &http.Transport{Proxy: proxyFunc, TLSClientConfig: tlsConfig}
+	// TCP requests must use the destination selected by net/http. Resolving
+	// the host here would pin the first address, lose default ports and
+	// ignore the transport's choice of a proxy or alternate address.
+	if config.unixSocket() {
+		addr, err := ParseAddressString(config.Host)
+		if err != nil {
+			return nil, err
+		}
+		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, addr.Network(), addr.String())
+		}
 	}
-	client := http.Client{
-		Transport: &http.Transport{
-			Proxy:           proxyFunc,
-			TLSClientConfig: tlsConfig,
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var dialer net.Dialer
-				return dialer.DialContext(
-					ctx, parsedDialAddr.Network(),
-					parsedDialAddr.String(),
-				)
-			},
-		},
-		Timeout: defaultHTTPTimeout,
-	}
-
-	return &client, nil
+	return &http.Client{Transport: transport, Timeout: defaultHTTPTimeout}, nil
 }
 
-// httpURL returns the URL to use for HTTP POST requests.
+func (config *ConnConfig) unixSocket() bool {
+	return strings.HasPrefix(config.Host, "unix://") || strings.HasPrefix(config.Host, "unixpacket://")
+}
+
+// httpURL builds a POST target without resolving DNS. Keep escaped wallet
+// paths intact and support the same numeric port shortcut as ParseAddressString.
 func (config *ConnConfig) httpURL() (string, error) {
-	protocol := "http"
-	if !config.DisableTLS {
-		protocol = "https"
+	scheme := "https://"
+	if config.DisableTLS {
+		scheme = "http://"
 	}
-
-	parsedAddr, err := ParseAddressString(config.Host)
-	if err != nil {
-		return "", fmt.Errorf("error parsing host '%v': %v",
-			config.Host, err)
+	if config.unixSocket() {
+		_, path, _ := strings.Cut(config.Host, "://")
+		if path == "" {
+			return "", errors.New("empty RPC socket path")
+		}
+		return scheme + "unix", nil
 	}
-
-	var httpURL string
-	switch parsedAddr.Network() {
-	case "unix", "unixpacket":
-		// Using a placeholder URL because a non-empty URL is required.
-		// The Unix domain socket is specified in the DialContext.
-		httpURL = protocol + "://unix"
+	if strings.Contains(config.Host, "://") {
+		return "", errors.New("unsupported protocol in RPC address")
+	}
+	host, rest := config.Host, ""
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host, rest = host[:i], host[i:]
+	}
+	switch {
+	case net.ParseIP(host) != nil && strings.Contains(host, ":"):
+		host = "[" + host + "]"
+	case strings.HasPrefix(host, ":"):
+		host = "localhost" + host
 	default:
-		httpURL = protocol + "://" + config.Host
+		if _, err := strconv.Atoi(host); err == nil {
+			host = net.JoinHostPort("localhost", host)
+		}
 	}
-
-	return httpURL, nil
+	endpoint, err := url.Parse(scheme + host + rest)
+	if err != nil {
+		return "", err
+	}
+	if endpoint.Hostname() == "" || endpoint.User != nil {
+		return "", errors.New("invalid RPC host")
+	}
+	if port := endpoint.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return "", fmt.Errorf("invalid RPC port: %w", err)
+		}
+	}
+	return endpoint.String(), nil
 }
 
 // dial opens a websocket connection using the passed connection configuration
 // details.
 func dial(config *ConnConfig) (*websocket.Conn, error) {
+	return dialContext(context.Background(), config)
+}
+
+func dialContext(ctx context.Context, config *ConnConfig) (*websocket.Conn, error) {
 	// Setup TLS if not disabled.
 	var tlsConfig *tls.Config
 	var scheme = "ws"
@@ -1311,18 +1030,40 @@ func dial(config *ConnConfig) (*websocket.Conn, error) {
 		scheme = "wss"
 	}
 
-	// Create a websocket dialer that will be used to make the connection.
-	// It is modified by the proxy setting below as needed.
-	dialer := websocket.Dialer{TLSClientConfig: tlsConfig}
-
-	// Setup the proxy if one is configured.
+	// This WebSocket library has no DialContext. Cancel the TCP dial
+	// directly and close its connection if shutdown interrupts the TLS
+	// or HTTP upgrade handshake.
+	const handshakeTimeout = time.Minute
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	var transport proxy.ContextDialer = &net.Dialer{}
 	if config.Proxy != "" {
-		proxy := &socks.Proxy{
-			Addr:     config.Proxy,
-			Username: config.ProxyUser,
-			Password: config.ProxyPass,
+		var auth *proxy.Auth
+		if config.ProxyUser != "" {
+			auth = &proxy.Auth{User: config.ProxyUser, Password: config.ProxyPass}
 		}
-		dialer.NetDial = proxy.Dial
+		d, err := proxy.SOCKS5("tcp", config.Proxy, auth, nil)
+		if err != nil {
+			return nil, err
+		}
+		var ok bool
+		transport, ok = d.(proxy.ContextDialer)
+		if !ok {
+			return nil, errors.New("SOCKS5 dialer does not support cancellation")
+		}
+	}
+	dialer := websocket.Dialer{
+		TLSClientConfig:  tlsConfig,
+		HandshakeTimeout: handshakeTimeout,
+	}
+	var stopCancel func() bool
+	dialer.NetDial = func(network, addr string) (net.Conn, error) {
+		conn, err := transport.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		stopCancel = context.AfterFunc(ctx, func() { closeSocket(conn) })
+		return conn, nil
 	}
 
 	// The RPC server requires basic authorization, so create a custom
@@ -1342,6 +1083,9 @@ func dial(config *ConnConfig) (*websocket.Conn, error) {
 	// Dial the connection.
 	url := fmt.Sprintf("%s://%s/%s", scheme, config.Host, config.Endpoint)
 	wsConn, resp, err := dialer.Dial(url, requestHeader)
+	if stopCancel != nil && !stopCancel() {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		if err != websocket.ErrBadHandshake || resp == nil {
 			return nil, err
@@ -1389,8 +1133,19 @@ func (config *ConnConfig) networkParams() (*chaincfg.Params, error) {
 // New creates a new RPC client based on the provided connection configuration
 // details.  The notification handlers parameter may be nil if you are not
 // interested in receiving notifications and will be ignored if the
-// configuration is set to run in HTTP POST mode.
+// configuration is set to run in HTTP POST mode. New copies the handler
+// functions at construction, including when DisableConnectOnNew is set.
+// Callers still own synchronization of state captured by their functions.
 func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error) {
+	if config == nil {
+		return nil, errors.New("missing connection configuration")
+	}
+	// Each client also owns its mutable connection state when a caller
+	// uses the same configuration to open several clients.
+	cfg := *config
+	cfg.ExtraHeaders = maps.Clone(config.ExtraHeaders)
+	cfg.Certificates = bytes.Clone(config.Certificates)
+	config = &cfg
 	params, err := config.networkParams()
 	if err != nil {
 		return nil, err
@@ -1401,17 +1156,25 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	// when running in HTTP POST mode.
 	var wsConn *websocket.Conn
 	var httpClient *http.Client
-	connEstablished := make(chan struct{})
+	var postURL string
 	var start bool
 	if config.HTTPPostMode {
 		ntfnHandlers = nil
 		start = true
 
+		postURL, err = config.httpURL()
+		if err != nil {
+			return nil, fmt.Errorf("invalid RPC endpoint: %w", err)
+		}
 		httpClient, err = newHTTPClient(config)
 		if err != nil {
 			return nil, err
 		}
 	} else {
+		if ntfnHandlers != nil {
+			handlers := *ntfnHandlers
+			ntfnHandlers = &handlers
+		}
 		if !config.DisableConnectOnNew {
 			wsConn, err = dial(config)
 			if err != nil {
@@ -1423,18 +1186,15 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 
 	client := &Client{
 		config:      config,
-		wsConn:      wsConn,
 		httpClient:  httpClient,
+		postURL:     postURL,
 		requestMap:  make(map[uint64]*list.Element),
 		requestList: list.New(),
 		batch:       false,
 
-		ntfnHandlers:    ntfnHandlers,
-		ntfnState:       newNotificationState(),
-		sendChan:        make(chan []byte, sendBufferSize),
-		sendPostChan:    make(chan *jsonRequest, sendPostBufferSize),
-		connEstablished: connEstablished,
-		disconnect:      make(chan struct{}),
+		ntfnHandlers: ntfnHandlers,
+		ntfnState:    newNotificationState(),
+		sendPostChan: make(chan *jsonRequest, sendPostBufferSize),
 	}
 	client.chainParams = params
 
@@ -1443,11 +1203,11 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	if start {
 		log.Infof("Established connection to RPC server %s",
 			config.Host)
-		close(connEstablished)
-		client.start()
-		if !client.config.HTTPPostMode && !client.config.DisableAutoReconnect {
+		if config.HTTPPostMode {
 			client.wg.Add(1)
-			go client.wsReconnectHandler()
+			go client.sendPostHandler()
+		} else {
+			client.startSocket(wsConn, true)
 		}
 	}
 
@@ -1458,7 +1218,7 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 // asynchronous calls, call Send, then receive each result. Internal backend
 // version probes are issued separately when a method needs them.
 func NewBatch(config *ConnConfig) (*Client, error) {
-	if !config.HTTPPostMode {
+	if config == nil || !config.HTTPPostMode {
 		return nil, errors.New("http post mode is required to use batch client")
 	}
 	// notification parameter is nil since notifications are not supported in POST mode.
@@ -1482,49 +1242,40 @@ func NewBatch(config *ConnConfig) (*Client, error) {
 // connection has already been established, or if none of the connection
 // attempts were successful.
 func (c *Client) Connect(tries int) error {
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-
 	if c.config.HTTPPostMode {
 		return ErrNotWebsocketClient
 	}
-	if c.wsConn != nil {
+	if tries < 0 {
+		return errors.New("negative connection attempt count")
+	}
+
+	c.requestLock.Lock()
+	if c.ctx.Err() != nil {
+		c.requestLock.Unlock()
+		return ErrClientShutdown
+	}
+	if c.connectedOnce || c.connecting {
+		c.requestLock.Unlock()
 		return ErrClientAlreadyConnected
 	}
+	c.connecting = true
+	c.wg.Add(1)
+	c.requestLock.Unlock()
+	defer c.wg.Done()
 
-	// Begin connection attempts.  Increase the backoff after each failed
-	// attempt, up to a maximum of one minute.
-	var err error
-	var backoff time.Duration
-	for i := 0; tries == 0 || i < tries; i++ {
-		var wsConn *websocket.Conn
-		wsConn, err = dial(c.config)
-		if err != nil {
-			backoff = connectionRetryInterval * time.Duration(i+1)
-			if backoff > time.Minute {
-				backoff = time.Minute
-			}
-			time.Sleep(backoff)
-			continue
-		}
-
-		// Connection was established.  Set the websocket connection
-		// member of the client and start the goroutines necessary
-		// to run the client.
-		log.Infof("Established connection to RPC server %s",
-			c.config.Host)
-		c.wsConn = wsConn
-		close(c.connEstablished)
-		c.start()
-		if !c.config.DisableAutoReconnect {
-			c.wg.Add(1)
-			go c.wsReconnectHandler()
-		}
-		return nil
+	conn, err := c.connectSocket(tries)
+	c.requestLock.Lock()
+	defer c.requestLock.Unlock()
+	c.connecting = false
+	if err != nil {
+		return err
 	}
-
-	// All connection attempts failed, so return the last error.
-	return err
+	if c.ctx.Err() != nil {
+		closeSocket(conn)
+		return ErrClientShutdown
+	}
+	c.startSocket(conn, true)
+	return nil
 }
 
 // BackendVersion retrieves the version of the backend the client is currently
@@ -1533,6 +1284,15 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	c.backendVersionMu.Lock()
 	defer c.backendVersionMu.Unlock()
 
+	// A pending version query may itself need replay. Reconnection
+	// advances the epoch without waiting for the query mutex.
+	c.requestLock.Lock()
+	epoch := c.wsEpoch
+	c.requestLock.Unlock()
+	if epoch != c.backendVersionEpoch {
+		c.backendVersionEpoch = epoch
+		c.backendVersion = nil
+	}
 	if c.backendVersion != nil {
 		return c.backendVersion, nil
 	}
@@ -1547,6 +1307,9 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	switch err := err.(type) {
 	// Parse the btcd version and cache it.
 	case nil:
+		if info.Version <= 0 {
+			return nil, errors.New("invalid getinfo version")
+		}
 		log.Debugf("Detected btcd version: %v", info.Version)
 		version := parseBtcdVersion(info.Version)
 		c.backendVersion = version
@@ -1556,12 +1319,11 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	// we actually ran into an error.
 	case *btcjson.RPCError:
 		if err.Code != btcjson.ErrRPCMethodNotFound.Code {
-			return nil, fmt.Errorf("unable to detect btcd version: "+
-				"%v", err)
+			return nil, fmt.Errorf("unable to detect btcd version: %w", err)
 		}
 
 	default:
-		return nil, fmt.Errorf("unable to detect btcd version: %v", err)
+		return nil, fmt.Errorf("unable to detect btcd version: %w", err)
 	}
 
 	// Since the GetInfo method was not found, we assume the client is
@@ -1571,10 +1333,13 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 		btcjson.NewGetNetworkInfoCmd(), false,
 	)).Receive()
 	if err != nil {
-		return nil, fmt.Errorf("unable to detect bitcoind version: %v",
-			err)
+		return nil, fmt.Errorf("unable to detect bitcoind version: %w", err)
 	}
 
+	// A partial reply must not select a feature set until reconnect.
+	if strings.TrimSpace(networkInfo.SubVersion) == "" {
+		return nil, errors.New("missing subversion in getnetworkinfo reply")
+	}
 	// Parse the bitcoind version and cache it.
 	log.Debugf("Detected bitcoind version: %v", networkInfo.SubVersion)
 	version := parseBitcoindVersion(networkInfo.SubVersion)
@@ -1600,11 +1365,13 @@ func (c *Client) Send() error {
 
 	// Reserve an entry for each submitted ID before the POST. Replies
 	// may arrive in any order.
+	var noReplay bool
 	results := make(map[uint64]*Response, requests.Len())
 	body := []byte{'['}
 	for e := requests.Front(); e != nil; e = e.Next() {
 		req := e.Value.(*jsonRequest)
 		results[req.id] = nil
+		noReplay = noReplay || req.noReplay
 		body = append(body, req.marshalledJSON...)
 		body = append(body, ',')
 	}
@@ -1615,6 +1382,7 @@ func (c *Client) Send() error {
 		marshalledJSON: body,
 		responseChan:   make(chan *Response, 1),
 		isBatch:        true,
+		noReplay:       noReplay,
 	}
 	c.sendPostRequest(batch)
 	raw, err := ReceiveFuture(batch.responseChan)
@@ -1627,38 +1395,74 @@ func (c *Client) Send() error {
 		if reply == nil {
 			reply = &Response{err: err}
 		}
-		req.responseChan <- reply
+		req.deliver(reply)
 	}
 	return err
+}
+
+// A type error may leave the ID pointer allocated with a spurious zero.
+// Recover only an independently decodable ID from a malformed reply.
+func decodeReplyID(raw []byte) *uint64 {
+	var identity struct {
+		ID *uint64 `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &identity); err != nil {
+		return nil
+	}
+	return identity.ID
+}
+
+// Keep a member's type error separate from errors in the whole envelope.
+// Otherwise a bad ID or error object discards every correctly paired reply.
+type batchItem struct {
+	rpcReply
+	decodeErr error
+}
+
+func (item *batchItem) UnmarshalJSON(raw []byte) error {
+	item.decodeErr = json.Unmarshal(raw, &item.rpcReply)
+	if item.decodeErr != nil {
+		item.ID = decodeReplyID(raw)
+	}
+	return nil
 }
 
 // decodeBatch preserves unambiguous results when other IDs are missing,
 // duplicated or unexpected. Keep the original JSON for typed futures, since
 // decoding via interface{} would round integers outside float64 precision.
 func decodeBatch(raw []byte, results map[uint64]*Response) error {
-	var replies []struct {
-		ID uint64 `json:"id"`
-		rawResponse
-	}
+	var replies []batchItem
 	if err := json.Unmarshal(raw, &replies); err != nil {
 		return err
 	}
 
 	var batchErr error
-	for _, reply := range replies {
-		previous, known := results[reply.ID]
+	for i, reply := range replies {
+		if reply.ID == nil {
+			if reply.decodeErr != nil {
+				batchErr = fmt.Errorf("invalid batch response at index %d: %w", i, reply.decodeErr)
+			} else {
+				batchErr = fmt.Errorf("missing batch response id at index %d", i)
+			}
+			continue
+		}
+		id := *reply.ID
+		previous, known := results[id]
 		switch {
 		case !known:
-			batchErr = fmt.Errorf("unexpected batch response id %d", reply.ID)
+			batchErr = fmt.Errorf("unexpected batch response id %d", id)
 		case previous != nil:
-			batchErr = fmt.Errorf("duplicate batch response id %d", reply.ID)
-			results[reply.ID] = &Response{err: batchErr}
+			batchErr = fmt.Errorf("duplicate batch response id %d", id)
+			results[id] = &Response{err: batchErr}
+		case reply.decodeErr != nil:
+			batchErr = fmt.Errorf("invalid batch response for id %d: %w", id, reply.decodeErr)
+			results[id] = &Response{err: batchErr}
 		case reply.Result == nil && reply.Error == nil:
-			batchErr = fmt.Errorf("empty batch response for id %d", reply.ID)
-			results[reply.ID] = &Response{err: batchErr}
+			batchErr = fmt.Errorf("empty batch response for id %d", id)
+			results[id] = &Response{err: batchErr}
 		default:
 			result, err := reply.result()
-			results[reply.ID] = &Response{result: result, err: err}
+			results[id] = &Response{result: result, err: err}
 		}
 	}
 	for id, result := range results {

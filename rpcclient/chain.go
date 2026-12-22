@@ -14,6 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -26,7 +27,7 @@ func decodeChainHash(value string) (*chainhash.Hash, error) {
 	return chainhash.NewHashFromStr(value)
 }
 
-func receiveBlockHash(future chan *Response) (*chainhash.Hash, error) {
+func receiveHash(future chan *Response) (*chainhash.Hash, error) {
 	res, err := ReceiveFuture(future)
 	if err != nil {
 		return nil, err
@@ -38,6 +39,21 @@ func receiveBlockHash(future chan *Response) (*chainhash.Hash, error) {
 	return decodeChainHash(value)
 }
 
+func receiveHashes(future chan *Response, method string) ([]*chainhash.Hash, error) {
+	ids, err := receiveJSON[[]string](future)
+	if err != nil {
+		return nil, err
+	}
+	hashes := make([]*chainhash.Hash, len(ids))
+	for i, id := range ids {
+		hashes[i], err = decodeChainHash(id)
+		if err != nil {
+			return nil, fmt.Errorf("%s entry %d: %w", method, i, err)
+		}
+	}
+	return hashes, nil
+}
+
 // FutureGetBestBlockHashResult is a future promise to deliver the result of a
 // GetBestBlockAsync RPC invocation (or an applicable error).
 type FutureGetBestBlockHashResult chan *Response
@@ -45,7 +61,7 @@ type FutureGetBestBlockHashResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash of
 // the best block in the longest block chain.
 func (r FutureGetBestBlockHashResult) Receive() (*chainhash.Hash, error) {
-	return receiveBlockHash(r)
+	return receiveHash(r)
 }
 
 // GetBestBlockHashAsync returns an instance of a type that can be used to get
@@ -159,7 +175,7 @@ func checkBlockResultHash(value, requested string) error {
 		return err
 	}
 	if requested != "" && hash.String() != requested {
-		return fmt.Errorf("getblock returned a different block than %s", requested)
+		return fmt.Errorf("received a different block than %s", requested)
 	}
 	return nil
 }
@@ -215,6 +231,11 @@ func (r FutureGetBlockVerboseResult) Receive() (*btcjson.GetBlockVerboseResult, 
 	}
 	if err := checkBlockResultHash(blockResult.Hash, r.hash); err != nil {
 		return nil, err
+	}
+	for i, txid := range blockResult.Tx {
+		if _, err := decodeChainHash(txid); err != nil {
+			return nil, fmt.Errorf("getblock tx[%d]: %w", i, err)
+		}
 	}
 	return &blockResult, nil
 }
@@ -273,6 +294,14 @@ func (r FutureGetBlockVerboseTxResult) Receive() (*btcjson.GetBlockVerboseTxResu
 		return nil, err
 	}
 
+	// Core uses tx, while obtcd and older backends return rawtx.
+	for _, entries := range [][]btcjson.TxRawResult{blockResult.Tx, blockResult.RawTx} {
+		for i := range entries {
+			if _, err := decodeChainHash(entries[i].Txid); err != nil {
+				return nil, fmt.Errorf("getblock transaction %d: %w", i, err)
+			}
+		}
+	}
 	return &blockResult, nil
 }
 
@@ -354,18 +383,16 @@ type FutureGetChainTxStatsResult chan *Response
 
 // Receive waits for the Response promised by the future and returns transaction statistics
 func (r FutureGetChainTxStatsResult) Receive() (*btcjson.GetChainTxStatsResult, error) {
-	res, err := ReceiveFuture(r)
+	stats, err := receiveJSON[*btcjson.GetChainTxStatsResult](r, "time", "txcount", "window_block_count")
 	if err != nil {
 		return nil, err
 	}
-
-	var chainTxStats btcjson.GetChainTxStatsResult
-	err = json.Unmarshal(res, &chainTxStats)
-	if err != nil {
-		return nil, err
+	if stats.WindowFinalBlockHash != "" {
+		if _, err := decodeChainHash(stats.WindowFinalBlockHash); err != nil {
+			return nil, err
+		}
 	}
-
-	return &chainTxStats, nil
+	return stats, nil
 }
 
 // GetChainTxStatsAsync returns an instance of a type that can be used to get
@@ -428,18 +455,7 @@ type FutureGetDifficultyResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // proof-of-work difficulty as a multiple of the minimum difficulty.
 func (r FutureGetDifficultyResult) Receive() (float64, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return 0, err
-	}
-
-	// Unmarshal the result as a float64.
-	var difficulty float64
-	err = json.Unmarshal(res, &difficulty)
-	if err != nil {
-		return 0, err
-	}
-	return difficulty, nil
+	return receiveJSON[float64](r)
 }
 
 // GetDifficultyAsync returns an instance of a type that can be used to get the
@@ -465,67 +481,36 @@ type FutureGetBlockChainInfoResult struct {
 	Response chan *Response
 }
 
-// unmarshalPartialGetBlockChainInfoResult unmarshals the response into an
-// instance of GetBlockChainInfoResult without populating the SoftForks and
-// UnifiedSoftForks fields.
-func unmarshalPartialGetBlockChainInfoResult(res []byte) (*btcjson.GetBlockChainInfoResult, error) {
-	var chainInfo btcjson.GetBlockChainInfoResult
-	if err := json.Unmarshal(res, &chainInfo); err != nil {
-		return nil, err
-	}
-	return &chainInfo, nil
-}
-
-// unmarshalGetBlockChainInfoResultSoftForks properly unmarshals the softforks
-// related fields into the GetBlockChainInfoResult instance.
-func unmarshalGetBlockChainInfoResultSoftForks(chainInfo *btcjson.GetBlockChainInfoResult,
-	version BackendVersion, res []byte) error {
-
-	// Versions of bitcoind on or after v0.19.0 use the unified format.
-	if version.SupportUnifiedSoftForks() {
-		var softForks btcjson.UnifiedSoftForks
-		if err := json.Unmarshal(res, &softForks); err != nil {
-			return err
-		}
-		chainInfo.UnifiedSoftForks = &softForks
-	} else {
-
-		// All other versions use the original format.
-		var softForks btcjson.SoftForks
-		if err := json.Unmarshal(res, &softForks); err != nil {
-			return err
-		}
-		chainInfo.SoftForks = &softForks
-	}
-
-	return nil
-}
-
-// Receive waits for the Response promised by the future and returns chain info
-// result provided by the server.
+// Receive waits for the response and returns chain information in the
+// softfork format used by the connected backend.
 func (r FutureGetBlockChainInfoResult) Receive() (*btcjson.GetBlockChainInfoResult, error) {
-	res, err := ReceiveFuture(r.Response)
+	info, err := receiveJSON[*btcjson.GetBlockChainInfoResult](r.Response)
 	if err != nil {
 		return nil, err
 	}
-	chainInfo, err := unmarshalPartialGetBlockChainInfoResult(res)
-	if err != nil {
-		return nil, err
-	}
-
-	// Inspect the version to determine how we'll need to parse the
-	// softforks from the response.
 	version, err := r.client.BackendVersion()
 	if err != nil {
 		return nil, err
 	}
 
-	err = unmarshalGetBlockChainInfoResultSoftForks(chainInfo, version, res)
-	if err != nil {
-		return nil, err
+	// Older nodes may omit softforks but still send bip9_softforks.
+	// Keep the expected container available even in that case.
+	if version.SupportUnifiedSoftForks() {
+		if info.SoftForks != nil && info.SoftForks.SoftForks != nil {
+			return nil, fmt.Errorf("expected a unified softforks object")
+		}
+		if info.UnifiedSoftForks == nil {
+			info.UnifiedSoftForks = &btcjson.UnifiedSoftForks{}
+		}
+	} else {
+		if info.UnifiedSoftForks != nil {
+			return nil, fmt.Errorf("expected a legacy softforks array")
+		}
+		if info.SoftForks == nil {
+			info.SoftForks = &btcjson.SoftForks{}
+		}
 	}
-
-	return chainInfo, nil
+	return info, nil
 }
 
 // GetBlockChainInfoAsync returns an instance of a type that can be used to get
@@ -548,6 +533,14 @@ func (c *Client) GetBlockChainInfo() (*btcjson.GetBlockChainInfoResult, error) {
 	return c.GetBlockChainInfoAsync().Receive()
 }
 
+// An empty filter still includes its element count (00).
+func decodeFilter(s string) ([]byte, error) {
+	if s == "" {
+		return nil, fmt.Errorf("missing serialized filter")
+	}
+	return hex.DecodeString(s)
+}
+
 // FutureGetBlockFilterResult is a future promise to deliver the result of a
 // GetBlockFilterAsync RPC invocation (or an applicable error).
 type FutureGetBlockFilterResult chan *Response
@@ -555,18 +548,17 @@ type FutureGetBlockFilterResult chan *Response
 // Receive waits for the Response promised by the future and returns block filter
 // result provided by the server.
 func (r FutureGetBlockFilterResult) Receive() (*btcjson.GetBlockFilterResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.GetBlockFilterResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var blockFilter btcjson.GetBlockFilterResult
-	err = json.Unmarshal(res, &blockFilter)
-	if err != nil {
+	if _, err := decodeChainHash(result.Header); err != nil {
 		return nil, err
 	}
-
-	return &blockFilter, nil
+	if _, err := decodeFilter(result.Filter); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // GetBlockFilterAsync returns an instance of a type that can be used to get the
@@ -593,7 +585,7 @@ type FutureGetBlockHashResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash of
 // the block in the best block chain at the given height.
 func (r FutureGetBlockHashResult) Receive() (*chainhash.Hash, error) {
-	return receiveBlockHash(r)
+	return receiveHash(r)
 }
 
 // GetBlockHashAsync returns an instance of a type that can be used to get the
@@ -619,23 +611,22 @@ type FutureGetBlockHeaderResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // blockheader requested from the server given its hash.
 func (r FutureGetBlockHeaderResult) Receive() (*wire.BlockHeader, error) {
-	res, err := ReceiveFuture(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var bhHex string
-	err = json.Unmarshal(res, &bhHex)
+	encoded, err := decodeJSON[string](reply.result)
 	if err != nil {
 		return nil, err
 	}
-
-	var bh wire.BlockHeader
-	if err := decodeBlockHeader(bhHex, &bh); err != nil {
+	var header wire.BlockHeader
+	if err := decodeBlockHeader(encoded, &header); err != nil {
 		return nil, err
 	}
-	return &bh, nil
+	if reply.requestedHash != "" && header.BlockHash().String() != reply.requestedHash {
+		return nil, fmt.Errorf("getblockheader returned a different header than %s", reply.requestedHash)
+	}
+	return &header, nil
 }
 
 func decodeBlockHeader(value string, header *wire.BlockHeader) error {
@@ -679,22 +670,18 @@ type FutureGetBlockHeaderVerboseResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // data structure of the blockheader requested from the server given its hash.
 func (r FutureGetBlockHeaderVerboseResult) Receive() (*btcjson.GetBlockHeaderVerboseResult, error) {
-	res, err := ReceiveFuture(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var bh btcjson.GetBlockHeaderVerboseResult
-	err = json.Unmarshal(res, &bh)
+	header, err := decodeJSON[*btcjson.GetBlockHeaderVerboseResult](reply.result)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := decodeChainHash(bh.Hash); err != nil {
+	if err := checkBlockResultHash(header.Hash, reply.requestedHash); err != nil {
 		return nil, err
 	}
-
-	return &bh, nil
+	return header, nil
 }
 
 // GetBlockHeaderVerboseAsync returns an instance of a type that can be used to get the
@@ -727,19 +714,19 @@ type FutureGetChainTipsResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // data structure of all the chain tips the node is aware of.
 func (r FutureGetChainTipsResult) Receive() ([]*btcjson.GetChainTipsResult, error) {
-	res, err := ReceiveFuture(r)
+	tips, err := receiveItems[btcjson.GetChainTipsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var chainTips []*btcjson.GetChainTipsResult
-	err = json.Unmarshal(res, &chainTips)
-	if err != nil {
-		return nil, err
+	for i, tip := range tips {
+		if _, err := decodeChainHash(tip.Hash); err != nil {
+			return nil, fmt.Errorf("chain tip %d: %w", i, err)
+		}
+		if tip.Height < 0 || tip.BranchLen < 0 || tip.Status == "" {
+			return nil, fmt.Errorf("invalid chain tip %d", i)
+		}
 	}
-
-	return chainTips, nil
+	return tips, nil
 }
 
 // GetChainTipsAsync returns an instance of a type that can be used to get the
@@ -758,6 +745,46 @@ func (c *Client) GetChainTips() ([]*btcjson.GetChainTipsResult, error) {
 	return c.GetChainTipsAsync().Receive()
 }
 
+// FutureGetMempoolInfoResult delivers the aggregate mempool counters.
+type FutureGetMempoolInfoResult chan *Response
+
+// Receive waits for the aggregate transaction count and serialized size.
+func (r FutureGetMempoolInfoResult) Receive() (*btcjson.GetMempoolInfoResult, error) {
+	info, err := receiveJSON[*btcjson.GetMempoolInfoResult](r, "size", "bytes")
+	if err != nil {
+		return nil, err
+	}
+	if info.Size < 0 || info.Bytes < 0 {
+		return nil, fmt.Errorf("negative mempool count or size")
+	}
+	return info, nil
+}
+
+// GetMempoolInfoAsync requests the current mempool statistics.
+func (c *Client) GetMempoolInfoAsync() FutureGetMempoolInfoResult {
+	return c.SendCmd(btcjson.NewGetMempoolInfoCmd())
+}
+
+// GetMempoolInfo returns the number of transactions and their total size
+// without downloading a list of transaction identifiers.
+func (c *Client) GetMempoolInfo() (*btcjson.GetMempoolInfoResult, error) {
+	return c.GetMempoolInfoAsync().Receive()
+}
+
+// Older backends provide serialized size, newer ones may provide only
+// virtual size. Either distinguishes a real entry from a null map value.
+func validateMempoolEntry(size, vsize int32, weight, height int64, depends []string) error {
+	if size < 0 || vsize < 0 || (size == 0 && vsize == 0) || weight < 0 || height < 0 {
+		return fmt.Errorf("invalid mempool entry size, weight or height")
+	}
+	for i, parent := range depends {
+		if _, err := decodeChainHash(parent); err != nil {
+			return fmt.Errorf("mempool dependency %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // FutureGetMempoolEntryResult is a future promise to deliver the result of a
 // GetMempoolEntryAsync RPC invocation (or an applicable error).
 type FutureGetMempoolEntryResult chan *Response
@@ -766,19 +793,19 @@ type FutureGetMempoolEntryResult chan *Response
 // structure with information about the transaction in the memory pool given
 // its hash.
 func (r FutureGetMempoolEntryResult) Receive() (*btcjson.GetMempoolEntryResult, error) {
-	res, err := ReceiveFuture(r)
+	entry, err := receiveJSON[*btcjson.GetMempoolEntryResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal the result as an array of strings.
-	var mempoolEntryResult btcjson.GetMempoolEntryResult
-	err = json.Unmarshal(res, &mempoolEntryResult)
-	if err != nil {
+	if err := validateMempoolEntry(entry.Size, entry.VSize, entry.Weight, entry.Height, entry.Depends); err != nil {
 		return nil, err
 	}
-
-	return &mempoolEntryResult, nil
+	if entry.WTxId != "" {
+		if _, err := decodeChainHash(entry.WTxId); err != nil {
+			return nil, fmt.Errorf("mempool entry wtxid: %w", err)
+		}
+	}
+	return entry, nil
 }
 
 // GetMempoolEntryAsync returns an instance of a type that can be used to get the
@@ -804,31 +831,7 @@ type FutureGetRawMempoolResult chan *Response
 // Receive waits for the Response promised by the future and returns the hashes
 // of all transactions in the memory pool.
 func (r FutureGetRawMempoolResult) Receive() ([]*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal the result as an array of strings.
-	var txHashStrs []string
-	err = json.Unmarshal(res, &txHashStrs)
-	if err != nil {
-		return nil, err
-	}
-
-	if txHashStrs == nil {
-		return nil, fmt.Errorf("getrawmempool returned null")
-	}
-	txHashes := make([]*chainhash.Hash, 0, len(txHashStrs))
-	for i, hashStr := range txHashStrs {
-		txHash, err := decodeChainHash(hashStr)
-		if err != nil {
-			return nil, fmt.Errorf("getrawmempool entry %d: %w", i, err)
-		}
-		txHashes = append(txHashes, txHash)
-	}
-
-	return txHashes, nil
+	return receiveHashes(r, "getrawmempool")
 }
 
 // GetRawMempoolAsync returns an instance of a type that can be used to get the
@@ -857,27 +860,19 @@ type FutureGetRawMempoolVerboseResult chan *Response
 // transaction hashes to an associated data structure with information about the
 // transaction for all transactions in the memory pool.
 func (r FutureGetRawMempoolVerboseResult) Receive() (map[string]btcjson.GetRawMempoolVerboseResult, error) {
-	res, err := ReceiveFuture(r)
+	items, err := receiveJSON[map[string]btcjson.GetRawMempoolVerboseResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal the result as a map of strings (tx shas) to their detailed
-	// results.
-	var mempoolItems map[string]btcjson.GetRawMempoolVerboseResult
-	err = json.Unmarshal(res, &mempoolItems)
-	if err != nil {
-		return nil, err
-	}
-	if mempoolItems == nil {
-		return nil, fmt.Errorf("getrawmempool returned null")
-	}
-	for id := range mempoolItems {
+	for id, entry := range items {
 		if _, err := decodeChainHash(id); err != nil {
 			return nil, fmt.Errorf("getrawmempool entry: %w", err)
 		}
+		if err := validateMempoolEntry(entry.Size, entry.Vsize, int64(entry.Weight), entry.Height, entry.Depends); err != nil {
+			return nil, fmt.Errorf("getrawmempool entry %s: %w", id, err)
+		}
 	}
-	return mempoolItems, nil
+	return items, nil
 }
 
 // GetRawMempoolVerboseAsync returns an instance of a type that can be used to
@@ -906,18 +901,14 @@ type FutureEstimateFeeResult chan *Response
 // Receive waits for the Response promised by the future and returns the info
 // provided by the server.
 func (r FutureEstimateFeeResult) Receive() (float64, error) {
-	res, err := ReceiveFuture(r)
+	fee, err := receiveJSON[float64](r)
 	if err != nil {
 		return -1, err
 	}
-
-	// Unmarshal result as a getinfo result object.
-	var fee float64
-	err = json.Unmarshal(res, &fee)
-	if err != nil {
-		return -1, err
+	// Legacy backends use -1 to indicate insufficient observations.
+	if fee < 0 && fee != -1 {
+		return -1, fmt.Errorf("invalid estimated fee %g", fee)
 	}
-
 	return fee, nil
 }
 
@@ -931,7 +922,8 @@ func (c *Client) EstimateFeeAsync(numBlocks int64) FutureEstimateFeeResult {
 	return c.SendCmd(cmd)
 }
 
-// EstimateFee provides an estimated fee  in bitcoins per kilobyte.
+// EstimateFee returns the estimated fee per kilobyte. A legacy server
+// may return -1 without an RPC error when there are too few observations.
 func (c *Client) EstimateFee(numBlocks int64) (float64, error) {
 	return c.EstimateFeeAsync(numBlocks).Receive()
 }
@@ -943,17 +935,17 @@ type FutureEstimateSmartFeeResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // estimated fee.
 func (r FutureEstimateSmartFeeResult) Receive() (*btcjson.EstimateSmartFeeResult, error) {
-	res, err := ReceiveFuture(r)
+	estimate, err := receiveJSON[*btcjson.EstimateSmartFeeResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var verified btcjson.EstimateSmartFeeResult
-	err = json.Unmarshal(res, &verified)
-	if err != nil {
-		return nil, err
+	if estimate.FeeRate == nil && len(estimate.Errors) == 0 {
+		return nil, fmt.Errorf("estimated fee response lacks both feerate and errors")
 	}
-	return &verified, nil
+	if estimate.Blocks < 0 || (estimate.FeeRate != nil && *estimate.FeeRate < 0) {
+		return nil, fmt.Errorf("negative fee rate or block count")
+	}
+	return estimate, nil
 }
 
 // EstimateSmartFeeAsync returns an instance of a type that can be used to get the
@@ -980,18 +972,7 @@ type FutureVerifyChainResult chan *Response
 // or not the chain verified based on the check level and number of blocks
 // to verify specified in the original call.
 func (r FutureVerifyChainResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal the result as a boolean.
-	var verified bool
-	err = json.Unmarshal(res, &verified)
-	if err != nil {
-		return false, err
-	}
-	return verified, nil
+	return receiveJSON[bool](r)
 }
 
 // VerifyChainAsync returns an instance of a type that can be used to get the
@@ -1067,25 +1048,25 @@ type FutureGetTxOutResult chan *Response
 // Receive waits for the Response promised by the future and returns a
 // transaction given its hash.
 func (r FutureGetTxOutResult) Receive() (*btcjson.GetTxOutResult, error) {
-	res, err := ReceiveFuture(r)
+	data, err := ReceiveFuture(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// take care of the special case where the output has been spent already
-	// it should return the string "null"
-	if string(res) == "null" {
+	// A spent or unknown output is represented by a JSON null.
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return nil, nil
 	}
-
-	// Unmarshal result as an gettxout result object.
-	var txOutInfo *btcjson.GetTxOutResult
-	err = json.Unmarshal(res, &txOutInfo)
+	out, err := decodeJSON[*btcjson.GetTxOutResult](data, "confirmations", "value", "scriptPubKey", "coinbase")
 	if err != nil {
 		return nil, err
 	}
-
-	return txOutInfo, nil
+	if _, err := decodeChainHash(out.BestBlock); err != nil {
+		return nil, err
+	}
+	if out.Confirmations < 0 || out.Value < 0 {
+		return nil, fmt.Errorf("negative output value or confirmations")
+	}
+	return out, nil
 }
 
 // GetTxOutAsync returns an instance of a type that can be used to get
@@ -1094,12 +1075,10 @@ func (r FutureGetTxOutResult) Receive() (*btcjson.GetTxOutResult, error) {
 //
 // See GetTxOut for the blocking version and more details.
 func (c *Client) GetTxOutAsync(txHash *chainhash.Hash, index uint32, mempool bool) FutureGetTxOutResult {
-	hash := ""
-	if txHash != nil {
-		hash = txHash.String()
+	if txHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing transaction hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetTxOutCmd(hash, index, &mempool)
+	cmd := btcjson.NewGetTxOutCmd(txHash.String(), index, &mempool)
 	return c.SendCmd(cmd)
 }
 
@@ -1116,19 +1095,7 @@ type FutureGetTxOutSetInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // results of GetTxOutSetInfoAsync RPC invocation.
 func (r FutureGetTxOutSetInfoResult) Receive() (*btcjson.GetTxOutSetInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as an gettxoutsetinfo result object.
-	var txOutSetInfo *btcjson.GetTxOutSetInfoResult
-	err = json.Unmarshal(res, &txOutSetInfo)
-	if err != nil {
-		return nil, err
-	}
-
-	return txOutSetInfo, nil
+	return receiveJSON[*btcjson.GetTxOutSetInfoResult](r)
 }
 
 // GetTxOutSetInfoAsync returns an instance of a type that can be used to get
@@ -1160,18 +1127,29 @@ type FutureRescanBlocksResult chan *Response
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
 func (r FutureRescanBlocksResult) Receive() ([]btcjson.RescannedBlock, error) {
-	res, err := ReceiveFuture(r)
+	blocks, err := receiveJSON[[]btcjson.RescannedBlock](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var rescanBlocksResult []btcjson.RescannedBlock
-	err = json.Unmarshal(res, &rescanBlocksResult)
-	if err != nil {
-		return nil, err
+	for i, block := range blocks {
+		if _, err := decodeChainHash(block.Hash); err != nil {
+			return nil, fmt.Errorf("rescanblocks entry %d: %w", i, err)
+		}
+		// A block without matches is omitted by the node.
+		if len(block.Transactions) == 0 {
+			return nil, fmt.Errorf("rescanblocks entry %d has no transactions", i)
+		}
+		for j, encoded := range block.Transactions {
+			raw, err := hex.DecodeString(encoded)
+			if err == nil {
+				_, err = rpcwire.DecodeTx(raw)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("rescanblocks entry %d transaction %d: %w", i, j, err)
+			}
+		}
 	}
-
-	return rescanBlocksResult, nil
+	return blocks, nil
 }
 
 // RescanBlocksAsync returns an instance of a type that can be used to get the
@@ -1183,6 +1161,9 @@ func (r FutureRescanBlocksResult) Receive() ([]btcjson.RescannedBlock, error) {
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
 func (c *Client) RescanBlocksAsync(blockHashes []chainhash.Hash) FutureRescanBlocksResult {
+	if c.config.HTTPPostMode {
+		return newFutureError(ErrWebsocketsRequired)
+	}
 	strBlockHashes := make([]string, len(blockHashes))
 	for i := range blockHashes {
 		strBlockHashes[i] = blockHashes[i].String()
@@ -1193,8 +1174,8 @@ func (c *Client) RescanBlocksAsync(blockHashes []chainhash.Hash) FutureRescanBlo
 }
 
 // RescanBlocks rescans the blocks identified by blockHashes, in order, using
-// the client's loaded transaction filter.  The blocks do not need to be on the
-// main chain, but they do need to be adjacent to each other.
+// the websocket client's loaded transaction filter. The blocks must be
+// adjacent and remain on the active chain throughout the scan.
 //
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
@@ -1241,30 +1222,16 @@ type FutureGetCFilterResult chan *Response
 // Receive waits for the Response promised by the future and returns the raw
 // filter requested from the server given its block hash.
 func (r FutureGetCFilterResult) Receive() (*wire.MsgCFilter, error) {
-	res, err := ReceiveFuture(r)
+	encoded, err := receiveJSON[string](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var filterHex string
-	err = json.Unmarshal(res, &filterHex)
+	data, err := decodeFilter(encoded)
 	if err != nil {
 		return nil, err
 	}
-
-	// Decode the serialized cf hex to raw bytes.
-	serializedFilter, err := hex.DecodeString(filterHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Assign the filter bytes to the correct field of the wire message.
-	// We aren't going to set the block hash or extended flag, since we
-	// don't actually get that back in the RPC response.
-	var msgCFilter wire.MsgCFilter
-	msgCFilter.Data = serializedFilter
-	return &msgCFilter, nil
+	// Only the filter bytes are returned by this RPC.
+	return &wire.MsgCFilter{Data: data}, nil
 }
 
 // GetCFilterAsync returns an instance of a type that can be used to get the
@@ -1274,12 +1241,10 @@ func (r FutureGetCFilterResult) Receive() (*wire.MsgCFilter, error) {
 // See GetCFilter for the blocking version and more details.
 func (c *Client) GetCFilterAsync(blockHash *chainhash.Hash,
 	filterType wire.FilterType) FutureGetCFilterResult {
-	hash := ""
-	if blockHash != nil {
-		hash = blockHash.String()
+	if blockHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing block hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetCFilterCmd(hash, filterType)
+	cmd := btcjson.NewGetCFilterCmd(blockHash.String(), filterType)
 	return c.SendCmd(cmd)
 }
 
@@ -1296,28 +1261,11 @@ type FutureGetCFilterHeaderResult chan *Response
 // Receive waits for the Response promised by the future and returns the raw
 // filter header requested from the server given its block hash.
 func (r FutureGetCFilterHeaderResult) Receive() (*wire.MsgCFHeaders, error) {
-	res, err := ReceiveFuture(r)
+	header, err := receiveHash(r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var headerHex string
-	err = json.Unmarshal(res, &headerHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Assign the decoded header into a hash
-	headerHash, err := chainhash.NewHashFromStr(headerHex)
-	if err != nil {
-		return nil, err
-	}
-
-	// Assign the hash to a headers message and return it.
-	msgCFHeaders := wire.MsgCFHeaders{PrevFilterHeader: *headerHash}
-	return &msgCFHeaders, nil
-
+	return &wire.MsgCFHeaders{PrevFilterHeader: *header}, nil
 }
 
 // GetCFilterHeaderAsync returns an instance of a type that can be used to get
@@ -1327,12 +1275,10 @@ func (r FutureGetCFilterHeaderResult) Receive() (*wire.MsgCFHeaders, error) {
 // See GetCFilterHeader for the blocking version and more details.
 func (c *Client) GetCFilterHeaderAsync(blockHash *chainhash.Hash,
 	filterType wire.FilterType) FutureGetCFilterHeaderResult {
-	hash := ""
-	if blockHash != nil {
-		hash = blockHash.String()
+	if blockHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing block hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetCFilterHeaderCmd(hash, filterType)
+	cmd := btcjson.NewGetCFilterHeaderCmd(blockHash.String(), filterType)
 	return c.SendCmd(cmd)
 }
 
@@ -1350,27 +1296,34 @@ type FutureGetBlockStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns statistics
 // of a block at a certain height.
 func (r FutureGetBlockStatsResult) Receive() (*btcjson.GetBlockStatsResult, error) {
-	res, err := ReceiveFuture(r)
+	// A stats selection can omit every field, including blockhash.
+	result, err := receiveJSON[*btcjson.GetBlockStatsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var blockStats btcjson.GetBlockStatsResult
-	err = json.Unmarshal(res, &blockStats)
-	if err != nil {
-		return nil, err
+	if result.Hash != "" {
+		if _, err := decodeChainHash(result.Hash); err != nil {
+			return nil, err
+		}
 	}
-
-	return &blockStats, nil
+	return result, nil
 }
 
 // GetBlockStatsAsync returns an instance of a type that can be used to get
 // the result of the RPC at some future time by invoking the Receive function on
 // the returned instance.
 //
-// See GetBlockStats or the blocking version and more details.
+// See GetBlockStats for the blocking version and more details.
 func (c *Client) GetBlockStatsAsync(hashOrHeight interface{}, stats *[]string) FutureGetBlockStatsResult {
-	if hash, ok := hashOrHeight.(*chainhash.Hash); ok {
+	switch hash := hashOrHeight.(type) {
+	case nil:
+		return newFutureError(fmt.Errorf("%w: missing block hash or height", ErrInvalidParam))
+	case *chainhash.Hash:
+		if hash == nil {
+			return newFutureError(fmt.Errorf("%w: missing block hash", ErrInvalidParam))
+		}
+		hashOrHeight = hash.String()
+	case chainhash.Hash:
 		hashOrHeight = hash.String()
 	}
 
@@ -1391,19 +1344,16 @@ type FutureDeriveAddressesResult chan *Response
 // Receive waits for the Response promised by the future and derives one or more addresses
 // corresponding to the given output descriptor.
 func (r FutureDeriveAddressesResult) Receive() (*btcjson.DeriveAddressesResult, error) {
-	res, err := ReceiveFuture(r)
+	addresses, err := receiveJSON[btcjson.DeriveAddressesResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var deriveAddressesResult btcjson.DeriveAddressesResult
-
-	err = json.Unmarshal(res, &deriveAddressesResult)
-	if err != nil {
-		return nil, err
+	for i, addr := range addresses {
+		if addr == "" {
+			return nil, fmt.Errorf("deriveaddresses returned an empty address at index %d", i)
+		}
 	}
-
-	return &deriveAddressesResult, nil
+	return &addresses, nil
 }
 
 // DeriveAddressesAsync returns an instance of a type that can be used to get the result
@@ -1430,19 +1380,14 @@ type FutureGetDescriptorInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the analysed
 // info of the descriptor.
 func (r FutureGetDescriptorInfoResult) Receive() (*btcjson.GetDescriptorInfoResult, error) {
-	res, err := ReceiveFuture(r)
+	info, err := receiveJSON[*btcjson.GetDescriptorInfoResult](r, "isrange", "issolvable", "hasprivatekeys")
 	if err != nil {
 		return nil, err
 	}
-
-	var descriptorInfo btcjson.GetDescriptorInfoResult
-
-	err = json.Unmarshal(res, &descriptorInfo)
-	if err != nil {
-		return nil, err
+	if info.Descriptor == "" {
+		return nil, fmt.Errorf("getdescriptorinfo returned an empty descriptor")
 	}
-
-	return &descriptorInfo, nil
+	return info, nil
 }
 
 // GetDescriptorInfoAsync returns an instance of a type that can be used to get

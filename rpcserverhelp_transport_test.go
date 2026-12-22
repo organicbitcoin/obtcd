@@ -4,6 +4,8 @@
 package main
 
 import (
+	"encoding/json"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -119,4 +121,32 @@ func TestHelpTransports(t *testing.T) {
 		close(start)
 		wg.Wait()
 	})
+}
+
+// The client type can decode two generations of softfork data. Help should
+// describe only the top-level keys emitted by this server.
+func TestHelpChainInfoMatchesReply(t *testing.T) {
+	saved := cfg
+	t.Cleanup(func() { cfg = saved })
+	cfg = &config{ObtcRegTest: true}
+	server := newPreviewRPC(t, 2, 1)
+	reply, err := handleGetBlockChainInfo(server, nil, nil)
+	require.NoError(t, err)
+	raw, err := json.Marshal(reply)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+
+	help, err := newHelpCacher().rpcMethodHelp("getblockchaininfo")
+	require.NoError(t, err)
+	// Result keys at depth one have one leading space.
+	var documented []string
+	for _, match := range regexp.MustCompile(`(?m)^ "([^"]+)":`).FindAllStringSubmatch(help, -1) {
+		documented = append(documented, match[1])
+	}
+	var returned []string
+	for name := range fields {
+		returned = append(returned, name)
+	}
+	require.ElementsMatch(t, returned, documented, help)
 }

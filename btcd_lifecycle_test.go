@@ -1,0 +1,139 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Run the node entry point without public listeners or discovery. Use the
+// same private home on every invocation to exercise real database reopen.
+func nodeMainArgs(t *testing.T) []string {
+	t.Helper()
+	if runtime.GOOS == "openbsd" {
+		t.Skip("the node drops process-wide filesystem permissions on OpenBSD")
+	}
+	home := t.TempDir()
+	path := filepath.Join(home, "test.conf")
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	previousArgs, previousHome := os.Args, defaultHomeDir
+	previousNet, previousConfig := activeNetParams, cfg
+	previousLog, previousRequests := logRotator, shutdownRequestChannel
+	t.Cleanup(func() {
+		os.Args, defaultHomeDir = previousArgs, previousHome
+		activeNetParams, cfg = previousNet, previousConfig
+		logRotator, shutdownRequestChannel = previousLog, previousRequests
+	})
+	for _, logger := range subsystemLoggers {
+		level := logger.Level()
+		t.Cleanup(func() { logger.SetLevel(level) })
+	}
+	defaultHomeDir = home
+	logRotator = nil
+	shutdownRequestChannel = make(chan struct{})
+	return []string{"obtcd", "--configfile=" + path, "--datadir=" + filepath.Join(home, "data"),
+		"--logdir=" + filepath.Join(home, "logs"), "--debuglevel=error",
+		"--obtcregtest", "--norpc", "--nolisten", "--nodnsseed", "--utxocachemaxsize=8"}
+}
+
+func TestNodeMainStartupFailure(t *testing.T) {
+	args := nodeMainArgs(t)
+	profile := filepath.Join(defaultHomeDir, "profile")
+	os.Args = append(args, "--cpuprofile="+profile, "--traceprofile="+profile)
+	require.ErrorContains(t, btcdMain(nil), "same file")
+	require.Nil(t, logRotator, "a later startup must not reuse a closed log")
+	require.NoDirExists(t, filepath.Join(defaultHomeDir, "data"))
+	// An existing regular file cannot hold the block database.
+	os.Args = append(args, "--datadir="+profile)
+	require.Error(t, btcdMain(nil))
+	require.Nil(t, logRotator)
+	require.FileExists(t, profile)
+	os.Args = append(args, "--profile=1")
+	require.ErrorContains(t, btcdMain(nil), "profile port")
+	require.Nil(t, logRotator)
+	os.Args = append(args, "--unknown-option")
+	require.ErrorContains(t, btcdMain(nil), "unknown")
+	require.Nil(t, logRotator)
+}
+
+func TestNodeMainRestart(t *testing.T) {
+	os.Args = nodeMainArgs(t)
+	for _, waitReady := range []bool{true, false, true} {
+		ready := make(chan *server)
+		done := make(chan error, 1)
+		go func() { done <- btcdMain(ready) }()
+		// In the middle run, request shutdown without consuming the
+		// service notification. A blocked send must not strand the node.
+		if waitReady {
+			select {
+			case s := <-ready:
+				require.NotNil(t, s)
+			case err := <-done:
+				t.Fatalf("node exited before startup: %v", err)
+			case <-time.After(15 * time.Second):
+				t.Fatal("node did not start")
+			}
+		}
+		select {
+		case shutdownRequestChannel <- struct{}{}:
+		case err := <-done:
+			t.Fatalf("node exited before shutdown request: %v", err)
+		case <-time.After(15 * time.Second):
+			t.Fatal("node did not receive shutdown request")
+		}
+		// A subsystem can still emit a final diagnostic while the node is
+		// stopping. The file sink must not be closed underneath a writer.
+		line := []byte("last subsystem message\n")
+		n, err := (logWriter{}).Write(line)
+		require.NoError(t, err)
+		require.Equal(t, len(line), n)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(15 * time.Second):
+			t.Fatal("node did not stop")
+		}
+		require.Nil(t, logRotator)
+		require.DirExists(t, blockDbPath(cfg.DbType))
+	}
+}
+
+func TestLogRotatorLifecycle(t *testing.T) {
+	require.Nil(t, logRotator)
+	path := filepath.Join(t.TempDir(), defaultLogFilename)
+	t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
+
+	// Concurrent writers share the rotator's byte count. Exercise the
+	// writer directly, without relying on a particular logging backend.
+	require.NoError(t, initLogRotator(path))
+	messages := []string{"database", "peer", "server", "rpc"}
+	errs := make(chan error, len(messages))
+	for _, message := range messages {
+		go func() {
+			_, err := (logWriter{}).Write([]byte(message + "\n"))
+			errs <- err
+		}()
+	}
+	var writeErr error
+	for range messages {
+		writeErr = errors.Join(writeErr, <-errs)
+	}
+	require.NoError(t, writeErr)
+	require.NoError(t, closeLogRotator())
+	require.NoError(t, closeLogRotator())
+	_, err := (logWriter{}).Write([]byte("after shutdown\n"))
+	require.NoError(t, err)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.ElementsMatch(t, messages, strings.Fields(string(data)))
+}

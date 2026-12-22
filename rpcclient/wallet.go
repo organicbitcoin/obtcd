@@ -5,7 +5,8 @@
 package rpcclient
 
 import (
-	"encoding/json"
+	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -27,19 +28,14 @@ type FutureGetTransactionResult chan *Response
 // Receive waits for the Response promised by the future and returns detailed
 // information about a wallet transaction.
 func (r FutureGetTransactionResult) Receive() (*btcjson.GetTransactionResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.GetTransactionResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a gettransaction result object
-	var getTx btcjson.GetTransactionResult
-	err = json.Unmarshal(res, &getTx)
-	if err != nil {
+	if _, err := decodeChainHash(result.TxID); err != nil {
 		return nil, err
 	}
-
-	return &getTx, nil
+	return result, nil
 }
 
 // GetTransactionAsync returns an instance of a type that can be used to get the
@@ -48,12 +44,10 @@ func (r FutureGetTransactionResult) Receive() (*btcjson.GetTransactionResult, er
 //
 // See GetTransaction for the blocking version and more details.
 func (c *Client) GetTransactionAsync(txHash *chainhash.Hash) FutureGetTransactionResult {
-	hash := ""
-	if txHash != nil {
-		hash = txHash.String()
+	if txHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing transaction hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetTransactionCmd(hash, nil)
+	cmd := btcjson.NewGetTransactionCmd(txHash.String(), nil)
 	return c.SendCmd(cmd)
 }
 
@@ -70,12 +64,10 @@ func (c *Client) GetTransaction(txHash *chainhash.Hash) (*btcjson.GetTransaction
 //
 // See GetTransactionWatchOnly for the blocking version and more details.
 func (c *Client) GetTransactionWatchOnlyAsync(txHash *chainhash.Hash, watchOnly bool) FutureGetTransactionResult {
-	hash := ""
-	if txHash != nil {
-		hash = txHash.String()
+	if txHash == nil {
+		return newFutureError(fmt.Errorf("%w: missing transaction hash", ErrInvalidParam))
 	}
-
-	cmd := btcjson.NewGetTransactionCmd(hash, &watchOnly)
+	cmd := btcjson.NewGetTransactionCmd(txHash.String(), &watchOnly)
 	return c.SendCmd(cmd)
 }
 
@@ -86,6 +78,22 @@ func (c *Client) GetTransactionWatchOnly(txHash *chainhash.Hash, watchOnly bool)
 	return c.GetTransactionWatchOnlyAsync(txHash, watchOnly).Receive()
 }
 
+func validateWalletHistory(rows []btcjson.ListTransactionsResult) error {
+	if rows == nil {
+		return fmt.Errorf("missing wallet transactions")
+	}
+	for i := range rows {
+		// Old account transfers have no on-chain transaction.
+		if rows[i].Category == "move" && rows[i].TxID == "" {
+			continue
+		}
+		if _, err := decodeChainHash(rows[i].TxID); err != nil {
+			return fmt.Errorf("wallet transaction %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // FutureListTransactionsResult is a future promise to deliver the result of a
 // ListTransactionsAsync, ListTransactionsCountAsync, or
 // ListTransactionsCountFromAsync RPC invocation (or an applicable error).
@@ -94,19 +102,14 @@ type FutureListTransactionsResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // the most recent transactions.
 func (r FutureListTransactionsResult) Receive() ([]btcjson.ListTransactionsResult, error) {
-	res, err := ReceiveFuture(r)
+	rows, err := receiveJSON[[]btcjson.ListTransactionsResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as an array of listtransaction result objects.
-	var transactions []btcjson.ListTransactionsResult
-	err = json.Unmarshal(res, &transactions)
-	if err != nil {
+	if err := validateWalletHistory(rows); err != nil {
 		return nil, err
 	}
-
-	return transactions, nil
+	return rows, nil
 }
 
 // ListTransactionsAsync returns an instance of a type that can be used to get
@@ -194,19 +197,31 @@ type FutureListUnspentResult chan *Response
 // or ListUnspentMinMaxAddressesAsync, the range may be limited by the
 // parameters of the RPC invocation.
 func (r FutureListUnspentResult) Receive() ([]btcjson.ListUnspentResult, error) {
-	res, err := ReceiveFuture(r)
+	// Shadow fields whose zero values are valid so that a missing index
+	// cannot turn a different output into output zero.
+	type unspent struct {
+		btcjson.ListUnspentResult
+		Index *uint32  `json:"vout"`
+		Value *float64 `json:"amount"`
+	}
+	inputs, err := receiveJSON[[]unspent](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as an array of listunspent results.
-	var unspent []btcjson.ListUnspentResult
-	err = json.Unmarshal(res, &unspent)
-	if err != nil {
-		return nil, err
+	rows := make([]btcjson.ListUnspentResult, len(inputs))
+	for i := range inputs {
+		v := &inputs[i]
+		if v.Index == nil || v.Value == nil {
+			return nil, fmt.Errorf("incomplete unspent output %d", i)
+		}
+		if _, err := decodeChainHash(v.TxID); err != nil {
+			return nil, fmt.Errorf("unspent output %d: %w", i, err)
+		}
+		rows[i] = v.ListUnspentResult
+		rows[i].Vout = *v.Index
+		rows[i].Amount = *v.Value
 	}
-
-	return unspent, nil
+	return rows, nil
 }
 
 // ListUnspentAsync returns an instance of a type that can be used to get
@@ -245,11 +260,10 @@ func (c *Client) ListUnspentMinMaxAsync(minConf, maxConf int) FutureListUnspentR
 //
 // See ListUnspentMinMaxAddresses for the blocking version and more details.
 func (c *Client) ListUnspentMinMaxAddressesAsync(minConf, maxConf int, addrs []btcutil.Address) FutureListUnspentResult {
-	addrStrs := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		addrStrs = append(addrStrs, a.EncodeAddress())
+	addrStrs, err := addressStrings(addrs, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
-
 	cmd := btcjson.NewListUnspentCmd(&minConf, &maxConf, &addrStrs)
 	return c.SendCmd(cmd)
 }
@@ -291,19 +305,17 @@ type FutureListSinceBlockResult chan *Response
 // transactions added in blocks since the specified block hash, or all
 // transactions if it is nil.
 func (r FutureListSinceBlockResult) Receive() (*btcjson.ListSinceBlockResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.ListSinceBlockResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a listsinceblock result object.
-	var listResult btcjson.ListSinceBlockResult
-	err = json.Unmarshal(res, &listResult)
-	if err != nil {
+	if _, err := decodeChainHash(result.LastBlock); err != nil {
+		return nil, fmt.Errorf("last block: %w", err)
+	}
+	if err := validateWalletHistory(result.Transactions); err != nil {
 		return nil, err
 	}
-
-	return &listResult, nil
+	return result, nil
 }
 
 // ListSinceBlockAsync returns an instance of a type that can be used to get
@@ -383,6 +395,20 @@ func (c *Client) ListSinceBlockMinConfWatchOnly(blockHash *chainhash.Hash, minCo
 // Transaction Send Functions
 // **************************
 
+// The success result for lockunspent and settxfee is a boolean.
+// Their public client methods expose only an error, so propagate a
+// negative acknowledgement instead of reporting success.
+func receiveWalletSuccess(future chan *Response, method string) error {
+	ok, err := receiveJSON[bool](future)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%s returned false", method)
+	}
+	return nil
+}
+
 // FutureLockUnspentResult is a future promise to deliver the error result of a
 // LockUnspentAsync RPC invocation.
 type FutureLockUnspentResult chan *Response
@@ -390,8 +416,7 @@ type FutureLockUnspentResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of locking or unlocking the unspent output(s).
 func (r FutureLockUnspentResult) Receive() error {
-	_, err := ReceiveFuture(r)
-	return err
+	return receiveWalletSuccess(r, "lockunspent")
 }
 
 // LockUnspentAsync returns an instance of a type that can be used to get the
@@ -402,6 +427,9 @@ func (r FutureLockUnspentResult) Receive() error {
 func (c *Client) LockUnspentAsync(unlock bool, ops []*wire.OutPoint) FutureLockUnspentResult {
 	outputs := make([]btcjson.TransactionInput, len(ops))
 	for i, op := range ops {
+		if op == nil {
+			return newFutureError(fmt.Errorf("%w: missing outpoint %d", ErrInvalidParam, i))
+		}
 		outputs[i] = btcjson.TransactionInput{
 			Txid: op.Hash.String(),
 			Vout: op.Index,
@@ -439,28 +467,26 @@ type FutureListLockUnspentResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of all currently locked unspent outputs.
 func (r FutureListLockUnspentResult) Receive() ([]*wire.OutPoint, error) {
-	res, err := ReceiveFuture(r)
+	// Output zero is valid. An absent output index is not.
+	type lockedOutput struct {
+		TxID string  `json:"txid"`
+		Vout *uint32 `json:"vout"`
+	}
+	inputs, err := receiveJSON[[]lockedOutput](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of transaction inputs.
-	var inputs []btcjson.TransactionInput
-	err = json.Unmarshal(res, &inputs)
-	if err != nil {
-		return nil, err
-	}
-
-	// Create a slice of outpoints from the transaction input structs.
 	ops := make([]*wire.OutPoint, len(inputs))
 	for i, input := range inputs {
-		sha, err := chainhash.NewHashFromStr(input.Txid)
+		if input.Vout == nil {
+			return nil, fmt.Errorf("missing output index for locked output %d", i)
+		}
+		hash, err := decodeChainHash(input.TxID)
 		if err != nil {
 			return nil, err
 		}
-		ops[i] = wire.NewOutPoint(sha, input.Vout)
+		ops[i] = wire.NewOutPoint(hash, *input.Vout)
 	}
-
 	return ops, nil
 }
 
@@ -489,8 +515,7 @@ type FutureSetTxFeeResult chan *Response
 // of setting an optional transaction fee per KB that helps ensure transactions
 // are processed quickly.  Most transaction are 1KB.
 func (r FutureSetTxFeeResult) Receive() error {
-	_, err := ReceiveFuture(r)
-	return err
+	return receiveWalletSuccess(r, "settxfee")
 }
 
 // SetTxFeeAsync returns an instance of a type that can be used to get the
@@ -516,19 +541,7 @@ type FutureSendToAddressResult chan *Response
 // Receive waits for the Response promised by the future and returns the hash
 // of the transaction sending the passed amount to the given address.
 func (r FutureSendToAddressResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var txHash string
-	err = json.Unmarshal(res, &txHash)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHash)
+	return receiveHash(r)
 }
 
 // SendToAddressAsync returns an instance of a type that can be used to get the
@@ -537,6 +550,9 @@ func (r FutureSendToAddressResult) Receive() (*chainhash.Hash, error) {
 //
 // See SendToAddress for the blocking version and more details.
 func (c *Client) SendToAddressAsync(address btcutil.Address, amount btcutil.Amount) FutureSendToAddressResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSendToAddressCmd(addr, amount.ToBTC(), nil, nil)
 	return c.SendCmd(cmd)
@@ -563,6 +579,9 @@ func (c *Client) SendToAddressCommentAsync(address btcutil.Address,
 	amount btcutil.Amount, comment,
 	commentTo string) FutureSendToAddressResult {
 
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSendToAddressCmd(addr, amount.ToBTC(), &comment,
 		&commentTo)
@@ -595,19 +614,7 @@ type FutureSendFromResult chan *Response
 // of the transaction sending amount to the given address using the provided
 // account as a source of funds.
 func (r FutureSendFromResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var txHash string
-	err = json.Unmarshal(res, &txHash)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHash)
+	return receiveHash(r)
 }
 
 // SendFromAsync returns an instance of a type that can be used to get the
@@ -616,6 +623,9 @@ func (r FutureSendFromResult) Receive() (*chainhash.Hash, error) {
 //
 // See SendFrom for the blocking version and more details.
 func (c *Client) SendFromAsync(fromAccount string, toAddress btcutil.Address, amount btcutil.Amount) FutureSendFromResult {
+	if err := checkAddress(toAddress); err != nil {
+		return newFutureError(err)
+	}
 	addr := toAddress.EncodeAddress()
 	cmd := btcjson.NewSendFromCmd(fromAccount, addr, amount.ToBTC(), nil,
 		nil, nil)
@@ -640,6 +650,9 @@ func (c *Client) SendFrom(fromAccount string, toAddress btcutil.Address, amount 
 //
 // See SendFromMinConf for the blocking version and more details.
 func (c *Client) SendFromMinConfAsync(fromAccount string, toAddress btcutil.Address, amount btcutil.Amount, minConfirms int) FutureSendFromResult {
+	if err := checkAddress(toAddress); err != nil {
+		return newFutureError(err)
+	}
 	addr := toAddress.EncodeAddress()
 	cmd := btcjson.NewSendFromCmd(fromAccount, addr, amount.ToBTC(),
 		&minConfirms, nil, nil)
@@ -669,6 +682,9 @@ func (c *Client) SendFromCommentAsync(fromAccount string,
 	toAddress btcutil.Address, amount btcutil.Amount, minConfirms int,
 	comment, commentTo string) FutureSendFromResult {
 
+	if err := checkAddress(toAddress); err != nil {
+		return newFutureError(err)
+	}
 	addr := toAddress.EncodeAddress()
 	cmd := btcjson.NewSendFromCmd(fromAccount, addr, amount.ToBTC(),
 		&minConfirms, &comment, &commentTo)
@@ -703,19 +719,7 @@ type FutureSendManyResult chan *Response
 // of the transaction sending multiple amounts to multiple addresses using the
 // provided account as a source of funds.
 func (r FutureSendManyResult) Receive() (*chainhash.Hash, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmashal result as a string.
-	var txHash string
-	err = json.Unmarshal(res, &txHash)
-	if err != nil {
-		return nil, err
-	}
-
-	return chainhash.NewHashFromStr(txHash)
+	return receiveHash(r)
 }
 
 // SendManyAsync returns an instance of a type that can be used to get the
@@ -724,9 +728,9 @@ func (r FutureSendManyResult) Receive() (*chainhash.Hash, error) {
 //
 // See SendMany for the blocking version and more details.
 func (c *Client) SendManyAsync(fromAccount string, amounts map[btcutil.Address]btcutil.Amount) FutureSendManyResult {
-	convertedAmounts := make(map[string]float64, len(amounts))
-	for addr, amount := range amounts {
-		convertedAmounts[addr.EncodeAddress()] = amount.ToBTC()
+	convertedAmounts, err := outputAmounts(amounts, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewSendManyCmd(fromAccount, convertedAmounts, nil, nil)
 	return c.SendCmd(cmd)
@@ -753,9 +757,9 @@ func (c *Client) SendManyMinConfAsync(fromAccount string,
 	amounts map[btcutil.Address]btcutil.Amount,
 	minConfirms int) FutureSendManyResult {
 
-	convertedAmounts := make(map[string]float64, len(amounts))
-	for addr, amount := range amounts {
-		convertedAmounts[addr.EncodeAddress()] = amount.ToBTC()
+	convertedAmounts, err := outputAmounts(amounts, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewSendManyCmd(fromAccount, convertedAmounts,
 		&minConfirms, nil)
@@ -787,9 +791,9 @@ func (c *Client) SendManyCommentAsync(fromAccount string,
 	amounts map[btcutil.Address]btcutil.Amount, minConfirms int,
 	comment string) FutureSendManyResult {
 
-	convertedAmounts := make(map[string]float64, len(amounts))
-	for addr, amount := range amounts {
-		convertedAmounts[addr.EncodeAddress()] = amount.ToBTC()
+	convertedAmounts, err := outputAmounts(amounts, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewSendManyCmd(fromAccount, convertedAmounts,
 		&minConfirms, &comment)
@@ -829,19 +833,7 @@ type FutureAddMultisigAddressResult struct {
 // multisignature address that requires the specified number of signatures for
 // the provided addresses.
 func (r FutureAddMultisigAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // AddMultisigAddressAsync returns an instance of a type that can be used to get
@@ -850,11 +842,10 @@ func (r FutureAddMultisigAddressResult) Receive() (btcutil.Address, error) {
 //
 // See AddMultisigAddress for the blocking version and more details.
 func (c *Client) AddMultisigAddressAsync(requiredSigs int, addresses []btcutil.Address, account string) FutureAddMultisigAddressResult {
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return FutureAddMultisigAddressResult{responseChannel: newFutureError(err)}
 	}
-
 	cmd := btcjson.NewAddMultisigAddressCmd(requiredSigs, addrs, &account)
 	result := FutureAddMultisigAddressResult{
 		network:         c.chainParams,
@@ -876,19 +867,7 @@ type FutureCreateMultisigResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // multisignature address and script needed to redeem it.
 func (r FutureCreateMultisigResult) Receive() (*btcjson.CreateMultiSigResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a createmultisig result object.
-	var multisigRes btcjson.CreateMultiSigResult
-	err = json.Unmarshal(res, &multisigRes)
-	if err != nil {
-		return nil, err
-	}
-
-	return &multisigRes, nil
+	return receiveJSON[*btcjson.CreateMultiSigResult](r, "address", "redeemScript")
 }
 
 // CreateMultisigAsync returns an instance of a type that can be used to get
@@ -897,11 +876,10 @@ func (r FutureCreateMultisigResult) Receive() (*btcjson.CreateMultiSigResult, er
 //
 // See CreateMultisig for the blocking version and more details.
 func (c *Client) CreateMultisigAsync(requiredSigs int, addresses []btcutil.Address) FutureCreateMultisigResult {
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return newFutureError(err)
 	}
-
 	cmd := btcjson.NewCreateMultisigCmd(requiredSigs, addrs)
 	return c.SendCmd(cmd)
 }
@@ -946,17 +924,7 @@ type FutureCreateWalletResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // result of creating a new wallet.
 func (r FutureCreateWalletResult) Receive() (*btcjson.CreateWalletResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	var createWalletResult btcjson.CreateWalletResult
-	err = json.Unmarshal(res, &createWalletResult)
-	if err != nil {
-		return nil, err
-	}
-	return &createWalletResult, nil
+	return receiveJSON[*btcjson.CreateWalletResult](r, "name")
 }
 
 // CreateWalletOpt defines a functional-option to be used with CreateWallet
@@ -1005,6 +973,9 @@ func (c *Client) CreateWalletAsync(name string, opts ...CreateWalletOpt) FutureC
 
 	// Apply each specified option to mutate the default command.
 	for _, opt := range opts {
+		if opt == nil {
+			return newFutureError(fmt.Errorf("%w: nil wallet option", ErrInvalidParam))
+		}
 		opt(cmd)
 	}
 
@@ -1031,17 +1002,14 @@ type FutureGetAddressInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the information
 // about the given bitcoin address.
 func (r FutureGetAddressInfoResult) Receive() (*btcjson.GetAddressInfoResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.GetAddressInfoResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var getAddressInfoResult btcjson.GetAddressInfoResult
-	err = json.Unmarshal(res, &getAddressInfoResult)
-	if err != nil {
-		return nil, err
+	if result.Address == "" {
+		return nil, fmt.Errorf("missing address in getaddressinfo result")
 	}
-	return &getAddressInfoResult, nil
+	return result, nil
 }
 
 // GetAddressInfoAsync returns an instance of a type that can be used to get the result
@@ -1069,19 +1037,7 @@ type FutureGetNewAddressResult struct {
 // Receive waits for the Response promised by the future and returns a new
 // address.
 func (r FutureGetNewAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // GetNewAddressAsync returns an instance of a type that can be used to get the
@@ -1135,19 +1091,7 @@ type FutureGetRawChangeAddressResult struct {
 // address for receiving change that will be associated with the provided
 // account.  Note that this is only for raw transactions and NOT for normal use.
 func (r FutureGetRawChangeAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // GetRawChangeAddressAsync returns an instance of a type that can be used to
@@ -1202,19 +1146,7 @@ type FutureAddWitnessAddressResult struct {
 // Receive waits for the Response promised by the future and returns the new
 // address.
 func (r FutureAddWitnessAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // AddWitnessAddressAsync returns an instance of a type that can be used to get
@@ -1247,19 +1179,7 @@ type FutureGetAccountAddressResult struct {
 // Receive waits for the Response promised by the future and returns the current
 // Bitcoin address for receiving payments to the specified account.
 func (r FutureGetAccountAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
+	return receiveAddress(r.responseChannel, r.network)
 }
 
 // GetAccountAddressAsync returns an instance of a type that can be used to get
@@ -1289,19 +1209,7 @@ type FutureGetAccountResult chan *Response
 // Receive waits for the Response promised by the future and returns the account
 // associated with the passed address.
 func (r FutureGetAccountResult) Receive() (string, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return "", err
-	}
-
-	// Unmarshal result as a string.
-	var account string
-	err = json.Unmarshal(res, &account)
-	if err != nil {
-		return "", err
-	}
-
-	return account, nil
+	return receiveJSON[string](r)
 }
 
 // GetAccountAsync returns an instance of a type that can be used to get the
@@ -1310,6 +1218,9 @@ func (r FutureGetAccountResult) Receive() (string, error) {
 //
 // See GetAccount for the blocking version and more details.
 func (c *Client) GetAccountAsync(address btcutil.Address) FutureGetAccountResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewGetAccountCmd(addr)
 	return c.SendCmd(cmd)
@@ -1337,6 +1248,9 @@ func (r FutureSetAccountResult) Receive() error {
 //
 // See SetAccount for the blocking version and more details.
 func (c *Client) SetAccountAsync(address btcutil.Address, account string) FutureSetAccountResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSetAccountCmd(addr, account)
 	return c.SendCmd(cmd)
@@ -1357,26 +1271,17 @@ type FutureGetAddressesByAccountResult struct {
 // Receive waits for the Response promised by the future and returns the list of
 // addresses associated with the passed account.
 func (r FutureGetAddressesByAccountResult) Receive() ([]btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
+	encoded, err := receiveJSON[[]string](r.responseChannel)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmashal result as an array of string.
-	var addrStrings []string
-	err = json.Unmarshal(res, &addrStrings)
-	if err != nil {
-		return nil, err
-	}
-
-	addresses := make([]btcutil.Address, len(addrStrings))
-	for i, addrString := range addrStrings {
-		addresses[i], err = btcutil.DecodeAddress(addrString, r.network)
+	addresses := make([]btcutil.Address, len(encoded))
+	for i, s := range encoded {
+		addresses[i], err = decodeWalletAddress(s, r.network)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("account address %d: %w", i, err)
 		}
 	}
-
 	return addresses, nil
 }
 
@@ -1408,19 +1313,7 @@ type FutureMoveResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of the move operation.
 func (r FutureMoveResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal result as a boolean.
-	var moveResult bool
-	err = json.Unmarshal(res, &moveResult)
-	if err != nil {
-		return false, err
-	}
-
-	return moveResult, nil
+	return receiveJSON[bool](r)
 }
 
 // MoveAsync returns an instance of a type that can be used to get the result of
@@ -1524,19 +1417,7 @@ type FutureValidateAddressResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about the given bitcoin address.
 func (r FutureValidateAddressResult) Receive() (*btcjson.ValidateAddressWalletResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a validateaddress result object.
-	var addrResult btcjson.ValidateAddressWalletResult
-	err = json.Unmarshal(res, &addrResult)
-	if err != nil {
-		return nil, err
-	}
-
-	return &addrResult, nil
+	return receiveJSON[*btcjson.ValidateAddressWalletResult](r, "isvalid")
 }
 
 // ValidateAddressAsync returns an instance of a type that can be used to get
@@ -1545,6 +1426,9 @@ func (r FutureValidateAddressResult) Receive() (*btcjson.ValidateAddressWalletRe
 //
 // See ValidateAddress for the blocking version and more details.
 func (c *Client) ValidateAddressAsync(address btcutil.Address) FutureValidateAddressResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewValidateAddressCmd(addr)
 	return c.SendCmd(cmd)
@@ -1603,6 +1487,25 @@ func (c *Client) KeyPoolRefillSize(newSize uint) error {
 // Amount/Balance Functions
 // ************************
 
+// rpcAmount retains btcutil's rounding for fractional satoshis. Check the
+// scaled value first since converting an out-of-range float64 to int64
+// yields implementation-dependent results. The upper bound is exclusive.
+func rpcAmount(coins float64) (btcutil.Amount, error) {
+	sats := coins * btcutil.SatoshiPerBitcoin
+	if sats < math.MinInt64 || sats >= -float64(math.MinInt64) {
+		return 0, fmt.Errorf("RPC amount out of range")
+	}
+	return btcutil.NewAmount(coins)
+}
+
+func receiveAmount(future chan *Response) (btcutil.Amount, error) {
+	coins, err := receiveJSON[float64](future)
+	if err != nil {
+		return 0, err
+	}
+	return rpcAmount(coins)
+}
+
 // FutureListAccountsResult is a future promise to deliver the result of a
 // ListAccountsAsync or ListAccountsMinConfAsync RPC invocation (or an
 // applicable error).
@@ -1611,29 +1514,22 @@ type FutureListAccountsResult chan *Response
 // Receive waits for the Response promised by the future and returns returns a
 // map of account names and their associated balances.
 func (r FutureListAccountsResult) Receive() (map[string]btcutil.Amount, error) {
-	res, err := ReceiveFuture(r)
+	values, err := receiveJSON[map[string]*float64](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a json object.
-	var accounts map[string]float64
-	err = json.Unmarshal(res, &accounts)
-	if err != nil {
-		return nil, err
-	}
-
-	accountsMap := make(map[string]btcutil.Amount)
-	for k, v := range accounts {
-		amount, err := btcutil.NewAmount(v)
+	accounts := make(map[string]btcutil.Amount, len(values))
+	for name, value := range values {
+		if value == nil {
+			return nil, fmt.Errorf("missing account balance")
+		}
+		amount, err := rpcAmount(*value)
 		if err != nil {
 			return nil, err
 		}
-
-		accountsMap[k] = amount
+		accounts[name] = amount
 	}
-
-	return accountsMap, nil
+	return accounts, nil
 }
 
 // ListAccountsAsync returns an instance of a type that can be used to get the
@@ -1680,57 +1576,33 @@ type FutureGetBalanceResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // available balance from the server for the specified account.
 func (r FutureGetBalanceResult) Receive() (btcutil.Amount, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return 0, err
-	}
-
-	// Unmarshal result as a floating point number.
-	var balance float64
-	err = json.Unmarshal(res, &balance)
-	if err != nil {
-		return 0, err
-	}
-
-	amount, err := btcutil.NewAmount(balance)
-	if err != nil {
-		return 0, err
-	}
-
-	return amount, nil
+	return receiveAmount(r)
 }
 
-// FutureGetBalanceParseResult is same as FutureGetBalanceResult except
-// that the result is expected to be a string which is then parsed into
-// a float64 value
-// This is required for compatibility with servers like blockchain.info
+// FutureGetBalanceParseResult also accepts amounts encoded as strings
+// for compatibility with servers like blockchain.info. Asynchronous
+// callers can convert a FutureGetBalanceResult to this type before Receive.
 type FutureGetBalanceParseResult chan *Response
 
 // Receive waits for the Response promised by the future and returns the
 // available balance from the server for the specified account.
 func (r FutureGetBalanceParseResult) Receive() (btcutil.Amount, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[any](r)
 	if err != nil {
 		return 0, err
 	}
-
-	// Unmarshal result as a string
-	var balanceString string
-	err = json.Unmarshal(res, &balanceString)
-	if err != nil {
-		return 0, err
+	switch value := result.(type) {
+	case float64:
+		return rpcAmount(value)
+	case string:
+		amount, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return 0, err
+		}
+		return rpcAmount(amount)
+	default:
+		return 0, fmt.Errorf("unexpected balance result type %T", result)
 	}
-
-	balance, err := strconv.ParseFloat(balanceString, 64)
-	if err != nil {
-		return 0, err
-	}
-	amount, err := btcutil.NewAmount(balance)
-	if err != nil {
-		return 0, err
-	}
-
-	return amount, nil
 }
 
 // GetBalanceAsync returns an instance of a type that can be used to get the
@@ -1749,7 +1621,7 @@ func (c *Client) GetBalanceAsync(account string) FutureGetBalanceResult {
 //
 // See GetBalanceMinConf to override the minimum number of confirmations.
 func (c *Client) GetBalance(account string) (btcutil.Amount, error) {
-	return c.GetBalanceAsync(account).Receive()
+	return c.receiveBalance(c.GetBalanceAsync(account))
 }
 
 // GetBalanceMinConfAsync returns an instance of a type that can be used to get
@@ -1768,11 +1640,14 @@ func (c *Client) GetBalanceMinConfAsync(account string, minConfirms int) FutureG
 //
 // See GetBalance to use the default minimum number of confirmations.
 func (c *Client) GetBalanceMinConf(account string, minConfirms int) (btcutil.Amount, error) {
+	return c.receiveBalance(c.GetBalanceMinConfAsync(account, minConfirms))
+}
+
+func (c *Client) receiveBalance(response FutureGetBalanceResult) (btcutil.Amount, error) {
 	if c.config.EnableBCInfoHacks {
-		response := c.GetBalanceMinConfAsync(account, minConfirms)
 		return FutureGetBalanceParseResult(response).Receive()
 	}
-	return c.GetBalanceMinConfAsync(account, minConfirms).Receive()
+	return response.Receive()
 }
 
 // FutureGetBalancesResult is a future promise to deliver the result of a
@@ -1782,19 +1657,7 @@ type FutureGetBalancesResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // available balances from the server.
 func (r FutureGetBalancesResult) Receive() (*btcjson.GetBalancesResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a floating point number.
-	var balances btcjson.GetBalancesResult
-	err = json.Unmarshal(res, &balances)
-	if err != nil {
-		return nil, err
-	}
-
-	return &balances, nil
+	return receiveJSON[*btcjson.GetBalancesResult](r, "mine")
 }
 
 // GetBalancesAsync returns an instance of a type that can be used to get the
@@ -1820,24 +1683,7 @@ type FutureGetReceivedByAccountResult chan *Response
 // Receive waits for the Response promised by the future and returns the total
 // amount received with the specified account.
 func (r FutureGetReceivedByAccountResult) Receive() (btcutil.Amount, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return 0, err
-	}
-
-	// Unmarshal result as a floating point number.
-	var balance float64
-	err = json.Unmarshal(res, &balance)
-	if err != nil {
-		return 0, err
-	}
-
-	amount, err := btcutil.NewAmount(balance)
-	if err != nil {
-		return 0, err
-	}
-
-	return amount, nil
+	return receiveAmount(r)
 }
 
 // GetReceivedByAccountAsync returns an instance of a type that can be used to
@@ -1885,24 +1731,7 @@ type FutureGetUnconfirmedBalanceResult chan *Response
 // Receive waits for the Response promised by the future and returns returns the
 // unconfirmed balance from the server for the specified account.
 func (r FutureGetUnconfirmedBalanceResult) Receive() (btcutil.Amount, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return 0, err
-	}
-
-	// Unmarshal result as a floating point number.
-	var balance float64
-	err = json.Unmarshal(res, &balance)
-	if err != nil {
-		return 0, err
-	}
-
-	amount, err := btcutil.NewAmount(balance)
-	if err != nil {
-		return 0, err
-	}
-
-	return amount, nil
+	return receiveAmount(r)
 }
 
 // GetUnconfirmedBalanceAsync returns an instance of a type that can be used to
@@ -1929,24 +1758,7 @@ type FutureGetReceivedByAddressResult chan *Response
 // Receive waits for the Response promised by the future and returns the total
 // amount received by the specified address.
 func (r FutureGetReceivedByAddressResult) Receive() (btcutil.Amount, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return 0, err
-	}
-
-	// Unmarshal result as a floating point number.
-	var balance float64
-	err = json.Unmarshal(res, &balance)
-	if err != nil {
-		return 0, err
-	}
-
-	amount, err := btcutil.NewAmount(balance)
-	if err != nil {
-		return 0, err
-	}
-
-	return amount, nil
+	return receiveAmount(r)
 }
 
 // GetReceivedByAddressAsync returns an instance of a type that can be used to
@@ -1955,6 +1767,9 @@ func (r FutureGetReceivedByAddressResult) Receive() (btcutil.Amount, error) {
 //
 // See GetReceivedByAddress for the blocking version and more details.
 func (c *Client) GetReceivedByAddressAsync(address btcutil.Address) FutureGetReceivedByAddressResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewGetReceivedByAddressCmd(addr, nil)
 	return c.SendCmd(cmd)
@@ -1976,6 +1791,9 @@ func (c *Client) GetReceivedByAddress(address btcutil.Address) (btcutil.Amount, 
 //
 // See GetReceivedByAddressMinConf for the blocking version and more details.
 func (c *Client) GetReceivedByAddressMinConfAsync(address btcutil.Address, minConfirms int) FutureGetReceivedByAddressResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewGetReceivedByAddressCmd(addr, &minConfirms)
 	return c.SendCmd(cmd)
@@ -1998,19 +1816,7 @@ type FutureListReceivedByAccountResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // balances by account.
 func (r FutureListReceivedByAccountResult) Receive() ([]btcjson.ListReceivedByAccountResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal as an array of listreceivedbyaccount result objects.
-	var received []btcjson.ListReceivedByAccountResult
-	err = json.Unmarshal(res, &received)
-	if err != nil {
-		return nil, err
-	}
-
-	return received, nil
+	return receiveValues[btcjson.ListReceivedByAccountResult](r)
 }
 
 // ListReceivedByAccountAsync returns an instance of a type that can be used to
@@ -2085,19 +1891,21 @@ type FutureListReceivedByAddressResult chan *Response
 // Receive waits for the Response promised by the future and returns a list of
 // balances by address.
 func (r FutureListReceivedByAddressResult) Receive() ([]btcjson.ListReceivedByAddressResult, error) {
-	res, err := ReceiveFuture(r)
+	rows, err := receiveJSON[[]btcjson.ListReceivedByAddressResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal as an array of listreceivedbyaddress result objects.
-	var received []btcjson.ListReceivedByAddressResult
-	err = json.Unmarshal(res, &received)
-	if err != nil {
-		return nil, err
+	for i := range rows {
+		if rows[i].Address == "" {
+			return nil, fmt.Errorf("missing received address %d", i)
+		}
+		for _, id := range rows[i].TxIDs {
+			if _, err := decodeChainHash(id); err != nil {
+				return nil, fmt.Errorf("received address %d: %w", i, err)
+			}
+		}
 	}
-
-	return received, nil
+	return rows, nil
 }
 
 // ListReceivedByAddressAsync returns an instance of a type that can be used to
@@ -2244,19 +2052,14 @@ type FutureSignMessageResult chan *Response
 // Receive waits for the Response promised by the future and returns the message
 // signed with the private key of the specified address.
 func (r FutureSignMessageResult) Receive() (string, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[string](r)
 	if err != nil {
 		return "", err
 	}
-
-	// Unmarshal result as a string.
-	var b64 string
-	err = json.Unmarshal(res, &b64)
-	if err != nil {
-		return "", err
+	if result == "" {
+		return "", fmt.Errorf("empty signmessage result")
 	}
-
-	return b64, nil
+	return result, nil
 }
 
 // SignMessageAsync returns an instance of a type that can be used to get the
@@ -2265,6 +2068,9 @@ func (r FutureSignMessageResult) Receive() (string, error) {
 //
 // See SignMessage for the blocking version and more details.
 func (c *Client) SignMessageAsync(address btcutil.Address, message string) FutureSignMessageResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewSignMessageCmd(addr, message)
 	return c.SendCmd(cmd)
@@ -2285,19 +2091,7 @@ type FutureVerifyMessageResult chan *Response
 // Receive waits for the Response promised by the future and returns whether or
 // not the message was successfully verified.
 func (r FutureVerifyMessageResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal result as a boolean.
-	var verified bool
-	err = json.Unmarshal(res, &verified)
-	if err != nil {
-		return false, err
-	}
-
-	return verified, nil
+	return receiveJSON[bool](r)
 }
 
 // VerifyMessageAsync returns an instance of a type that can be used to get the
@@ -2306,6 +2100,9 @@ func (r FutureVerifyMessageResult) Receive() (bool, error) {
 //
 // See VerifyMessage for the blocking version and more details.
 func (c *Client) VerifyMessageAsync(address btcutil.Address, signature, message string) FutureVerifyMessageResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewVerifyMessageCmd(addr, signature, message)
 	return c.SendCmd(cmd)
@@ -2331,19 +2128,11 @@ type FutureDumpPrivKeyResult chan *Response
 // key corresponding to the passed address encoded in the wallet import format
 // (WIF)
 func (r FutureDumpPrivKeyResult) Receive() (*btcutil.WIF, error) {
-	res, err := ReceiveFuture(r)
+	encoded, err := receiveJSON[string](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a string.
-	var privKeyWIF string
-	err = json.Unmarshal(res, &privKeyWIF)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeWIF(privKeyWIF)
+	return btcutil.DecodeWIF(encoded)
 }
 
 // DumpPrivKeyAsync returns an instance of a type that can be used to get the
@@ -2352,6 +2141,9 @@ func (r FutureDumpPrivKeyResult) Receive() (*btcutil.WIF, error) {
 //
 // See DumpPrivKey for the blocking version and more details.
 func (c *Client) DumpPrivKeyAsync(address btcutil.Address) FutureDumpPrivKeyResult {
+	if err := checkAddress(address); err != nil {
+		return newFutureError(err)
+	}
 	addr := address.EncodeAddress()
 	cmd := btcjson.NewDumpPrivKeyCmd(addr)
 	return c.SendCmd(cmd)
@@ -2415,17 +2207,25 @@ type FutureImportMultiResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of importing multiple addresses/scripts.
 func (r FutureImportMultiResult) Receive() (btcjson.ImportMultiResults, error) {
-	res, err := ReceiveFuture(r)
+	type entry struct {
+		Success  *bool             `json:"success"`
+		Error    *btcjson.RPCError `json:"error"`
+		Warnings *[]string         `json:"warnings"`
+	}
+	rows, err := receiveJSON[[]entry](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var importMultiResults btcjson.ImportMultiResults
-	err = json.Unmarshal(res, &importMultiResults)
-	if err != nil {
-		return nil, err
+	results := make(btcjson.ImportMultiResults, len(rows))
+	for i, row := range rows {
+		if row.Success == nil {
+			return nil, fmt.Errorf("missing import status for request %d", i)
+		}
+		results[i].Success = *row.Success
+		results[i].Error = row.Error
+		results[i].Warnings = row.Warnings
 	}
-	return importMultiResults, nil
+	return results, nil
 }
 
 // ImportMultiAsync returns an instance of a type that can be used to get the result
@@ -2458,19 +2258,20 @@ func (r FutureImportPrivKeyResult) Receive() error {
 	return err
 }
 
+func (c *Client) importPrivKey(input *btcutil.WIF, label *string, rescan *bool) FutureImportPrivKeyResult {
+	if input == nil || input.PrivKey == nil {
+		return newFutureError(fmt.Errorf("%w: missing import key", ErrInvalidParam))
+	}
+	return c.SendCmd(btcjson.NewImportPrivKeyCmd(input.String(), label, rescan))
+}
+
 // ImportPrivKeyAsync returns an instance of a type that can be used to get the
 // result of the RPC at some future time by invoking the Receive function on the
 // returned instance.
 //
 // See ImportPrivKey for the blocking version and more details.
 func (c *Client) ImportPrivKeyAsync(privKeyWIF *btcutil.WIF) FutureImportPrivKeyResult {
-	wif := ""
-	if privKeyWIF != nil {
-		wif = privKeyWIF.String()
-	}
-
-	cmd := btcjson.NewImportPrivKeyCmd(wif, nil, nil)
-	return c.SendCmd(cmd)
+	return c.importPrivKey(privKeyWIF, nil, nil)
 }
 
 // ImportPrivKey imports the passed private key which must be the wallet import
@@ -2485,13 +2286,7 @@ func (c *Client) ImportPrivKey(privKeyWIF *btcutil.WIF) error {
 //
 // See ImportPrivKey for the blocking version and more details.
 func (c *Client) ImportPrivKeyLabelAsync(privKeyWIF *btcutil.WIF, label string) FutureImportPrivKeyResult {
-	wif := ""
-	if privKeyWIF != nil {
-		wif = privKeyWIF.String()
-	}
-
-	cmd := btcjson.NewImportPrivKeyCmd(wif, &label, nil)
-	return c.SendCmd(cmd)
+	return c.importPrivKey(privKeyWIF, &label, nil)
 }
 
 // ImportPrivKeyLabel imports the passed private key which must be the wallet import
@@ -2506,13 +2301,7 @@ func (c *Client) ImportPrivKeyLabel(privKeyWIF *btcutil.WIF, label string) error
 //
 // See ImportPrivKey for the blocking version and more details.
 func (c *Client) ImportPrivKeyRescanAsync(privKeyWIF *btcutil.WIF, label string, rescan bool) FutureImportPrivKeyResult {
-	wif := ""
-	if privKeyWIF != nil {
-		wif = privKeyWIF.String()
-	}
-
-	cmd := btcjson.NewImportPrivKeyCmd(wif, &label, &rescan)
-	return c.SendCmd(cmd)
+	return c.importPrivKey(privKeyWIF, &label, &rescan)
 }
 
 // ImportPrivKeyRescan imports the passed private key which must be the wallet import
@@ -2578,19 +2367,7 @@ type FutureGetInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the info
 // provided by the server.
 func (r FutureGetInfoResult) Receive() (*btcjson.InfoWalletResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a getinfo result object.
-	var infoRes btcjson.InfoWalletResult
-	err = json.Unmarshal(res, &infoRes)
-	if err != nil {
-		return nil, err
-	}
-
-	return &infoRes, nil
+	return receiveJSON[*btcjson.InfoWalletResult](r, "version")
 }
 
 // GetInfoAsync returns an instance of a type that can be used to get the result
@@ -2618,19 +2395,17 @@ type FutureWalletCreateFundedPsbtResult chan *Response
 // partially signed transaction in PSBT format along with the resulting fee
 // and change output index.
 func (r FutureWalletCreateFundedPsbtResult) Receive() (*btcjson.WalletCreateFundedPsbtResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.WalletCreateFundedPsbtResult](r, "psbt", "fee", "changepos")
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a getinfo result object.
-	var psbtRes btcjson.WalletCreateFundedPsbtResult
-	err = json.Unmarshal(res, &psbtRes)
-	if err != nil {
+	if result.Psbt == "" || result.ChangePos < -1 || result.Fee < 0 {
+		return nil, fmt.Errorf("invalid funded PSBT result")
+	}
+	if _, err := rpcAmount(result.Fee); err != nil {
 		return nil, err
 	}
-
-	return &psbtRes, nil
+	return result, nil
 }
 
 // WalletCreateFundedPsbtAsync returns an instance of a type that can be used
@@ -2664,19 +2439,14 @@ type FutureWalletProcessPsbtResult chan *Response
 // PSBT with signed inputs from the wallet and a boolean indicating if the
 // transaction has a complete set of signatures.
 func (r FutureWalletProcessPsbtResult) Receive() (*btcjson.WalletProcessPsbtResult, error) {
-	res, err := ReceiveFuture(r)
+	result, err := receiveJSON[*btcjson.WalletProcessPsbtResult](r, "psbt", "complete")
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a getinfo result object.
-	var psbtRes btcjson.WalletProcessPsbtResult
-	err = json.Unmarshal(res, &psbtRes)
-	if err != nil {
-		return nil, err
+	if result.Psbt == "" {
+		return nil, fmt.Errorf("missing processed PSBT")
 	}
-
-	return &psbtRes, nil
+	return result, nil
 }
 
 // WalletProcessPsbtAsync returns an instance of a type that can be used
@@ -2706,17 +2476,7 @@ type FutureGetWalletInfoResult chan *Response
 // Receive waits for the Response promised by the future and returns the result
 // of wallet state info.
 func (r FutureGetWalletInfoResult) Receive() (*btcjson.GetWalletInfoResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	var getWalletInfoResult btcjson.GetWalletInfoResult
-	err = json.Unmarshal(res, &getWalletInfoResult)
-	if err != nil {
-		return nil, err
-	}
-	return &getWalletInfoResult, nil
+	return receiveJSON[*btcjson.GetWalletInfoResult](r, "walletversion")
 }
 
 // GetWalletInfoAsync returns an instance of a type that can be used to get the result
@@ -2765,21 +2525,14 @@ type FutureDumpWalletResult chan *Response
 
 // Receive waits for the Response promised by the future
 func (r FutureDumpWalletResult) Receive() (*btcjson.DumpWalletResult, error) {
-	bytes, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	var res btcjson.DumpWalletResult
-	err = json.Unmarshal(bytes, &res)
-	return &res, err
+	return receiveJSON[*btcjson.DumpWalletResult](r, "filename")
 }
 
 // DumpWalletAsync returns an instance of a type that can be used to get the result
 // of the RPC at some future time by invoking the Receive function on the
 // returned instance.
 //
-// See DumpWalletAsync for the blocking version and more details.
+// See DumpWallet for the blocking version and more details.
 func (c *Client) DumpWalletAsync(destination string) FutureDumpWalletResult {
 	return c.SendCmd(btcjson.NewDumpWalletCmd(destination))
 }
@@ -2845,13 +2598,7 @@ type FutureLoadWalletResult chan *Response
 
 // Receive waits for the Response promised by the future
 func (r FutureLoadWalletResult) Receive() (*btcjson.LoadWalletResult, error) {
-	bytes, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-	var result btcjson.LoadWalletResult
-	err = json.Unmarshal(bytes, &result)
-	return &result, err
+	return receiveJSON[*btcjson.LoadWalletResult](r, "name")
 }
 
 // LoadWalletAsync returns an instance of a type that can be used to get the result

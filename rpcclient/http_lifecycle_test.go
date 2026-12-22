@@ -182,3 +182,77 @@ func TestPostRetryAndReplies(t *testing.T) {
 	require.ErrorContains(t, err, "status code: 503")
 	require.Equal(t, 6, calls)
 }
+
+func TestPostResponseIdentity(t *testing.T) {
+	for _, test := range []struct {
+		name, body      string
+		status          int
+		valid, rpcError bool
+	}{
+		{"zero", `{"id":1,"result":0}`, 200, true, false},
+		{"explicit null", `{"id":1,"result":null}`, 200, true, false},
+		{"missing id", `{"result":1}`, 200, false, false},
+		{"null id", `{"id":null,"result":1}`, 200, false, false},
+		{"mismatched id", `{"id":2,"result":1}`, 200, false, false},
+		{"quoted id", `{"id":"1","result":1}`, 200, false, false},
+		{"fractional id", `{"id":1.5,"result":1}`, 200, false, false},
+		{"failed status", `{"id":1,"result":0}`, 503, false, false},
+		{"error with wrong id", `{"id":2,"error":{"code":-8,"message":"invalid"}}`, 400, false, false},
+		{"server error", `{"id":1,"error":{"code":-8,"message":"invalid"}}`, 500, false, true},
+		{"unattributed parse error", `{"id":null,"error":{"code":-32700,"message":"parse error"}}`, 400, false, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := newPostClient(t, false, func(*http.Request) (*http.Response, error) {
+				resp := postResponse(test.body)
+				resp.StatusCode = test.status
+				return resp, nil
+			})
+			got, err := client.RawRequest("getblockcount", nil)
+			if test.valid {
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				return
+			}
+			require.Error(t, err)
+			require.Nil(t, got)
+			var rpcErr *btcjson.RPCError
+			require.Equal(t, test.rpcError, errors.As(err, &rpcErr))
+		})
+	}
+}
+
+func TestClientConfigurationOwnership(t *testing.T) {
+	cfg := &ConnConfig{HTTPPostMode: true, DisableTLS: true, Host: "127.0.0.1:8332",
+		User: "test", Pass: "test", ExtraHeaders: map[string]string{"X-Node": "first"}, Certificates: []byte("first")}
+	client, err := New(cfg, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { client.Shutdown(); client.WaitForShutdown() })
+	cfg.Host = "127.0.0.1:8333"
+	cfg.ExtraHeaders["X-Node"] = "second"
+	cfg.Certificates[0] = 'x'
+
+	next, err := NewBatch(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { next.Shutdown(); next.WaitForShutdown() })
+	require.Equal(t, "first", string(client.config.Certificates))
+	require.Equal(t, "xirst", string(next.config.Certificates))
+	require.Equal(t, "second", next.config.ExtraHeaders["X-Node"])
+	client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "127.0.0.1:8332" || r.Header.Get("X-Node") != "first" {
+			t.Errorf("first client used later configuration: host %s, node %s", r.URL.Host, r.Header.Get("X-Node"))
+		}
+		return postResponse(`{"id":1,"result":12}`), nil
+	})
+	height, err := client.GetBlockCount()
+	require.NoError(t, err)
+	require.EqualValues(t, 12, height)
+}
+
+func TestMissingConnectionConfiguration(t *testing.T) {
+	client, err := New(nil, nil)
+	require.Error(t, err)
+	require.Nil(t, client)
+	batch, err := NewBatch(nil)
+	require.Error(t, err)
+	require.Nil(t, batch)
+}

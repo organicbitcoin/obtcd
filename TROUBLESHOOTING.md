@@ -153,6 +153,29 @@ Fix:
 
 Then pass the printed address to `btcd --miningaddr`.
 
+## Devnetsim State And Locks
+
+Use one state file per network and deterministic wallet. Pass the same
+`--network`, `--seed-tag` and `--statefile` when you check the mining address.
+For a separate recipient, use its own state file and seed tag.
+
+- A file containing only `next_index` still loads. Confirm the network and
+  mining address before the first update. Saving adds the network and public
+  mining address so later runs can detect a mismatch. Restore a known good
+  copy if the cursor is missing or unreadable.
+- Writers lock the adjacent `.lock` file while allocating addresses and
+  replacing the JSON file. Let the active command finish before retrying.
+  On macOS, Linux, Windows and the supported BSD and Solaris builds, the
+  lock file normally remains in place. The OS releases the lock on exit.
+  On platforms using exclusive file creation, an interrupted writer can leave
+  a stale lock. Check that no writer is running before removing a stale lock.
+- `status` and `miningaddr` can read the last saved state during an update.
+  If a save fails, check both wallets before retrying. A node may already
+  have accepted a transaction even if the command returned an error.
+- If `newaddr` or `prepare` reports that the state was saved but the output
+  failed, the cursor on disk has already been updated. Check `status` before
+  retrying. Running `newaddr` again allocates another address.
+
 ## Coinbase Funds Not Spendable
 
 Symptom:
@@ -163,8 +186,10 @@ Symptom:
 
 Fix:
 
-- Coinbase maturity is 100 blocks.
-- Mine at least 100 additional blocks after the coinbase output.
+- On OBTC regtest allow 100 additional blocks after the coinbase output.
+  On OBTC testnet the maturity period is 20 blocks.
+- If funding stops because the balance did not increase, verify the mining
+  address on the node matches the one printed by `devnetsim miningaddr`.
 - Confirm wallet and node are synced to the same height.
 
 ## Wallet Cannot Connect To Node

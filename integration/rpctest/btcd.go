@@ -6,58 +6,57 @@
 package rpctest
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sync"
 )
 
-var (
-	// compileMtx guards access to the executable path so that the project is
-	// only compiled once.
-	compileMtx sync.Mutex
+// executablePath belongs only to harnesses in this process. A different
+// checkout may be building a different revision under the same temp root.
+// The harness state lock guards both this path and the live harness set.
+var executablePath string
 
-	// executablePath is the path to the compiled executable. This is the empty
-	// string until btcd is compiled. This should not be accessed directly;
-	// instead use the function btcdExecutablePath().
-	executablePath string
-)
-
-// btcdExecutablePath returns a path to the btcd executable to be used by
-// rpctests. To ensure the code tests against the most up-to-date version of
-// btcd, this method compiles btcd the first time it is called. After that, the
-// generated binary is used for subsequent test harnesses. The executable file
-// is not cleaned up, but since it lives at a static path in a temp directory,
-// it is not a big deal.
+// btcdExecutablePath builds once while harnesses are active. The caller
+// must hold harnessStateMtx for writing.
 func btcdExecutablePath() (string, error) {
-	compileMtx.Lock()
-	defer compileMtx.Unlock()
-
-	// If btcd has already been compiled, just use that.
-	if len(executablePath) != 0 {
+	if executablePath != "" {
 		return executablePath, nil
 	}
 
-	testDir, err := baseDir()
+	root, err := baseDir()
 	if err != nil {
 		return "", err
 	}
-
-	// Build btcd and output an executable in a static temp path.
-	outputPath := filepath.Join(testDir, "btcd")
+	dir, err := os.MkdirTemp(root, "rpc-build-")
+	if err != nil {
+		return "", err
+	}
+	outputPath := filepath.Join(dir, "btcd")
 	if runtime.GOOS == "windows" {
 		outputPath += ".exe"
 	}
 	cmd := exec.Command(
 		"go", "build", "-o", outputPath, "github.com/btcsuite/btcd",
 	)
-	err = cmd.Run()
-	if err != nil {
-		return "", fmt.Errorf("build test node: %w", err)
+	if err := cmd.Run(); err != nil {
+		return "", errors.Join(fmt.Errorf("build test node: %w", err), os.RemoveAll(dir))
 	}
 
-	// Save executable path so future calls do not recompile.
 	executablePath = outputPath
 	return executablePath, nil
+}
+
+// removeUnusedExecutable runs under harnessStateMtx after the last node
+// stops, or if the first harness fails to initialize. Custom executables
+// are never stored in executablePath.
+func removeUnusedExecutable() error {
+	if len(testInstances) != 0 || executablePath == "" {
+		return nil
+	}
+	dir := filepath.Dir(executablePath)
+	executablePath = ""
+	return os.RemoveAll(dir)
 }

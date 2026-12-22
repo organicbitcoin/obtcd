@@ -57,6 +57,14 @@ func TestOBTCChainSnapshotRPC(t *testing.T) {
 		detail, err := h.Client.GetBlockVerboseTx(best)
 		require.NoError(t, err)
 		require.Equal(t, want.String(), detail.Hash)
+		require.NotEmpty(t, block.Transactions)
+		require.Len(t, verbose.Tx, len(block.Transactions))
+		require.Len(t, detail.RawTx, len(block.Transactions))
+		for i, tx := range block.Transactions {
+			id := tx.TxHash().String()
+			require.Equal(t, id, verbose.Tx[i])
+			require.Equal(t, id, detail.RawTx[i].Txid)
+		}
 		headers, err := h.Client.GetHeaders([]chainhash.Hash{*genesis}, nil)
 		require.NoError(t, err)
 		require.Len(t, headers, int(height))

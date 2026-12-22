@@ -127,7 +127,7 @@ type Harness struct {
 //
 // NOTE: This function is safe for concurrent access.
 func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
-	extraArgs []string, customExePath string) (*Harness, error) {
+	extraArgs []string, customExePath string) (h *Harness, err error) {
 
 	harnessStateMtx.Lock()
 	defer harnessStateMtx.Unlock()
@@ -163,10 +163,12 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	if err != nil {
 		return nil, err
 	}
-	registered := false
 	defer func() {
-		if !registered {
-			_ = os.RemoveAll(nodeTestData)
+		if h == nil {
+			cleanupErr := errors.Join(os.RemoveAll(nodeTestData), removeUnusedExecutable())
+			if cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
 		}
 	}()
 
@@ -235,7 +237,7 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 		handlers.OnFilteredBlockDisconnected = wallet.UnwindBlock
 	}
 
-	h := &Harness{
+	h = &Harness{
 		handlers:               handlers,
 		node:                   node,
 		MaxConnRetries:         DefaultMaxConnectionRetries,
@@ -249,7 +251,6 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	// Track this newly created test instance within the package level
 	// global map of all active test instances.
 	testInstances[h.testNodeDir] = h
-	registered = true
 
 	return h, nil
 }
@@ -346,8 +347,7 @@ func (h *Harness) tearDown() error {
 	}
 
 	delete(testInstances, h.testNodeDir)
-
-	return nil
+	return removeUnusedExecutable()
 }
 
 // TearDown stops the running rpc test instance. All created processes are

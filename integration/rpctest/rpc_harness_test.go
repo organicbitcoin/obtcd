@@ -11,7 +11,6 @@ package rpctest
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -513,51 +512,20 @@ var harnessTestCases = []HarnessTestCase{
 	testMemWalletLockedOutputs,
 }
 
-var mainHarness *Harness
-
-const (
-	numMatureOutputs = 25
-)
-
-func TestMain(m *testing.M) {
-	var err error
-	mainHarness, err = New(&chaincfg.SimNetParams, nil, nil, "")
-	if err != nil {
-		fmt.Println("unable to create main harness: ", err)
-		os.Exit(1)
-	}
-
-	// Initialize the main mining node with a chain of length 125,
-	// providing 25 mature coinbases to allow spending from for testing
-	// purposes.
-	if err = mainHarness.SetUp(true, numMatureOutputs); err != nil {
-		fmt.Println("unable to setup test chain: ", err)
-
-		// Even though the harness was not fully setup, it still needs
-		// to be torn down to ensure all resources such as temp
-		// directories are cleaned up.  The error is intentionally
-		// ignored since this is already an error path and nothing else
-		// could be done about it anyways.
-		_ = mainHarness.TearDown()
-		os.Exit(1)
-	}
-
-	exitCode := m.Run()
-
-	// Clean up any active harnesses that are still currently running.
-	if len(ActiveHarnesses()) > 0 {
-		if err := TearDownAll(); err != nil {
-			fmt.Println("unable to tear down chain: ", err)
-			os.Exit(1)
-		}
-	}
-
-	os.Exit(exitCode)
-}
-
 func TestHarness(t *testing.T) {
-	// We should have (numMatureOutputs * 50 BTC) of mature unspendable
-	// outputs.
+	// Each invocation mutates the chain and tears down its nodes. A
+	// process-wide harness would be spent and stopped on the next run.
+	const numMatureOutputs = 25
+	mainHarness, err := New(&chaincfg.SimNetParams, nil, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testTearDownAll(t) })
+	if err := mainHarness.SetUp(true, numMatureOutputs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each mature coinbase contributes 50 BTC on this simulation network.
 	expectedBalance := btcutil.Amount(numMatureOutputs * 50 * btcutil.SatoshiPerBitcoin)
 	harnessBalance := mainHarness.ConfirmedBalance()
 	if harnessBalance != expectedBalance {
@@ -580,6 +548,4 @@ func TestHarness(t *testing.T) {
 	for _, testCase := range harnessTestCases {
 		testCase(mainHarness, t)
 	}
-
-	testTearDownAll(t)
 }

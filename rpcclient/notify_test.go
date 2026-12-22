@@ -226,3 +226,77 @@ func TestUnknownNotificationParams(t *testing.T) {
 	client.handleMessage([]byte(`{"id":null,"method":"missingparams"}`))
 	require.Equal(t, []string{"futureevent"}, methods)
 }
+
+func TestNotificationWireFrames(t *testing.T) {
+	var header bytes.Buffer
+	require.NoError(t, chaincfg.ObtcRegTestParams.GenesisBlock.Header.Serialize(&header))
+	encoded := hex.EncodeToString(header.Bytes())
+	raw := encodeTxHex(t, rpcTransaction(true))
+	for _, bad := range []string{"00", encoded + "00", encoded + encoded} {
+		args := []json.RawMessage{json.RawMessage("1"), json.RawMessage(replyJSON(t, bad)), json.RawMessage("null")}
+		_, h, err := parseFilteredBlockHeader(args[:2])
+		require.Error(t, err)
+		require.Nil(t, h)
+		_, h, txs, err := parseFilteredBlockConnectedParams(args)
+		require.Error(t, err)
+		require.Nil(t, h)
+		require.Nil(t, txs)
+	}
+	for _, bad := range []string{"XX", "00", raw + "00", raw + raw} {
+		_, header, txs, err := parseFilteredBlockConnectedParams([]json.RawMessage{
+			json.RawMessage("0"), json.RawMessage(replyJSON(t, encoded)),
+			json.RawMessage(replyJSON(t, []string{raw, bad})),
+		})
+		require.Error(t, err)
+		require.Nil(t, header)
+		require.Nil(t, txs)
+		got, block, err := parseChainTxNtfnParams([]json.RawMessage{json.RawMessage(replyJSON(t, bad))})
+		require.Error(t, err)
+		require.Nil(t, got)
+		require.Nil(t, block)
+	}
+	for _, short := range []string{"", "1", "abcd"} {
+		id := json.RawMessage(replyJSON(t, short))
+		zero := json.RawMessage("0")
+		_, _, _, err := parseChainNtfnParams([]json.RawMessage{id, zero, zero})
+		require.Error(t, err)
+		_, _, err = parseTxAcceptedNtfnParams([]json.RawMessage{id, zero})
+		require.Error(t, err)
+	}
+}
+
+func TestNotificationTransactionDetails(t *testing.T) {
+	tx := rpcTransaction(true)
+	id := tx.TxHash().String()
+	encoded := encodeTxHex(t, tx)
+	var delivered []string
+	client := &Client{ntfnHandlers: &NotificationHandlers{
+		OnTxAcceptedVerbose: func(tx *btcjson.TxRawResult) {
+			delivered = append(delivered, tx.Txid)
+		},
+		OnRecvTx: func(tx *btcutil.Tx, block *btcjson.BlockDetails) {
+			delivered = append(delivered, block.Hash)
+		},
+	}}
+	emit := func(cmd any) {
+		t.Helper()
+		message, err := btcjson.MarshalCmd(btcjson.RpcVersion1, nil, cmd)
+		require.NoError(t, err)
+		client.handleMessage(message)
+	}
+	for _, bad := range []btcjson.TxRawResult{
+		{}, {Txid: "ff"}, {Txid: id, Hex: encoded + "00"},
+		{Txid: chainhash.Hash{1}.String(), Hex: encoded},
+	} {
+		emit(btcjson.NewTxAcceptedVerboseNtfn(bad))
+	}
+	emit(btcjson.NewRecvTxNtfn(encoded, &btcjson.BlockDetails{Hash: "ff"}))
+	require.Empty(t, delivered)
+
+	// A missing optional hex field is distinct from a contradictory body.
+	emit(btcjson.NewTxAcceptedVerboseNtfn(btcjson.TxRawResult{Txid: id}))
+	emit(btcjson.NewTxAcceptedVerboseNtfn(btcjson.TxRawResult{Txid: id, Hex: encoded}))
+	block := chainhash.Hash{2}.String()
+	emit(btcjson.NewRecvTxNtfn(encoded, &btcjson.BlockDetails{Hash: block}))
+	require.Equal(t, []string{id, id, block}, delivered)
+}
