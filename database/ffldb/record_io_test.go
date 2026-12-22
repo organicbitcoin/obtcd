@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"syscall"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
@@ -202,4 +204,132 @@ func TestFlatFileCloseErrors(t *testing.T) {
 			f.checkCurrent(t, false)
 		})
 	}
+}
+
+func TestIndexedFileLoss(t *testing.T) {
+	for _, mode := range []string{"missing", "short", "temporary"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			path := blockFilePath(f.path, 2)
+			open := f.db.store.openFileFunc
+			temporary := errors.New("temporary read interruption")
+			if mode == "temporary" {
+				f.db.store.openFileFunc = func(n uint32) (*lockableFile, error) {
+					if n == 2 {
+						return nil, temporary
+					}
+					return open(n)
+				}
+			} else {
+				require.NoError(t, os.Rename(path, path+".saved"))
+				if mode == "short" {
+					require.NoError(t, os.WriteFile(path, []byte("short"), 0600))
+				}
+			}
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				hash := f.blocks[2].Hash()
+				hashes := []chainhash.Hash{*f.blocks[4].Hash(), *hash, *f.blocks[0].Hash()}
+				check := func(err error) {
+					t.Helper()
+					if mode == "temporary" {
+						require.ErrorIs(t, err, temporary)
+						require.False(t, database.IsStorageUnavailable(err))
+						return
+					}
+					require.True(t, database.IsCorruption(err), "%v", err)
+					if mode == "missing" {
+						require.ErrorIs(t, err, os.ErrNotExist)
+					} else {
+						require.ErrorIs(t, err, io.EOF)
+					}
+				}
+				single, err := tx.FetchBlock(hash)
+				check(err)
+				require.Nil(t, single)
+				batch, err := tx.FetchBlocks(hashes)
+				check(err)
+				require.Nil(t, batch)
+				single, err = tx.FetchBlockHeader(hash)
+				check(err)
+				require.Nil(t, single)
+				batch, err = tx.FetchBlockHeaders(hashes)
+				check(err)
+				require.Nil(t, batch)
+				return nil
+			}))
+			f.db.store.openFileFunc = open
+			if mode != "temporary" {
+				require.NoError(t, f.db.Close())
+				f.db = nil
+				if mode == "short" {
+					require.NoError(t, os.Rename(path, path+".short"))
+				}
+				require.NoError(t, os.Rename(path+".saved", path))
+				opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+				require.NoError(t, err)
+				f.db = opened.(*db)
+			}
+			f.checkCurrent(t, false)
+		})
+	}
+}
+
+type recordReadResult struct {
+	filer
+	short bool
+	err   error
+}
+
+func (f recordReadResult) ReadAt(buf []byte, off int64) (int, error) {
+	if f.short {
+		buf = buf[:len(buf)-1]
+	}
+	n, err := f.filer.ReadAt(buf, off)
+	if err != nil {
+		return n, err
+	}
+	return n, f.err
+}
+
+func TestFlatFileReaderBoundary(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	block := f.blocks[recoveryBlocks-1]
+	wc := f.db.store.writeCursor
+	file, err := f.db.store.openWriteFileFunc(wc.curFileNum)
+	require.NoError(t, err)
+	wc.curFile.file = file
+	raw, err := block.Bytes()
+	require.NoError(t, err)
+	temporary := errors.New("temporary read failure")
+	for _, tc := range []struct {
+		name          string
+		short         bool
+		readErr, want error
+	}{
+		{"complete-with-EOF", false, io.EOF, nil},
+		{"incomplete", true, nil, io.ErrUnexpectedEOF},
+		{"incomplete-with-EOF", true, io.EOF, io.EOF},
+		{"other-error", false, temporary, temporary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wc.curFile.file = recordReadResult{file, tc.short, tc.readErr}
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				blockData, err := tx.FetchBlock(block.Hash())
+				require.ErrorIs(t, err, tc.want)
+				header, err := tx.FetchBlockHeader(block.Hash())
+				require.ErrorIs(t, err, tc.want)
+				if tc.want == nil {
+					require.Equal(t, raw, blockData)
+					require.Equal(t, raw[:blockHdrSize], header)
+				} else {
+					require.Nil(t, blockData)
+					require.Nil(t, header)
+					require.Equal(t, tc.short, database.IsCorruption(err))
+				}
+				return nil
+			}))
+		})
+	}
+	wc.curFile.file = file
+	f.checkCurrent(t, false)
 }

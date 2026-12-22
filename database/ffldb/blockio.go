@@ -10,6 +10,7 @@ package ffldb
 import (
 	"container/list"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -549,6 +550,37 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	return loc, nil
 }
 
+// readBlockData reads a range the index says is present. A missing
+// file or premature end of file means the durable location is no longer
+// usable. Keep other I/O errors available for a later retry.
+func (s *blockStore) readBlockData(fileNum, offset, size uint32) ([]byte, error) {
+	file, err := s.blockFile(fileNum)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			desc := fmt.Sprintf("missing indexed block file %d", fileNum)
+			return nil, makeDbErr(database.ErrCorruption, desc, err)
+		}
+		return nil, err
+	}
+
+	data := make([]byte, size)
+	n, err := file.file.ReadAt(data, int64(offset))
+	file.RUnlock()
+	// ReaderAt permits EOF with a complete read at the file boundary.
+	if n == len(data) && (err == nil || err == io.EOF) {
+		return data, nil
+	}
+	if err == nil {
+		err = io.ErrUnexpectedEOF
+	}
+	code := database.ErrDriverSpecific
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		code = database.ErrCorruption
+	}
+	desc := fmt.Sprintf("read %d of %d indexed bytes from block file %d at offset %d", n, size, fileNum, offset)
+	return nil, makeDbErr(code, desc, err)
+}
+
 // readBlock reads the specified block record and returns the serialized block.
 // It ensures the integrity of the block data by checking that the serialized
 // network matches the current network associated with the block store and
@@ -557,29 +589,14 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 // and closing files as necessary to stay within the maximum allowed open files
 // limit.
 //
-// Returns ErrDriverSpecific if the data fails to read for any reason and
-// ErrCorruption if the checksum of the read data doesn't match the checksum
-// read from the file.
-//
-// Format: <network><block length><serialized block><checksum>
+// Missing or incomplete data and inconsistent checksums are reported
+// as ErrCorruption.
 func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte, error) {
-	// Get the referenced block file handle opening the file as needed.  The
-	// function also handles closing files as needed to avoid going over the
-	// max allowed open files.
-	blockFile, err := s.blockFile(loc.blockFileNum)
+	serializedData, err := s.readBlockData(loc.blockFileNum, loc.fileOffset, loc.blockLen)
 	if err != nil {
 		return nil, err
 	}
-
-	serializedData := make([]byte, loc.blockLen)
-	n, err := blockFile.file.ReadAt(serializedData, int64(loc.fileOffset))
-	blockFile.RUnlock()
-	if err != nil {
-		str := fmt.Sprintf("failed to read block %s from file %d, "+
-			"offset %d: %v", hash, loc.blockFileNum, loc.fileOffset,
-			err)
-		return nil, makeDbErr(database.ErrDriverSpecific, str, err)
-	}
+	n := len(serializedData)
 
 	// Calculate the checksum of the read data and ensure it matches the
 	// serialized checksum.  This will detect any data corruption in the
@@ -623,32 +640,10 @@ func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte,
 // function automatically handles all file management such as opening and
 // closing files as necessary to stay within the maximum allowed open files
 // limit.
-//
-// Returns ErrDriverSpecific if the data fails to read for any reason.
 func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32) ([]byte, error) {
-	// Get the referenced block file handle opening the file as needed.  The
-	// function also handles closing files as needed to avoid going over the
-	// max allowed open files.
-	blockFile, err := s.blockFile(loc.blockFileNum)
-	if err != nil {
-		return nil, err
-	}
-
-	// Regions are offsets into the actual block, however the serialized
-	// data for a block includes an initial 4 bytes for network + 4 bytes
-	// for block length.  Thus, add 8 bytes to adjust.
+	// Region offsets exclude the network and length prefix.
 	readOffset := loc.fileOffset + blockRecordHeaderSize + offset
-	serializedData := make([]byte, numBytes)
-	_, err = blockFile.file.ReadAt(serializedData, int64(readOffset))
-	blockFile.RUnlock()
-	if err != nil {
-		str := fmt.Sprintf("failed to read region from block file %d, "+
-			"offset %d, len %d: %v", loc.blockFileNum, readOffset,
-			numBytes, err)
-		return nil, makeDbErr(database.ErrDriverSpecific, str, err)
-	}
-
-	return serializedData, nil
+	return s.readBlockData(loc.blockFileNum, readOffset, numBytes)
 }
 
 // syncBlocks performs a file system sync on the flat file associated with the
