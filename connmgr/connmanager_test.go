@@ -12,12 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-)
 
-func init() {
-	// Override the max retry duration when running tests.
-	maxRetryDuration = 2 * time.Millisecond
-}
+	"github.com/stretchr/testify/require"
+)
 
 // mockAddr mocks a network address
 type mockAddr struct {
@@ -302,54 +299,52 @@ func TestRetryPermanent(t *testing.T) {
 	cmgr.Stop()
 }
 
-// TestMaxRetryDuration tests the maximum retry duration.
-//
-// We have a timed dialer which initially returns err but after RetryDuration
-// hits maxRetryDuration returns a mock conn.
+// TestMaxRetryDuration exercises the production cap, including intervals
+// that would overflow time.Duration if multiplied by an attempt count.
 func TestMaxRetryDuration(t *testing.T) {
-	networkUp := make(chan struct{})
-	time.AfterFunc(5*time.Millisecond, func() {
-		close(networkUp)
-	})
-	timedDialer := func(addr net.Addr) (net.Conn, error) {
-		select {
-		case <-networkUp:
+	const limit = 5 * time.Minute
+	for _, tc := range []struct {
+		interval             time.Duration
+		first, second, third time.Duration
+	}{
+		{time.Nanosecond, 1, 2, 3},
+		{defaultRetryDuration, 5 * time.Second, 10 * time.Second, 15 * time.Second},
+		{limit / 2, limit / 2, limit, limit},
+		{limit - 1, limit - 1, limit, limit},
+		{limit, limit, limit, limit},
+		{limit + 1, limit, limit, limit},
+		{1<<63 - 1, limit, limit, limit},
+	} {
+		t.Run(tc.interval.String(), func(t *testing.T) {
+			var c ConnReq
+			for _, want := range []time.Duration{tc.first, tc.second, tc.third} {
+				require.Equal(t, want, c.nextRetryDelay(tc.interval))
+			}
+		})
+	}
+}
+
+func TestRetryRecoveryClearsBackoff(t *testing.T) {
+	var attempts atomic.Int32
+	connected := make(chan *ConnReq, 1)
+	cm, err := New(&Config{
+		RetryDuration: time.Millisecond,
+		Dial: func(addr net.Addr) (net.Conn, error) {
+			if attempts.Add(1) < 4 {
+				return nil, errors.New("network down")
+			}
 			return mockDialer(addr)
-		default:
-			return nil, errors.New("network down")
-		}
-	}
-
-	connected := make(chan *ConnReq)
-	cmgr, err := New(&Config{
-		RetryDuration:  time.Millisecond,
-		TargetOutbound: 1,
-		Dial:           timedDialer,
-		OnConnection: func(c *ConnReq, conn net.Conn) {
-			connected <- c
 		},
+		OnConnection: func(c *ConnReq, _ net.Conn) { connected <- c },
 	})
-	if err != nil {
-		t.Fatalf("New error: %v", err)
-	}
-
-	cr := &ConnReq{
-		Addr: &net.TCPAddr{
-			IP:   net.ParseIP("127.0.0.1"),
-			Port: 18555,
-		},
-		Permanent: true,
-	}
-	go cmgr.Connect(cr)
-	cmgr.Start()
-	// retry in 1ms
-	// retry in 2ms - max retry duration reached
-	// retry in 2ms - timedDialer returns mockDial
-	select {
-	case <-connected:
-	case <-time.Tick(100 * time.Millisecond):
-		t.Fatalf("max retry duration: connection timeout")
-	}
+	require.NoError(t, err)
+	cm.Start()
+	t.Cleanup(func() { cm.Stop(); cm.Wait() })
+	c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}, Permanent: true}
+	cm.Connect(c)
+	require.Same(t, c, waitForConnEvent(t, connected))
+	require.Equal(t, int32(4), attempts.Load())
+	require.Zero(t, c.retryDelay)
 }
 
 // TestNetworkFailure tests that the connection manager handles a network

@@ -19,15 +19,12 @@ import (
 // be delayed by the configured retry duration.
 const maxFailedAttempts = 25
 
-var (
-	// ErrDialNil indicates that the connection manager has no dial function.
-	ErrDialNil = errors.New("Config: Dial cannot be nil")
+// ErrDialNil indicates that the connection manager has no dial function.
+var ErrDialNil = errors.New("Config: Dial cannot be nil")
 
-	// maxRetryDuration is the max duration of time retrying of a persistent
-	// connection is allowed to grow to.  This is necessary since the retry
-	// logic uses a backoff mechanism which increases the interval base times
-	// the number of retries that have been done.
-	maxRetryDuration = time.Minute * 5
+const (
+	// maxRetryDuration bounds the linear backoff of a persistent peer.
+	maxRetryDuration = 5 * time.Minute
 
 	// defaultRetryDuration is the default duration of time for retrying
 	// persistent connections.
@@ -68,7 +65,7 @@ type ConnReq struct {
 	registered bool
 	retry      *retryRequest
 	stateMtx   sync.RWMutex
-	retryCount uint32
+	retryDelay time.Duration
 }
 
 // updateState updates the state of the connection request.
@@ -293,16 +290,19 @@ func (r *retryRequest) take() bool {
 	return true
 }
 
+// nextRetryDelay runs on the handler. Limit each increment before adding
+// it so even the largest configured duration cannot wrap to an immediate retry.
+func (c *ConnReq) nextRetryDelay(interval time.Duration) time.Duration {
+	c.retryDelay += min(interval, maxRetryDuration-c.retryDelay)
+	return c.retryDelay
+}
+
 // retryConn schedules another dial for the same registered request.
 func (cm *ConnManager) retryConn(c *ConnReq) {
 	if atomic.LoadInt32(&cm.stop) != 0 {
 		return
 	}
-	c.retryCount++
-	d := time.Duration(c.retryCount) * cm.cfg.RetryDuration
-	if d > maxRetryDuration {
-		d = maxRetryDuration
-	}
+	d := c.nextRetryDelay(cm.cfg.RetryDuration)
 	log.Debugf("Retrying connection to %v in %v", c, d)
 	cm.scheduleRetry(c, d, false)
 }
@@ -388,7 +388,7 @@ out:
 				connReq.conn = msg.conn
 				conns[connReq.id] = connReq
 				log.Debugf("Connected to %v", connReq)
-				connReq.retryCount = 0
+				connReq.retryDelay = 0
 				cm.failedAttempts = 0
 
 				delete(pending, connReq.id)
