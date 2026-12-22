@@ -704,17 +704,48 @@ func deserializeUtxoEntry(serialized []byte) (*UtxoEntry, error) {
 	return entry, nil
 }
 
+// decodeUTXORow checks both halves of a cursor result before it can
+// supply metadata to a legacy undo record or a full snapshot.
+func decodeUTXORow(key, value []byte) (wire.OutPoint, *UtxoEntry, error) {
+	if len(key) < chainhash.HashSize+1 || len(key) > chainhash.HashSize+5 {
+		return wire.OutPoint{}, nil, database.Error{
+			ErrorCode: database.ErrCorruption, Description: "invalid UTXO key length",
+		}
+	}
+	suffix := key[chainhash.HashSize:]
+	index, n := deserializeVLQ(suffix)
+	if n != len(suffix) || suffix[n-1]&0x80 != 0 || index > uint64(^uint32(0)) {
+		return wire.OutPoint{}, nil, database.Error{
+			ErrorCode: database.ErrCorruption, Description: "invalid UTXO index encoding",
+		}
+	}
+	op := wire.OutPoint{Index: uint32(index)}
+	copy(op.Hash[:], key[:chainhash.HashSize])
+	entry, err := deserializeUtxoEntry(value)
+	if err != nil {
+		return wire.OutPoint{}, nil, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("invalid UTXO %s: %v", op, err),
+			Err:         err,
+		}
+	}
+	return op, entry, nil
+}
+
 // dbFetchUtxoEntryByHash attempts to find and fetch a utxo for the given hash.
 // It uses a cursor and seek to try and do this as efficiently as possible.
 //
-// When there are no entries for the provided hash, nil will be returned for the
-// both the entry and the error.
+// When there are no entries for the provided hash, both results are nil.
 func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry, error) {
 	// Attempt to find an entry by seeking for the hash along with a zero
 	// index.  Due to the fact the keys are serialized as <hash><index>,
 	// where the index uses an MSB encoding, if there are any entries for
 	// the hash at all, one will be found.
-	cursor := dbTx.Metadata().Bucket(utxoSetBucketName).Cursor()
+	bucket := dbTx.Metadata().Bucket(utxoSetBucketName)
+	if bucket == nil {
+		return nil, database.Error{ErrorCode: database.ErrCorruption, Description: "missing UTXO set bucket"}
+	}
+	cursor := bucket.Cursor()
 	key := outpointKey(wire.OutPoint{Hash: *hash, Index: 0})
 	ok := cursor.Seek(*key)
 	recycleOutpointKey(key)
@@ -726,14 +757,12 @@ func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry,
 	// highest hash after the requested one, so make sure the hashes
 	// actually match.
 	cursorKey := cursor.Key()
-	if len(cursorKey) < chainhash.HashSize {
-		return nil, nil
-	}
-	if !bytes.Equal(hash[:], cursorKey[:chainhash.HashSize]) {
+	if !bytes.HasPrefix(cursorKey, hash[:]) {
 		return nil, nil
 	}
 
-	return deserializeUtxoEntry(cursor.Value())
+	_, entry, err := decodeUTXORow(cursorKey, cursor.Value())
+	return entry, err
 }
 
 // dbFetchUtxoEntry uses an existing database transaction to fetch the specified

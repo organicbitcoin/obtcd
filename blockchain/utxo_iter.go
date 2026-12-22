@@ -235,20 +235,9 @@ func walkUTXOSet(db database.DB, fn func(wire.OutPoint, *UtxoEntry) error) error
 		}
 		c := b.Cursor()
 		for ok := c.First(); ok; ok = c.Next() {
-			key := c.Key()
-			if len(key) < chainhash.HashSize+1 || len(key) > chainhash.HashSize+5 {
-				return database.Error{ErrorCode: database.ErrCorruption, Description: "invalid UTXO key length"}
-			}
-			suffix := key[chainhash.HashSize:]
-			index, n := deserializeVLQ(suffix)
-			if n != len(suffix) || suffix[n-1]&0x80 != 0 || index > uint64(^uint32(0)) {
-				return database.Error{ErrorCode: database.ErrCorruption, Description: "invalid UTXO index encoding"}
-			}
-			op := wire.OutPoint{Index: uint32(index)}
-			copy(op.Hash[:], key[:chainhash.HashSize])
-			entry, err := deserializeUtxoEntry(c.Value())
+			op, entry, err := decodeUTXORow(c.Key(), c.Value())
 			if err != nil {
-				return database.Error{ErrorCode: database.ErrCorruption, Description: fmt.Sprintf("invalid UTXO %s: %v", op, err), Err: err}
+				return err
 			}
 			if err := fn(op, entry); err != nil {
 				return err
