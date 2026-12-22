@@ -4,6 +4,7 @@
 package ffldb
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -135,6 +137,37 @@ func (f *pruneRecoveryFixture) checkCurrent(t *testing.T, pruned bool) {
 	require.NoError(t, err)
 	require.Equal(t, pruned, got)
 	f.checkView(t, tx, pruned)
+}
+
+func TestPruneRecoveryIncompleteScan(t *testing.T) {
+	for _, size := range []int{chainhash.HashSize, chainhash.HashSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			// A temporary incomplete index row sorts after the live
+			// rows. Remove it, then commit the rest of the transaction.
+			key := bytes.Repeat([]byte{0xff}, size)
+			require.NoError(t, f.db.Update(func(tx database.Tx) error {
+				index := tx.(*transaction).blockIdxBucket
+				if err := index.Put(key, []byte{1}); err != nil {
+					return err
+				}
+				pruned, err := tx.PruneBlocks(recoveryKeep * recoveryFileSize)
+				requireRegionError(t, err, database.ErrCorruption)
+				require.Empty(t, pruned)
+				if err := index.Delete(key); err != nil {
+					return err
+				}
+				f.checkView(t, tx, false)
+				return nil
+			}))
+			f.checkFiles(t, 0)
+			f.reopen(t)
+			f.checkCurrent(t, false)
+			require.NoError(t, f.prune(nil))
+			f.checkCurrent(t, true)
+			f.checkFiles(t, recoveryPruned)
+		})
+	}
 }
 
 func TestPruneRecoveryCommitFailure(t *testing.T) {

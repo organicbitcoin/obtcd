@@ -1833,13 +1833,15 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 	if end <= tx.pruneEnd || tx.db.prune.covers(end) {
 		return nil, nil
 	}
-	tx.pruneStart, tx.pruneEnd = start, end
-
-	// Remove the locations in the same transaction as the chain state.
+	// Finish validating the index before staging any deletions. A caller
+	// can continue a manual transaction after a failed prune, and must
+	// never commit a partial list of locations or an unverified file range.
 	var deletedBlockHashes []chainhash.Hash
-	cursor := tx.blockIdxBucket.Cursor()
+	cursor := newCursor(tx.blockIdxBucket, blockIdxBucketID[:], ctFull)
+	defer cursorFinalizer(cursor)
 	for ok := cursor.First(); ok; ok = cursor.Next() {
-		if len(cursor.Key()) != chainhash.HashSize {
+		key := cursor.Key()
+		if len(key) != chainhash.HashSize {
 			return nil, makeDbErr(database.ErrCorruption, "invalid block hash length in block index", nil)
 		}
 		loc, err := deserializeBlockLoc(cursor.Value())
@@ -1848,17 +1850,20 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 		}
 
 		if loc.blockFileNum >= start && loc.blockFileNum < end {
-			deletedBlockHashes = append(deletedBlockHashes, *(*chainhash.Hash)(cursor.Key()))
-			err := cursor.Delete()
-			if err != nil {
-				return nil, err
-			}
+			deletedBlockHashes = append(deletedBlockHashes, chainhash.Hash(key))
 		}
 	}
 
 	if err := tx.snapshot.err(); err != nil {
 		return nil, err
 	}
+	for i := range deletedBlockHashes {
+		tx.deleteKey(bucketizedKey(blockIdxBucketID, deletedBlockHashes[i][:]), false)
+	}
+	if len(deletedBlockHashes) > 0 {
+		tx.notifyActiveIters()
+	}
+	tx.pruneStart, tx.pruneEnd = start, end
 	log.Tracef("Staged prune to approximately %d bytes", totalSize)
 
 	return deletedBlockHashes, nil
