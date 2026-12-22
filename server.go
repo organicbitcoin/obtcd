@@ -2566,13 +2566,16 @@ func (s *server) Stop() error {
 	close(s.quit)
 	var stopErr error
 	if s.rpcServer != nil {
-		stopErr = s.rpcServer.Stop()
+		stopErr = s.rpcServer.stopAccepting()
 	}
 
 	// Release queued peer notifications and mining requests before
 	// waiting for either of their producers.
 	if err := s.syncManager.Stop(); err != nil {
 		stopErr = errors.Join(stopErr, fmt.Errorf("stop sync manager: %w", err))
+	}
+	if s.rpcServer != nil {
+		s.rpcServer.requests.Wait()
 	}
 	s.cpuMiner.Stop()
 	if atomic.LoadInt32(&s.started) == 0 {

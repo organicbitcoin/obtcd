@@ -62,6 +62,9 @@ const (
 	// is closed.
 	rpcAuthTimeoutSeconds = 10
 
+	// Allow an in-flight reply (including stop) to finish on shutdown.
+	rpcShutdownWriteTimeout = 2 * time.Second
+
 	// uint256Size is the number of bytes needed to represent an unsigned
 	// 256-bit integer.
 	uint256Size = 32
@@ -4425,6 +4428,9 @@ type rpcServer struct {
 	shutdown               int32 // Read atomically by request handlers.
 	shutdownErr            error
 	httpServer             *http.Server
+	requests               sync.WaitGroup
+	requestCtx             context.Context
+	cancelRequests         context.CancelFunc
 	serveErrors            []error // One writer per listener. Read after wg.Wait.
 	cfg                    rpcserverConfig
 	authsha                [sha256.Size]byte
@@ -4498,15 +4504,40 @@ func (s *rpcServer) writeHTTPResponseHeaders(req *http.Request, headers http.Hea
 	return err
 }
 
-// Stop retires all RPC listeners and returns the original shutdown
-// result to every caller. It also excludes new listener registration.
+// beginRequest registers a request before shutdown can wait for it.
+func (s *rpcServer) beginRequest() bool {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if atomic.LoadInt32(&s.shutdown) != 0 {
+		return false
+	}
+	if s.requestCtx == nil {
+		s.requestCtx, s.cancelRequests = context.WithCancel(context.Background())
+	}
+	s.requests.Add(1)
+	return true
+}
+
+// Stop closes the listeners and waits for every admitted request.
 func (s *rpcServer) Stop() error {
+	err := s.stopAccepting()
+	s.requests.Wait()
+	return err
+}
+
+// stopAccepting cancels RPC work but leaves the final wait to the caller.
+// The node must release paused sync requests before waiting on handlers.
+func (s *rpcServer) stopAccepting() error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	if atomic.LoadInt32(&s.shutdown) != 0 {
 		return s.shutdownErr
 	}
 	atomic.StoreInt32(&s.shutdown, 1)
+	close(s.quit)
+	if s.cancelRequests != nil {
+		s.cancelRequests()
+	}
 	rpcsLog.Warnf("RPC server shutting down")
 	err := closeListeners(s.cfg.Listeners)
 	// Closing listeners alone leaves accepted sockets waiting for
@@ -4523,10 +4554,9 @@ func (s *rpcServer) Stop() error {
 		<-s.subscription.Cancel()
 	}
 	s.ntfnMgr.WaitForShutdown()
-	close(s.quit)
 	s.wg.Wait()
 	err = errors.Join(err, errors.Join(s.serveErrors...))
-	rpcsLog.Infof("RPC server shutdown complete")
+	rpcsLog.Infof("RPC listeners stopped")
 	s.shutdownErr = err
 	return err
 }
@@ -4872,11 +4902,50 @@ func rpcReplies(results []json.RawMessage, batch bool) []byte {
 	return buf.Bytes()
 }
 
+func closeRPCConnection(conn net.Conn) {
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		rpcsLog.Debugf("Closing RPC connection: %v", err)
+	}
+}
+
+// watchRPCConnection joins client disconnect and server cancellation for
+// commands that wait on closeChan. Hijacked sockets are no longer owned by
+// http.Server. Keep the write deadline active through the final flush.
+func watchRPCConnection(ctx context.Context, conn net.Conn) (<-chan struct{}, func()) {
+	closed := make(chan struct{})
+	cancel := sync.OnceFunc(func() { close(closed) })
+	closeConn := sync.OnceFunc(func() { closeRPCConnection(conn) })
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		if _, err := conn.Read(make([]byte, 1)); err != nil {
+			cancel()
+		}
+	}()
+
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		cancel()
+		if err := conn.SetWriteDeadline(time.Now().Add(rpcShutdownWriteTimeout)); err != nil {
+			closeConn()
+		}
+	})
+	return closed, func() {
+		if !stop() {
+			<-interrupted
+		}
+		closeConn()
+		<-readDone
+	}
+}
+
 // jsonRPCRead handles reading and responding to RPC messages.
 func (s *rpcServer) jsonRPCRead(w http.ResponseWriter, r *http.Request, isAdmin bool) {
-	if atomic.LoadInt32(&s.shutdown) != 0 {
+	if !s.beginRequest() {
 		return
 	}
+	defer s.requests.Done()
 
 	// Read and close the JSON-RPC request body from the caller.
 	body, err := io.ReadAll(r.Body)
@@ -4908,27 +4977,16 @@ func (s *rpcServer) jsonRPCRead(w http.ResponseWriter, r *http.Request, isAdmin 
 		http.Error(w, strconv.Itoa(errCode)+" "+err.Error(), errCode)
 		return
 	}
-	defer func() {
-		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			rpcsLog.Debugf("Closing RPC connection: %v", err)
-		}
-	}()
 	if err := conn.SetReadDeadline(timeZeroVal); err != nil {
 		rpcsLog.Warnf("Could not clear RPC read deadline: %v", err)
+		closeRPCConnection(conn)
 		return
 	}
+	closeChan, finish := watchRPCConnection(s.requestCtx, conn)
+	defer finish()
 	defer func() {
 		if err := buf.Flush(); err != nil {
 			rpcsLog.Debugf("Flushing RPC response: %v", err)
-		}
-	}()
-
-	// Setup a close notifier.  Since the connection is hijacked,
-	// the CloseNotifier on the ResponseWriter is not available.
-	closeChan := make(chan struct{}, 1)
-	go func() {
-		if _, err := conn.Read(make([]byte, 1)); err != nil {
-			close(closeChan)
 		}
 	}()
 
