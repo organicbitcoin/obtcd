@@ -6,6 +6,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -161,5 +162,88 @@ func TestNodeMainReindexExpiry(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want.Candidates, rows)
 		}()
+	}
+}
+
+// Failed startup must not advertise readiness or leave a database lock
+// behind. Stop the node as well if a regression lets it start.
+func requireNodeStartupError(t *testing.T, args []string) error {
+	t.Helper()
+	os.Args = args
+	ready := make(chan *server)
+	done := make(chan error, 1)
+	go func() { done <- btcdMain(ready) }()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		require.Nil(t, logRotator)
+		return err
+	case s := <-ready:
+		_ = s.Stop()
+		t.Fatalf("unexpected node startup, stopped with %v", <-done)
+	case <-time.After(15 * time.Second):
+		t.Fatal("waiting for failed node startup")
+	}
+	return nil
+}
+
+// Start with a closed, indexed OBTC store. Verify that recovery never
+// resets it when a restore is incomplete, including a missing prefix
+// that looks like a pruned database.
+func TestNodeMainDatabaseRestore(t *testing.T) {
+	for _, part := range []string{"block", "metadata", "prefix", "short tail", "extra tail"} {
+		t.Run(part, func(t *testing.T) {
+			args := append(nodeMainArgs(t), "--expiryindex", "--txindex", "--addrindex")
+			want := runMaintenanceNode(t, args)
+			dir := blockDbPath(cfg.DbType)
+			file := filepath.Join(dir, "000000000.fdb")
+			data, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.NotEmpty(t, data)
+			target := file
+			if part == "metadata" {
+				target = filepath.Join(dir, "metadata")
+			}
+			saved := target + ".saved"
+			require.NoError(t, os.Rename(target, saved))
+			switch part {
+			case "short tail":
+				require.NoError(t, os.WriteFile(file, data[:len(data)-1], 0600))
+			case "extra tail":
+				require.NoError(t, os.WriteFile(file, append(data, 0), 0600))
+			case "prefix":
+				next := filepath.Join(dir, "000000001.fdb")
+				require.NoError(t, os.WriteFile(next, data, 0600))
+			}
+			if part != "extra tail" {
+				var dbErr database.Error
+				err := requireNodeStartupError(t, append(args, "--reindex-expiry"))
+				require.ErrorAs(t, err, &dbErr)
+				require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+				switch part {
+				case "prefix":
+					next := filepath.Join(dir, "000000001.fdb")
+					restored, err := os.ReadFile(next)
+					require.NoError(t, err)
+					require.Equal(t, data, restored)
+					require.NoFileExists(t, file)
+					require.NoError(t, os.Rename(next, next+".saved"))
+				case "short tail":
+					short, err := os.ReadFile(file)
+					require.NoError(t, err)
+					require.Equal(t, data[:len(data)-1], short)
+					require.NoError(t, os.Rename(file, file+".short"))
+				case "metadata":
+					require.NoDirExists(t, target)
+				default:
+					require.NoFileExists(t, target)
+				}
+				require.NoError(t, os.Rename(saved, target))
+			}
+			require.Equal(t, want, runMaintenanceNode(t, args))
+			restored, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, data, restored)
+		})
 	}
 }
