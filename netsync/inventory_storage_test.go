@@ -348,3 +348,25 @@ func TestInventoryTxLookupRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestInventoryDepartedBackupOnWriteFailure(t *testing.T) {
+	sm, db := inventoryLookupManager(t)
+	first, a := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	other, _ := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	sm.handleNewPeerMsg(first)
+	sm.handleNewPeerMsg(other)
+	block := syncBlocks(t, sm.chainParams, 1)[0]
+	item := wire.InvVect{Type: wire.InvTypeBlock, Hash: *block.Hash()}
+	announceInventory(t, sm, first, item)
+	requireBlockRequests(t, a, block)
+	announceInventory(t, sm, other, item)
+	sm.handleDonePeerMsg(other)
+	db.failAfterStore = block.Hash()
+	sm.handleBlockMsg(&blockMsg{peer: first, block: block})
+	sm.handleStallSample()
+	requireBlockRequests(t, a, block)
+	sm.handleBlockMsg(&blockMsg{peer: first, block: block})
+	require.Equal(t, item.Hash, sm.chain.BestSnapshot().Hash)
+	require.Empty(t, sm.deferred)
+	require.Zero(t, sm.deferredCount)
+}

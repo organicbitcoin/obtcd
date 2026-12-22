@@ -695,14 +695,19 @@ func (sm *SyncManager) deferInventory(id int32, kind wire.InvType, hash chainhas
 // we can use it again or the peer leaves.
 func (sm *SyncManager) retryDeferred() {
 	active, current := sm.syncPeer.Load(), sm.current()
+	// A backup can leave before the owner's write fails. Start with
+	// an empty queue so stale IDs cannot occupy slots indefinitely.
+	batches := sm.deferred
+	sm.deferred = make(map[int32]*deferredBatch)
+	sm.deferredCount = 0
 	for peer, state := range sm.peerStates {
-		batch := sm.deferred[state.id]
-		if batch == nil || (peer != active && !current) {
+		batch := batches[state.id]
+		if batch == nil || !peer.Connected() {
 			continue
 		}
-		delete(sm.deferred, state.id)
-		sm.deferredCount -= len(batch.order)
-		if !peer.Connected() {
+		if peer != active && !current {
+			sm.deferred[state.id] = batch
+			sm.deferredCount += len(batch.order)
 			continue
 		}
 		pending := batch.order[:0]
