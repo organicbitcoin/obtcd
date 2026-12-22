@@ -826,7 +826,8 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// If we didn't ask for this block then the peer is misbehaving.
 	blockHash := bmsg.block.Hash()
-	if _, exists = state.requestedBlocks[*blockHash]; !exists {
+	_, requested := state.requestedBlocks[*blockHash]
+	if !requested {
 		// The regression test intentionally sends some blocks twice
 		// to test duplicate block insertion fails.  Don't disconnect
 		// the peer or ignore the block when we're in regression test
@@ -850,11 +851,10 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		}
 	}
 
-	// Remove block from request maps. Either chain will know about it and
-	// so we shouldn't have any more instances of trying to fetch it, or we
-	// will fail the insert and thus we'll retry next time we get an inv.
+	// Release the completed request. Keep the alternate source in case
+	// a local write fails after receiving the block.
 	delete(state.requestedBlocks, *blockHash)
-	sm.requestedBlocks.release(state, *blockHash)
+	alternate := sm.requestedBlocks.release(state, *blockHash)
 
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
@@ -872,6 +872,13 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 				blockHash, err)
 			if sm.recordStorageFailure(err) {
 				return
+			}
+			// A temporary write error can leave the block on disk
+			// without activating it. Recheck NeedsBlock on the next
+			// sample. Headers-first sync has its own recovery path.
+			if sm.phase == syncByInv && requested && peer.IsWitnessEnabled() {
+				sm.deferInventory(state.id, wire.InvTypeBlock, *blockHash)
+				sm.deferInventory(alternate, wire.InvTypeBlock, *blockHash)
 			}
 		}
 		sm.advanceHeaderBlocks()
