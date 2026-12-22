@@ -100,3 +100,39 @@ func TestPendingPeerShutdown(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentPeerHandoff(t *testing.T) {
+	s := newHandoffServer(t)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	const count = 16
+	var sockets [count]*handoffConn
+	for i := range sockets {
+		c := newHandoffConn(t)
+		sockets[i] = c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if i%2 == 0 {
+				s.inboundPeerConnected(c)
+			} else {
+				dst := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18555 + i}
+				s.outboundPeerConnected(&connmgr.ConnReq{Addr: dst}, c)
+			}
+		}()
+	}
+	stopped := make(chan error, 1)
+	go func() { <-start; stopped <- s.Stop() }()
+	close(start)
+	wg.Wait()
+	require.NoError(t, <-stopped)
+	s.WaitForShutdown()
+	for i, c := range sockets {
+		select {
+		case <-c.closed:
+		default:
+			t.Errorf("peer %d survived shutdown and callback completion", i)
+		}
+	}
+}
