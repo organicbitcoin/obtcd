@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -189,5 +190,38 @@ func TestExpiryFieldPresence(t *testing.T) {
 		if _, err := callListExpiring(ctx.client, nil, nil, nil); err == nil {
 			t.Errorf("accepted incomplete default page %d", i)
 		}
+	}
+}
+
+func TestPageTipBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset int64
+		valid  bool
+	}{
+		{"genesis", 7, true}, {"before genesis", 8, false},
+		{"last height", 7 - math.MaxInt32, true}, {"height overflow", 6 - math.MaxInt32, false},
+		{"extreme past", math.MinInt64, false}, {"extreme future", math.MaxInt64, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := sampleRow(7, 1, 0)
+			row.BlocksToExpiry = tc.offset
+			page := samplePage(0, 7, false, row)
+			ctx := fixtureContext(t, rpcStep{"listexpiring", "[0,7,3]", page})
+			_, err := testBasicQuery(ctx)
+			if (err == nil) != tc.valid {
+				t.Errorf("offset %d: %v", tc.offset, err)
+			}
+		})
+	}
+}
+
+func TestCursorRequiresRangeAndLimit(t *testing.T) {
+	// No RPC should be sent until the continuation arguments are complete.
+	ctx := fixtureContext(t)
+	cursor := fmt.Sprintf("%064x:0", 1)
+	start, end := int32(1), int32(7)
+	if page, err := callExpiringPage(ctx.client, &start, &end, nil, &cursor); err == nil || page != nil {
+		t.Errorf("missing limit returned page=%+v, err=%v", page, err)
 	}
 }
