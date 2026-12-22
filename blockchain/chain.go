@@ -2138,14 +2138,14 @@ func New(config *Config) (*BlockChain, error) {
 	}
 
 	if interruptRequested(config.Interrupt) {
-		return nil, errInterruptRequested
+		return nil, ErrInterruptRequested
 	}
 	if config.IndexManagerSetup != nil {
 		if err := config.IndexManagerSetup(&b); err != nil {
 			return nil, err
 		}
 		if interruptRequested(config.Interrupt) {
-			return nil, errInterruptRequested
+			return nil, ErrInterruptRequested
 		}
 	}
 
@@ -2159,7 +2159,7 @@ func New(config *Config) (*BlockChain, error) {
 	}
 
 	if interruptRequested(config.Interrupt) {
-		return nil, errInterruptRequested
+		return nil, ErrInterruptRequested
 	}
 	// Initialize rule change threshold state caches.
 	if err := b.initThresholdCaches(); err != nil {

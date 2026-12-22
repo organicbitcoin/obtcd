@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -152,7 +153,7 @@ func TestDropIndexAlreadyInterrupted(t *testing.T) {
 	db, idx, _ := dropFixture(t, "tx")
 	stop := make(chan struct{})
 	close(stop)
-	require.ErrorIs(t, dropIndex(db, idx.Key(), idx.Name(), stop), errInterruptRequested)
+	require.ErrorIs(t, dropIndex(db, idx.Key(), idx.Name(), stop), blockchain.ErrInterruptRequested)
 	require.Zero(t, db.writes)
 	assertIndexerTip(t, db.DB, idx, &chainhash.Hash{44}, 5)
 }

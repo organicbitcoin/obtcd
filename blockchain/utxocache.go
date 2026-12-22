@@ -529,7 +529,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	s := b.utxoCache
 
 	if interruptRequested(interrupt) {
-		return errInterruptRequested
+		return ErrInterruptRequested
 	}
 
 	// Load the consistency status from the database.
@@ -607,7 +607,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	}
 	for node := lastFlushNode; node != tip; {
 		if interruptRequested(interrupt) {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 		node = b.bestChain.Next(node)
 		if node == nil {
@@ -624,7 +624,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return err
 		}
 		if interruptRequested(interrupt) {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 
 		err = b.utxoCache.connectTransactions(block, nil)
@@ -642,7 +642,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		if interruptRequested(interrupt) {
 			log.Warn("UTXO state reconstruction interrupted")
 
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 	}
 	log.Debug("UTXO state reconstruction done")

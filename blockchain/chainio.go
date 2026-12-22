@@ -1292,7 +1292,7 @@ func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) erro
 // chain state are initialized to the genesis block.
 func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	if interruptRequested(interrupt) {
-		return errInterruptRequested
+		return ErrInterruptRequested
 	}
 	// Determine the state of the chain database. We may need to initialize
 	// everything from scratch or upgrade certain buckets.
@@ -1314,7 +1314,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	}
 
 	if interruptRequested(interrupt) {
-		return errInterruptRequested
+		return ErrInterruptRequested
 	}
 	if !initialized {
 		// At this point the database has not already been initialized, so
@@ -1355,7 +1355,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 		cursor := blockIndexBucket.Cursor()
 		for ok := cursor.First(); ok; ok = cursor.Next() {
 			if interruptRequested(interrupt) {
-				return errInterruptRequested
+				return ErrInterruptRequested
 			}
 			header, status, err := deserializeBlockRow(cursor.Value())
 			if err != nil {
@@ -1417,7 +1417,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 			// disconnected. Only repair that specific legacy record.
 			for _, child := range b.index.index {
 				if interruptRequested(interrupt) {
-					return errInterruptRequested
+					return ErrInterruptRequested
 				}
 				if child.parent == tip && child.workSum.Cmp(state.workSum) == 0 {
 					repairWork = true
@@ -1442,7 +1442,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 		// are valid by definition.
 		for iterNode := tip; iterNode != nil; iterNode = iterNode.parent {
 			if interruptRequested(interrupt) {
-				return errInterruptRequested
+				return ErrInterruptRequested
 			}
 			if iterNode.status.KnownInvalid() {
 				return corruptBlockIndex("active block %s at height %d is marked invalid", iterNode.hash, iterNode.height)
@@ -1474,7 +1474,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	}
 
 	if interruptRequested(interrupt) {
-		return errInterruptRequested
+		return ErrInterruptRequested
 	}
 	if repairWork {
 		err := b.db.Update(func(tx database.Tx) error {

@@ -20,7 +20,7 @@ func TestStartupInterruptBeforeInitialization(t *testing.T) {
 	config := &Config{DB: db, ChainParams: &params, TimeSource: NewMedianTime(), Interrupt: stop,
 		UtxoCacheMaxSize: 1 << 20}
 	chain, err := New(config)
-	require.ErrorIs(t, err, errInterruptRequested)
+	require.ErrorIs(t, err, ErrInterruptRequested)
 	require.Nil(t, chain)
 	require.NoError(t, db.View(func(tx database.Tx) error {
 		require.False(t, HasChainState(tx))
@@ -46,7 +46,7 @@ func TestStartupInterruptBeforeIndexSetup(t *testing.T) {
 	config := &Config{DB: db, ChainParams: p, TimeSource: NewMedianTime(), Interrupt: stop,
 		UtxoCacheMaxSize: 1 << 20, IndexManagerSetup: func(*BlockChain) error { called = true; return nil }}
 	resumed, err := New(config)
-	require.ErrorIs(t, err, errInterruptRequested)
+	require.ErrorIs(t, err, ErrInterruptRequested)
 	require.Nil(t, resumed)
 	require.False(t, called)
 	require.Equal(t, 1, db.reads)
@@ -79,9 +79,9 @@ func TestOBTCStartupIndexRecovery(t *testing.T) {
 	}{
 		{"outputs", "put " + string(utxoSetBucketName), nil, errTestIndexAbort},
 		{"checkpoint", "put " + string(utxoStateConsistencyKeyName), nil, errTestIndexAbort},
-		{"stop during setup", "setup", []string{"setup"}, errInterruptRequested},
+		{"stop during setup", "setup", []string{"setup"}, ErrInterruptRequested},
 		{"setup error", "setup", []string{"setup"}, errTestIndexAbort},
-		{"stop during init", "init", []string{"setup", "init"}, errInterruptRequested},
+		{"stop during init", "init", []string{"setup", "init"}, ErrInterruptRequested},
 		{"init error", "init", []string{"setup", "init"}, errTestIndexAbort},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -111,7 +111,7 @@ func TestOBTCStartupIndexRecovery(t *testing.T) {
 				if cfg.Interrupt == nil || test.fault != stage {
 					return nil
 				}
-				if test.wantErr != errInterruptRequested {
+				if test.wantErr != ErrInterruptRequested {
 					return errTestIndexAbort
 				}
 				close(stop)
@@ -216,7 +216,7 @@ func TestStartupInterruptDuringHeaderScan(t *testing.T) {
 	db := &startupStopDB{DB: chain.db, stop: make(chan struct{})}
 	stopped, err := New(&Config{DB: db, ChainParams: p, TimeSource: NewMedianTime(), Interrupt: db.stop,
 		UtxoCacheMaxSize: 1 << 20})
-	require.ErrorIs(t, err, errInterruptRequested)
+	require.ErrorIs(t, err, ErrInterruptRequested)
 	require.Nil(t, stopped)
 	require.Equal(t, 3, db.count)
 	fresh, err := reloadChainIndex(chain, chain.db)

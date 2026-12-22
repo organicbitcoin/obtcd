@@ -175,10 +175,10 @@ func TestUtxoCacheReplayChecksBeforeWriting(t *testing.T) {
 			err := chain.InitConsistentState(tip, interrupt)
 			switch tc {
 			case "interrupt":
-				require.ErrorIs(t, err, errInterruptRequested)
+				require.ErrorIs(t, err, ErrInterruptRequested)
 				require.Zero(t, db.reads)
 			case "interrupted during read":
-				require.ErrorIs(t, err, errInterruptRequested)
+				require.ErrorIs(t, err, ErrInterruptRequested)
 				require.Equal(t, 1, db.reads)
 			default:
 				require.ErrorContains(t, err, "hash")
@@ -221,7 +221,7 @@ func TestUtxoCacheReplayResumesFromPartialFlush(t *testing.T) {
 	}}
 	chain.utxoCache = newUtxoCache(db, 1<<20)
 	chain.utxoCache.maxTotalMemoryUsage = 1
-	require.ErrorIs(t, chain.InitConsistentState(tip, interrupt), errInterruptRequested)
+	require.ErrorIs(t, chain.InitConsistentState(tip, interrupt), ErrInterruptRequested)
 	require.Equal(t, 7, db.reads)
 	require.NoError(t, assertConsistencyState(chain, blocks[5].Hash()))
 	require.NoError(t, assertNbEntriesOnDisk(chain, 6))

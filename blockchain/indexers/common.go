@@ -9,7 +9,6 @@ package indexers
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -25,7 +24,7 @@ var (
 
 	// errInterruptRequested indicates that an operation was cancelled due
 	// to a user-requested interrupt.
-	errInterruptRequested = errors.New("interrupt requested")
+	errInterruptRequested = blockchain.ErrInterruptRequested
 )
 
 // A retained index tip prevents automatic creation of missing data buckets.
