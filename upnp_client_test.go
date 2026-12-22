@@ -122,3 +122,64 @@ func TestGatewaySlowResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayActionReply(t *testing.T) {
+	for _, op := range []string{"AddPortMapping", "DeletePortMapping", "GetExternalIPAddress"} {
+		for _, reply := range []string{"success", "empty", "fault", "other", "duplicate"} {
+			t.Run(op+"/"+reply, func(t *testing.T) {
+				answer := "<u:" + op + "Response xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">" +
+					"<NewExternalIPAddress>192.0.2.3</NewExternalIPAddress></u:" + op + "Response>"
+				switch reply {
+				case "empty":
+					answer = ""
+				case "fault":
+					answer = "<s:Fault><faultstring>lease not granted</faultstring></s:Fault>"
+				case "other":
+					answer = "<OtherResponse/>"
+				case "duplicate":
+					answer += answer
+				}
+				xml := "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>" +
+					answer + "</s:Body></s:Envelope>"
+				body := &upnpBody{Reader: strings.NewReader(xml)}
+				useGatewayTransport(t, func(req *http.Request) (*http.Response, error) {
+					require.Equal(t, http.MethodPost, req.Method)
+					require.Contains(t, req.Header.Get("SOAPAction"), "#"+op+"\"")
+					payload, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					require.NoError(t, req.Body.Close())
+					require.Contains(t, string(payload), "<u:"+op+" ")
+					return &http.Response{StatusCode: 200, Body: body}, nil
+				})
+				n := &upnpNAT{serviceURL: "http://device.invalid/control", ourIP: "127.0.0.1"}
+				var err error
+				switch op {
+				case "AddPortMapping":
+					var got int
+					got, err = n.AddPortMapping("tcp", 65535, 18555, "node", 1200)
+					if reply == "success" {
+						require.Equal(t, 65535, got)
+					} else {
+						require.Zero(t, got)
+					}
+				case "DeletePortMapping":
+					err = n.DeletePortMapping("tcp", 65535, 18555)
+				case "GetExternalIPAddress":
+					ip, ipErr := n.GetExternalAddress()
+					err = ipErr
+					if reply == "success" {
+						require.Equal(t, "192.0.2.3", ip.String())
+					} else {
+						require.Nil(t, ip)
+					}
+				}
+				require.Equal(t, 1, body.closes)
+				if reply == "success" {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+			})
+		}
+	}
+}
