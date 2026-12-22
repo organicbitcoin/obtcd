@@ -157,10 +157,8 @@ func (a *AddrManager) updateAddress(netAddr, srcAddr *wire.NetAddressV2) {
 	if ka != nil {
 		// TODO: only update addresses periodically.
 		// Update the last seen time and services.
-		// note that to prevent causing excess garbage on getaddr
-		// messages the netaddresses in addrmanager are *immutable*,
-		// if we need to change them then we replace the pointer with a
-		// new copy so that we don't have to copy every na for getaddr.
+		// Keep indexed addresses immutable. AddressCache can then
+		// finish copying the sample after releasing the read lock.
 		newer := netAddr.Timestamp.After(ka.na.Timestamp)
 		if newer || ka.na.Services&netAddr.Services != netAddr.Services {
 
@@ -469,8 +467,8 @@ func (a *AddrManager) NeedMoreAddresses() bool {
 	return a.numAddresses() < needAddressThreshold
 }
 
-// AddressCache returns the current address cache.  It must be treated as
-// read-only (but since it is a copy now, this is not as dangerous).
+// AddressCache returns a random sample of known addresses. Callers may
+// edit the returned records without changing the manager's index.
 func (a *AddrManager) AddressCache() []*wire.NetAddressV2 {
 	allAddr := a.getAddresses()
 
@@ -487,8 +485,18 @@ func (a *AddrManager) AddressCache() []*wire.NetAddressV2 {
 		allAddr[i], allAddr[j] = allAddr[j], allAddr[i]
 	}
 
-	// slice off the limit we are willing to share.
-	return allAddr[0:numAddresses]
+	if numAddresses == 0 {
+		return nil
+	}
+
+	// Copy only the chosen records and release references to the rest.
+	values := make([]wire.NetAddressV2, numAddresses)
+	selected := make([]*wire.NetAddressV2, numAddresses)
+	for i := range selected {
+		values[i] = *allAddr[i]
+		selected[i] = &values[i]
+	}
+	return selected
 }
 
 // getAddresses returns all of the addresses currently found within the
