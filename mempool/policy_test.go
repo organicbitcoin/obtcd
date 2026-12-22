@@ -52,6 +52,36 @@ func TestCalcMinRequiredTxRelayFee(t *testing.T) {
 			btcutil.MaxSatoshi,
 		},
 		{
+			"just below the fee ceiling",
+			999,
+			btcutil.MaxSatoshi,
+			999 * (btcutil.MaxSatoshi / 1000),
+		},
+		{
+			"exactly at the fee ceiling",
+			1000,
+			btcutil.MaxSatoshi,
+			btcutil.MaxSatoshi,
+		},
+		{
+			"one byte above the fee ceiling",
+			1001,
+			btcutil.MaxSatoshi,
+			btcutil.MaxSatoshi,
+		},
+		{
+			"oversized intermediate product wraps to a positive amount",
+			9000,
+			btcutil.MaxSatoshi,
+			btcutil.MaxSatoshi,
+		},
+		{
+			"zero rate",
+			maxStandardTxWeight / 4,
+			0,
+			0,
+		},
+		{
 			"1500 bytes with 5000 relay fee",
 			1500,
 			5000,

@@ -59,6 +59,13 @@ const (
 // transaction with the passed serialized size to be accepted into the memory
 // pool and relayed.
 func calcMinRequiredTxRelayFee(serializedSize int64, minRelayTxFee btcutil.Amount) int64 {
+	// Apply the existing monetary ceiling before multiplying. A large
+	// configured rate can overflow int64 to a positive value below it.
+	const maxProduct int64 = btcutil.MaxSatoshi * 1000
+	if minRelayTxFee > 0 && serializedSize > maxProduct/int64(minRelayTxFee) {
+		return btcutil.MaxSatoshi
+	}
+
 	// Calculate the minimum fee for a transaction to be allowed into the
 	// mempool and relayed by scaling the base fee (which is the minimum
 	// free transaction relay fee).  minRelayTxFee is in Satoshi/kB so
