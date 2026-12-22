@@ -2,7 +2,6 @@ package netsync
 
 import (
 	"container/list"
-	"errors"
 	"net"
 	"path/filepath"
 	"testing"
@@ -109,7 +108,14 @@ func createSyncPeerWithListeners(t *testing.T, params *chaincfg.Params,
 	outbound, err := peerpkg.NewOutboundPeer(localCfg, addr)
 	require.NoError(t, err)
 
-	require.NoError(t, setupPeerConnection(inbound, outbound))
+	// Install cleanup before any socket or handshake can fail.
+	t.Cleanup(func() {
+		outbound.Disconnect()
+		inbound.Disconnect()
+		outbound.WaitForDisconnect()
+		inbound.WaitForDisconnect()
+	})
+	setupPeerConnection(t, inbound, outbound)
 	require.Eventually(t, func() bool {
 		return inbound.Connected() &&
 			outbound.Connected() &&
@@ -118,70 +124,25 @@ func createSyncPeerWithListeners(t *testing.T, params *chaincfg.Params,
 			inbound.VerAckReceived() &&
 			outbound.VerAckReceived()
 	}, 2*time.Second, 10*time.Millisecond)
-
-	t.Cleanup(func() {
-		outbound.Disconnect()
-		inbound.Disconnect()
-		outbound.WaitForDisconnect()
-		inbound.WaitForDisconnect()
-	})
-
 	return outbound, inbound
 }
 
-func setupPeerConnection(in, out *peerpkg.Peer) error {
-	listenFunc := func(l *net.TCPListener, errChan chan error,
-		listenChan chan struct{}) {
+func setupPeerConnection(t *testing.T, in, out *peerpkg.Peer) {
+	t.Helper()
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	listener, err := net.ListenTCP("tcp4", addr)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, listener.Close()) }()
+	require.NoError(t, listener.SetDeadline(time.Now().Add(5*time.Second)))
 
-		listenChan <- struct{}{}
-
-		conn, err := l.Accept()
-		if err != nil {
-			errChan <- err
-			return
-		}
-
-		in.AssociateConnection(conn)
-		errChan <- nil
-	}
-
-	dialFunc := func(addr *net.TCPAddr) error {
-		conn, err := net.Dial("tcp", addr.String())
-		if err != nil {
-			return err
-		}
-
-		out.AssociateConnection(conn)
-		return nil
-	}
-
-	addr, err := net.ResolveTCPAddr("tcp", "localhost:0")
-	if err != nil {
-		return err
-	}
-
-	listener, err := net.ListenTCP("tcp", addr)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-
-	errChan := make(chan error, 1)
-	listenChan := make(chan struct{}, 1)
-
-	go listenFunc(listener, errChan, listenChan)
-	<-listenChan
-
-	if err := dialFunc(listener.Addr().(*net.TCPAddr)); err != nil {
-		return err
-	}
-
-	select {
-	case err = <-errChan:
-		return err
-	case <-time.After(2 * time.Second):
-		return errors.New("failed to create peer connection")
-	}
+	// The listening socket queues the loopback connection until
+	// Accept. No goroutine has to outlive a failed test setup.
+	client, err := net.DialTimeout("tcp4", listener.Addr().String(), 5*time.Second)
+	require.NoError(t, err)
+	out.AssociateConnection(client)
+	server, err := listener.Accept()
+	require.NoError(t, err)
+	in.AssociateConnection(server)
 }
 
 func TestStartSyncSkipsDisconnectedCandidates(t *testing.T) {
@@ -292,7 +253,7 @@ func TestHandleInvMsgIgnoresNonSyncPeerWhileCatchingUp(t *testing.T) {
 	sm.peerStates[otherPeer] = otherState
 
 	msg := wire.NewMsgInv()
-	msg.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &chainhash.Hash{0x05}))
+	require.NoError(t, msg.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &chainhash.Hash{0x05})))
 
 	sm.handleInvMsg(&invMsg{
 		inv:  msg,
