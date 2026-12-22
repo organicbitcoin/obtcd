@@ -51,7 +51,8 @@ const (
 )
 
 // ConnReq is the connection request to a network address. If permanent, the
-// connection will be retried on disconnection.
+// connection will be retried on disconnection. A request belongs to one
+// manager. Use a fresh request when changing managers.
 type ConnReq struct {
 	// The following variables must only be used atomically.
 	id uint64
@@ -63,6 +64,9 @@ type ConnReq struct {
 	state      ConnState
 	dialing    bool
 	registered bool
+	// A manager's unique quit channel identifies the owner without
+	// retaining its listeners or callbacks for the request's lifetime.
+	owner      <-chan struct{}
 	retry      *retryRequest
 	stateMtx   sync.RWMutex
 	retryDelay time.Duration
@@ -83,13 +87,17 @@ func (c *ConnReq) updateState(state ConnState) {
 
 // beginDial reserves the request before assigning an ID so concurrent
 // calls cannot register or dial it twice. Failed attempts can be retried.
-func (c *ConnReq) beginDial() bool {
+func (cm *ConnManager) beginDial(c *ConnReq) bool {
 	c.stateMtx.Lock()
 	defer c.stateMtx.Unlock()
+	if c.owner != nil && c.owner != cm.quit {
+		return false
+	}
 	if c.dialing || (c.state != ConnPending && c.state != ConnFailing) {
 		return false
 	}
 	c.stopRetry()
+	c.owner = cm.quit
 	c.dialing = true
 	return true
 }
@@ -361,6 +369,7 @@ out:
 				connReq := msg.c
 				connReq.stateMtx.Lock()
 				if connReq.state != ConnCanceled {
+					connReq.owner = cm.quit
 					connReq.registered = true
 					pending[connReq.ID()] = connReq
 				}
@@ -456,7 +465,7 @@ out:
 			case handleFailed:
 				connReq := msg.c
 
-				if _, ok := pending[connReq.id]; !ok {
+				if pending[connReq.id] != connReq {
 					log.Debugf("Ignoring connection for "+
 						"canceled conn req: %v", connReq)
 					continue
@@ -557,7 +566,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 		return
 	}
 
-	if !c.beginDial() {
+	if !cm.beginDial(c) {
 		return
 	}
 
@@ -621,6 +630,10 @@ func (cm *ConnManager) Disconnect(id uint64, options ...ConnOption) {
 // owns cancellation and socket cleanup as it does for Remove.
 func (cm *ConnManager) RemoveRequest(c *ConnReq) {
 	c.stateMtx.Lock()
+	if c.owner != nil && c.owner != cm.quit {
+		c.stateMtx.Unlock()
+		return
+	}
 	if !c.registered {
 		c.state = ConnCanceled
 		c.dialing = false
