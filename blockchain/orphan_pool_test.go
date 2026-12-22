@@ -187,3 +187,69 @@ func TestOrphanSiblingWriteRetry(t *testing.T) {
 		})
 	}
 }
+
+// A UTXO cache flush follows the chain commit. A failed flush must leave
+// the immediate child eligible for delivery without replaying the parent.
+func TestOrphanRetryAfterCommittedFlushFailure(t *testing.T) {
+	for _, orphanParent := range []bool{false, true} {
+		name := "direct"
+		if orphanParent {
+			name = "queued"
+		}
+		t.Run(name, func(t *testing.T) {
+			chain, _, done := utxoCacheTestChain(t.Name())
+			defer done()
+			genesis, err := chain.BlockByHeight(0)
+			require.NoError(t, err)
+			blocks := []*btcutil.Block{genesis}
+			for i := 1; i <= 4; i++ {
+				b, _, err := newBlock(chain, blocks[i-1], nil)
+				require.NoError(t, err)
+				blocks = append(blocks, b)
+			}
+			for i := 4; i >= 2; i-- {
+				_, orphan, err := chain.ProcessBlock(blocks[i], BFNone)
+				require.NoError(t, err)
+				require.True(t, orphan)
+			}
+			height := int32(1)
+			if orphanParent {
+				height++
+			}
+			cache := chain.utxoCache
+			limit := cache.maxTotalMemoryUsage
+			var accepted []int32
+			chain.Subscribe(func(n *Notification) {
+				block := n.Data.(*btcutil.Block)
+				switch n.Type {
+				case NTBlockConnected:
+					if block.Height() == height {
+						cache.maxTotalMemoryUsage = 1
+						cache.db = abortCacheDB{chain.db}
+					}
+				case NTBlockAccepted:
+					accepted = append(accepted, block.Height())
+				}
+			})
+			_, _, err = chain.ProcessBlock(blocks[1], BFNone)
+			cache.db = chain.db
+			cache.maxTotalMemoryUsage = limit
+			require.ErrorIs(t, err, errTestIndexAbort)
+			require.Equal(t, *blocks[height].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			child := blocks[height+1]
+			need, err := chain.NeedsBlock(child.Hash())
+			require.NoError(t, err)
+			require.True(t, need)
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			main, orphan, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.False(t, orphan)
+			require.Equal(t, []int32{1, 2, 3, 4}, accepted)
+			require.Empty(t, chain.orphans)
+			require.Equal(t, *blocks[4].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+		})
+	}
+}

@@ -71,7 +71,16 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 	// also handles validation of the transaction scripts.
 	isMainChain, err := b.connectBestChain(node, block, flags)
 	if err != nil {
-		return false, err
+		if !b.bestChain.Contains(node) {
+			return false, err
+		}
+		// The separate UTXO cache flush failed after the chain commit.
+		// Publish the acceptance exactly once, but stop further writes.
+		// The parent is now a duplicate, so release its immediate
+		// children for redelivery. Their own descendants stay queued.
+		for len(b.prevOrphans[node.hash]) > 0 {
+			b.removeOrphanBlock(b.prevOrphans[node.hash][0])
+		}
 	}
 
 	// Notify the caller that the new block was accepted into the block
@@ -83,5 +92,5 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 		b.sendNotification(NTBlockAccepted, block)
 	}()
 
-	return isMainChain, nil
+	return isMainChain, err
 }
