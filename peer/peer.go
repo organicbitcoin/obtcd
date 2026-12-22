@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"slices"
@@ -307,39 +308,43 @@ func minUint32(a, b uint32) uint32 {
 // net.Addr interface and create a bitcoin NetAddress structure using that
 // information.
 func newNetAddress(addr net.Addr, services wire.ServiceFlag) (*wire.NetAddress, error) {
-	// addr will be a net.TCPAddr when not using a proxy.
-	if tcpAddr, ok := addr.(*net.TCPAddr); ok {
-		ip := tcpAddr.IP
-		port := uint16(tcpAddr.Port)
-		na := wire.NewNetAddressIPPort(ip, port, services)
-		return na, nil
-	}
-
-	// addr will be a socks.ProxiedAddr when using a proxy.
-	if proxiedAddr, ok := addr.(*socks.ProxiedAddr); ok {
-		ip := net.ParseIP(proxiedAddr.Host)
-		if ip == nil {
-			ip = net.ParseIP("0.0.0.0")
+	var ip net.IP
+	var port int
+	switch a := addr.(type) {
+	case nil:
+		return nil, errors.New("missing peer address")
+	case *net.TCPAddr:
+		if a == nil {
+			return nil, errors.New("missing TCP peer address")
 		}
-		port := uint16(proxiedAddr.Port)
-		na := wire.NewNetAddressIPPort(ip, port, services)
-		return na, nil
+		ip, port = a.IP, a.Port
+	case *socks.ProxiedAddr:
+		if a == nil {
+			return nil, errors.New("missing proxied peer address")
+		}
+		ip, port = net.ParseIP(a.Host), a.Port
+		if ip == nil {
+			// A proxy can resolve a name without returning its IP.
+			ip = net.IPv4zero
+		}
+	default:
+		host, portStr, err := net.SplitHostPort(addr.String())
+		if err != nil {
+			return nil, err
+		}
+		n, err := strconv.ParseUint(portStr, 10, 16)
+		if err != nil {
+			return nil, err
+		}
+		ip, port = net.ParseIP(host), int(n)
 	}
-
-	// For the most part, addr should be one of the two above cases, but
-	// to be safe, fall back to trying to parse the information from the
-	// address string as a last resort.
-	host, portStr, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return nil, err
+	if ip.To16() == nil {
+		return nil, errors.New("invalid peer IP address")
 	}
-	ip := net.ParseIP(host)
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
-		return nil, err
+	if port < 0 || port > math.MaxUint16 {
+		return nil, fmt.Errorf("invalid peer port %d", port)
 	}
-	na := wire.NewNetAddressIPPort(ip, uint16(port), services)
-	return na, nil
+	return wire.NewNetAddressIPPort(ip, uint16(port), services), nil
 }
 
 // outMsg is used to house a message to be sent along with a channel to signal
@@ -2466,12 +2471,12 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 	}
 
 	if p.inbound {
-		p.addr = p.conn.RemoteAddr().String()
+		remote := conn.RemoteAddr()
 
 		// Set up a NetAddress for the peer to be used with AddrManager.  We
 		// only do this inbound because outbound set this up at connection time
 		// and no point recomputing.
-		na, err := newNetAddress(p.conn.RemoteAddr(), p.services)
+		na, err := newNetAddress(remote, p.services)
 		if err != nil {
 			log.Errorf("Cannot create remote net address: %v", err)
 			p.Disconnect()
@@ -2483,6 +2488,7 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 		currentNa := wire.NetAddressV2FromBytes(
 			na.Timestamp, na.Services, na.IP, na.Port,
 		)
+		p.addr = remote.String()
 		p.na = currentNa
 	}
 

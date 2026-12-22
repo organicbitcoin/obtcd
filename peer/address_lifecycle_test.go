@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/go-socks/socks"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,5 +77,54 @@ func TestOutboundResolvedAddress(t *testing.T) {
 				require.ErrorIs(t, err, tc.err)
 			}
 		})
+	}
+}
+
+type textAddress string
+
+func (a textAddress) Network() string { return "tcp" }
+func (a textAddress) String() string  { return string(a) }
+
+func TestInboundAddressRequirements(t *testing.T) {
+	loopback := net.IPv4(127, 0, 0, 1)
+	for _, tc := range []struct {
+		name   string
+		addr   net.Addr
+		wantIP net.IP
+	}{
+		{"tcp", &net.TCPAddr{IP: loopback, Port: 65535}, loopback},
+		{"tcp empty IP", &net.TCPAddr{Port: 18555}, nil},
+		{"tcp short IP", &net.TCPAddr{IP: net.IP{1, 2}, Port: 18555}, nil},
+		{"tcp negative port", &net.TCPAddr{IP: loopback, Port: -1}, nil},
+		{"tcp port overflow", &net.TCPAddr{IP: loopback, Port: 65536}, nil},
+		{"proxy address", &socks.ProxiedAddr{Host: "127.0.0.1", Port: 65535}, loopback},
+		{"proxy name", &socks.ProxiedAddr{Host: "example.invalid", Port: 65535}, net.IPv4zero},
+		{"proxy negative port", &socks.ProxiedAddr{Host: "127.0.0.1", Port: -1}, nil},
+		{"proxy port overflow", &socks.ProxiedAddr{Host: "127.0.0.1", Port: 65536}, nil},
+		{"fallback", textAddress("127.0.0.1:65535"), loopback},
+		{"fallback name", textAddress("example.invalid:18555"), nil},
+		{"fallback missing port", textAddress("127.0.0.1"), nil},
+		{"fallback port overflow", textAddress("127.0.0.1:65536"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := newNetAddress(tc.addr, wire.SFNodeNetwork)
+			if tc.wantIP == nil {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, tc.wantIP.Equal(got.IP))
+			require.Equal(t, uint16(65535), got.Port)
+			require.Equal(t, wire.SFNodeNetwork, got.Services)
+		})
+	}
+}
+
+func TestMissingInboundAddress(t *testing.T) {
+	for _, a := range []net.Addr{nil, (*net.TCPAddr)(nil), (*socks.ProxiedAddr)(nil)} {
+		got, err := newNetAddress(a, 0)
+		require.Error(t, err)
+		require.Nil(t, got)
 	}
 }
