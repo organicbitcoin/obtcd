@@ -1453,12 +1453,26 @@ func (sm *SyncManager) StorageFailed() <-chan struct{} {
 	return sm.storageFailed
 }
 
+var diskSpaceErrors = []error{syscall.ENOSPC, syscall.EDQUOT}
+
+func storageUnavailable(err error) bool {
+	for _, cause := range diskSpaceErrors {
+		if errors.Is(err, cause) {
+			return true
+		}
+	}
+	var dbErr database.Error
+	if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrCorruption {
+		return true
+	}
+	var ptr *database.Error
+	return errors.As(err, &ptr) && ptr != nil && ptr.ErrorCode == database.ErrCorruption
+}
+
 // recordStorageFailure is called only from the block handler. Local
 // database errors are independent of block and transaction validity.
 func (sm *SyncManager) recordStorageFailure(err error) bool {
-	var dbErr database.Error
-	if !errors.Is(err, syscall.ENOSPC) &&
-		(!errors.As(err, &dbErr) || dbErr.ErrorCode != database.ErrCorruption) {
+	if !storageUnavailable(err) {
 		return false
 	}
 	sm.stopErr = fmt.Errorf("block storage failure: %w", err)

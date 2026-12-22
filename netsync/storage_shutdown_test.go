@@ -6,7 +6,9 @@ package netsync
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +17,25 @@ import (
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStorageCapacityErrors(t *testing.T) {
+	causes := []error{syscall.ENOSPC, syscall.EDQUOT}
+	if runtime.GOOS == "windows" {
+		causes = append(causes, syscall.Errno(39), syscall.Errno(112), syscall.Errno(1295))
+	}
+	for _, cause := range causes {
+		fileErr := &os.PathError{Op: "write", Path: "blocks", Err: cause}
+		wrapped := database.Error{ErrorCode: database.ErrDriverSpecific,
+			Err: errors.Join(errors.New("rollback"), fileErr)}
+		require.True(t, storageUnavailable(wrapped), "underlying error %v", cause)
+	}
+	corruption := database.Error{ErrorCode: database.ErrCorruption}
+	require.True(t, storageUnavailable(&corruption))
+	require.True(t, storageUnavailable(fmt.Errorf("load: %w", corruption)))
+	require.False(t, storageUnavailable(database.Error{ErrorCode: database.ErrBlockNotFound}))
+	require.False(t, storageUnavailable(errors.New("temporary read error")))
+	require.False(t, storageUnavailable(nil))
+}
 
 type syncWriteFailure struct {
 	database.DB
