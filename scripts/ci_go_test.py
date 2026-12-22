@@ -5,8 +5,11 @@
 """Render go test -json output and require actual test execution on Linux CI."""
 
 import argparse
+from collections import Counter
 import json
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -29,14 +32,50 @@ def tagged_packages(tag):
     }
 
 
+def module_directories(root):
+    """Use tracked manifests, independently of the test runner's module list."""
+    if (root / ".git").exists():
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "go.mod", "*/go.mod"], cwd=root, text=True
+        )
+        manifests = [Path(p) for p in tracked.split("\0") if p]
+    else:
+        manifests = [p.relative_to(root) for p in root.rglob("go.mod")]
+    return {
+        str(p.parent) for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
+    }
+
+
+def listed_tests(module, packages, *flags):
+    """Let Go select runnable tests, fuzz targets and examples with output."""
+    cmd = ["go", "test", "-mod=readonly", "-json", "-list", "^(Test|Fuzz|Example)",
+           *flags, *packages]
+    # Listing enters the test binary but does not execute test cases.
+    result = subprocess.run(cmd, cwd=module, text=True, stdout=subprocess.PIPE,
+                            env=dict(os.environ, GORACE="atexit_sleep_ms=0"))
+    if result.returncode:
+        print(result.stdout, file=sys.stderr)
+        result.check_returncode()
+    found = Counter()
+    for line in result.stdout.splitlines():
+        event = json.loads(line)
+        name = event.get("Output", "").strip()
+        if event.get("Action") == "output" and re.fullmatch(r"(?:Test|Fuzz|Example)\w*", name):
+            found[(module, event["Package"], name)] += 1
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require", action="append", default=[], metavar="TEST")
-    parser.add_argument("--check-tag", metavar="TAG",
-                        help="require tests in every package that gains tests under TAG")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--check-modules", choices=("cover", "race"),
+                       help="verify every selected top-level test in every Go module")
+    scope.add_argument("--check-tag", metavar="TAG",
+                       help="require tests in every package that gains tests under TAG")
     args = parser.parse_args()
     missing = set(args.require)
-    packages = set()
+    observed = Counter()
     running = set()
     passed = subtests = skipped = failed = 0
     modules = {}
@@ -73,25 +112,46 @@ def main():
                 subtests += 1
             else:
                 passed += 1
-                packages.add(package)
+                # Go suffixes duplicate names in internal and external tests.
+                observed[(module or ".", package, name.split("#", 1)[0])] += 1
                 missing.discard(name)
                 if module:
                     modules[module] += 1
 
     report = f"Passed {passed} top-level tests and {subtests} subtests. Skipped {skipped}."
+    empty = [name for name, count in modules.items() if not count]
+    expected = Counter()
+    if args.check_modules:
+        directories = module_directories(Path.cwd())
+        if not directories or directories != set(modules):
+            print("Go module mismatch. Expected", sorted(directories),
+                  "but ran", sorted(modules), file=sys.stderr)
+            return 1
+        flags = ["-race"] if args.check_modules == "race" else ["-cover"]
+        for directory in sorted(directories):
+            tests = listed_tests(directory, ["./..."], *flags)
+            if not tests:
+                empty.append(directory)
+            expected.update(tests)
+    if args.check_tag:
+        packages = tagged_packages(args.check_tag)
+        if not packages:
+            print("No test packages found for tag", args.check_tag, file=sys.stderr)
+            return 1
+        expected = listed_tests(".", sorted(packages), "-tags=" + args.check_tag)
+        empty.extend(sorted(packages - {pkg for _, pkg, _ in observed}))
+
+    omitted = expected - observed
+    for directory, package, name in sorted(omitted):
+        print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
+    if expected and not omitted:
+        report += f" Verified {sum(expected.values())} top-level tests against go test -list."
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as output:
             print(report, file=output)
 
-    empty = [name for name, count in modules.items() if not count]
-    if args.check_tag:
-        expected = tagged_packages(args.check_tag)
-        if not expected:
-            print("No test packages found for tag", args.check_tag, file=sys.stderr)
-            return 1
-        empty.extend(sorted(expected - packages))
     for package, name in sorted(running, key=str):
         print("Missing result for", package, name or "(package)", file=sys.stderr)
     if empty:
@@ -100,7 +160,7 @@ def main():
         print("Missing required tests", *sorted(missing), file=sys.stderr)
     if not passed:
         print("No top-level Go tests passed", file=sys.stderr)
-    return 1 if failed or skipped or missing or empty or running or not passed else 0
+    return 1 if failed or skipped or missing or omitted or empty or running or not passed else 0
 
 
 if __name__ == "__main__":

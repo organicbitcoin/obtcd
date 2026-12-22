@@ -109,6 +109,8 @@ class RunnerTests(unittest.TestCase):
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: " + rpc_test, workflow_text)
         self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", workflow_text)
+        for mode in ("cover", "race"):
+            self.assertIn(f"unit-{mode} GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules {mode}", workflow_text)
         for binary in ("btcd", "btcctl"):
             for target in ("linux-amd64", "windows-amd64.exe", "darwin-amd64", "darwin-arm64"):
                 self.assertEqual(calls.count(f"/{binary}-{target} "), 1, calls)
@@ -218,7 +220,7 @@ class GoTestReport(unittest.TestCase):
                 cwd=cwd,
                 env=dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), GOWORK="off"),
                 input="".join(line + "\n" for line in lines), text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
             )
             text = summary.read_text(encoding="utf-8")
             self.assertTrue(text.startswith("existing output\n"))
@@ -283,6 +285,58 @@ class GoTestReport(unittest.TestCase):
                 run, _ = self.invoke(events[:missing] + events[missing+1:])
                 self.assertNotEqual(run.returncode, 0, run.stdout)
 
+    def test_top_level_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="test inventory ") as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "first_test.go").write_text("""package sample
+import (
+    "fmt"
+    "testing"
+)
+func TestA(t *testing.T) {}
+func TestB(t *testing.T) {}
+func FuzzC(f *testing.F) { f.Fuzz(func(t *testing.T, input string) {}) }
+func Example() {
+    fmt.Println("ok")
+    // Output: ok
+}
+func Example_illustration() {}
+func BenchmarkSpeed(b *testing.B) {}
+""")
+            nested = root / "extra"
+            nested.mkdir()
+            (nested / "go.mod").write_text("module extra\n\ngo 1.24.0\n")
+            (nested / "other_test.go").write_text("""package extra_test
+import "testing"
+func TestB(t *testing.T) {}
+""")
+            # An unrelated module in testdata is a fixture.
+            fixture = root / "testdata" / "tool"
+            fixture.mkdir(parents=True)
+            (fixture / "go.mod").write_text("module fixture\n")
+            lines = ["Go module ."] + [
+                self.event("pass", name, "sample")
+                for name in ("TestA", "TestA/part", "TestB", "FuzzC", "Example")
+            ]
+            extra = ["Go module extra", self.event("pass", "TestB", "extra")]
+            options = ("--check-modules", "cover")
+            run, summary = self.invoke(lines + extra, *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 5 top-level tests", summary)
+            for name in ("TestB", "FuzzC", "Example"):
+                partial = [line for line in lines if line != self.event("pass", name, "sample")]
+                run, _ = self.invoke(partial + extra, *options, cwd=temp)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn(f"sample.{name}", run.stdout)
+            swapped = [*lines[:-1], extra[1], extra[0], lines[-1]]
+            run, _ = self.invoke(swapped, *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertIn("extra.TestB", run.stdout)
+            run, _ = self.invoke(lines, *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertIn("extra", run.stdout)
+
     def test_tagged_package_coverage(self):
         # Ask the Go tool to select files. Include an external test package,
         # an entirely tagged package and tests for a different build tag.
@@ -297,16 +351,25 @@ class GoTestReport(unittest.TestCase):
                 path = root / directory / (package + "_case_test.go")
                 path.parent.mkdir(exist_ok=True)
                 constraint = f"//go:build {tag}\n\n" if tag else ""
-                path.write_text(constraint + f"package {package}\n")
-            passed = [self.event("pass", "TestRead", "example/" + p) for p in "ab"]
+                test_name = "TestRead" if tag else "TestDefault"
+                path.write_text(constraint + f'package {package}\nimport "testing"\n'
+                                f'func {test_name}(t *testing.T) {{}}\n')
+            passed = [self.event("pass", "TestDefault", "example/a"),
+                      self.event("pass", "TestRead", "example/a"),
+                      self.event("pass", "TestRead", "example/b")]
             options = ("--check-tag", "rpctest")
             run, _ = self.invoke(passed, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             for extra in ([], [self.event("pass", package="example/b")],
                           [self.event("pass", "TestRead/sub", "example/b")]):
-                run, _ = self.invoke(passed[:1] + extra, *options, cwd=temp)
+                run, _ = self.invoke(passed[:2] + extra, *options, cwd=temp)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn("example/b", run.stdout)
+            # Running a default test in a tagged package cannot substitute
+            # for the additional test selected by that tag.
+            run, _ = self.invoke(passed[::2], *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertIn("example/a.TestRead", run.stdout)
             run, _ = self.invoke(passed, "--check-tag", "absent", cwd=temp)
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("No test packages", run.stdout)

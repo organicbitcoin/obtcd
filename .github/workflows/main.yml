@@ -46,7 +46,7 @@ jobs:
 
       - name: Test all modules with coverage
         shell: bash
-        run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py
+        run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 
       - name: Send top-level coverage
         uses: coverallsapp/github-action@v2
@@ -106,7 +106,7 @@ jobs:
 
       - name: Test all modules with the race detector
         shell: bash
-        run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py
+        run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
 
   test-recovery:
     name: Chain recovery

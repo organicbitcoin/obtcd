@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import unittest
 
+from ci_go_test import module_directories
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,16 +23,7 @@ class ModuleCommands(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.log = self.root / "calls"
-        if (ROOT / ".git").exists():
-            tracked = subprocess.check_output(
-                ["git", "ls-files", "-z", "--", "go.mod", "*/go.mod"], cwd=ROOT, text=True
-            )
-            manifests = [Path(p) for p in tracked.split("\0") if p]
-        else:
-            manifests = [p.relative_to(ROOT) for p in ROOT.rglob("go.mod")]
-        self.modules = {
-            str(p.parent) for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
-        }
+        self.modules = module_directories(ROOT)
         for path in self.modules:
             (self.root / path).mkdir(parents=True, exist_ok=True)
             (self.root / path / "go.mod").touch()
