@@ -169,6 +169,17 @@ func (ps *peerState) Count() int {
 		len(ps.persistentPeers)
 }
 
+// releaseOutboundGroup balances the increment in handleAddPeerMsg.
+// Remove idle groups so the map tracks active peers across reconnects.
+func (ps *peerState) releaseOutboundGroup(sp *serverPeer) {
+	key := addrmgr.GroupKey(sp.NA())
+	if ps.outboundGroups[key] <= 1 {
+		delete(ps.outboundGroups, key)
+		return
+	}
+	ps.outboundGroups[key]--
+}
+
 // forAllOutboundPeers is a helper function that runs closure on all outbound
 // peers known to peerState.
 func (ps *peerState) forAllOutboundPeers(closure func(sp *serverPeer)) {
@@ -1767,13 +1778,12 @@ func (s *server) handleDonePeerMsg(state *peerState, sp *serverPeer) {
 		}
 	}
 
-	if _, ok := list[sp.ID()]; ok {
-		if !sp.Inbound() && sp.VersionKnown() {
-			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
+	if id := sp.ID(); list[id] == sp {
+		if !sp.Inbound() {
+			state.releaseOutboundGroup(sp)
 		}
-		delete(list, sp.ID())
+		delete(list, id)
 		srvrLog.Debugf("Removed peer %s", sp)
-		return
 	}
 }
 
@@ -1997,18 +2007,12 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 		s.connManager.RemoveRequest(req)
 		disconnectPeer(state.persistentPeers, func(sp *serverPeer) bool {
 			return sp.connReq == req
-		}, func(sp *serverPeer) {
-			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
-		})
+		}, state.releaseOutboundGroup)
 		msg.reply <- nil
 
 	case getOutboundGroup:
-		count, ok := state.outboundGroups[msg.key]
-		if ok {
-			msg.reply <- count
-		} else {
-			msg.reply <- 0
-		}
+		msg.reply <- state.outboundGroups[msg.key]
+
 	// Request a list of the persistent (added) peers.
 	case getAddedNodesMsg:
 		online := make(map[*connmgr.ConnReq]bool, len(state.persistentPeers))
@@ -2033,21 +2037,17 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			return
 		}
 
-		// Check outbound peers.
-		found = disconnectPeer(state.outboundPeers, msg.cmp, func(sp *serverPeer) {
-			// Keep group counts ok since we remove from
-			// the list now.
-			state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
-		})
-		if found {
-			// If there are multiple outbound connections to the same
-			// ip:port, continue disconnecting them all until no such
-			// peers are found.
-			for found {
-				found = disconnectPeer(state.outboundPeers, msg.cmp, func(sp *serverPeer) {
-					state.outboundGroups[addrmgr.GroupKey(sp.NA())]--
-				})
+		// Disconnect every matching outbound peer in a single pass.
+		// Later done notifications will find them absent from the map.
+		for id, sp := range state.outboundPeers {
+			if msg.cmp(sp) {
+				found = true
+				state.releaseOutboundGroup(sp)
+				delete(state.outboundPeers, id)
+				sp.Disconnect()
 			}
+		}
+		if found {
 			msg.reply <- nil
 			return
 		}
