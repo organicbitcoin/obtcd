@@ -20,8 +20,9 @@ GOBUILD := go build -v
 GOINSTALL := go install -v 
 GOTEST := go test -v
 EACH_MODULE := bash scripts/for_each_go_module.sh
-# Include the current module as validation-tools has a separate import path.
-COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=$(PKG)/...,./...
+# Measure the checked-out sources in each module. Matching the whole import
+# prefix also instruments released dependency versions from the module cache.
+COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=./...
 
 # Linting uses a lot of memory, so keep it under control by limiting the number
 # of workers if requested.
@@ -141,10 +142,8 @@ unit-cover:
 	@$(call print, "Running unit coverage tests.")
 	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m $(COVER_FLAGS) ./...
 
-	# We need to remove the /v2 pathing from the module to have it work
-	# nicely with the CI tool we use to render live code coverage.
-	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/profile.tmp
-	mv btcec/profile.tmp btcec/coverage.txt
+	# Only the Coveralls upload needs a repository-relative v2 path.
+	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/coveralls.txt
 
 #? unit-race: Run unit race tests
 unit-race:
@@ -171,6 +170,7 @@ lint: $(LINT_BIN)
 clean:
 	@$(call print, "Cleaning source.$(NC)")
 	$(EACH_MODULE) rm -f coverage.txt
+	rm -f btcec/coveralls.txt
 
 #? tidy-module: Run 'go mod tidy' for all modules
 tidy-module:

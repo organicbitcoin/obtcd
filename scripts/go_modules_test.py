@@ -51,6 +51,7 @@ fi
 echo "$PWD" >> "$TEST_LOG"
 if [[ $PWD == "$FAIL_AT" ]]; then exit 23; fi
 if [[ " $* " == *" -coverprofile=coverage.txt "* ]]; then
+    [[ " $* " == *" -coverpkg=./... "* ]] || exit 24
     echo 'github.com/btcsuite/btcd/btcec/v2/example.go:1.1,2.1 1 1' > coverage.txt
 fi
 """, encoding="utf-8")
@@ -102,11 +103,14 @@ fi
         self.assertEqual(result.returncode, 0, result.stdout)
         for module in self.modules:
             profile = (self.root / module / "coverage.txt").read_text()
-            self.assertEqual("/btcec/v2/" in profile, module != "btcec")
-            self.assertIn("/btcec/", profile)
+            self.assertIn("/btcec/v2/", profile)
+        upload = self.root / "btcec/coveralls.txt"
+        self.assertIn("/btcec/example.go", upload.read_text())
+        self.assertNotIn("/btcec/v2/", upload.read_text())
         result, _ = self.invoke(["make", "clean"])
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(any(self.root.rglob("coverage.txt*")))
+        self.assertFalse(upload.exists())
 
     def test_missing_manifest(self):
         (self.root / "scripts/validation/go.mod").unlink()

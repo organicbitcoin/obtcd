@@ -61,7 +61,7 @@ jobs:
         uses: coverallsapp/github-action@v2
         continue-on-error: true
         with:
-          file: btcec/coverage.txt
+          file: btcec/coveralls.txt
           flag-name: btcec
           format: 'golang'
           parallel: true
