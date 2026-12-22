@@ -334,10 +334,11 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 			result = "0000000000000000000000000000000000000000000000000000000000000144"
 		case "getblock":
 			result = map[string]interface{}{
-				"hash":          "0000000000000000000000000000000000000000000000000000000000000144",
-				"height":        144,
-				"confirmations": 1,
-				"time":          time.Now().Unix(),
+				"hash":              "0000000000000000000000000000000000000000000000000000000000000144",
+				"height":            144,
+				"confirmations":     1,
+				"time":              time.Now().Unix(),
+				"previousblockhash": strings.Repeat("b", 64),
 				"rawtx": []map[string]interface{}{{
 					"txid":    "reap-tx",
 					"version": 3,

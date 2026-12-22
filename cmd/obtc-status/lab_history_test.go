@@ -5,6 +5,10 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -55,5 +59,92 @@ func TestLabReapMarkerShape(t *testing.T) {
 				t.Fatalf("unexpected REAP history: %+v", got)
 			}
 		})
+	}
+}
+
+func TestLabReapWalksOneBranch(t *testing.T) {
+	parent := strings.Repeat("b", 64)
+	older := strings.Repeat("c", 64)
+	for _, name := range []string{"stable", "changed tip", "bad parent", "wrong height", "no transactions", "missing body", "wrong genesis", "failed tip check", "wrong verbosity"} {
+		t.Run(name, func(t *testing.T) {
+			var lookups, reads atomic.Int32
+			height := int32(144)
+			if name == "wrong genesis" {
+				height = 1
+			}
+			s, node := labDetailFixture(t, height, func(method string, n int, args []json.RawMessage, v any) any {
+				switch method {
+				case "getblockchaininfo":
+					if n == 3 {
+						if name == "changed tip" {
+							info := v.(btcjson.GetBlockChainInfoResult)
+							info.BestBlockHash = older
+							return info
+						}
+						if name == "failed tip check" {
+							return nil
+						}
+					}
+				case "getblockhash":
+					lookups.Add(1)
+					if n == 1 {
+						return labTipID
+					}
+					return parent
+				case "getblock":
+					reads.Add(1)
+					hash, prev := labTipID, parent
+					if n > 1 {
+						hash, prev = parent, older
+					}
+					if len(args) != 2 || string(args[0]) != `"`+hash+`"` || string(args[1]) != "2" {
+						t.Errorf("wrong getblock query %s", args)
+					}
+					b := map[string]any{"hash": hash, "height": int(height) - n + 1, "previousblockhash": prev}
+					// Accept both forms of verbose transactions.
+					if n == 1 {
+						b["tx"] = []btcjson.TxRawResult{labMarkerTx()}
+					} else {
+						b["rawtx"] = []btcjson.TxRawResult{labMarkerTx()}
+						switch name {
+						case "bad parent":
+							b["hash"] = older
+						case "wrong height":
+							b["height"] = height
+						case "no transactions":
+							delete(b, "rawtx")
+						case "missing body":
+							return nil
+						case "wrong verbosity":
+							b["rawtx"] = []string{"id"}
+						}
+					}
+					return b
+				}
+				return v
+			})
+			d, err := s.loadLabReapDetail(context.Background(), node, 2)
+			if name != "stable" {
+				if err == nil || d != nil {
+					t.Errorf("accepted mixed or incomplete history: err=%v", err)
+				}
+				return
+			}
+			if err != nil || len(d.History) != 2 || d.HistoryScanned != 2 || d.History[0].Hash != labTipID || d.History[1].Hash != parent || d.History[1].Height != 143 {
+				t.Fatalf("unexpected history %+v err=%v", d, err)
+			}
+			if reads.Load() != 2 || lookups.Load() != 0 {
+				t.Errorf("getblock=%d getblockhash=%d", reads.Load(), lookups.Load())
+			}
+		})
+	}
+}
+
+func TestLabReapRejectsInvalidCountBeforeRPC(t *testing.T) {
+	s := &testnetLabServer{}
+	for _, n := range []int{-1, 0, 201} {
+		if d, err := s.loadLabReapDetail(context.Background(), labNode{}, n); d != nil || err == nil || !strings.Contains(err.Error(), "block count") {
+			t.Errorf("count %d returned %+v, %v", n, d, err)
+		}
 	}
 }

@@ -754,16 +754,18 @@ func maxDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
+const maxReapHistoryCount = 200
+
 func parseReapHistoryCount(raw string) (int, error) {
 	if strings.TrimSpace(raw) == "" {
 		return 20, nil
 	}
 	count, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
-		return 0, fmt.Errorf("block count must be an integer between 1 and 200")
+		return 0, fmt.Errorf("block count must be an integer between 1 and %d", maxReapHistoryCount)
 	}
-	if count < 1 || count > 200 {
-		return 0, fmt.Errorf("block count must be between 1 and 200")
+	if count < 1 || count > maxReapHistoryCount {
+		return 0, fmt.Errorf("block count must be between 1 and %d", maxReapHistoryCount)
 	}
 	return count, nil
 }

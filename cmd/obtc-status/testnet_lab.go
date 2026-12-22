@@ -1046,46 +1046,48 @@ func (s *testnetLabServer) loadLabExpiryIndexDetail(ctx context.Context, node la
 }
 
 func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, count int) (*labReapDetail, error) {
-	caller := s.labNodeCaller(node)
-	defer caller.httpClient.CloseIdleConnections()
-	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: s.cfg.NetworkName}).Snapshot(ctx)
+	if count < 1 || count > maxReapHistoryCount {
+		return nil, fmt.Errorf("block count must be between 1 and %d", maxReapHistoryCount)
+	}
+	params, err := diagnosticsNetworkParams(s.cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	bestHeight := int64(status.Chain.Blocks)
-	startHeight := bestHeight - int64(count) + 1
-	if startHeight < 0 {
-		startHeight = 0
+	caller := s.labNodeCaller(node)
+	defer caller.httpClient.CloseIdleConnections()
+	status, err := (&statusCollector{rpc: caller, rpcServer: node.RPCServer, network: params.Name}).Snapshot(ctx)
+	if err != nil {
+		return nil, err
 	}
-
+	tip := diagnosticTip{hash: status.Chain.BestBlockHash, height: int64(status.Chain.Blocks)}
 	detail := &labReapDetail{
-		Node:           node,
-		Chain:          status.Chain,
-		Plan:           status.ReapPlan,
-		HistoryCount:   count,
-		HistoryScanned: int(bestHeight - startHeight + 1),
-		History:        []labReapBlock{},
+		Node:         node,
+		Chain:        status.Chain,
+		Plan:         status.ReapPlan,
+		HistoryCount: count,
+		History:      []labReapBlock{},
 	}
-	for height := bestHeight; height >= startHeight; height-- {
-		var hash string
-		if err := caller.Call(ctx, "getblockhash", []interface{}{height}, &hash); err != nil {
-			return nil, err
+	err = walkRecentBlocks(ctx, caller, params, tip, count, func(ref blockRef) (string, error) {
+		raw, parent, err := fetchVerboseBlock(ctx, caller, ref)
+		if err != nil {
+			return "", err
 		}
 		var block btcjson.GetBlockVerboseTxResult
-		if err := caller.Call(ctx, "getblock", []interface{}{hash, 2}, &block); err != nil {
-			return nil, err
+		if err := json.Unmarshal(raw, &block); err != nil {
+			return "", fmt.Errorf("decode transactions for %s: %w", ref.hash, err)
 		}
-		reapTxs := labReapTxsFromBlock(labBlockRawTxs(block))
-		if len(reapTxs) == 0 {
-			continue
+		txs := labBlockRawTxs(block)
+		if len(txs) == 0 {
+			return "", fmt.Errorf("missing transactions for %s", ref.hash)
 		}
-		detail.History = append(detail.History, labReapBlock{
-			Height:  block.Height,
-			Hash:    block.Hash,
-			Time:    block.Time,
-			ReapTxs: reapTxs,
-		})
+		detail.HistoryScanned++
+		if entries := labReapTxsFromBlock(txs); len(entries) != 0 {
+			detail.History = append(detail.History, labReapBlock{Height: ref.height, Hash: ref.hash, Time: block.Time, ReapTxs: entries})
+		}
+		return parent, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return detail, nil
 }
