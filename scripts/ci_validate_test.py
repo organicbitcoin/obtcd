@@ -345,6 +345,29 @@ func TestB(t *testing.T) {}
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("extra", run.stdout)
 
+    def test_tagged_nested_module(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            child = root / "child"
+            child.mkdir()
+            (child / "go.mod").write_text("module nested\n\ngo 1.24.0\n")
+            for path, package in ((root, "sample"), (child, "nested")):
+                (path / "only_test.go").write_text(
+                    f'//go:build rpctest\n\npackage {package}\nimport "testing"\n'
+                    'func TestNode(t *testing.T) {}\n'
+                )
+            parent = self.event("pass", "TestNode", "sample")
+            nested = self.event("pass", "TestNode", "nested")
+            options = ("--check-tag", "rpctest")
+            for events in ([parent], [parent, nested]):
+                run, _ = self.invoke(events, *options, cwd=temp)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("nested.TestNode in module child", run.stdout)
+            run, summary = self.invoke([parent, "Go module child", nested], *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 2 top-level tests", summary)
+
     def test_tagged_package_coverage(self):
         # Ask the Go tool to select files. Include an external test package,
         # an entirely tagged package and tests for a different build tag.

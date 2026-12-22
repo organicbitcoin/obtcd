@@ -14,22 +14,26 @@ import subprocess
 import sys
 
 
-def test_files(tag):
+def test_files(module, tag):
     """Map import paths to the test files selected by the Go build rules."""
     template = '{{.ImportPath}} {{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}'
     listing = subprocess.check_output(
         ["go", "list", "-mod=readonly", "-tags=" + tag, "-f", template, "./..."],
-        text=True,
+        cwd=module, text=True,
     )
     return {path: set(files) for path, *files in map(str.split, listing.splitlines())}
 
 
 def tagged_packages(tag):
-    default = test_files("")
-    return {
-        path for path, files in test_files(tag).items()
-        if files - default.get(path, set())
-    }
+    """Include nested modules even when they have no default test files."""
+    for module in sorted(module_directories(Path.cwd())):
+        default = test_files(module, "")
+        packages = sorted(
+            path for path, files in test_files(module, tag).items()
+            if files - default.get(path, set())
+        )
+        if packages:
+            yield module, packages
 
 
 def module_directories(root):
@@ -134,12 +138,14 @@ def main():
                 empty.append(directory)
             expected.update(tests)
     if args.check_tag:
-        packages = tagged_packages(args.check_tag)
-        if not packages:
+        selected = dict(tagged_packages(args.check_tag))
+        if not selected:
             print("No test packages found for tag", args.check_tag, file=sys.stderr)
             return 1
-        expected = listed_tests(".", sorted(packages), "-tags=" + args.check_tag)
-        empty.extend(sorted(packages - {pkg for _, pkg, _ in observed}))
+        for directory, packages in selected.items():
+            expected.update(listed_tests(directory, packages, "-tags=" + args.check_tag))
+            seen = {pkg for mod, pkg, _ in observed if mod == directory}
+            empty.extend(sorted(set(packages) - seen))
 
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
