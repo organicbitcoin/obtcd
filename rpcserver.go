@@ -4902,7 +4902,7 @@ func rpcReplies(results []json.RawMessage, batch bool) []byte {
 	return buf.Bytes()
 }
 
-func closeRPCConnection(conn net.Conn) {
+func closeRPCConnection(conn io.Closer) {
 	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		rpcsLog.Debugf("Closing RPC connection: %v", err)
 	}

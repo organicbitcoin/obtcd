@@ -105,9 +105,18 @@ var wsHandlersBeforeInit = map[string]wsCommandHandler{
 func (s *rpcServer) WebsocketHandler(conn *websocket.Conn, remoteAddr string,
 	authenticated bool, isAdmin bool) {
 
-	// Clear the read deadline that was set before the websocket hijacked
-	// the connection.
-	conn.SetReadDeadline(timeZeroVal)
+	if !s.beginRequest() {
+		closeRPCConnection(conn)
+		return
+	}
+	defer s.requests.Done()
+
+	// Clear the read deadline set before the websocket upgrade.
+	if err := conn.SetReadDeadline(timeZeroVal); err != nil {
+		rpcsLog.Warnf("Could not clear websocket read deadline: %v", err)
+		closeRPCConnection(conn)
+		return
+	}
 
 	rpcsLog.Infof("New websocket client %s", remoteAddr)
 
@@ -117,7 +126,7 @@ func (s *rpcServer) WebsocketHandler(conn *websocket.Conn, remoteAddr string,
 	client, err := newWebsocketClient(s, conn, remoteAddr, authenticated, isAdmin)
 	if err != nil {
 		rpcsLog.Errorf("Failed to serve client %s: %v", remoteAddr, err)
-		conn.Close()
+		closeRPCConnection(conn)
 		return
 	}
 	if !s.ntfnMgr.AddClient(client, cfg.RPCMaxWebsockets) {
@@ -1956,7 +1965,7 @@ func (c *wsClient) Disconnect() {
 
 	rpcsLog.Tracef("Disconnecting websocket client %s", c.addr)
 	close(c.quit)
-	c.conn.Close()
+	closeRPCConnection(c.conn)
 	c.disconnected = true
 }
 
