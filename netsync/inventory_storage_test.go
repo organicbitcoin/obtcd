@@ -4,10 +4,12 @@
 package netsync
 
 import (
+	"encoding/binary"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -114,4 +116,67 @@ func TestInventoryBlockWriteHandoff(t *testing.T) {
 	sm.handleBlockMsg(&blockMsg{peer: other, block: block})
 	require.Equal(t, item.Hash, sm.chain.BestSnapshot().Hash)
 	require.Empty(t, sm.requestedBlocks)
+}
+
+func TestDeferredInventoryRelease(t *testing.T) {
+	for _, event := range []string{"withdrawn", "disconnected", "stop", "repeated", "fulfilled"} {
+		t.Run(event, func(t *testing.T) {
+			sm, db := inventoryLookupManager(t)
+			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			block := syncBlocks(t, sm.chainParams, 1)[0]
+			item := wire.InvVect{Type: wire.InvTypeBlock, Hash: *block.Hash()}
+			db.hash, db.remaining = item.Hash, 2
+			announceInventory(t, sm, p, item, item)
+			require.Zero(t, db.remaining)
+			require.Empty(t, sm.requestedBlocks)
+			switch event {
+			case "withdrawn":
+				item.Type = wire.InvTypeWitnessBlock
+				missingInventory(t, sm, p, item)
+				sm.handleStallSample()
+			case "disconnected":
+				sm.handleDonePeerMsg(p)
+			case "stop":
+				require.NoError(t, sm.Stop())
+			case "repeated":
+				db.remaining = 2
+				sm.handleStallSample()
+				require.Equal(t, 1, db.remaining, "one lookup per distinct item and peer")
+				db.remaining = 0
+				sm.handleStallSample()
+				requireBlockRequests(t, received, block)
+				sm.handleBlockMsg(&blockMsg{peer: p, block: block})
+			case "fulfilled":
+				connectSyncBlock(t, sm, block)
+				sm.handleStallSample()
+			}
+			require.Empty(t, sm.deferred)
+			require.Empty(t, sm.requestedBlocks)
+			require.Empty(t, received.data)
+		})
+	}
+}
+
+func TestDeferredInventoryBound(t *testing.T) {
+	sm := new(SyncManager)
+	for i := 0; i < wire.MaxInvPerMsg; i++ {
+		var hash chainhash.Hash
+		binary.LittleEndian.PutUint32(hash[:], uint32(i))
+		id := int32(i%2 + 1)
+		sm.deferInventory(id, wire.InvTypeBlock, hash)
+		sm.deferInventory(id, wire.InvTypeBlock, hash)
+	}
+	sm.deferInventory(3, wire.InvTypeTx, chainhash.Hash{33})
+	require.Len(t, sm.deferred, 2)
+	require.Equal(t, wire.MaxInvPerMsg, sm.deferredCount)
+	for id, batch := range sm.deferred {
+		require.Len(t, batch.order, wire.MaxInvPerMsg/2)
+		require.Len(t, batch.wanted, len(batch.order))
+		for pos, item := range batch.order {
+			if got := binary.LittleEndian.Uint32(item.Hash[:]); got != uint32(2*pos)+uint32(id-1) {
+				t.Fatalf("source %d entry %d out of order: %d", id, pos, got)
+			}
+		}
+	}
 }

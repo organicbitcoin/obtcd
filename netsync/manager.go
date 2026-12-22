@@ -283,7 +283,7 @@ type SyncManager struct {
 	rejectedTxns     map[chainhash.Hash]struct{}
 	requestedTxns    requestOwners
 	requestedBlocks  requestOwners
-	deferred         requestRetries
+	deferred         map[int32]*deferredBatch
 	deferredCount    int
 	peerStates       map[*peerpkg.Peer]*peerSyncState
 	lastProgressTime time.Time
@@ -538,7 +538,14 @@ func (sm *SyncManager) handleStallSample() {
 	// of a block or transaction. Retry even when we are caught up and
 	// have no selected sync peer. New errors wait for the next tick.
 	if sm.phase == syncByInv && sm.deferredCount != 0 {
-		pending := sm.deferred
+		pending := make(requestRetries, len(sm.deferred))
+		for id, batch := range sm.deferred {
+			for _, iv := range batch.order {
+				if batch.wanted[iv] {
+					pending.add(id, iv.Type, iv.Hash)
+				}
+			}
+		}
 		sm.deferred, sm.deferredCount = nil, 0
 		sm.retryInventory(pending)
 		if sm.stopErr != nil {
@@ -616,6 +623,10 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	// Remove the peer from the list of candidate peers.
 	delete(sm.peerStates, peer)
+	if batch := sm.deferred[state.id]; batch != nil {
+		sm.deferredCount -= len(batch.order)
+		delete(sm.deferred, state.id)
+	}
 
 	log.Infof("Lost peer %s", peer)
 
@@ -652,16 +663,39 @@ func (r requestRetries) add(id int32, kind wire.InvType, hash chainhash.Hash) {
 	}
 }
 
+// Preserve block order within each source while coalescing repeated
+// announcements. A notfound withdraws an item until reannounced.
+type deferredBatch struct {
+	order  []wire.InvVect
+	wanted map[wire.InvVect]bool
+}
+
 // Keep at most one inventory message worth of local retries across all
 // peers. Only retain identifiers, never the incoming message or a peer.
 func (sm *SyncManager) deferInventory(id int32, kind wire.InvType, hash chainhash.Hash) {
-	if id == 0 || sm.deferredCount >= wire.MaxInvPerMsg {
+	if id == 0 {
+		return
+	}
+	iv := wire.InvVect{Type: kind, Hash: hash}
+	batch := sm.deferred[id]
+	if batch != nil {
+		if _, exists := batch.wanted[iv]; exists {
+			batch.wanted[iv] = true
+			return
+		}
+	}
+	if sm.deferredCount >= wire.MaxInvPerMsg {
 		return
 	}
 	if sm.deferred == nil {
-		sm.deferred = make(requestRetries)
+		sm.deferred = make(map[int32]*deferredBatch)
 	}
-	sm.deferred.add(id, kind, hash)
+	if batch == nil {
+		batch = &deferredBatch{wanted: make(map[wire.InvVect]bool)}
+		sm.deferred[id] = batch
+	}
+	batch.order = append(batch.order, iv)
+	batch.wanted[iv] = true
 	sm.deferredCount++
 }
 
@@ -1237,6 +1271,12 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 	missingBlock := false
 	retries := make(requestRetries)
 	for _, inv := range nfmsg.notFound.InvList {
+		if batch := sm.deferred[state.id]; batch != nil {
+			item := wire.InvVect{Type: inv.Type &^ wire.InvWitnessFlag, Hash: inv.Hash}
+			if batch.wanted[item] {
+				batch.wanted[item] = false
+			}
+		}
 		switch inv.Type {
 		case wire.InvTypeWitnessBlock, wire.InvTypeBlock:
 			if sm.requestedBlocks[inv.Hash].owner == state {
@@ -1895,6 +1935,7 @@ func (sm *SyncManager) Stop() error {
 		sm.peerStates = nil
 		sm.requestedTxns = nil
 		sm.requestedBlocks = nil
+		sm.deferred, sm.deferredCount = nil, 0
 		sm.rejectedTxns = nil
 		sm.resetHeaderState()
 	})
