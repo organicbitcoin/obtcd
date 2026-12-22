@@ -141,3 +141,30 @@ func TestConcurrentPeerAssociation(t *testing.T) {
 	waitForPeerSignal(t, p.queueQuit, "concurrent association cleanup")
 	require.Equal(t, int32(1), c.closes.Load())
 }
+
+func TestDisconnectNotify(t *testing.T) {
+	p := NewInboundPeer(&Config{})
+	c := newAssociationConn(t)
+	notify := p.DisconnectNotify()
+	require.NotNil(t, notify)
+	p.AssociateConnection(c)
+	require.True(t, p.Connected())
+	select {
+	case <-notify:
+		t.Fatal("closed while still connected")
+	default:
+	}
+	p.Disconnect()
+	require.Equal(t, int32(1), c.closes.Load())
+	require.False(t, p.Connected())
+	for _, ch := range []<-chan struct{}{notify, p.DisconnectNotify()} {
+		select {
+		case _, ok := <-ch:
+			require.False(t, ok)
+		default:
+			t.Fatal("disconnect notification not broadcast")
+		}
+	}
+	p.Disconnect()
+	p.WaitForDisconnect()
+}

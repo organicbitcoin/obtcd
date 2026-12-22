@@ -2545,12 +2545,17 @@ func (p *Peer) AssociateConnection(conn net.Conn) {
 	}()
 }
 
-// WaitForDisconnect waits until the peer has completely disconnected and all
-// resources are cleaned up.  This will happen if either the local or remote
-// side has been disconnected or the peer is forcibly disconnected via
-// Disconnect.
+// DisconnectNotify returns a channel closed once the peer has disconnected
+// and any associated socket has been closed. Message callbacks and output
+// queue cleanup may still be running. Use this to select between a peer
+// disconnect and an application shutdown signal.
+func (p *Peer) DisconnectNotify() <-chan struct{} {
+	return p.quit
+}
+
+// WaitForDisconnect blocks until DisconnectNotify is closed.
 func (p *Peer) WaitForDisconnect() {
-	<-p.quit
+	<-p.DisconnectNotify()
 }
 
 // ShouldDowngradeToV1 is called when we try to connect to a peer via v2 BIP324
