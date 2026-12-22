@@ -1840,6 +1840,10 @@ func (tx *transaction) Commit() error {
 		return makeDbErr(database.ErrTxNotWritable, str, nil)
 	}
 
+	if err := tx.snapshot.err(); err != nil {
+		return err
+	}
+
 	// Write pending data.  The function will rollback if any errors occur.
 	return tx.writePendingAndCommit()
 }
@@ -1860,8 +1864,9 @@ func (tx *transaction) Rollback() error {
 		return err
 	}
 
+	err := tx.snapshot.err()
 	tx.close()
-	return nil
+	return err
 }
 
 // db represents a collection of namespaces which are persisted and implements
@@ -1975,6 +1980,19 @@ func (tx *transaction) rollbackIfOpen() {
 	}
 }
 
+// rollbackWithError preserves a callback error alongside any read failure
+// that the bucket interface could not return directly.
+func (tx *transaction) rollbackWithError(cause error) error {
+	err := tx.Rollback()
+	if err == nil || errors.Is(cause, err) {
+		return cause
+	}
+	if cause == nil {
+		return err
+	}
+	return errors.Join(err, cause)
+}
+
 // View invokes the passed function in the context of a managed read-only
 // transaction with the root bucket for the namespace.  Any errors returned from
 // the user-supplied function are returned from this function.
@@ -1992,15 +2010,7 @@ func (db *db) View(fn func(database.Tx) error) error {
 	tx.managed = true
 	err = fn(tx)
 	tx.managed = false
-	if err != nil {
-		// The error is ignored here because nothing was written yet
-		// and regardless of a rollback failure, the tx is closed now
-		// anyways.
-		_ = tx.Rollback()
-		return err
-	}
-
-	return tx.Rollback()
+	return tx.rollbackWithError(err)
 }
 
 // Update invokes the passed function in the context of a managed read-write
@@ -2023,11 +2033,7 @@ func (db *db) Update(fn func(database.Tx) error) error {
 	err = fn(tx)
 	tx.managed = false
 	if err != nil {
-		// The error is ignored here because nothing was written yet
-		// and regardless of a rollback failure, the tx is closed now
-		// anyways.
-		_ = tx.Rollback()
-		return err
+		return tx.rollbackWithError(err)
 	}
 
 	return tx.Commit()

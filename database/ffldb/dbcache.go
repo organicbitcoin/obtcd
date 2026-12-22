@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/database/internal/treap"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/iterator"
@@ -319,6 +321,21 @@ type dbCacheSnapshot struct {
 	dbSnapshot    *leveldb.Snapshot
 	pendingKeys   *treap.Immutable
 	pendingRemove *treap.Immutable
+	readErr       atomic.Pointer[database.Error]
+}
+
+// Bucket.Get and cursor movement have no error return. Keep the first
+// failure on the transaction's snapshot so a failed read can never result
+// in committing changes based on an incomplete view.
+func (snap *dbCacheSnapshot) recordError(err database.Error) {
+	snap.readErr.CompareAndSwap(nil, &err)
+}
+
+func (snap *dbCacheSnapshot) err() error {
+	if err := snap.readErr.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 // Has returns whether or not the passed key exists.
@@ -332,7 +349,11 @@ func (snap *dbCacheSnapshot) Has(key []byte) bool {
 	}
 
 	// Consult the database.
-	hasKey, _ := snap.dbSnapshot.Has(key, nil)
+	hasKey, err := snap.dbSnapshot.Has(key, nil)
+	if err != nil {
+		snap.recordError(convertErr("failed to check metadata key", err))
+		return false
+	}
 	return hasKey
 }
 
@@ -350,6 +371,9 @@ func (snap *dbCacheSnapshot) Get(key []byte) []byte {
 	// Consult the database.
 	value, err := snap.dbSnapshot.Get(key, nil)
 	if err != nil {
+		if !errors.Is(err, leveldb.ErrNotFound) {
+			snap.recordError(convertErr("failed to read metadata", err))
+		}
 		return nil
 	}
 	return value
