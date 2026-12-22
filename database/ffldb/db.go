@@ -269,6 +269,11 @@ func (c *cursor) chooseIterator(forwards bool) bool {
 	// Skip any keys at the current database iterator position that are
 	// being updated by the transaction.
 	c.skipPendingUpdates(forwards)
+	// A failed scan cannot be completed from the pending keys alone.
+	if c.dbIter.Error() != nil {
+		c.currentIter = nil
+		return false
+	}
 
 	// When both iterators are exhausted, the cursor is exhausted too.
 	if !c.dbIter.Valid() && !c.pendingIter.Valid() {
@@ -754,6 +759,9 @@ func (b *bucket) DeleteBucket(key []byte) error {
 			b.tx.deleteKey(keyCursor.rawKey(), false)
 		}
 		cursorFinalizer(keyCursor)
+		if err := b.tx.snapshot.err(); err != nil {
+			return err
+		}
 
 		// Iterate through all nested buckets.
 		bucketCursor := newCursor(b, childID, ctBuckets)
@@ -767,6 +775,9 @@ func (b *bucket) DeleteBucket(key []byte) error {
 			b.tx.deleteKey(bucketCursor.rawKey(), false)
 		}
 		cursorFinalizer(bucketCursor)
+		if err := b.tx.snapshot.err(); err != nil {
+			return err
+		}
 	}
 
 	// Remove the nested bucket from the bucket index.  Any buckets nested
@@ -830,7 +841,7 @@ func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 		}
 	}
 
-	return nil
+	return b.tx.snapshot.err()
 }
 
 // ForEachBucket invokes the passed function with the key of every nested bucket
@@ -866,7 +877,7 @@ func (b *bucket) ForEachBucket(fn func(k []byte) error) error {
 		}
 	}
 
-	return nil
+	return b.tx.snapshot.err()
 }
 
 // Writable returns whether or not the bucket is writable.
@@ -1800,6 +1811,9 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 		}
 	}
 
+	if err := tx.snapshot.err(); err != nil {
+		return nil, err
+	}
 	log.Tracef("Staged prune to approximately %d bytes", totalSize)
 
 	return deletedBlockHashes, nil

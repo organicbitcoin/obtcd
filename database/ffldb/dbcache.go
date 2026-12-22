@@ -131,6 +131,11 @@ func (iter *dbCacheIterator) chooseIterator(forwards bool) bool {
 	// Skip any keys at the current database iterator position that are
 	// being updated by the cache.
 	iter.skipPendingUpdates(forwards)
+	if err := iter.dbIter.Error(); err != nil {
+		iter.cacheSnapshot.recordError(convertErr("failed to scan metadata", err))
+		iter.currentIter = nil
+		return false
+	}
 
 	// When both iterators are exhausted, the iterator is exhausted too.
 	if !iter.dbIter.Valid() && !iter.cacheIter.Valid() {
@@ -307,12 +312,9 @@ func (iter *dbCacheIterator) Release() {
 	}
 }
 
-// Error is only provided to satisfy the iterator interface as there are no
-// errors for this memory-only structure.
-//
-// This is part of the leveldb iterator.Iterator interface implementation.
+// Error propagates a disk scan failure to merged bucket iterators.
 func (iter *dbCacheIterator) Error() error {
-	return nil
+	return iter.dbIter.Error()
 }
 
 // dbCacheSnapshot defines a snapshot of the database cache and underlying
