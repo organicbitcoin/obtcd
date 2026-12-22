@@ -40,26 +40,13 @@ type bitConditionChecker struct {
 // interface.
 var _ thresholdConditionChecker = bitConditionChecker{}
 
-// HasStarted returns true if based on the passed block blockNode the consensus
-// is eligible for deployment.
-//
-// Since this implementation checks for unknown rules, it returns true so
-// is always treated as active.
-//
-// This is part of the thresholdConditionChecker interface implementation.
-func (c bitConditionChecker) HasStarted(_ *blockNode) bool {
-	return true
+// Unknown rule signals are considered in every window.
+func (c bitConditionChecker) HasStarted(_ *blockNode) (bool, error) {
+	return true, nil
 }
 
-// HasStarted returns true if based on the passed block blockNode the consensus
-// is eligible for deployment.
-//
-// Since this implementation checks for unknown rules, it returns false so the
-// rule is always treated as active.
-//
-// This is part of the thresholdConditionChecker interface implementation.
-func (c bitConditionChecker) HasEnded(_ *blockNode) bool {
-	return false
+func (c bitConditionChecker) HasEnded(_ *blockNode) (bool, error) {
+	return false, nil
 }
 
 // RuleChangeActivationThreshold is the number of blocks for which the condition
@@ -153,36 +140,22 @@ type deploymentChecker struct {
 // interface.
 var _ thresholdConditionChecker = deploymentChecker{}
 
-// HasEnded returns true if the target consensus rule change has expired
-// or timed out (at the next window).
-//
-// This implementation returns the value defined by the specific deployment the
-// checker is associated with.
-//
-// This is part of the thresholdConditionChecker interface implementation.
-func (c deploymentChecker) HasStarted(blkNode *blockNode) bool {
-	// Can't fail as we make sure to set the clock above when we
-	// instantiate *BlockChain.
+// HasStarted and HasEnded preserve block clock errors. A local lookup
+// failure does not determine the state of a deployment.
+func (c deploymentChecker) HasStarted(blkNode *blockNode) (bool, error) {
+	if c.deployment.DeploymentStarter == nil {
+		return false, AssertError("deployment has no start condition")
+	}
 	header := blkNode.Header()
-	started, _ := c.deployment.DeploymentStarter.HasStarted(&header)
-
-	return started
+	return c.deployment.DeploymentStarter.HasStarted(&header)
 }
 
-// HasEnded returns true if the target consensus rule change has expired
-// or timed out.
-//
-// This implementation returns the value defined by the specific deployment the
-// checker is associated with.
-//
-// This is part of the thresholdConditionChecker interface implementation.
-func (c deploymentChecker) HasEnded(blkNode *blockNode) bool {
-	// Can't fail as we make sure to set the clock above when we
-	// instantiate *BlockChain.
+func (c deploymentChecker) HasEnded(blkNode *blockNode) (bool, error) {
+	if c.deployment.DeploymentEnder == nil {
+		return false, AssertError("deployment has no end condition")
+	}
 	header := blkNode.Header()
-	ended, _ := c.deployment.DeploymentEnder.HasEnded(&header)
-
-	return ended
+	return c.deployment.DeploymentEnder.HasEnded(&header)
 }
 
 // RuleChangeActivationThreshold is the number of blocks for which the condition

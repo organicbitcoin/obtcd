@@ -71,11 +71,11 @@ func (t ThresholdState) String() string {
 type thresholdConditionChecker interface {
 	// HasStarted returns true if based on the passed block blockNode the
 	// consensus is eligible for deployment.
-	HasStarted(*blockNode) bool
+	HasStarted(*blockNode) (bool, error)
 
 	// HasEnded returns true if the target consensus rule change has
 	// expired or timed out.
-	HasEnded(*blockNode) bool
+	HasEnded(*blockNode) (bool, error)
 
 	// RuleChangeActivationThreshold is the number of blocks for which the
 	// condition must be true in order to lock in a rule change.
@@ -141,13 +141,23 @@ func newThresholdCaches(numCaches uint32) []thresholdStateCache {
 	return caches
 }
 
-// PastMedianTime returns the past median time from the PoV of the passed block
-// header. The past median time is the median time of the 11 blocks prior to
-// the passed block header.
+// PastMedianTime returns the median timestamp of up to 11 blocks ending
+// at the supplied header, including the header itself.
 //
-// NOTE: This is part of the chainfg.BlockClock interface
+// This is part of the chaincfg.BlockClock interface.
 func (b *BlockChain) PastMedianTime(blockHeader *wire.BlockHeader) (time.Time, error) {
+	if blockHeader == nil {
+		return time.Time{}, AssertError("missing header for median time")
+	}
 	prevHash := blockHeader.PrevBlock
+	if prevHash == zeroHash {
+		// With a one-block window the first boundary is genesis itself.
+		// Only the indexed genesis is allowed to have no parent.
+		hash := blockHeader.BlockHash()
+		if node := b.index.LookupNode(&hash); node != nil && node.height == 0 {
+			return CalcPastMedianTime(node), nil
+		}
+	}
 	prevNode := b.index.LookupNode(&prevHash)
 
 	// If we can't find the previous node, then we can't compute the block
@@ -162,50 +172,38 @@ func (b *BlockChain) PastMedianTime(blockHeader *wire.BlockHeader) (time.Time, e
 	return CalcPastMedianTime(blockNode), nil
 }
 
-// thresholdStateTransition given a state, a previous node, and a toeholds
-// checker, this function transitions to the next state as defined by BIP 009.
-// This state transition function is also aware of the "speedy trial"
-// modifications made to BIP 0009 as part of the taproot softfork activation.
+// thresholdStateTransition computes the next BIP 9 state, including
+// speedy trial deployments. A failed clock lookup leaves the window
+// uncached so the caller can retry.
 func thresholdStateTransition(state ThresholdState, prevNode *blockNode,
 	checker thresholdConditionChecker,
 	confirmationWindow int32) (ThresholdState, error) {
 
+	// Normal deployments expire before voting. Speedy deployments
+	// only check expiry after an unsuccessful voting window.
+	if (state == ThresholdDefined || state == ThresholdStarted) && !checker.IsSpeedy() {
+		ended, err := checker.HasEnded(prevNode)
+		if err != nil {
+			return ThresholdFailed, err
+		}
+		if ended {
+			log.Debugf("Moving from state=%v, to state=%v", state, ThresholdFailed)
+			return ThresholdFailed, nil
+		}
+	}
+
 	switch state {
 	case ThresholdDefined:
-		// The deployment of the rule change fails if it
-		// expires before it is accepted and locked in. However
-		// speed deployments can only transition to failed
-		// after a confirmation window.
-		if !checker.IsSpeedy() && checker.HasEnded(prevNode) {
-			log.Debugf("Moving from state=%v, to state=%v", state,
-				ThresholdFailed)
-
-			state = ThresholdFailed
-			break
+		started, err := checker.HasStarted(prevNode)
+		if err != nil {
+			return ThresholdFailed, err
 		}
-
-		// The state for the rule moves to the started state
-		// once its start time has been reached (and it hasn't
-		// already expired per the above).
-		if checker.HasStarted(prevNode) {
-			log.Debugf("Moving from state=%v, to state=%v", state,
-				ThresholdStarted)
-
+		if started {
+			log.Debugf("Moving from state=%v, to state=%v", state, ThresholdStarted)
 			state = ThresholdStarted
 		}
 
 	case ThresholdStarted:
-		// The deployment of the rule change fails if it
-		// expires before it is accepted and locked in, but
-		// only if this deployment isn't speedy.
-		if !checker.IsSpeedy() && checker.HasEnded(prevNode) {
-			log.Debugf("Moving from state=%v, to state=%v", state,
-				ThresholdFailed)
-
-			state = ThresholdFailed
-			break
-		}
-
 		// At this point, the rule change is still being voted
 		// on by the miners, so iterate backwards through the
 		// confirmation window to count all of the votes in it.
@@ -224,29 +222,22 @@ func thresholdStateTransition(state ThresholdState, prevNode *blockNode,
 			countNode = countNode.parent
 		}
 
-		switch {
-		// The state is locked in if the number of blocks in the
-		// period that voted for the rule change meets the
-		// activation threshold.
-		case count >= checker.RuleChangeActivationThreshold():
-			log.Debugf("Moving from state=%v, to state=%v", state,
-				ThresholdLockedIn)
-
-			state = ThresholdLockedIn
-
-		// If this is a speedy deployment, we didn't meet the
-		// threshold above, and the deployment has expired, then
-		// we transition to failed.
-		case checker.IsSpeedy() && checker.HasEnded(prevNode):
-			log.Debugf("Moving from state=%v, to state=%v", state,
-				ThresholdFailed)
-
-			state = ThresholdFailed
-
-		default:
-			log.Tracef("Still at state=%v, threshold=%v", state,
-				float64(count)/float64(checker.RuleChangeActivationThreshold()))
+		if count >= checker.RuleChangeActivationThreshold() {
+			log.Debugf("Moving from state=%v, to state=%v", state, ThresholdLockedIn)
+			return ThresholdLockedIn, nil
 		}
+		if checker.IsSpeedy() {
+			ended, err := checker.HasEnded(prevNode)
+			if err != nil {
+				return ThresholdFailed, err
+			}
+			if ended {
+				log.Debugf("Moving from state=%v, to state=%v", state, ThresholdFailed)
+				return ThresholdFailed, nil
+			}
+		}
+		log.Tracef("Still at state=%v, threshold=%v", state,
+			float64(count)/float64(checker.RuleChangeActivationThreshold()))
 
 	case ThresholdLockedIn:
 		// At this point, we'll consult the deployment see if a
@@ -321,7 +312,11 @@ func (b *BlockChain) thresholdState(prevNode *blockNode,
 
 		// The state is simply defined if the start time hasn't been
 		// been reached yet.
-		if !checker.HasStarted(prevNode) {
+		started, err := checker.HasStarted(prevNode)
+		if err != nil {
+			return ThresholdFailed, err
+		}
+		if !started {
 			cache.Update(&prevNode.hash, ThresholdDefined)
 			break
 		}
