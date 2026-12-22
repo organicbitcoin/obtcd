@@ -767,6 +767,10 @@ func (sm *SyncManager) retryFromPeer(peer *peerpkg.Peer, state *peerSyncState, i
 		}
 		if !have {
 			state.requestQueue = append(state.requestQueue, iv)
+		} else if iv.Type == wire.InvTypeBlock && sm.chain.IsKnownOrphan(&iv.Hash) {
+			// The body is here but its missing parents still need
+			// the same search a successful announcement would start.
+			sm.requestOrphanParents(peer, &iv.Hash)
 		}
 	}
 	// A departing peer can have both a full transaction window

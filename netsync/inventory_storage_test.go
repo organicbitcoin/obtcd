@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
@@ -244,4 +245,27 @@ func TestDeferredInventoryInFlight(t *testing.T) {
 	db.remaining = 0
 	sm.handleBlockMsg(&blockMsg{peer: p, block: block})
 	require.Equal(t, item.Hash, sm.chain.BestSnapshot().Hash)
+}
+
+func TestInventoryOrphanLookupRetry(t *testing.T) {
+	sm, db := inventoryLookupManager(t)
+	p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	sm.handleNewPeerMsg(p)
+	blocks := syncBlocks(t, sm.chainParams, 3)
+	for _, index := range []int{2, 1} {
+		_, orphan, err := sm.chain.ProcessBlock(blocks[index], blockchain.BFNone)
+		require.NoError(t, err)
+		require.True(t, orphan)
+	}
+	db.hash, db.remaining = *blocks[2].Hash(), 1
+	announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: db.hash})
+	require.Zero(t, db.remaining)
+	sm.handleStallSample()
+	require.Empty(t, sm.requestedBlocks)
+	req := nextRequest(t, received.blocks)
+	require.Equal(t, sm.chainParams.GenesisHash, req.BlockLocatorHashes[0])
+	require.Equal(t, *blocks[1].Hash(), req.HashStop)
+	connectSyncBlock(t, sm, blocks[0])
+	require.Equal(t, db.hash, sm.chain.BestSnapshot().Hash)
+	require.Empty(t, sm.deferred)
 }
