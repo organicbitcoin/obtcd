@@ -3268,6 +3268,10 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 		return nil, err
 	}
 
+	if host == "" {
+		return nil, errors.New("missing outbound host")
+	}
+
 	// A remote endpoint needs a nonzero TCP port. Reject unusable
 	// targets before resolving the name or registering a retry.
 	port, err := strconv.ParseUint(strPort, 10, 16)
@@ -3298,14 +3302,14 @@ func addrStringToNetAddr(addr string) (net.Addr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no addresses found for %s", host)
+	// Match the address manager's first valid result and retain a
+	// private copy for subsequent retries of a persistent request.
+	for _, ip := range ips {
+		if ip.To16() != nil {
+			return &net.TCPAddr{IP: bytes.Clone(ip), Port: int(port)}, nil
+		}
 	}
-
-	return &net.TCPAddr{
-		IP:   ips[0],
-		Port: int(port),
-	}, nil
+	return nil, fmt.Errorf("no addresses found for %s", host)
 }
 
 // addLocalAddress adds an address that this node is listening on to the
