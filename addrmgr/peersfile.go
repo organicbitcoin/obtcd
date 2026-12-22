@@ -138,6 +138,32 @@ func (a *AddrManager) loadPeers() error {
 	return nil
 }
 
+// readPeerSnapshot owns the reader. Complete and close it before
+// allowing the caller to publish a replacement address index.
+func readPeerSnapshot(r io.ReadCloser) (*serializedAddrManager, error) {
+	var sam serializedAddrManager
+	dec := json.NewDecoder(r)
+	err := dec.Decode(&sam)
+	if err != nil {
+		err = fmt.Errorf("read peer snapshot: %w", err)
+	} else {
+		switch trailing := dec.Decode(new(json.RawMessage)); trailing {
+		case io.EOF:
+		case nil:
+			err = errors.New("unexpected data after peer snapshot")
+		default:
+			err = fmt.Errorf("read end of peer snapshot: %w", trailing)
+		}
+	}
+	if closeErr := r.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("close peer snapshot: %w", closeErr))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sam, nil
+}
+
 // deserializePeers is called with both fileMu and mtx held.
 func (a *AddrManager) deserializePeers(filePath string) error {
 	info, err := os.Lstat(filePath)
@@ -154,14 +180,9 @@ func (a *AddrManager) deserializePeers(filePath string) error {
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	var sam serializedAddrManager
-	dec := json.NewDecoder(r)
-	if err := dec.Decode(&sam); err != nil {
-		return fmt.Errorf("read peer snapshot: %w", err)
-	}
-	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
-		return fmt.Errorf("unexpected data after peer snapshot")
+	sam, err := readPeerSnapshot(r)
+	if err != nil {
+		return err
 	}
 	if sam.Version < 1 || sam.Version > serialisationVersion {
 		return fmt.Errorf("unknown address manager version %d", sam.Version)
@@ -175,7 +196,7 @@ func (a *AddrManager) deserializePeers(filePath string) error {
 	// names while reloading, even when the running node has a resolver.
 	var next AddrManager
 	next.initBuckets()
-	if err := next.restorePeers(&sam); err != nil {
+	if err := next.restorePeers(sam); err != nil {
 		return err
 	}
 	a.key = next.key
