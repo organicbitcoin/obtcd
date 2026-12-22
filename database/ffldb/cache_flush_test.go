@@ -6,6 +6,7 @@ package ffldb
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
@@ -55,4 +56,39 @@ func TestLargeFirstTransactionBypassesCache(t *testing.T) {
 	got, err := db.cache.ldb.Get(bucketizedKey(metadataBucketID, key), nil)
 	require.NoError(t, err)
 	require.Equal(t, value, got)
+}
+
+func TestCacheFlushRetriesAfterSyncFailure(t *testing.T) {
+	db := cursorStore(t)
+	cache := db.cache
+	first, second := []byte("first"), []byte("second")
+	put := func(key []byte) error {
+		return db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Put(key, key)
+		})
+	}
+	require.NoError(t, put(first))
+	previous := time.Now().Add(-2 * cache.flushInterval)
+	cache.lastFlush = previous
+	file := db.store.writeCursor.curFile
+	writer := file.file
+	file.file = &mockFile{maxSize: -1, forceSyncErr: true}
+	err := put(second)
+	file.file = writer
+	require.ErrorIs(t, err, errSyncFail)
+	require.Equal(t, previous, cache.lastFlush)
+	require.True(t, cache.cachedKeys.Has(bucketizedKey(metadataBucketID, first)))
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		require.Equal(t, first, tx.Metadata().Get(first))
+		require.Nil(t, tx.Metadata().Get(second))
+		return nil
+	}))
+	require.NoError(t, put(second))
+	require.True(t, cache.lastFlush.After(previous))
+	require.Zero(t, cache.cachedKeys.Len())
+	for _, k := range [][]byte{first, second} {
+		got, err := cache.ldb.Get(bucketizedKey(metadataBucketID, k), nil)
+		require.NoError(t, err)
+		require.Equal(t, k, got)
+	}
 }

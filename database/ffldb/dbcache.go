@@ -540,14 +540,12 @@ func (c *dbCache) commitTreaps(pendingKeys, pendingRemove TreapForEacher) error 
 	})
 }
 
-// flush flushes the database cache to persistent storage.  This involes syncing
+// flush writes the database cache to persistent storage. This involves syncing
 // the block store and replaying all transactions that have been applied to the
 // cache to the underlying database.
 //
 // This function MUST be called with the database write lock held.
 func (c *dbCache) flush() error {
-	c.lastFlush = time.Now()
-
 	// Sync the current write file associated with the block store.  This is
 	// necessary before writing the metadata to prevent the case where the
 	// metadata contains information about a block which actually hasn't
@@ -566,6 +564,7 @@ func (c *dbCache) flush() error {
 
 	// Nothing to do if there is no data to flush.
 	if cachedKeys.Len() == 0 && cachedRemove.Len() == 0 {
+		c.lastFlush = time.Now()
 		return nil
 	}
 
@@ -586,6 +585,8 @@ func (c *dbCache) flush() error {
 	c.cachedRemove = treap.NewImmutable()
 	c.cacheLock.Unlock()
 
+	// A failed flush must remain due on the next writer's attempt.
+	c.lastFlush = time.Now()
 	return nil
 }
 
