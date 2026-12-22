@@ -5,6 +5,8 @@
 package mempool
 
 import (
+	"errors"
+
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -27,10 +29,13 @@ func (e RuleError) Error() string {
 	return e.Err.Error()
 }
 
+// Unwrap exposes the policy or chain rule through errors.Is and errors.As.
+func (e RuleError) Unwrap() error { return e.Err }
+
 // TxRuleError identifies a rule violation.  It is used to indicate that
 // processing of a transaction failed due to one of the many validation
 // rules.  The caller can use type assertions to determine if a failure was
-// specifically due to a rule violation and access the ErrorCode field to
+// specifically due to a rule violation and access the RejectCode field to
 // ascertain the specific reason for the rule violation.
 type TxRuleError struct {
 	RejectCode  wire.RejectCode // The code to send with reject messages
@@ -42,8 +47,8 @@ func (e TxRuleError) Error() string {
 	return e.Description
 }
 
-// txRuleError creates an underlying TxRuleError with the given a set of
-// arguments and returns a RuleError that encapsulates it.
+// txRuleError creates an underlying TxRuleError with the given code
+// and description and returns a RuleError that encapsulates it.
 func txRuleError(c wire.RejectCode, desc string) RuleError {
 	return RuleError{
 		Err: TxRuleError{RejectCode: c, Description: desc},
@@ -62,49 +67,37 @@ func chainRuleError(chainErr blockchain.RuleError) RuleError {
 // by examining the error for known types.  It will return true if a code
 // was successfully extracted.
 func extractRejectCode(err error) (wire.RejectCode, bool) {
-	// Pull the underlying error out of a RuleError.
-	if rerr, ok := err.(RuleError); ok {
-		err = rerr.Err
+	// The package constructors return values. Accept pointers too, and
+	// preserve an explicit policy code when callers add context.
+	var tx TxRuleError
+	if errors.As(err, &tx) {
+		return tx.RejectCode, true
+	}
+	var txPtr *TxRuleError
+	if errors.As(err, &txPtr) && txPtr != nil {
+		return txPtr.RejectCode, true
 	}
 
-	switch err := err.(type) {
-	case blockchain.RuleError:
-		// Convert the chain error to a reject code.
-		var code wire.RejectCode
-		switch err.ErrorCode {
-		// Rejected due to duplicate.
-		case blockchain.ErrDuplicateBlock:
-			code = wire.RejectDuplicate
-
-		// Rejected due to obsolete version.
-		case blockchain.ErrBlockVersionTooOld:
-			code = wire.RejectObsolete
-
-		// Rejected due to checkpoint.
-		case blockchain.ErrCheckpointTimeTooOld:
-			fallthrough
-		case blockchain.ErrDifficultyTooLow:
-			fallthrough
-		case blockchain.ErrBadCheckpoint:
-			fallthrough
-		case blockchain.ErrForkTooOld:
-			code = wire.RejectCheckpoint
-
-		// Everything else is due to the block or transaction being invalid.
-		default:
-			code = wire.RejectInvalid
+	var chain blockchain.RuleError
+	if !errors.As(err, &chain) {
+		var chainPtr *blockchain.RuleError
+		if !errors.As(err, &chainPtr) || chainPtr == nil {
+			return wire.RejectInvalid, false
 		}
-
-		return code, true
-
-	case TxRuleError:
-		return err.RejectCode, true
-
-	case nil:
-		return wire.RejectInvalid, false
+		chain = *chainPtr
 	}
 
-	return wire.RejectInvalid, false
+	switch chain.ErrorCode {
+	case blockchain.ErrDuplicateBlock:
+		return wire.RejectDuplicate, true
+	case blockchain.ErrBlockVersionTooOld:
+		return wire.RejectObsolete, true
+	case blockchain.ErrCheckpointTimeTooOld, blockchain.ErrDifficultyTooLow,
+		blockchain.ErrBadCheckpoint, blockchain.ErrForkTooOld:
+		return wire.RejectCheckpoint, true
+	default:
+		return wire.RejectInvalid, true
+	}
 }
 
 // ErrToRejectErr examines the underlying type of the error and returns a reject
