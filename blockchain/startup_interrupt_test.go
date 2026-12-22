@@ -58,6 +58,95 @@ func TestStartupInterruptBeforeIndexSetup(t *testing.T) {
 	assertBestRecord(t, resumed)
 }
 
+type startupIndex struct {
+	IndexManager
+	init func(*BlockChain, <-chan struct{}) error
+}
+
+func (idx startupIndex) Init(chain *BlockChain, interrupt <-chan struct{}) error {
+	return idx.init(chain, interrupt)
+}
+
+// An OBTC index may rebuild directly from the persisted UTXO set. Neither
+// setup nor Init may see a partial replay. Once replay commits, an interrupted
+// index must be able to retry against that exact checkpoint.
+func TestOBTCStartupIndexRecovery(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		fault     string
+		wantCalls []string
+		wantErr   error
+	}{
+		{"outputs", "put " + string(utxoSetBucketName), nil, errTestIndexAbort},
+		{"checkpoint", "put " + string(utxoStateConsistencyKeyName), nil, errTestIndexAbort},
+		{"stop during setup", "setup", []string{"setup"}, errInterruptRequested},
+		{"setup error", "setup", []string{"setup"}, errTestIndexAbort},
+		{"stop during init", "init", []string{"setup", "init"}, errInterruptRequested},
+		{"init error", "init", []string{"setup", "init"}, errTestIndexAbort},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			params := chaincfg.ObtcRegTestParams
+			db := &recordFaultDB{DB: deploymentTestDB(t, &params)}
+			cfg := &Config{DB: db, ChainParams: &params, TimeSource: NewMedianTime(),
+				UtxoCacheMaxSize: 1 << 20}
+			original, err := New(cfg)
+			require.NoError(t, err)
+			blocks, _ := buildOBTCBlocks(t, original, 5)
+			tip := blocks[len(blocks)-1].Hash()
+			require.NoError(t, assertConsistencyState(original, params.GenesisHash))
+			require.NoError(t, assertNbEntriesOnDisk(original, 0))
+
+			var calls []string
+			stop := make(chan struct{})
+			cfg.Interrupt = stop
+			check := func(chain *BlockChain) {
+				t.Helper()
+				require.Equal(t, *tip, chain.BestSnapshot().Hash)
+				require.NoError(t, assertConsistencyState(chain, tip))
+				require.NoError(t, assertNbEntriesOnDisk(chain, len(blocks)))
+			}
+			indexStep := func(stage string, chain *BlockChain) error {
+				calls = append(calls, stage)
+				check(chain)
+				if cfg.Interrupt == nil || test.fault != stage {
+					return nil
+				}
+				if test.wantErr != errInterruptRequested {
+					return errTestIndexAbort
+				}
+				close(stop)
+				return nil
+			}
+			cfg.IndexManagerSetup = func(chain *BlockChain) error {
+				return indexStep("setup", chain)
+			}
+			cfg.IndexManager = startupIndex{init: func(chain *BlockChain, interrupt <-chan struct{}) error {
+				require.Equal(t, cfg.Interrupt, interrupt)
+				return indexStep("init", chain)
+			}}
+
+			if test.wantCalls == nil {
+				db.fail = test.fault
+			}
+			failed, err := New(cfg)
+			require.ErrorIs(t, err, test.wantErr)
+			require.Nil(t, failed)
+			require.Equal(t, test.wantCalls, calls)
+			if db.fail != "" {
+				require.NoError(t, assertConsistencyState(original, params.GenesisHash))
+				require.NoError(t, assertNbEntriesOnDisk(original, 0))
+			}
+
+			db.fail, cfg.Interrupt, calls = "", nil, nil
+			resumed, err := New(cfg)
+			require.NoError(t, err)
+			require.Equal(t, []string{"setup", "init"}, calls)
+			check(resumed)
+			assertBestRecord(t, resumed)
+		})
+	}
+}
+
 type startupStopDB struct {
 	database.DB
 	stop   chan struct{}
