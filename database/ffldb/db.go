@@ -759,10 +759,11 @@ func (b *bucket) DeleteBucket(key []byte) error {
 		childID = childIDs[len(childIDs)-1]
 		childIDs = childIDs[:len(childIDs)-1]
 
-		// Delete all keys in the nested bucket.
+		// Removing a pending key can rotate the tree under the cursor.
+		// Reseek after each removal, including for the child index below.
 		keyCursor := newCursor(b, childID, ctKeys)
 		for ok := keyCursor.First(); ok; ok = keyCursor.Next() {
-			b.tx.deleteKey(keyCursor.rawKey(), false)
+			b.tx.deleteKey(keyCursor.rawKey(), true)
 		}
 		cursorFinalizer(keyCursor)
 		if err := b.tx.snapshot.err(); err != nil {
@@ -781,7 +782,7 @@ func (b *bucket) DeleteBucket(key []byte) error {
 			childIDs = append(childIDs, childID)
 
 			// Remove the nested bucket from the bucket index.
-			b.tx.deleteKey(bucketCursor.rawKey(), false)
+			b.tx.deleteKey(bucketCursor.rawKey(), true)
 		}
 		cursorFinalizer(bucketCursor)
 		if err := b.tx.snapshot.err(); err != nil {
