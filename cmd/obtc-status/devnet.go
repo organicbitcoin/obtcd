@@ -939,6 +939,9 @@ func (s *devnetServer) collectSnapshot(ctx context.Context) *devnetDashboardSnap
 		} else {
 			nodeSnapshot.Healthy = true
 			nodeSnapshot.Snapshot = status
+			for _, warning := range status.Warnings {
+				snapshot.Warnings = append(snapshot.Warnings, node.Name+": "+warning)
+			}
 			snapshot.Summary.HealthyNodes++
 			snapshot.Summary.TotalMempoolTxs += status.Mempool.Transactions
 
@@ -1954,8 +1957,8 @@ var devnetTemplate = template.Must(template.New("devnet").Parse(`<!doctype html>
         <div><span>Peers</span><strong>{{.Snapshot.Peers.Count}}</strong></div>
         <div><span>Mempool</span><strong>{{.Snapshot.Mempool.Transactions}}</strong></div>
         <div><span>Expiry Index</span><strong>{{if .Snapshot.ExpiryIndex.Available}}{{if .Snapshot.ExpiryIndex.Disabled}}Disabled{{else}}Active{{end}}{{else}}N/A{{end}}</strong></div>
-        <div><span>Commitment</span><strong>{{if .Snapshot.ExpiryCommitment.Active}}Active{{else}}Inactive{{end}}</strong></div>
-        <div><span>REAP Picked</span><strong>{{.Snapshot.ReapPlan.Picked}}</strong></div>
+        <div><span>Commitment</span><strong>{{with .Snapshot.ExpiryCommitment}}{{if not .Available}}N/A{{else if not .Enabled}}Disabled{{else if .Active}}Active{{else}}Inactive{{end}}{{end}}</strong></div>
+        <div><span>REAP Picked</span><strong>{{with .Snapshot.ReapPlan}}{{if not .Available}}N/A{{else if not .Enabled}}Disabled{{else}}{{.Picked}}{{end}}{{end}}</strong></div>
         <div><span>Best Block</span><code>{{.Snapshot.Chain.BestBlockHash}}</code></div>
         {{else}}
         <div><span>Status</span><strong>{{.Error}}</strong></div>

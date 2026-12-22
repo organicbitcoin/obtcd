@@ -746,6 +746,13 @@ func (s *testnetLabServer) collectSnapshot(ctx context.Context) (*testnetLabSnap
 	}
 
 	snapshot.Nodes = s.collectNodes(ctx, manifest.Nodes)
+	for _, node := range snapshot.Nodes {
+		if node.Snapshot != nil {
+			for _, warning := range node.Snapshot.Warnings {
+				snapshot.Warnings = append(snapshot.Warnings, node.Node.Name+": "+warning)
+			}
+		}
+	}
 	snapshot.Summary.HealthyNodes, snapshot.Summary.BestHeight,
 		snapshot.Summary.HeightSpread = labNodeHeightSummary(snapshot.Nodes)
 	snapshot.MinerWallets = s.collectWallets(ctx, manifest.MinerWallets)
@@ -1130,8 +1137,8 @@ func (s *testnetLabServer) loadLabCommitmentDetail(ctx context.Context, node lab
 		ExpiryCommitment:        status.ExpiryCommitment,
 		ReapPlan:                status.ReapPlan,
 		NextHeight:              int64(status.Chain.Blocks) + 1,
-		ExpiryIndexLagAvailable: status.ExpiryIndex.Available && !status.ExpiryIndex.Disabled,
-		CommitmentLagAvailable:  status.ExpiryCommitment.Available && status.ExpiryCommitment.Enabled,
+		ExpiryIndexLagAvailable: status.ExpiryIndex.HasStats(),
+		CommitmentLagAvailable:  status.ExpiryCommitment.HasTip(),
 	}
 	// The RPC reports a zero tip for a disabled feature. Keep the lag
 	// fields numeric for existing clients and mark missing measurements.
@@ -1523,6 +1530,7 @@ var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doct
     <tr><th>Warning Alerts</th><td class="{{if gt .Snapshot.Summary.WarningAlerts 0}}warning{{else}}ok{{end}}">{{.Snapshot.Summary.WarningAlerts}}</td></tr>
   </table>
 
+  {{range .Snapshot.Warnings}}<p class="warning">{{.}}</p>{{end}}
   <h2>Alerts</h2>
   {{if .Snapshot.Alerts}}
   <table>
@@ -1542,8 +1550,8 @@ var testnetLabTemplate = template.Must(template.New("testnet-lab").Parse(`<!doct
       <td>{{if .Snapshot}}{{.Snapshot.Chain.Blocks}}{{end}}</td>
       <td>{{if .Snapshot}}{{.Snapshot.Peers.Count}}{{end}}</td>
       <td>{{if .Snapshot}}{{if .Snapshot.ExpiryIndex.Available}}{{if .Snapshot.ExpiryIndex.Disabled}}disabled{{else}}active tip {{.Snapshot.ExpiryIndex.TipHeight}}{{end}}{{else}}n/a{{end}}{{end}}</td>
-      <td>{{if .Snapshot}}{{if .Snapshot.ExpiryCommitment.Available}}{{if .Snapshot.ExpiryCommitment.Active}}active{{else}}inactive{{end}} tip {{.Snapshot.ExpiryCommitment.TipHeight}}{{else}}n/a{{end}}{{end}}</td>
-      <td>{{if .Snapshot}}{{.Snapshot.ReapPlan.Picked}}{{end}}</td>
+      <td>{{if .Snapshot}}{{with .Snapshot.ExpiryCommitment}}{{if not .Available}}n/a{{else if not .Enabled}}disabled{{else}}{{if .Active}}active{{else}}inactive{{end}} tip {{.TipHeight}}{{end}}{{end}}{{end}}</td>
+      <td>{{if .Snapshot}}{{with .Snapshot.ReapPlan}}{{if not .Available}}n/a{{else if not .Enabled}}disabled{{else}}{{.Picked}}{{end}}{{end}}{{end}}</td>
       <td><a href="/expiryindex?node={{.Node.Name}}">expiry</a> <a href="/reap?node={{.Node.Name}}">reap</a> <a href="/commitment?node={{.Node.Name}}">commitment</a></td>
       <td>{{.Error}}</td>
     </tr>
@@ -1698,10 +1706,16 @@ var testnetLabReapTemplate = template.Must(template.New("testnet-lab-reap").Pars
   <h2>Current REAP Plan</h2>
   <table>
     <tr><th>Node</th><td>{{.Node.Name}}</td><th>Chain Height</th><td>{{.Chain.Blocks}}</td></tr>
+    {{if .Plan.HasPlan}}
     <tr><th>Next Height</th><td>{{.Plan.Height}}</td><th>Active</th><td>{{.Plan.Active}}</td></tr>
     <tr><th>Enabled</th><td>{{.Plan.Enabled}}</td><th>Picked</th><td>{{.Plan.Picked}}</td></tr>
     <tr><th>Tax Total</th><td>{{.Plan.TaxTotal}}</td><th>Refund Total</th><td>{{.Plan.RefundTotal}}</td></tr>
     <tr><th>Estimated Weight</th><td>{{.Plan.EstWeight}}</td><th>Marker Hash</th><td><code>{{.Plan.MarkerHash}}</code></td></tr>
+    {{else if .Plan.Available}}
+    <tr><th>REAP</th><td colspan="3">Disabled</td></tr>
+    {{else}}
+    <tr><th>REAP</th><td colspan="3">Unavailable {{.Plan.Error}}</td></tr>
+    {{end}}
     <tr><th>Reason</th><td colspan="3">{{.Plan.Reason}}</td></tr>
   </table>
 
@@ -1775,8 +1789,10 @@ var testnetLabCommitmentTemplate = template.Must(template.New("testnet-lab-commi
   <table>
     <tr><th>ExpiryIndex Available</th><td>{{.ExpiryIndex.Available}}</td><th>Disabled</th><td>{{.ExpiryIndex.Disabled}}</td></tr>
     <tr><th>ExpiryIndex Tip</th><td>{{if .ExpiryIndexLagAvailable}}{{.ExpiryIndex.TipHeight}}{{else}}Unavailable{{end}}</td><th>ExpiryIndex Lag</th><td>{{if .ExpiryIndexLagAvailable}}{{.ExpiryIndexLag}}{{else}}Unavailable{{end}}</td></tr>
+    {{if .ExpiryIndex.HasStats}}
     <tr><th>Total UTXOs</th><td>{{.ExpiryIndex.TotalUTXOs}}</td><th>Total Expiry Keys</th><td>{{.ExpiryIndex.TotalExpiryKeys}}</td></tr>
-    <tr><th>REAP Active</th><td>{{.ReapPlan.Active}}</td><th>REAP Picked</th><td>{{.ReapPlan.Picked}}</td></tr>
+    {{end}}
+    <tr><th>REAP Active</th><td>{{if .ReapPlan.HasPlan}}{{.ReapPlan.Active}}{{else}}Unavailable{{end}}</td><th>REAP Picked</th><td>{{if .ReapPlan.HasPlan}}{{.ReapPlan.Picked}}{{else}}Unavailable{{end}}</td></tr>
   </table>
   {{end}}
 </body>

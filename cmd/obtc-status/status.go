@@ -211,6 +211,12 @@ type reapPlanStatus struct {
 	Error       string `json:"error,omitempty"`
 }
 
+// These predicates describe the presence of measurements, independent of
+// activation or agreement with the sampled tip.
+func (s expiryIndexStatus) HasStats() bool    { return s.Available && !s.Disabled }
+func (s expiryCommitmentStatus) HasTip() bool { return s.Available && s.Enabled }
+func (s reapPlanStatus) HasPlan() bool        { return s.Available && s.Enabled }
+
 type statusSnapshot struct {
 	GeneratedAt      time.Time              `json:"generated_at"`
 	RPCServer        string                 `json:"rpc_server"`
@@ -645,28 +651,39 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
   <h2>Expiry Index</h2>
   <table>
     <tr><th>Available</th><td>{{.Snapshot.ExpiryIndex.Available}}</td></tr>
+    {{if .Snapshot.ExpiryIndex.Available}}
     <tr><th>Disabled</th><td>{{.Snapshot.ExpiryIndex.Disabled}}</td></tr>
+    {{end}}
+    {{if .Snapshot.ExpiryIndex.HasStats}}
     <tr><th>Tip Height</th><td>{{.Snapshot.ExpiryIndex.TipHeight}}</td></tr>
     <tr><th>Total UTXOs</th><td>{{.Snapshot.ExpiryIndex.TotalUTXOs}}</td></tr>
     <tr><th>Total Expiry Keys</th><td>{{.Snapshot.ExpiryIndex.TotalExpiryKeys}}</td></tr>
+    {{end}}
     <tr><th>Error</th><td>{{.Snapshot.ExpiryIndex.Error}}</td></tr>
   </table>
 
   <h2>Expiry Commitment</h2>
   <table>
     <tr><th>Available</th><td>{{.Snapshot.ExpiryCommitment.Available}}</td></tr>
+    {{if .Snapshot.ExpiryCommitment.Available}}
     <tr><th>Enabled</th><td>{{.Snapshot.ExpiryCommitment.Enabled}}</td></tr>
+    {{end}}
+    {{if .Snapshot.ExpiryCommitment.HasTip}}
     <tr><th>Tip Height</th><td>{{.Snapshot.ExpiryCommitment.TipHeight}}</td></tr>
     <tr><th>Active</th><td>{{.Snapshot.ExpiryCommitment.Active}}</td></tr>
     <tr><th>Active At Next Height</th><td>{{.Snapshot.ExpiryCommitment.ActiveAtNextHeight}}</td></tr>
     <tr><th>Root</th><td><code>{{.Snapshot.ExpiryCommitment.Root}}</code></td></tr>
+    {{end}}
     <tr><th>Error</th><td>{{.Snapshot.ExpiryCommitment.Error}}</td></tr>
   </table>
 
   <h2>REAP Plan</h2>
   <table>
     <tr><th>Available</th><td>{{.Snapshot.ReapPlan.Available}}</td></tr>
+    {{if .Snapshot.ReapPlan.Available}}
     <tr><th>Enabled</th><td>{{.Snapshot.ReapPlan.Enabled}}</td></tr>
+    {{end}}
+    {{if .Snapshot.ReapPlan.HasPlan}}
     <tr><th>Active</th><td>{{.Snapshot.ReapPlan.Active}}</td></tr>
     <tr><th>Next Height</th><td>{{.Snapshot.ReapPlan.Height}}</td></tr>
     <tr><th>Picked</th><td>{{.Snapshot.ReapPlan.Picked}}</td></tr>
@@ -674,6 +691,7 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
     <tr><th>Refund Total</th><td>{{.Snapshot.ReapPlan.RefundTotal}}</td></tr>
     <tr><th>Estimated Weight</th><td>{{.Snapshot.ReapPlan.EstWeight}}</td></tr>
     <tr><th>Marker Hash</th><td><code>{{.Snapshot.ReapPlan.MarkerHash}}</code></td></tr>
+    {{end}}
     <tr><th>Reason</th><td>{{.Snapshot.ReapPlan.Reason}}</td></tr>
     <tr><th>Error</th><td>{{.Snapshot.ReapPlan.Error}}</td></tr>
   </table>
