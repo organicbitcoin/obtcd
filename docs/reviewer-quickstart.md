@@ -113,16 +113,30 @@ the race detector. The RPC tests start temporary nodes on loopback.
 set -eo pipefail
 make check-go-modules check-ci-runner check-operator-tests
 make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
+python3 scripts/ci_coverage.py
 make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
 go build -o ./btcd .
-go test -p 1 -tags=rpctest ./integration/... ./cmd/devnetsim ./cmd/obtc-status -count=1 -json |
-  python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC
+make unit-rpctest
 ```
 
 The reporter matches passing top-level tests to `go test -list` for each
 module or tagged package. Skipped tests, skipped subtests and unfinished
 runs fail the job. The normal Go run includes fuzz seeds and examples with
 expected output. Benchmarks and sustained fuzzing are separate activities.
+
+For a plain run, `make unit` runs each module's default tests and then
+`make unit-rpctest`. The latter discovers packages with additional test
+files under the `rpctest` tag and runs them serially. This also keeps
+tests that require the default build, such as the harness startup checks,
+in the plain run.
+
+The **Unit coverage** job reports per-module and total statement coverage
+in the Actions summary. It counts each source range once across test
+binaries in a module. The separate race, recovery and tagged runs do not
+contribute to this total. Download the `go-coverage-<commit>` artifact
+within 14 days and extract it at the matching checkout's root. Run
+`go tool cover -func=coverage.txt` from any module directory or
+`python3 scripts/ci_coverage.py` from the repository root.
 
 Run `make check-chain-recovery` separately to exercise the 1,088-block
 competing branch and an expiry bucket with 100,000 outputs. Allow several
