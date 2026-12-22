@@ -268,7 +268,8 @@ job_build_matrix() {
     mkdir -p "${build_dir}" || return 1
 
     print_status "Checking disk errors and storage recovery on this host"
-    go test -v -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb || return 1
+    go test -json -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb |
+        python3 -u scripts/ci_go_test.py --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan --require TestCacheFlushRetriesAfterSyncFailure || return 1
 
     for target in linux/amd64 windows/amd64 darwin/amd64 darwin/arm64; do
         os="${target%/*}"

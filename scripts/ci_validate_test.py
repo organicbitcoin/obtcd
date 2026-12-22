@@ -121,12 +121,18 @@ class RunnerTests(unittest.TestCase):
         checks = "TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure"
         self.assertIn(checks, calls)
         self.assertIn(checks, workflow_text)
+        required = " ".join("--require " + name for name in checks.split("|"))
+        self.assertIn(required, calls)
+        self.assertIn(required, workflow_text)
         self.assertNotIn("docker", calls)
 
     def test_native_storage_checks_are_required(self):
-        run = self.invoke("go test -v -count=1 -timeout=5m -run")
-        self.assertNotEqual(run.returncode, 0)
-        self.assertIn("  - Build matrix", run.stdout)
+        for fail in ("go test -json -count=1 -timeout=5m -run",
+                     "python3 -u scripts/ci_go_test.py --require TestStorageCapacityErrors"):
+            with self.subTest(fail=fail):
+                run = self.invoke(fail)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("  - Build matrix", run.stdout)
 
     def test_group_failures_survive_later_success(self):
         for command, group in (

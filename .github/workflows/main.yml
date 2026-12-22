@@ -302,7 +302,12 @@ jobs:
           go build
 
       - name: Check native disk errors and storage recovery
-        run: go test -v -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb
+        shell: bash
+        run: |
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          go test -json -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb |
+            "$python" -u scripts/ci_go_test.py --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan --require TestCacheFlushRetriesAfterSyncFailure
 
       - name: Build for Apple Silicon and check both macOS architectures
         if: runner.os == 'macOS'
