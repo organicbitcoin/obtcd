@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
 )
 
 var upgrader = websocket.Upgrader{}
@@ -53,53 +54,42 @@ func TestUnmarshalGetBlockChainInfoResultSoftForks(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		success := t.Run(test.name, func(t *testing.T) {
-			// We'll start by unmarshalling the JSON into a struct.
-			// The SoftForks and UnifiedSoftForks field should not
-			// be set yet, as they are unmarshaled within a
-			// different function.
-			info, err := unmarshalPartialGetBlockChainInfoResult(test.res)
-			if err != nil {
-				t.Fatal(err)
+		t.Run(test.name, func(t *testing.T) {
+			future := FutureGetBlockChainInfoResult{
+				client:   &Client{backendVersion: test.version},
+				Response: snapshotResult(string(test.res)),
 			}
-			if info.SoftForks != nil {
-				t.Fatal("expected SoftForks to be empty")
-			}
-			if info.UnifiedSoftForks != nil {
-				t.Fatal("expected UnifiedSoftForks to be empty")
-			}
-
-			// Proceed to unmarshal the softforks of the response
-			// with the expected version. If the version is
-			// incompatible with the response, then this should
-			// fail.
-			err = unmarshalGetBlockChainInfoResultSoftForks(
-				info, test.version, test.res,
-			)
-			if test.compatible && err != nil {
-				t.Fatalf("unable to unmarshal softforks: %v", err)
-			}
-			if !test.compatible && err == nil {
-				t.Fatal("expected to not unmarshal softforks")
-			}
+			info, err := future.Receive()
 			if !test.compatible {
+				require.Error(t, err)
+				require.Nil(t, info)
 				return
 			}
-
-			// If the version is compatible with the response, we
-			// should expect to see the proper softforks field set.
-			if test.version == BitcoindPre22 &&
-				info.SoftForks != nil {
-				t.Fatal("expected SoftForks to be empty")
-			}
-			if test.version == BitcoindPre19 &&
-				info.UnifiedSoftForks != nil {
-				t.Fatal("expected UnifiedSoftForks to be empty")
+			require.NoError(t, err)
+			if test.version.SupportUnifiedSoftForks() {
+				require.Nil(t, info.SoftForks)
+				require.NotNil(t, info.UnifiedSoftForks)
+				require.Contains(t, info.UnifiedSoftForks.SoftForks, "segwit")
+			} else {
+				require.Nil(t, info.UnifiedSoftForks)
+				require.NotNil(t, info.SoftForks)
+				require.Len(t, info.SoftForks.SoftForks, 1)
 			}
 		})
-		if !success {
-			return
+	}
+}
+
+func TestChainInfoOmittedSoftForks(t *testing.T) {
+	for _, version := range []BackendVersion{BtcdPost2401, BitcoindPre19} {
+		future := FutureGetBlockChainInfoResult{
+			client:   &Client{backendVersion: version},
+			Response: snapshotResult(`{"blocks":1,"bip9_softforks":{"csv":{"status":"active"}}}`),
 		}
+		info, err := future.Receive()
+		require.NoError(t, err)
+		require.NotNil(t, info.SoftForks)
+		require.Contains(t, info.Bip9SoftForks, "csv")
+		require.Equal(t, version.SupportUnifiedSoftForks(), info.UnifiedSoftForks != nil)
 	}
 }
 
@@ -237,7 +227,8 @@ func TestClientConnectedToWSServerRunner(t *testing.T) {
 
 func makeClient(t *testing.T) (*Client, chan string, func()) {
 	serverReceivedChannel := make(chan string)
-	s := httptest.NewServer(http.HandlerFunc(makeUpgradeOnConnect(serverReceivedChannel)))
+	done := make(chan struct{})
+	s := httptest.NewServer(http.HandlerFunc(makeUpgradeOnConnect(serverReceivedChannel, done)))
 	url := strings.TrimPrefix(s.URL, "http://")
 
 	config := ConnConfig{
@@ -253,13 +244,14 @@ func makeClient(t *testing.T) (*Client, chan string, func()) {
 		t.Fatalf("error when creating new client %s", err.Error())
 	}
 	return client, serverReceivedChannel, func() {
+		close(done)
 		client.Shutdown()
 		client.WaitForShutdown()
 		s.Close()
 	}
 }
 
-func makeUpgradeOnConnect(ch chan string) func(http.ResponseWriter, *http.Request) {
+func makeUpgradeOnConnect(ch chan string, done <-chan struct{}) func(http.ResponseWriter, *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -272,9 +264,11 @@ func makeUpgradeOnConnect(ch chan string) func(http.ResponseWriter, *http.Reques
 				break
 			}
 
-			go func() {
-				ch <- string(message)
-			}()
+			select {
+			case ch <- string(message):
+			case <-done:
+				return
+			}
 		}
 	}
 }

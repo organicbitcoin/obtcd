@@ -433,7 +433,7 @@ func TestFutureListExpiringResultReceive(t *testing.T) {
 
 	valid := &btcjson.ListExpiringResult{
 		ExpiringUTXOs: []btcjson.ExpiringUTXOResult{
-			{TxID: "abc", Vout: 0, ExpiryHeight: 100, AmountSat: 5000},
+			{TxID: (chainhash.Hash{0xab, 0xcd}).String(), Vout: 0, ExpiryHeight: 100, AmountSat: 5000},
 		},
 		StartHeight:  100,
 		EndHeight:    200,
@@ -518,7 +518,7 @@ func TestFutureGetReapPlanResultReceive(t *testing.T) {
 		TaxTotal:    60000,
 		RefundTotal: 140000,
 		EstWeight:   1200,
-		MarkerHash:  "deadbeef",
+		MarkerHash:  (chainhash.Hash{0xde, 0xad, 0xbe, 0xef}).String(),
 	}
 	validPayload, err := json.Marshal(valid)
 	require.NoError(t, err)
@@ -556,7 +556,7 @@ func TestFutureGetExpiryCommitmentResultReceive(t *testing.T) {
 
 	valid := &btcjson.GetExpiryCommitmentResult{
 		Enabled:            true,
-		Root:               "aabbccddeeff",
+		Root:               (chainhash.Hash{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}).String(),
 		TipHeight:          144,
 		TipHash:            (&chainhash.Hash{1, 2, 3}).String(),
 		EnableAtHeight:     112,

@@ -22,8 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Use the test binary as a local child without starting the tagged
-// integration suite's TestMain in the subprocess.
+// Use the test binary as a local child for startup and shutdown tests.
 func TestHarnessChild(t *testing.T) {
 	if os.Getenv("RPCTEST_CHILD") != "1" {
 		return
@@ -124,15 +123,21 @@ func TestHarnessChildIgnoresInterrupt(t *testing.T) {
 	require.False(t, h.node.cmd.ProcessState.Success())
 }
 
-func TestHarnessBuildError(t *testing.T) {
-	// No local compiler means New must report the original error without
-	// falling back to an unrelated btcd executable on PATH.
-	t.Setenv("PATH", t.TempDir())
+func privateHarnessDir(t *testing.T) string {
+	t.Helper()
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("TMP", os.Getenv("TMPDIR"))
 	t.Setenv("TEMP", os.Getenv("TMPDIR"))
 	dir, err := baseDir()
 	require.NoError(t, err)
+	return dir
+}
+
+func TestHarnessBuildError(t *testing.T) {
+	// No local compiler means New must report the original error without
+	// falling back to an unrelated btcd executable on PATH.
+	t.Setenv("PATH", t.TempDir())
+	dir := privateHarnessDir(t)
 	h, err := New(&chaincfg.SimNetParams, nil, nil, "")
 	if h != nil {
 		t.Cleanup(func() { _ = h.TearDown() })
@@ -143,4 +148,45 @@ func TestHarnessBuildError(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func TestHarnessExecutableLifetime(t *testing.T) {
+	dir := privateHarnessDir(t)
+	makeHarness := func(custom string) *Harness {
+		t.Helper()
+		h, err := New(&chaincfg.SimNetParams, nil, nil, custom)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, h.TearDown()) })
+		return h
+	}
+	first := makeHarness("")
+	second := makeHarness("")
+	program := first.node.config.exe
+	require.FileExists(t, program)
+	require.Equal(t, program, second.node.config.exe)
+	// Another process may still target the old, shared location.
+	// Use a private test root and never replace that other process's file.
+	shared := filepath.Join(dir, filepath.Base(program))
+	require.NotEqual(t, shared, program)
+	require.NoError(t, os.WriteFile(shared, []byte("other checkout"), 0600))
+
+	require.NoError(t, first.TearDown())
+	require.FileExists(t, program)
+	require.NoError(t, second.TearDown())
+	require.NoFileExists(t, program)
+	require.NoDirExists(t, filepath.Dir(program))
+
+	// A later group cannot reuse the removed executable, and a custom
+	// executable remains the caller's property even after TearDownAll.
+	custom := makeHarness(shared)
+	require.Equal(t, shared, custom.node.config.exe)
+	third := makeHarness("")
+	current := third.node.config.exe
+	require.NotEqual(t, program, current)
+	require.FileExists(t, current)
+	require.NoError(t, TearDownAll())
+	require.NoFileExists(t, current)
+	got, err := os.ReadFile(shared)
+	require.NoError(t, err)
+	require.Equal(t, "other checkout", string(got))
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -45,9 +46,9 @@ type simulator struct {
 	client       *rpcclient.Client
 	mirrorClient *rpcclient.Client
 	net          *chaincfg.Params
-	stateFile    string
 	wallet       *wallet
 	ownsClient   bool
+	unlockState  func()
 }
 
 type spamStats struct {
@@ -68,36 +69,48 @@ type spamRandomizer struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintf(os.Stderr, "devnetsim: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	if len(os.Args) < 2 {
+func run(args []string) error {
+	if len(args) == 0 {
 		printUsage()
 		return fmt.Errorf("missing command")
 	}
 
-	switch os.Args[1] {
+	switch args[0] {
 	case "miningaddr":
-		return runMiningAddr(os.Args[2:])
+		return runMiningAddr(args[1:])
 	case "status":
-		return runStatus(os.Args[2:])
+		return runStatus(args[1:])
 	case "newaddr":
-		return runNewAddr(os.Args[2:])
+		return runNewAddr(args[1:])
 	case "prepare":
-		return runPrepare(os.Args[2:])
+		return runPrepare(args[1:])
 	case "spam":
-		return runSpam(os.Args[2:])
+		return runSpam(args[1:])
 	case "help", "-h", "--help":
 		printUsage()
 		return nil
 	default:
 		printUsage()
-		return fmt.Errorf("unknown command %q", os.Args[1])
+		return fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+// flag stops at the first positional argument. Do not silently drop the
+// remaining options and continue with a default network or state file.
+func parseCommandFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%s: unexpected positional arguments", fs.Name())
+	}
+	return nil
 }
 
 func defaultStateFile() string {
@@ -139,6 +152,7 @@ func newSimulator(cfg cliConfig) (*simulator, error) {
 
 	connCfg := &rpcclient.ConnConfig{
 		Host:         cfg.rpcServer,
+		Params:       net.Name,
 		User:         cfg.rpcUser,
 		Pass:         cfg.rpcPass,
 		DisableTLS:   true,
@@ -160,6 +174,7 @@ func newSimulator(cfg cliConfig) (*simulator, error) {
 	if cfg.mirrorRPCServer != "" {
 		mirrorCfg := &rpcclient.ConnConfig{
 			Host:         cfg.mirrorRPCServer,
+			Params:       net.Name,
 			User:         cfg.mirrorRPCUser,
 			Pass:         cfg.mirrorRPCPass,
 			DisableTLS:   true,
@@ -176,6 +191,23 @@ func newSimulator(cfg cliConfig) (*simulator, error) {
 	return sim, nil
 }
 
+func newUpdatingSimulator(cfg cliConfig) (*simulator, error) {
+	if _, err := resolveNetwork(cfg.network); err != nil {
+		return nil, err
+	}
+	release, err := lockStateFile(cfg.stateFile, 0)
+	if err != nil {
+		return nil, err
+	}
+	sim, err := newSimulator(cfg)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	sim.unlockState = release
+	return sim, nil
+}
+
 func newSimulatorWithClient(client *rpcclient.Client, stateFile, seedTag string,
 	net *chaincfg.Params, ownsClient bool) (*simulator, error) {
 
@@ -187,7 +219,6 @@ func newSimulatorWithClient(client *rpcclient.Client, stateFile, seedTag string,
 	return &simulator{
 		client:     client,
 		net:        net,
-		stateFile:  stateFile,
 		wallet:     newWallet(km),
 		ownsClient: ownsClient,
 	}, nil
@@ -202,10 +233,10 @@ func (s *simulator) close() {
 		s.client.Shutdown()
 		s.client.WaitForShutdown()
 	}
-}
-
-func (s *simulator) saveState() error {
-	return s.wallet.km.save(s.stateFile)
+	if s.unlockState != nil {
+		s.unlockState()
+		s.unlockState = nil
+	}
 }
 
 var errWalletTipChanged = errors.New("chain tip changed during wallet sync")
@@ -327,12 +358,14 @@ func (s *simulator) syncChain() error {
 	return s.syncWallet(s.wallet)
 }
 
-func (s *simulator) mempoolCount() (int, error) {
-	hashes, err := s.client.GetRawMempool()
+// Summary output only needs the count. Wallet snapshots still read
+// individual transaction IDs to apply unconfirmed changes.
+func (s *simulator) mempoolCount() (int64, error) {
+	info, err := s.client.GetMempoolInfo()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("get mempool info: %w", err)
 	}
-	return len(hashes), nil
+	return info.Size, nil
 }
 
 func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
@@ -341,7 +374,10 @@ func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
 	}
 
 	isGenerating, err := s.client.GetGenerate()
-	if err == nil && isGenerating {
+	if err != nil {
+		return nil, fmt.Errorf("check continuous miner: %w", err)
+	}
+	if isGenerating {
 		if err := s.client.SetGenerate(false, -1); err != nil {
 			return nil, fmt.Errorf("stop continuous miner: %w", err)
 		}
@@ -352,29 +388,42 @@ func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
 		return nil, err
 	}
 
+	if uint64(len(hashes)) != uint64(num) {
+		return nil, fmt.Errorf("generate returned %d block hashes, expected %d", len(hashes), num)
+	}
 	s.wallet.clearPending()
 	return hashes, nil
 }
 
+// ensureSpendableBalance starts from the caller's synchronized wallet.
+// A node may mine successfully while paying a different wallet. Do not
+// generate indefinitely when no funds mature over a full maturity window.
 func (s *simulator) ensureSpendableBalance(required btcutil.Amount) error {
-	if err := s.syncChain(); err != nil {
-		return err
-	}
-
-	for s.wallet.spendableBalance() < required {
+	bestBalance, bestHeight := s.wallet.spendableBalance(), s.wallet.currentHeight
+	maturity := int32(s.net.CoinbaseMaturity)
+	for bestBalance < required {
+		before := s.wallet.currentHeight
 		blocks := uint32(25)
-		if s.wallet.currentHeight < int32(s.net.CoinbaseMaturity) {
-			blocks = uint32(s.net.CoinbaseMaturity) + 1
+		if before < maturity {
+			blocks = uint32(maturity) + 1
 		}
-
 		if _, err := s.mineBlocks(blocks); err != nil {
 			return fmt.Errorf("mine funding blocks: %w", err)
 		}
 		if err := s.syncChain(); err != nil {
 			return err
 		}
-	}
 
+		height := s.wallet.currentHeight
+		if height <= before {
+			return fmt.Errorf("funding did not advance chain height beyond %d", before)
+		}
+		if balance := s.wallet.spendableBalance(); balance > bestBalance {
+			bestBalance, bestHeight = balance, height
+		} else if height-bestHeight > maturity {
+			return fmt.Errorf("no increase in spendable balance in %d blocks, check the node mining address", height-bestHeight)
+		}
+	}
 	return nil
 }
 
@@ -384,13 +433,15 @@ func (s *simulator) sendRawTx(tx *wire.MsgTx) (string, error) {
 		return "", err
 	}
 
+	// The primary has already accepted the transaction. A secondary
+	// failure must not make its inputs appear available again.
+	s.wallet.applyBroadcast(tx)
 	if s.mirrorClient != nil {
 		if _, err := s.mirrorClient.SendRawTransaction(tx, true); err != nil && !isIgnorableMirrorErr(err) {
-			return "", fmt.Errorf("mirror broadcast: %w", err)
+			return txHash.String(), fmt.Errorf("primary accepted %s, mirror broadcast: %w", txHash, err)
 		}
 	}
 
-	s.wallet.applyBroadcast(tx)
 	return txHash.String(), nil
 }
 
@@ -399,16 +450,46 @@ func (s *simulator) prepareUTXOs(target int, outputValue, feeRate btcutil.Amount
 	return s.prepareWalletUTXOs(target, outputValue, feeRate, fanoutSize, s.wallet)
 }
 
+// preparationBudget checks the target before any node calls or allocations.
+// Keep the existing funding margin, but never let a product or sum wrap.
+func preparationBudget(target int, value, feeRate btcutil.Amount, fanout int) (btcutil.Amount, error) {
+	if target < 0 {
+		return 0, fmt.Errorf("negative UTXO target")
+	}
+	if target == 0 {
+		return 0, nil
+	}
+	if value <= defaultDustThreshold {
+		return 0, fmt.Errorf("payment output %d is dust", value)
+	}
+	if fanout <= 0 || min(target, fanout) > wire.MaxBlockPayload/wire.MinTxOutPayload {
+		return 0, fmt.Errorf("invalid fanout size %d", fanout)
+	}
+	if feeRate < 0 || feeRate > (math.MaxInt64-btcutil.Amount(btcutil.MaxSatoshi))/wire.MaxBlockPayload {
+		return 0, fmt.Errorf("invalid fee rate %d", feeRate)
+	}
+	if btcutil.Amount(target) > btcutil.MaxSatoshi/value {
+		return 0, fmt.Errorf("target value exceeds maximum amount")
+	}
+	total := btcutil.Amount(target) * value
+	margin := (btcutil.Amount(target/fanout) + 2) * 20_000
+	if margin > btcutil.MaxSatoshi-total {
+		return 0, fmt.Errorf("funding margin exceeds maximum amount")
+	}
+	return total + margin, nil
+}
+
 func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.Amount,
 	fanoutSize int, recipient *wallet) error {
-	if target <= 0 {
-		return nil
+	if fanoutSize == 0 {
+		fanoutSize = defaultFanoutSize
+	}
+	required, err := preparationBudget(target, outputValue, feeRate, fanoutSize)
+	if err != nil || target == 0 {
+		return err
 	}
 	if recipient == nil {
 		return fmt.Errorf("recipient wallet is nil")
-	}
-	if fanoutSize <= 0 {
-		fanoutSize = defaultFanoutSize
 	}
 
 	if err := s.syncChain(); err != nil {
@@ -423,21 +504,21 @@ func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.
 		return nil
 	}
 
-	margin := btcutil.Amount(target/fanoutSize+2) * 20_000
-	required := btcutil.Amount(target)*outputValue + margin
+	before := s.wallet.currentHeight
 	if err := s.ensureSpendableBalance(required); err != nil {
 		return err
 	}
-	if err := s.syncChain(); err != nil {
-		return err
-	}
-	if recipient != s.wallet {
+	if recipient != s.wallet && s.wallet.currentHeight != before {
 		if err := s.syncWallet(recipient); err != nil {
 			return err
 		}
 	}
 
+	// Funding may have matured enough outputs without a fanout transaction.
 	missing := target - recipient.spendableCount()
+	if missing <= 0 {
+		return nil
+	}
 	for missing > 0 {
 		batch := fanoutSize
 		if batch > missing {
@@ -486,6 +567,9 @@ func (s *simulator) prepareWalletUTXOs(target int, outputValue, feeRate btcutil.
 		}
 	}
 
+	if count := recipient.spendableCount(); count < target {
+		return fmt.Errorf("prepared %d spendable UTXOs, expected at least %d", count, target)
+	}
 	return nil
 }
 
@@ -780,7 +864,7 @@ func runMiningAddr(args []string) error {
 	var cfg cliConfig
 	fs := flag.NewFlagSet("miningaddr", flag.ContinueOnError)
 	addCommonFlags(fs, &cfg, false)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -789,7 +873,7 @@ func runMiningAddr(args []string) error {
 		return err
 	}
 
-	km, err := loadKeyManager(cfg.stateFile, net, cfg.seedTag)
+	km, err := openKeyManager(cfg.stateFile, net, cfg.seedTag)
 	if err != nil {
 		return err
 	}
@@ -799,15 +883,15 @@ func runMiningAddr(args []string) error {
 		return err
 	}
 
-	fmt.Println(addr.EncodeAddress())
-	return nil
+	_, err = fmt.Fprintln(os.Stdout, addr.EncodeAddress())
+	return err
 }
 
 func runNewAddr(args []string) error {
 	var cfg cliConfig
 	fs := flag.NewFlagSet("newaddr", flag.ContinueOnError)
 	addCommonFlags(fs, &cfg, false)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -816,11 +900,15 @@ func runNewAddr(args []string) error {
 		return err
 	}
 
-	km, err := loadKeyManager(cfg.stateFile, net, cfg.seedTag)
+	release, err := lockStateFile(cfg.stateFile, time.Second)
 	if err != nil {
 		return err
 	}
-
+	defer release()
+	km, err := openKeyManager(cfg.stateFile, net, cfg.seedTag)
+	if err != nil {
+		return err
+	}
 	addr, _, err := km.newAddress()
 	if err != nil {
 		return err
@@ -829,7 +917,9 @@ func runNewAddr(args []string) error {
 		return err
 	}
 
-	fmt.Println(addr.EncodeAddress())
+	if _, err := fmt.Fprintln(os.Stdout, addr.EncodeAddress()); err != nil {
+		return fmt.Errorf("address index saved but could not print address: %w", err)
+	}
 	return nil
 }
 
@@ -837,7 +927,7 @@ func runStatus(args []string) error {
 	var cfg cliConfig
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	addCommonFlags(fs, &cfg, true)
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -857,15 +947,13 @@ func runStatus(args []string) error {
 		return err
 	}
 
-	fmt.Printf("network=%s\n", sim.net.Name)
-	fmt.Printf("height=%d\n", sim.wallet.currentHeight)
-	fmt.Printf("mining_address=%s\n", addr.EncodeAddress())
-	fmt.Printf("next_index=%d\n", sim.wallet.km.nextIndex)
-	fmt.Printf("confirmed_utxos=%d\n", sim.wallet.totalConfirmedCount())
-	fmt.Printf("spendable_utxos=%d\n", sim.wallet.spendableCount())
-	fmt.Printf("spendable_balance_sat=%d\n", int64(sim.wallet.spendableBalance()))
-	fmt.Printf("mempool_txs=%d\n", mempoolCount)
-	return nil
+	_, err = fmt.Fprintf(os.Stdout,
+		"network=%s\nheight=%d\nmining_address=%s\nnext_index=%d\n"+
+			"confirmed_utxos=%d\nspendable_utxos=%d\nspendable_balance_sat=%d\nmempool_txs=%d\n",
+		sim.net.Name, sim.wallet.currentHeight, addr.EncodeAddress(), sim.wallet.km.nextIndex,
+		sim.wallet.totalConfirmedCount(), sim.wallet.spendableCount(),
+		int64(sim.wallet.spendableBalance()), mempoolCount)
+	return err
 }
 
 func runPrepare(args []string) error {
@@ -887,37 +975,35 @@ func runPrepare(args []string) error {
 	fs.IntVar(&fanoutSize, "fanout-size", defaultFanoutSize, "outputs per fanout transaction")
 	fs.StringVar(&recipientStateFile, "recipient-statefile", "", "optional external recipient wallet state file")
 	fs.StringVar(&recipientSeedTag, "recipient-seed-tag", "", "deterministic namespace for the recipient wallet")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
-	sim, err := newSimulator(cfg)
+	sim, err := newUpdatingSimulator(cfg)
 	if err != nil {
 		return err
 	}
 	defer sim.close()
-	defer saveStateQuietly(sim)
+	updates := []stateUpdate{sim.wallet.km.trackState(cfg.stateFile)}
 
 	recipientWallet := sim.wallet
 	if recipientStateFile != "" {
-		net, err := resolveNetwork(cfg.network)
+		release, err := lockStateFile(recipientStateFile, 0)
 		if err != nil {
 			return err
 		}
-		recipientKM, err := loadKeyManager(recipientStateFile, net, recipientSeedTag)
+		defer release()
+		recipientKM, err := loadKeyManager(recipientStateFile, sim.net, recipientSeedTag)
 		if err != nil {
 			return err
 		}
 		recipientWallet = newWallet(recipientKM)
-		defer func() {
-			if err := recipientKM.save(recipientStateFile); err != nil {
-				fmt.Fprintf(os.Stderr, "devnetsim: save recipient state: %v\n", err)
-			}
-		}()
+		updates = append(updates, recipientKM.trackState(recipientStateFile))
 	}
 
-	if err := sim.prepareWalletUTXOs(targetUTXOs, btcutil.Amount(valueSat),
-		btcutil.Amount(feeRateSat), fanoutSize, recipientWallet); err != nil {
+	err = sim.prepareWalletUTXOs(targetUTXOs, btcutil.Amount(valueSat),
+		btcutil.Amount(feeRateSat), fanoutSize, recipientWallet)
+	if err := saveUpdates(err, updates...); err != nil {
 		return err
 	}
 
@@ -926,11 +1012,14 @@ func runPrepare(args []string) error {
 		return err
 	}
 
-	fmt.Printf("prepared_utxos=%d\n", recipientWallet.spendableCount())
-	fmt.Printf("prepared_balance_sat=%d\n", int64(recipientWallet.spendableBalance()))
-	fmt.Printf("mempool_txs=%d\n", mempoolCount)
-	if recipientStateFile != "" {
-		fmt.Printf("recipient_statefile=%s\n", recipientStateFile)
+	_, err = fmt.Fprintf(os.Stdout,
+		"prepared_utxos=%d\nprepared_balance_sat=%d\nmempool_txs=%d\n",
+		recipientWallet.spendableCount(), int64(recipientWallet.spendableBalance()), mempoolCount)
+	if err == nil && recipientStateFile != "" {
+		_, err = fmt.Fprintf(os.Stdout, "recipient_statefile=%s\n", recipientStateFile)
+	}
+	if err != nil {
+		return fmt.Errorf("wallet state saved but could not print prepare result: %w", err)
 	}
 	return nil
 }
@@ -966,16 +1055,15 @@ func runSpam(args []string) error {
 	fs.Int64Var(&valueMaxSat, "value-max", 0, "maximum recipient value per transaction in sat (uses --value as the other bound if omitted)")
 	fs.BoolVar(&randomInputs, "randomize-inputs", false, "randomize spendable input selection while keeping runs reproducible with --rand-seed")
 	fs.Int64Var(&randSeed, "rand-seed", 0, "seed for randomized traffic; defaults to current time when randomization is enabled")
-	if err := fs.Parse(args); err != nil {
+	if err := parseCommandFlags(fs, args); err != nil {
 		return err
 	}
 
-	sim, err := newSimulator(cfg)
+	sim, err := newUpdatingSimulator(cfg)
 	if err != nil {
 		return err
 	}
 	defer sim.close()
-	defer saveStateQuietly(sim)
 
 	randomizer, err := newSpamRandomizer(
 		btcutil.Amount(valueSat), valueMinSat, valueMaxSat, randomInputs, randSeed,
@@ -987,12 +1075,13 @@ func runSpam(args []string) error {
 		sim.wallet.setRandSeed(randomizer.seed)
 	}
 
+	update := sim.wallet.km.trackState(cfg.stateFile)
 	if prepareUTXOs > 0 {
 		if err := sim.prepareUTXOs(
 			prepareUTXOs, btcutil.Amount(prepareValue),
 			btcutil.Amount(feeRateSat), fanoutSize,
 		); err != nil {
-			return err
+			return saveUpdates(err, update)
 		}
 	}
 
@@ -1001,8 +1090,11 @@ func runSpam(args []string) error {
 		mode, time.Duration(paceMs)*time.Millisecond, randomizer,
 	)
 	if err != nil {
-		return fmt.Errorf("accepted=%d rejected=%d: %w",
+		err = fmt.Errorf("accepted=%d rejected=%d: %w",
 			stats.Accepted, stats.Rejected, err)
+	}
+	if err := saveUpdates(err, update); err != nil {
+		return err
 	}
 
 	mempoolCount, err := sim.mempoolCount()
@@ -1029,12 +1121,6 @@ func runSpam(args []string) error {
 	}
 	fmt.Printf("mempool_txs=%d\n", mempoolCount)
 	return nil
-}
-
-func saveStateQuietly(sim *simulator) {
-	if err := sim.saveState(); err != nil {
-		fmt.Fprintf(os.Stderr, "devnetsim: save state: %v\n", err)
-	}
 }
 
 func printUsage() {

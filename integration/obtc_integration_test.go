@@ -10,7 +10,6 @@ package integration
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -21,7 +20,6 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/integration/rpctest"
-	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -44,7 +42,7 @@ func TestOBTCREAPEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 144, height)
 
-	stats, err := getExpiryStats(r.Client)
+	stats, err := r.Client.GetExpiryIndexStats()
 	require.NoError(t, err)
 	require.False(t, stats.Disabled)
 	require.EqualValues(t, 144, stats.TipHeight)
@@ -52,9 +50,7 @@ func TestOBTCREAPEndToEnd(t *testing.T) {
 	startHeight := int32(145)
 	endHeight := int32(145)
 	maxResults := 10
-	expiring, err := callListExpiring(
-		r.Client, &startHeight, &endHeight, &maxResults,
-	)
+	expiring, err := r.Client.ListExpiring(&startHeight, &endHeight, &maxResults, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, expiring.ExpiringUTXOs)
 
@@ -410,68 +406,6 @@ func runOBTCReplayProtectionActivationCase(t *testing.T, testCase replayActivati
 	require.True(t, found, "expected replay-protected tx to be mined after activation")
 }
 
-func getExpiryStats(client *rpcclient.Client) (*btcjson.ExpiryIndexStatsResult, error) {
-	result, err := client.RawRequest("getexpiryindexstats", nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var stats btcjson.ExpiryIndexStatsResult
-	if err := json.Unmarshal(result, &stats); err != nil {
-		return nil, err
-	}
-	return &stats, nil
-}
-
-func callListExpiring(client *rpcclient.Client, start, end *int32,
-	max *int) (*btcjson.ListExpiringResult, error) {
-
-	params := buildListExpiringParams(start, end, max)
-	result, err := client.RawRequest("listexpiring", params)
-	if err != nil {
-		return nil, err
-	}
-
-	var list btcjson.ListExpiringResult
-	if err := json.Unmarshal(result, &list); err != nil {
-		return nil, err
-	}
-	return &list, nil
-}
-
-func buildListExpiringParams(start, end *int32, max *int) []json.RawMessage {
-	if start == nil && end == nil && max == nil {
-		return nil
-	}
-
-	params := make([]json.RawMessage, 0, 3)
-	if start != nil {
-		params = append(params, mustMarshal(*start))
-	} else if end != nil || max != nil {
-		params = append(params, json.RawMessage("null"))
-	}
-
-	if end != nil {
-		params = append(params, mustMarshal(*end))
-	} else if max != nil {
-		params = append(params, json.RawMessage("null"))
-	}
-
-	if max != nil {
-		params = append(params, mustMarshal(*max))
-	}
-
-	return params
-}
-
-func mustMarshal(v interface{}) json.RawMessage {
-	data, err := json.Marshal(v)
-	if err != nil {
-		panic(err)
-	}
-	return json.RawMessage(data)
-}
-
 func isREAPMarkerOutput(txOut *wire.TxOut) bool {
 	if txOut == nil || txOut.Value != 0 {
 		return false
@@ -824,7 +758,7 @@ func TestOBTCRPCObservabilityAndFilters(t *testing.T) {
 
 	// --- getreapplan ---
 
-	reapPlan, err := callGetReapPlan(r.Client)
+	reapPlan, err := r.Client.GetReapPlan()
 	require.NoError(t, err)
 	require.True(t, reapPlan.Enabled, "getreapplan: expected Enabled=true")
 	require.True(t, reapPlan.Active, "getreapplan: expected Active=true at height 145")
@@ -839,7 +773,7 @@ func TestOBTCRPCObservabilityAndFilters(t *testing.T) {
 
 	// --- getexpirycommitment ---
 
-	commitment, err := callGetExpiryCommitment(r.Client)
+	commitment, err := r.Client.GetExpiryCommitment()
 	require.NoError(t, err)
 	require.True(t, commitment.Enabled, "getexpirycommitment: expected Enabled=true")
 	require.NotEmpty(t, commitment.Root, "getexpirycommitment: expected non-empty root")
@@ -855,7 +789,7 @@ func TestOBTCRPCObservabilityAndFilters(t *testing.T) {
 	startHeight := int32(145)
 	endHeight := int32(145)
 	maxResults := 10
-	expiring, err := callListExpiring(r.Client, &startHeight, &endHeight, &maxResults)
+	expiring, err := r.Client.ListExpiring(&startHeight, &endHeight, &maxResults, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, expiring.ExpiringUTXOs, "expected at least one expiring UTXO")
 	// Every returned UTXO should have amount_sat > 0 (they are coinbase rewards).
@@ -868,45 +802,44 @@ func TestOBTCRPCObservabilityAndFilters(t *testing.T) {
 
 	// Filter by a very large amount: should return an empty list.
 	hugeAmt := int64(1_000_000_000_000)
-	filtered, err := callListExpiringWithMinAmount(r.Client, &startHeight, &endHeight, &maxResults, &hugeAmt)
+	filtered, err := r.Client.ListExpiring(&startHeight, &endHeight, &maxResults, nil, &hugeAmt)
 	require.NoError(t, err)
 	require.Empty(t, filtered.ExpiringUTXOs,
 		"expected empty result with impossibly large min_amount_sat filter")
 
 	// Filter by zero: should behave same as no filter.
 	zeroAmt := int64(0)
-	unfiltered, err := callListExpiringWithMinAmount(r.Client, &startHeight, &endHeight, &maxResults, &zeroAmt)
+	unfiltered, err := r.Client.ListExpiring(&startHeight, &endHeight, &maxResults, nil, &zeroAmt)
 	require.NoError(t, err)
 	require.Equal(t, len(expiring.ExpiringUTXOs), len(unfiltered.ExpiringUTXOs),
 		"expected same results with min_amount_sat=0 as without filter")
 
-	// --- pagination cursor advances even when all items are filtered ---
-
-	// Scan with a small page size (1) but a filter that passes everything,
-	// and verify we can paginate through all items.
+	// A page limit applies before filtering. The same scanned row
+	// must produce the same cursor even if no output is returned.
 	pageSize := 1
-	var allPaginated []btcjson.ExpiringUTXOResult
-	var cursor *string
 	scanStart := startHeight
-	scanEnd := endHeight
-	for {
-		page, err := callListExpiringWithCursor(r.Client, &scanStart, &scanEnd, &pageSize, cursor)
+	var cursor *string
+	var allPaginated []btcjson.ExpiringUTXOResult
+	for pages := 0; ; pages++ {
+		require.Less(t, pages, 1000, "expiry pagination did not terminate")
+		page, err := r.Client.ListExpiring(&scanStart, &endHeight, &pageSize, cursor)
 		require.NoError(t, err)
+		hidden, err := r.Client.ListExpiring(&scanStart, &endHeight, &pageSize, cursor, &hugeAmt)
+		require.NoError(t, err)
+		require.Empty(t, hidden.ExpiringUTXOs)
+		require.Equal(t, page.NextHeight, hidden.NextHeight)
+		require.Equal(t, page.NextOutpoint, hidden.NextOutpoint)
 		allPaginated = append(allPaginated, page.ExpiringUTXOs...)
 		if page.NextOutpoint == nil {
 			break
 		}
+		require.NotNil(t, page.NextHeight)
+		require.NotEqual(t, cursor, page.NextOutpoint)
 		cursor = page.NextOutpoint
-		if page.NextHeight != nil {
-			scanStart = *page.NextHeight
-		}
-		if len(allPaginated) > 1000 {
-			t.Fatal("pagination did not terminate within 1000 pages")
-		}
+		scanStart = *page.NextHeight
 	}
-	// We should have paginated through at least as many items as the first
-	// full-page scan returned.
 	require.GreaterOrEqual(t, len(allPaginated), len(expiring.ExpiringUTXOs))
+	require.Equal(t, expiring.ExpiringUTXOs, allPaginated[:len(expiring.ExpiringUTXOs)])
 }
 
 func TestOBTCListExpiringOrderingAndCursorContract(t *testing.T) {
@@ -948,7 +881,7 @@ func TestOBTCListExpiringOrderingAndCursorContract(t *testing.T) {
 	maxResults := 100
 	minAmount := int64(90 * btcutil.SatoshiPerBitcoin)
 
-	fullPage, err := callListExpiringWithMinAmount(r.Client, &startHeight, &endHeight, &maxResults, &minAmount)
+	fullPage, err := r.Client.ListExpiring(&startHeight, &endHeight, &maxResults, nil, &minAmount)
 	require.NoError(t, err)
 	require.Len(t, fullPage.ExpiringUTXOs, 3, "expected only the high-value outputs from the crafted transaction")
 
@@ -964,8 +897,8 @@ func TestOBTCListExpiringOrderingAndCursorContract(t *testing.T) {
 	var paginated []btcjson.ExpiringUTXOResult
 	for pages := 0; ; pages++ {
 		require.Less(t, pages, 200, "pagination should terminate")
-		page, err := callListExpiringWithCursorAndMinAmount(
-			r.Client, &scanStart, &scanEnd, &pageSize, cursor, &minAmount,
+		page, err := r.Client.ListExpiring(
+			&scanStart, &scanEnd, &pageSize, cursor, &minAmount,
 		)
 		require.NoError(t, err)
 		paginated = append(paginated, page.ExpiringUTXOs...)
@@ -980,104 +913,6 @@ func TestOBTCListExpiringOrderingAndCursorContract(t *testing.T) {
 
 	require.Equal(t, fullPage.ExpiringUTXOs, paginated,
 		"cursor pagination under min_amount_sat filter should preserve ordering and membership")
-}
-
-func callGetReapPlan(client *rpcclient.Client) (*btcjson.GetReapPlanResult, error) {
-	result, err := client.RawRequest("getreapplan", nil)
-	if err != nil {
-		return nil, err
-	}
-	var plan btcjson.GetReapPlanResult
-	if err := json.Unmarshal(result, &plan); err != nil {
-		return nil, err
-	}
-	return &plan, nil
-}
-
-func callGetExpiryCommitment(client *rpcclient.Client) (*btcjson.GetExpiryCommitmentResult, error) {
-	result, err := client.RawRequest("getexpirycommitment", nil)
-	if err != nil {
-		return nil, err
-	}
-	var c btcjson.GetExpiryCommitmentResult
-	if err := json.Unmarshal(result, &c); err != nil {
-		return nil, err
-	}
-	return &c, nil
-}
-
-func callListExpiringWithMinAmount(client *rpcclient.Client, start, end *int32,
-	max *int, minAmt *int64) (*btcjson.ListExpiringResult, error) {
-
-	params := buildListExpiringParamsFull(start, end, max, nil, minAmt)
-	result, err := client.RawRequest("listexpiring", params)
-	if err != nil {
-		return nil, err
-	}
-	var list btcjson.ListExpiringResult
-	if err := json.Unmarshal(result, &list); err != nil {
-		return nil, err
-	}
-	return &list, nil
-}
-
-func callListExpiringWithCursor(client *rpcclient.Client, start, end *int32,
-	max *int, cursor *string) (*btcjson.ListExpiringResult, error) {
-
-	params := buildListExpiringParamsFull(start, end, max, cursor, nil)
-	result, err := client.RawRequest("listexpiring", params)
-	if err != nil {
-		return nil, err
-	}
-	var list btcjson.ListExpiringResult
-	if err := json.Unmarshal(result, &list); err != nil {
-		return nil, err
-	}
-	return &list, nil
-}
-
-func callListExpiringWithCursorAndMinAmount(client *rpcclient.Client, start, end *int32,
-	max *int, cursor *string, minAmt *int64) (*btcjson.ListExpiringResult, error) {
-
-	params := buildListExpiringParamsFull(start, end, max, cursor, minAmt)
-	result, err := client.RawRequest("listexpiring", params)
-	if err != nil {
-		return nil, err
-	}
-	var list btcjson.ListExpiringResult
-	if err := json.Unmarshal(result, &list); err != nil {
-		return nil, err
-	}
-	return &list, nil
-}
-
-// buildListExpiringParamsFull builds the JSON-RPC params array for listexpiring,
-// supporting the extended parameters (start_after, min_amount_sat).
-func buildListExpiringParamsFull(start, end *int32, max *int, cursor *string, minAmt *int64) []json.RawMessage {
-	// Determine how many positional params we need.
-	needCursor := cursor != nil
-	needMinAmt := minAmt != nil
-	if !needCursor && !needMinAmt && start == nil && end == nil && max == nil {
-		return nil
-	}
-
-	params := make([]json.RawMessage, 0, 5)
-	appendOrNull := func(v interface{}, include bool) {
-		if include {
-			params = append(params, mustMarshal(v))
-		} else {
-			params = append(params, json.RawMessage("null"))
-		}
-	}
-
-	appendOrNull(start, start != nil)
-	appendOrNull(end, end != nil)
-	appendOrNull(max, max != nil)
-	appendOrNull(cursor, needCursor)
-	if needMinAmt {
-		appendOrNull(minAmt, true)
-	}
-	return params
 }
 
 // A single regression node must be able to serve a custom coinbase without

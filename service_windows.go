@@ -72,6 +72,7 @@ func (s *btcdService) Execute(args []string, r <-chan svc.ChangeRequest, changes
 	changes <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
 
 	var mainServer *server
+	var requestShutdown chan<- struct{}
 loop:
 	for {
 		select {
@@ -85,13 +86,17 @@ loop:
 				// more commands while pending.
 				changes <- svc.Status{State: svc.StopPending}
 
-				// Signal the main function to exit.
-				shutdownRequestChannel <- struct{}{}
+				// Startup can fail before the interrupt listener exists.
+				// Keep accepting readiness and completion in that case.
+				requestShutdown = shutdownRequestChannel
 
 			default:
 				elog.Error(1, fmt.Sprintf("Unexpected control "+
 					"request #%d.", c))
 			}
+
+		case requestShutdown <- struct{}{}:
+			requestShutdown = nil
 
 		case srvr := <-serverChan:
 			mainServer = srvr

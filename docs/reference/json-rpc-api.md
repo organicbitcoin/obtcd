@@ -14,11 +14,19 @@ It does not switch off the consensus commitment requirements when omitted.
 
 | Method | Arguments | Interpret the response |
 |---|---|---|
+| `getblockchaininfo` | None | Compare `chain`, `blocks` and `bestblockhash` with the expected tip. The `softforks` object reports deployments by name. |
 | `getexpiryindexstats` | None | Check `disabled` first. Compare `tip_height` with the best block. Counters and `network_params` describe the enabled index. |
 | `listexpiring` | Optional positional `start_height`, `end_height`, `max_results`, `start_after`, `min_amount_sat` | Scans an inclusive range of expiry heights. The default begins at the tip and goes 144 blocks ahead. The requested page defaults to 1,000 scanned rows and is bounded by the network batch limit. |
 | `getexpirycommitment` | None | Compare `tip_hash` and `tip_height` before comparing `root`. Distinguish `active` at this tip from `active_at_next_height`. |
 | `getblocktemplate` | Optional request object with `mode` and `capabilities` | Use the [custom coinbase instructions](../../MINER_OPERATOR_REAP_NOTES.md#building-a-custom-coinbase). When active, `default_expiry_commitment` contains the complete hex script for the template parent. A returned `coinbasetxn` already contains that script. |
 | `getreapplan` | None | A read-only next-block projection. Inspect `enabled`, `active`, `reason`, `height`, `picked`, `tax_total`, `refund_total`, `est_weight` and optional `marker_hash`. Totals are in satoshis. |
+
+In `getblockchaininfo`, each `softforks` entry has a `type` and an `active`
+flag. A `buried` entry includes its activation `height`, which can be zero.
+A `bip9` entry includes the deployment status in `bip9`. The node also returns
+these same deployment details in `bip9_softforks` for older clients. Treat
+a missing activation height as unknown. Earlier OBTC nodes could omit
+`softforks` entirely while still returning `bip9_softforks`.
 
 For a regtest example run `listexpiring 145 145 20` at height 144.
 When the response includes `next_height` and `next_outpoint`, use those as

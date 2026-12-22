@@ -1,0 +1,102 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package rpcclient
+
+import (
+	"testing"
+
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBlockStatSelections(t *testing.T) {
+	hash := chainhash.Hash{0x24}
+	id := replyJSON(t, hash.String())
+	client := scriptedRPC(t,
+		rpcStep{"getblockstats", `[0]`, `{"height":0,"blockhash":` + id + `}`},
+		rpcStep{"getblockstats", `[` + id + `,["avgfee"]]`, `{"avgfee":12}`},
+		rpcStep{"getblockstats", `[` + id + `,[]]`, `{}`},
+		rpcStep{"getblockstats", `[` + id + `]`, `null`},
+	)
+	stats, err := client.GetBlockStats(0, nil)
+	require.NoError(t, err)
+	require.Equal(t, hash.String(), stats.Hash)
+	stats, err = client.GetBlockStats(&hash, &[]string{"avgfee"})
+	require.NoError(t, err)
+	require.EqualValues(t, 12, stats.AverageFee)
+	require.Empty(t, stats.Hash)
+	_, err = client.GetBlockStats(hash.String(), &[]string{})
+	require.NoError(t, err)
+	_, err = client.GetBlockStats(hash, nil)
+	require.Error(t, err)
+	_, err = FutureGetBlockStatsResult(snapshotResult(`{"blockhash":"ff"}`)).Receive()
+	require.Error(t, err)
+	for _, selector := range []any{nil, (*chainhash.Hash)(nil)} {
+		stats, err := client.GetBlockStats(selector, nil)
+		require.ErrorIs(t, err, ErrInvalidParam)
+		require.Nil(t, stats)
+	}
+}
+
+func TestChainStatisticsAndTips(t *testing.T) {
+	hash := chainhash.Hash{0x75}
+	id := replyJSON(t, hash.String())
+	stats := `{"time":2,"txcount":123,"window_block_count":0,"window_final_block_hash":` + id + `}`
+	client := scriptedRPC(t,
+		rpcStep{"getchaintxstats", `[]`, stats},
+		rpcStep{"getchaintxstats", `[0]`, stats},
+		rpcStep{"getchaintxstats", `[0,` + id + `]`, stats},
+		rpcStep{"getchaintips", `[]`, `[{"hash":` + id + `,"height":0,"branchlen":0,"status":"active"}]`},
+		rpcStep{"getdifficulty", `[]`, `1.25`},
+		rpcStep{"verifychain", `[]`, `true`},
+		rpcStep{"verifychain", `[0]`, `false`},
+		rpcStep{"verifychain", `[1,2]`, `true`},
+	)
+	all, err := client.GetChainTxStats()
+	require.NoError(t, err)
+	require.EqualValues(t, 123, all.TxCount)
+	window, err := client.GetChainTxStatsNBlocks(0)
+	require.NoError(t, err)
+	require.Equal(t, all, window)
+	at, err := client.GetChainTxStatsNBlocksBlockHash(0, hash)
+	require.NoError(t, err)
+	require.Equal(t, all, at)
+	tips, err := client.GetChainTips()
+	require.NoError(t, err)
+	require.Len(t, tips, 1)
+	require.Equal(t, at.WindowFinalBlockHash, tips[0].Hash)
+	require.Equal(t, "active", tips[0].Status)
+	difficulty, err := client.GetDifficulty()
+	require.NoError(t, err)
+	require.Equal(t, 1.25, difficulty)
+	ok, err := client.VerifyChain()
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = client.VerifyChainLevel(0)
+	require.NoError(t, err)
+	require.False(t, ok)
+	ok, err = client.VerifyChainBlocks(1, 2)
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func TestIncompleteChainStatistics(t *testing.T) {
+	id := replyJSON(t, chainhash.Hash{}.String())
+	for _, raw := range []string{`null`, `[null]`, `[{"hash":"ff","status":"active"}]`,
+		`[{"hash":` + id + `,"height":-1,"status":"active"}]`, `[{"hash":` + id + `}]`} {
+		got, err := FutureGetChainTipsResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, got)
+	}
+	for _, raw := range []string{`null`, `{}`, `{"time":1,"txcount":1,"window_block_count":1,"window_final_block_hash":"01"}`} {
+		stats, err := FutureGetChainTxStatsResult(snapshotResult(raw)).Receive()
+		require.Error(t, err)
+		require.Nil(t, stats)
+	}
+	_, err := FutureVerifyChainResult(snapshotResult(`null`)).Receive()
+	require.Error(t, err)
+	_, err = FutureGetDifficultyResult(snapshotResult(`null`)).Receive()
+	require.Error(t, err)
+}

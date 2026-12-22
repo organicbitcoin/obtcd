@@ -5,6 +5,7 @@
 package btcjson
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -63,67 +64,70 @@ type GetAddressInfoResult struct {
 	Embedded    *embeddedAddressInfo `json:"embedded,omitempty"`
 }
 
-// UnmarshalJSON provides a custom unmarshaller for GetAddressInfoResult.
-// It is adapted to avoid creating a duplicate raw struct for unmarshalling
-// the JSON bytes into.
-//
-// Reference: http://choly.ca/post/go-json-marshalling
-func (e *GetAddressInfoResult) UnmarshalJSON(data []byte) error {
-	// Step 1: Create type aliases of the original struct, including the
-	// embedded one.
-	type Alias GetAddressInfoResult
-	type EmbeddedAlias embeddedAddressInfo
+// The wallet sends script classes by name. Keep the text conversion local
+// to this result so other uses of the ScriptClass enum stay unchanged.
+type addressScript txscript.ScriptClass
 
-	// Step 2: Create an anonymous struct with raw replacements for the special
-	// fields.
-	aux := &struct {
-		ScriptType *string `json:"script,omitempty"`
-		Embedded   *struct {
-			ScriptType *string `json:"script,omitempty"`
-			*EmbeddedAlias
-		} `json:"embedded,omitempty"`
-		*Alias
-	}{
-		Alias: (*Alias)(e),
+func (s addressScript) MarshalText() ([]byte, error) {
+	name := txscript.ScriptClass(s).String()
+	if name == "Invalid" {
+		return nil, fmt.Errorf("%w: %d", txscript.ErrUnsupportedScriptType, s)
 	}
+	return []byte(name), nil
+}
 
-	// Step 3: Unmarshal the data into the anonymous struct.
+func (s *addressScript) UnmarshalText(text []byte) error {
+	class, err := txscript.NewScriptClass(string(text))
+	if err != nil {
+		return err
+	}
+	*s = addressScript(*class)
+	return nil
+}
+
+type addressInfo GetAddressInfoResult
+
+type embeddedInfoJSON struct {
+	embeddedAddressInfo
+	Script *addressScript `json:"script,omitempty"`
+}
+
+type addressInfoJSON struct {
+	addressInfo
+	Script   *addressScript    `json:"script,omitempty"`
+	Embedded *embeddedInfoJSON `json:"embedded,omitempty"`
+}
+
+// MarshalJSON writes the outer and embedded script names in the same form
+// accepted by UnmarshalJSON.
+func (e GetAddressInfoResult) MarshalJSON() ([]byte, error) {
+	aux := addressInfoJSON{
+		addressInfo: addressInfo(e),
+		Script:      (*addressScript)(e.ScriptType),
+	}
+	if inner := e.Embedded; inner != nil {
+		aux.Embedded = &embeddedInfoJSON{
+			embeddedAddressInfo: *inner,
+			Script:              (*addressScript)(inner.ScriptType),
+		}
+	}
+	return json.Marshal(aux)
+}
+
+// UnmarshalJSON decodes into a fresh value so neither a bad script name nor
+// an omitted field can leave a mixture of two different addresses.
+func (e *GetAddressInfoResult) UnmarshalJSON(data []byte) error {
+	var aux addressInfoJSON
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-
-	// Step 4: Convert the raw fields to the desired types
-	var (
-		sc  *txscript.ScriptClass
-		err error
-	)
-
-	if aux.ScriptType != nil {
-		sc, err = txscript.NewScriptClass(*aux.ScriptType)
-		if err != nil {
-			return err
-		}
+	result := GetAddressInfoResult(aux.addressInfo)
+	result.ScriptType = (*txscript.ScriptClass)(aux.Script)
+	if inner := aux.Embedded; inner != nil {
+		result.Embedded = &inner.embeddedAddressInfo
+		result.Embedded.ScriptType = (*txscript.ScriptClass)(inner.Script)
 	}
-
-	e.ScriptType = sc
-
-	if aux.Embedded != nil {
-		var (
-			embeddedSc *txscript.ScriptClass
-			err        error
-		)
-
-		if aux.Embedded.ScriptType != nil {
-			embeddedSc, err = txscript.NewScriptClass(*aux.Embedded.ScriptType)
-			if err != nil {
-				return err
-			}
-		}
-
-		e.Embedded = (*embeddedAddressInfo)(aux.Embedded.EmbeddedAlias)
-		e.Embedded.ScriptType = embeddedSc
-	}
-
+	*e = result
 	return nil
 }
 
@@ -158,10 +162,12 @@ type GetTransactionResult struct {
 	Hex             string                        `json:"hex"`
 }
 
+// ScanningOrFalse holds a boolean status or the current wallet scan progress.
 type ScanningOrFalse struct {
 	Value interface{}
 }
 
+// ScanProgress reports the elapsed seconds and the fraction completed.
 type ScanProgress struct {
 	Duration int     `json:"duration"`
 	Progress float64 `json:"progress"`
@@ -172,25 +178,31 @@ func (h ScanningOrFalse) MarshalJSON() ([]byte, error) {
 	return json.Marshal(h.Value)
 }
 
-// UnmarshalJSON implements the json.Unmarshaler interface
+// UnmarshalJSON accepts the legacy boolean or a complete progress report.
 func (h *ScanningOrFalse) UnmarshalJSON(data []byte) error {
-	var unmarshalled interface{}
-	if err := json.Unmarshal(data, &unmarshalled); err != nil {
+	switch string(bytes.TrimSpace(data)) {
+	case "false":
+		h.Value = false
+		return nil
+	case "true":
+		h.Value = true
+		return nil
+	}
+
+	var scan struct {
+		Duration *int     `json:"duration"`
+		Progress *float64 `json:"progress"`
+	}
+	if err := json.Unmarshal(data, &scan); err != nil {
 		return err
 	}
-
-	switch v := unmarshalled.(type) {
-	case bool:
-		h.Value = v
-	case map[string]interface{}:
-		h.Value = ScanProgress{
-			Duration: int(v["duration"].(float64)),
-			Progress: v["progress"].(float64),
-		}
-	default:
-		return fmt.Errorf("invalid scanning value: %v", unmarshalled)
+	if scan.Duration == nil || scan.Progress == nil {
+		return fmt.Errorf("incomplete wallet scan progress")
 	}
-
+	if *scan.Duration < 0 || *scan.Progress < 0 || *scan.Progress > 1 {
+		return fmt.Errorf("wallet scan progress out of range")
+	}
+	h.Value = ScanProgress{Duration: *scan.Duration, Progress: *scan.Progress}
 	return nil
 }
 

@@ -8,6 +8,7 @@
 package btcjson
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -802,7 +803,7 @@ func NewWalletPassphraseChangeCmd(oldPassphrase, newPassphrase string) *WalletPa
 // TimestampOrNow defines a type to represent a timestamp value in seconds,
 // since epoch.
 //
-// The value can either be a integer, or the string "now".
+// The value can either be an integer, or the string "now".
 //
 // NOTE: Interpretation of the timestamp value depends upon the specific
 // JSON-RPC command, where it is used.
@@ -817,22 +818,27 @@ func (t TimestampOrNow) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements the json.Unmarshaler interface for TimestampOrNow
 func (t *TimestampOrNow) UnmarshalJSON(data []byte) error {
-	var unmarshalled interface{}
-	if err := json.Unmarshal(data, &unmarshalled); err != nil {
-		return err
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte{'"'}) {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		if s != "now" {
+			return fmt.Errorf("timestamp string must be now")
+		}
+		t.Value = s
+		return nil
 	}
 
-	switch v := unmarshalled.(type) {
-	case float64:
-		t.Value = int(v)
-	case string:
-		if v != "now" {
-			return fmt.Errorf("invalid timestamp value: %v", unmarshalled)
-		}
-		t.Value = v
-	default:
-		return fmt.Errorf("invalid timestamp value: %v", unmarshalled)
+	// Decode directly as an integer to preserve the full native range.
+	var seconds *int
+	if err := json.Unmarshal(data, &seconds); err != nil {
+		return err
 	}
+	if seconds == nil {
+		return fmt.Errorf("missing timestamp")
+	}
+	t.Value = *seconds
 	return nil
 }
 
@@ -864,9 +870,13 @@ func (s *ScriptPubKey) UnmarshalJSON(data []byte) error {
 	case string:
 		s.Value = v
 	case map[string]interface{}:
-		s.Value = ScriptPubKeyAddress{Address: v["address"].(string)}
+		address, ok := v["address"].(string)
+		if !ok || address == "" {
+			return fmt.Errorf("scriptPubKey requires an address string")
+		}
+		s.Value = ScriptPubKeyAddress{Address: address}
 	default:
-		return fmt.Errorf("invalid scriptPubKey value: %v", unmarshalled)
+		return fmt.Errorf("invalid scriptPubKey type %T", unmarshalled)
 	}
 	return nil
 }
@@ -891,30 +901,29 @@ func (r DescriptorRange) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements the json.Unmarshaler interface for DescriptorRange
 func (r *DescriptorRange) UnmarshalJSON(data []byte) error {
-	var unmarshalled interface{}
-	if err := json.Unmarshal(data, &unmarshalled); err != nil {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte{'['}) {
+		var pair []*int
+		if err := json.Unmarshal(data, &pair); err != nil {
+			return err
+		}
+		if len(pair) != 2 || pair[0] == nil || pair[1] == nil {
+			return fmt.Errorf("expected two descriptor range indices")
+		}
+		begin, end := *pair[0], *pair[1]
+		if begin < 0 || begin > end {
+			return fmt.Errorf("invalid descriptor range [%d,%d]", begin, end)
+		}
+		r.Value = []int{begin, end}
+		return nil
+	}
+	var end *int
+	if err := json.Unmarshal(data, &end); err != nil {
 		return err
 	}
-
-	switch v := unmarshalled.(type) {
-	case float64:
-		r.Value = int(v)
-	case []interface{}:
-		if len(v) != 2 {
-			return fmt.Errorf("expected [begin,end] integer range, got: %v", unmarshalled)
-		}
-		begin, ok1 := v[0].(float64)
-		end, ok2 := v[1].(float64)
-		if !ok1 || !ok2 {
-			return fmt.Errorf("expected both begin and end to be numbers, got: %v", v)
-		}
-		r.Value = []int{
-			int(begin),
-			int(end),
-		}
-	default:
-		return fmt.Errorf("invalid descriptor range value: %v", unmarshalled)
+	if end == nil || *end < 0 {
+		return fmt.Errorf("expected a non-negative descriptor range end")
 	}
+	r.Value = *end
 	return nil
 }
 

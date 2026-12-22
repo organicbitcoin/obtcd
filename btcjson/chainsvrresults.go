@@ -5,14 +5,13 @@
 package btcjson
 
 import (
-	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -207,16 +206,30 @@ type SoftForks struct {
 	Bip9SoftForks map[string]*Bip9SoftForkDescription `json:"bip9_softforks"`
 }
 
-// UnifiedSoftForks describes a softforks in a general manner, irrespective of
+// UnifiedSoftFork describes a softfork in a general manner, irrespective of
 // its activation type. This was a format introduced by bitcoind v0.19.0
 type UnifiedSoftFork struct {
 	Type                    string                   `json:"type"`
-	BIP9SoftForkDescription *Bip9SoftForkDescription `json:"bip9"`
+	BIP9SoftForkDescription *Bip9SoftForkDescription `json:"bip9,omitempty"`
 	Height                  int32                    `json:"height"`
 	Active                  bool                     `json:"active"`
 }
 
-// UnifiedSoftForks describes the current softforks enabled the by the backend
+// MarshalJSON keeps height zero for rules enforced from genesis. A BIP9
+// status does not by itself tell us the actual activation height.
+func (s UnifiedSoftFork) MarshalJSON() ([]byte, error) {
+	type fork UnifiedSoftFork
+	var height *int32
+	if s.Type != "bip9" || s.Height != 0 {
+		height = &s.Height
+	}
+	return json.Marshal(struct {
+		fork
+		Height *int32 `json:"height,omitempty"`
+	}{fork(s), height})
+}
+
+// UnifiedSoftForks describes the current softforks enabled by the backend
 // in a unified manner, i.e, softforks with different activation types are
 // grouped together. This was a format introduced by bitcoind v0.19.0
 type UnifiedSoftForks struct {
@@ -240,6 +253,80 @@ type GetBlockChainInfoResult struct {
 	SizeOnDisk           int64   `json:"size_on_disk,omitempty"`
 	*SoftForks
 	*UnifiedSoftForks
+}
+
+// MarshalJSON selects one layout for the shared softforks key. Prefer
+// the unified map if present, retaining bip9_softforks for older clients.
+func (g GetBlockChainInfoResult) MarshalJSON() ([]byte, error) {
+	type info GetBlockChainInfoResult
+	var forks any
+	switch {
+	case g.UnifiedSoftForks != nil && g.UnifiedSoftForks.SoftForks != nil:
+		forks = g.UnifiedSoftForks.SoftForks
+	case g.SoftForks != nil && g.SoftForks.SoftForks != nil:
+		forks = g.SoftForks.SoftForks
+	}
+	return json.Marshal(struct {
+		info
+		Forks any `json:"softforks,omitempty"`
+	}{info(g), forks})
+}
+
+// UnmarshalJSON disambiguates the two embedded fields named softforks.
+// encoding/json would otherwise silently ignore both. The separate
+// bip9_softforks field can accompany either layout and is decoded by info.
+func (g *GetBlockChainInfoResult) UnmarshalJSON(data []byte) error {
+	type info GetBlockChainInfoResult
+	var result struct {
+		info
+		Forks json.RawMessage `json:"softforks"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return err
+	}
+
+	forks := result.Forks
+	if len(forks) > 0 && string(forks) != "null" {
+		switch forks[0] {
+		case '[':
+			if result.SoftForks == nil {
+				result.SoftForks = &SoftForks{}
+			}
+			if err := json.Unmarshal(forks, &result.SoftForks.SoftForks); err != nil {
+				return err
+			}
+		case '{':
+			result.UnifiedSoftForks = &UnifiedSoftForks{}
+			if err := json.Unmarshal(forks, &result.UnifiedSoftForks.SoftForks); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("expected a softforks array or object")
+		}
+	}
+	// The collection itself can be absent, but null entries would leave
+	// apparently successful replies with nil deployment pointers.
+	if result.SoftForks != nil {
+		for i, fork := range result.SoftForks.SoftForks {
+			if fork == nil {
+				return fmt.Errorf("null softforks entry at index %d", i)
+			}
+		}
+		for name, fork := range result.Bip9SoftForks {
+			if fork == nil {
+				return fmt.Errorf("null bip9_softforks entry %q", name)
+			}
+		}
+	}
+	if result.UnifiedSoftForks != nil {
+		for name, fork := range result.UnifiedSoftForks.SoftForks {
+			if fork == nil {
+				return fmt.Errorf("null softforks entry %q", name)
+			}
+		}
+	}
+	*g = GetBlockChainInfoResult(result.info)
+	return nil
 }
 
 // GetBlockFilterResult models the data returned from the getblockfilter
@@ -513,50 +600,73 @@ type GetTxOutSetInfoResult struct {
 	TotalAmount    btcutil.Amount `json:"total_amount"`
 }
 
-// UnmarshalJSON unmarshals the result of the gettxoutsetinfo JSON-RPC call
-func (g *GetTxOutSetInfoResult) UnmarshalJSON(data []byte) error {
-	// Step 1: Create type aliases of the original struct.
-	type Alias GetTxOutSetInfoResult
-
-	// Step 2: Create an anonymous struct with raw replacements for the special
-	// fields.
-	aux := &struct {
-		BestBlock      string  `json:"bestblock"`
-		HashSerialized string  `json:"hash_serialized_2"`
-		TotalAmount    float64 `json:"total_amount"`
-		*Alias
-	}{
-		Alias: (*Alias)(g),
+// MarshalJSON uses the same coin units as gettxoutsetinfo. The Go
+// amount is an integer number of satoshis.
+func (g GetTxOutSetInfoResult) MarshalJSON() ([]byte, error) {
+	type result GetTxOutSetInfoResult
+	coins := g.TotalAmount.ToBTC()
+	roundTrip, err := nonNegativeAmount(&coins, "total amount")
+	if err != nil || roundTrip != g.TotalAmount {
+		return nil, fmt.Errorf("cannot represent UTXO total in coin units")
 	}
+	return json.Marshal(struct {
+		result
+		Total float64 `json:"total_amount"`
+	}{result(g), coins})
+}
 
-	// Step 3: Unmarshal the data into the anonymous struct.
+// UnmarshalJSON converts coin amounts and full-width block identifiers.
+// The serialized-set hash can be omitted when a different hash mode is used.
+func (g *GetTxOutSetInfoResult) UnmarshalJSON(data []byte) error {
+	type result GetTxOutSetInfoResult
+	var aux struct {
+		result
+		Height     *int64   `json:"height"`
+		BestBlock  string   `json:"bestblock"`
+		Serialized *string  `json:"hash_serialized_2"`
+		Total      *float64 `json:"total_amount"`
+	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-
-	// Step 4: Convert the raw fields to the desired types
-	blockHash, err := chainhash.NewHashFromStr(aux.BestBlock)
+	if aux.Height == nil || *aux.Height < 0 || aux.TxOuts < 0 || aux.Transactions < 0 ||
+		aux.BogoSize < 0 || aux.DiskSize < 0 {
+		return fmt.Errorf("invalid UTXO set height or count")
+	}
+	if len(aux.BestBlock) != chainhash.MaxHashStringSize {
+		return fmt.Errorf("invalid best block hash length")
+	}
+	best, err := chainhash.NewHashFromStr(aux.BestBlock)
 	if err != nil {
 		return err
 	}
-
-	g.BestBlock = *blockHash
-
-	serializedHash, err := chainhash.NewHashFromStr(aux.HashSerialized)
+	out := GetTxOutSetInfoResult(aux.result)
+	out.Height = *aux.Height
+	out.BestBlock = *best
+	if aux.Serialized != nil {
+		if len(*aux.Serialized) != chainhash.MaxHashStringSize {
+			return fmt.Errorf("invalid serialized UTXO set hash length")
+		}
+		hash, err := chainhash.NewHashFromStr(*aux.Serialized)
+		if err != nil {
+			return err
+		}
+		out.HashSerialized = *hash
+	}
+	out.TotalAmount, err = nonNegativeAmount(aux.Total, "total amount")
 	if err != nil {
 		return err
 	}
-
-	g.HashSerialized = *serializedHash
-
-	amount, err := btcutil.NewAmount(aux.TotalAmount)
-	if err != nil {
-		return err
-	}
-
-	g.TotalAmount = amount
-
+	*g = out
 	return nil
+}
+
+// Check the range before the floating-point to int64 conversion.
+func nonNegativeAmount(coins *float64, field string) (btcutil.Amount, error) {
+	if coins == nil || *coins < 0 || *coins*btcutil.SatoshiPerBitcoin >= 1<<63 {
+		return 0, fmt.Errorf("missing or out-of-range %s", field)
+	}
+	return btcutil.NewAmount(*coins)
 }
 
 // GetNetTotalsResult models the data returned from the getnettotals command.
@@ -832,9 +942,9 @@ type EstimateSmartFeeResult struct {
 var _ json.Unmarshaler = &FundRawTransactionResult{}
 
 type rawFundRawTransactionResult struct {
-	Transaction    string  `json:"hex"`
-	Fee            float64 `json:"fee"`
-	ChangePosition int     `json:"changepos"`
+	Transaction    string   `json:"hex"`
+	Fee            *float64 `json:"fee"`
+	ChangePosition *int     `json:"changepos"`
 }
 
 // FundRawTransactionResult is the result of the fundrawtransaction JSON-RPC call
@@ -856,23 +966,21 @@ func (f *FundRawTransactionResult) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	var msgTx wire.MsgTx
-	witnessErr := msgTx.Deserialize(bytes.NewReader(txBytes))
-	if witnessErr != nil {
-		legacyErr := msgTx.DeserializeNoWitness(bytes.NewReader(txBytes))
-		if legacyErr != nil {
-			return legacyErr
-		}
-	}
-
-	fee, err := btcutil.NewAmount(rawRes.Fee)
+	tx, err := rpcwire.DecodeDraft(txBytes)
 	if err != nil {
 		return err
 	}
-
-	f.Transaction = &msgTx
-	f.Fee = fee
-	f.ChangePosition = rawRes.ChangePosition
+	if rawRes.ChangePosition == nil || *rawRes.ChangePosition < -1 ||
+		*rawRes.ChangePosition >= len(tx.TxOut) {
+		return fmt.Errorf("missing or invalid change position")
+	}
+	fee, err := nonNegativeAmount(rawRes.Fee, "funding fee")
+	if err != nil {
+		return err
+	}
+	*f = FundRawTransactionResult{
+		Transaction: tx, Fee: fee, ChangePosition: *rawRes.ChangePosition,
+	}
 	return nil
 }
 

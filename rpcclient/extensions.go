@@ -25,18 +25,7 @@ type FutureDebugLevelResult chan *Response
 // of setting the debug logging level to the passed level specification or the
 // list of of the available subsystems for the special keyword 'show'.
 func (r FutureDebugLevelResult) Receive() (string, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return "", err
-	}
-
-	// Unmashal the result as a string.
-	var result string
-	err = json.Unmarshal(res, &result)
-	if err != nil {
-		return "", err
-	}
-	return result, nil
+	return receiveJSON[string](r)
 }
 
 // DebugLevelAsync returns an instance of a type that can be used to get the
@@ -107,18 +96,7 @@ type FutureListAddressTransactionsResult chan *Response
 // Receive waits for the Response promised by the future and returns information
 // about all transactions associated with the provided addresses.
 func (r FutureListAddressTransactionsResult) Receive() ([]btcjson.ListTransactionsResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal the result as an array of listtransactions objects.
-	var transactions []btcjson.ListTransactionsResult
-	err = json.Unmarshal(res, &transactions)
-	if err != nil {
-		return nil, err
-	}
-	return transactions, nil
+	return FutureListTransactionsResult(r).Receive()
 }
 
 // ListAddressTransactionsAsync returns an instance of a type that can be used
@@ -130,9 +108,9 @@ func (r FutureListAddressTransactionsResult) Receive() ([]btcjson.ListTransactio
 // NOTE: This is a btcd extension.
 func (c *Client) ListAddressTransactionsAsync(addresses []btcutil.Address, account string) FutureListAddressTransactionsResult {
 	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.EncodeAddress())
+	addrs, err := addressStrings(addresses, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewListAddressTransactionsCmd(addrs, &account)
 	return c.SendCmd(cmd)
@@ -316,44 +294,26 @@ type FutureExportWatchingWalletResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // exported wallet.
 func (r FutureExportWatchingWalletResult) Receive() ([]byte, []byte, error) {
-	res, err := ReceiveFuture(r)
+	type export struct {
+		Wallet       *string `json:"wallet"`
+		Transactions *string `json:"tx"`
+	}
+	result, err := receiveJSON[export](r)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	// Unmarshal result as a JSON object.
-	var obj map[string]interface{}
-	err = json.Unmarshal(res, &obj)
+	if result.Wallet == nil || result.Transactions == nil {
+		return nil, nil, fmt.Errorf("exportwatchingwallet requires wallet and tx fields")
+	}
+	wallet, err := base64.StdEncoding.DecodeString(*result.Wallet)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("decode wallet: %w", err)
 	}
-
-	// Check for the wallet and tx string fields in the object.
-	base64Wallet, ok := obj["wallet"].(string)
-	if !ok {
-		return nil, nil, fmt.Errorf("unexpected response type for "+
-			"exportwatchingwallet 'wallet' field: %T\n",
-			obj["wallet"])
-	}
-	base64TxStore, ok := obj["tx"].(string)
-	if !ok {
-		return nil, nil, fmt.Errorf("unexpected response type for "+
-			"exportwatchingwallet 'tx' field: %T\n",
-			obj["tx"])
-	}
-
-	walletBytes, err := base64.StdEncoding.DecodeString(base64Wallet)
+	transactions, err := base64.StdEncoding.DecodeString(*result.Transactions)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("decode tx store: %w", err)
 	}
-
-	txStoreBytes, err := base64.StdEncoding.DecodeString(base64TxStore)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return walletBytes, txStoreBytes, nil
-
+	return wallet, transactions, nil
 }
 
 // ExportWatchingWalletAsync returns an instance of a type that can be used to
@@ -385,19 +345,7 @@ type FutureSessionResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // session result.
 func (r FutureSessionResult) Receive() (*btcjson.SessionResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a session result object.
-	var session btcjson.SessionResult
-	err = json.Unmarshal(res, &session)
-	if err != nil {
-		return nil, err
-	}
-
-	return &session, nil
+	return receiveJSON[*btcjson.SessionResult](r, "sessionid")
 }
 
 // SessionAsync returns an instance of a type that can be used to get the result
@@ -440,19 +388,16 @@ type FutureVersionResult chan *Response
 // github.com/decred/dcrrpcclient.
 func (r FutureVersionResult) Receive() (map[string]btcjson.VersionResult,
 	error) {
-	res, err := ReceiveFuture(r)
+	versions, err := receiveJSON[map[string]btcjson.VersionResult](r)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal result as a version result object.
-	var vr map[string]btcjson.VersionResult
-	err = json.Unmarshal(res, &vr)
-	if err != nil {
-		return nil, err
+	for name, version := range versions {
+		if version.VersionString == "" {
+			return nil, fmt.Errorf("version: missing version string for %q", name)
+		}
 	}
-
-	return vr, nil
+	return versions, nil
 }
 
 // VersionAsync returns an instance of a type that can be used to get the result

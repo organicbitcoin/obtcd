@@ -94,6 +94,7 @@ Application Options:
 	                            memory (default: 100)
 	    --maxpeers=             Max number of inbound and outbound peers
 	                            (default: 125)
+	    --memprofile=           Write memory profile to the specified file
 	    --miningaddr=           Add the specified payment address to the list of
 	                            addresses to use for generated blocks -- At least
 	                            one address is required if the generate option is
@@ -125,7 +126,7 @@ Application Options:
 	    --onionpass=            Password for onion proxy server
 	    --onionuser=            Username for onion proxy server
 	    --profile=              Enable HTTP profiling on given port -- NOTE port
-	                            must be between 1024 and 65536
+	                            must be between 1024 and 65535
 	    --proxy=                Connect via SOCKS5 proxy (eg. 127.0.0.1:9050)
 	    --proxypass=            Password for proxy server
 	    --proxyuser=            Username for proxy server
@@ -160,6 +161,7 @@ Application Options:
 	    --testnet               Use the test network
 	    --torisolation          Enable Tor stream isolation by randomizing user
 	                            credentials for each connection.
+	    --traceprofile=         Write execution trace to the specified file
 	    --trickleinterval=      Minimum time between attempts to send new
 	                            inventory to a connected peer (default: 10s)
 	    --txindex               Maintain a full hash-based transaction index

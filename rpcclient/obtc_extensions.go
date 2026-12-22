@@ -5,12 +5,57 @@
 package rpcclient
 
 import (
-	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
 )
 
 // ---- listexpiring ----
+
+// Zero is valid for each numeric output field. Decode their presence
+// explicitly so a partial row never turns into a different outpoint or
+// a synthetic zero amount. Decode the whole page in one pass.
+type expiryPage struct {
+	Start        *int32  `json:"start_height"`
+	End          *int32  `json:"end_height"`
+	Total        *int    `json:"total_results"`
+	NextHeight   *int32  `json:"next_height"`
+	NextOutpoint *string `json:"next_outpoint"`
+	Outputs      []struct {
+		TxID      string  `json:"txid"`
+		Vout      *uint32 `json:"vout"`
+		Expiry    *uint64 `json:"expiry_height"`
+		Created   *uint64 `json:"create_height"`
+		Remaining *int64  `json:"blocks_to_expiry"`
+		Amount    *int64  `json:"amount_sat"`
+	} `json:"expiring_utxos"`
+}
+
+func (page *expiryPage) checkCursor(last uint64) error {
+	// The cursor refers to the last scanned output, which may have been
+	// removed by min_amount_sat even when the visible page is empty.
+	if page.NextHeight == nil && page.NextOutpoint == nil {
+		return nil
+	}
+	if page.NextHeight == nil || page.NextOutpoint == nil || *page.NextHeight < 0 ||
+		uint64(*page.NextHeight) < last || *page.NextHeight > *page.End {
+		return errors.New("incomplete or out-of-range expiry cursor")
+	}
+	txid, index, ok := strings.Cut(*page.NextOutpoint, ":")
+	if !ok {
+		return errors.New("missing output index in expiry cursor")
+	}
+	if _, err := decodeChainHash(txid); err != nil {
+		return fmt.Errorf("invalid expiry cursor transaction: %w", err)
+	}
+	if _, err := strconv.ParseUint(index, 10, 32); err != nil {
+		return fmt.Errorf("invalid expiry cursor index: %w", err)
+	}
+	return nil
+}
 
 // FutureListExpiringResult is a future promise to deliver the result of a
 // ListExpiringAsync RPC invocation (or an applicable error).
@@ -19,16 +64,38 @@ type FutureListExpiringResult chan *Response
 // Receive waits for the Response promised by the future and returns the list
 // of expiring UTXOs.
 func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error) {
-	res, err := ReceiveFuture(r)
+	page, err := receiveJSON[expiryPage](r)
 	if err != nil {
 		return nil, err
 	}
-
-	var result btcjson.ListExpiringResult
-	if err := json.Unmarshal(res, &result); err != nil {
+	if page.Start == nil || page.End == nil || *page.Start < 0 || *page.End < *page.Start ||
+		page.Total == nil || page.Outputs == nil || *page.Total != len(page.Outputs) {
+		return nil, errors.New("incomplete or inconsistent expiry page")
+	}
+	last := uint64(*page.Start)
+	rows := make([]btcjson.ExpiringUTXOResult, len(page.Outputs))
+	for i, row := range page.Outputs {
+		if _, err := decodeChainHash(row.TxID); err != nil {
+			return nil, fmt.Errorf("expiry output %d transaction: %w", i, err)
+		}
+		if row.Vout == nil || row.Created == nil || row.Expiry == nil ||
+			row.Remaining == nil || row.Amount == nil || *row.Amount < 0 ||
+			*row.Expiry < last || *row.Expiry > uint64(*page.End) || *row.Created > *row.Expiry {
+			return nil, fmt.Errorf("incomplete or inconsistent expiry output %d", i)
+		}
+		last = *row.Expiry
+		rows[i] = btcjson.ExpiringUTXOResult{
+			TxID: row.TxID, Vout: *row.Vout, ExpiryHeight: *row.Expiry, CreateHeight: *row.Created,
+			BlocksToExpiry: *row.Remaining, AmountSat: *row.Amount,
+		}
+	}
+	if err := page.checkCursor(last); err != nil {
 		return nil, err
 	}
-	return &result, nil
+	return &btcjson.ListExpiringResult{
+		ExpiringUTXOs: rows, StartHeight: *page.Start, EndHeight: *page.End, TotalResults: *page.Total,
+		NextHeight: page.NextHeight, NextOutpoint: page.NextOutpoint,
+	}, nil
 }
 
 // ListExpiringAsync returns an instance of a type that can be used to get the
@@ -56,16 +123,16 @@ type FutureGetExpiryIndexStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns the expiry
 // index statistics.
 func (r FutureGetExpiryIndexStatsResult) Receive() (*btcjson.ExpiryIndexStatsResult, error) {
-	res, err := ReceiveFuture(r)
+	stats, err := receiveJSON[*btcjson.ExpiryIndexStatsResult](r,
+		"disabled", "tip_height", "total_utxos", "total_expiry_keys")
 	if err != nil {
 		return nil, err
 	}
-
-	var result btcjson.ExpiryIndexStatsResult
-	if err := json.Unmarshal(res, &result); err != nil {
-		return nil, err
+	// An initialized but empty index may report a tip height of -1.
+	if stats.TipHeight < -1 || stats.TotalUTXOs < 0 || stats.TotalExpiryKeys < 0 {
+		return nil, errors.New("invalid expiry index height or counters")
 	}
-	return &result, nil
+	return stats, nil
 }
 
 // GetExpiryIndexStatsAsync returns an instance of a type that can be used to
@@ -92,16 +159,23 @@ type FutureGetReapPlanResult chan *Response
 // Receive waits for the Response promised by the future and returns the REAP
 // dry-run plan.
 func (r FutureGetReapPlanResult) Receive() (*btcjson.GetReapPlanResult, error) {
-	res, err := ReceiveFuture(r)
+	plan, err := receiveJSON[*btcjson.GetReapPlanResult](r, "height", "enabled", "active",
+		"picked", "tax_total", "refund_total", "est_weight")
 	if err != nil {
 		return nil, err
 	}
-
-	var result btcjson.GetReapPlanResult
-	if err := json.Unmarshal(res, &result); err != nil {
-		return nil, err
+	if plan.Height < 0 || plan.Picked < 0 || plan.TaxTotal < 0 || plan.RefundTotal < 0 || plan.EstWeight < 0 {
+		return nil, errors.New("negative height or totals in REAP preview")
 	}
-	return &result, nil
+	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
+		return nil, errors.New("inconsistent REAP preview status")
+	}
+	if plan.Picked > 0 || plan.MarkerHash != "" {
+		if _, err := decodeChainHash(plan.MarkerHash); err != nil {
+			return nil, fmt.Errorf("invalid REAP marker: %w", err)
+		}
+	}
+	return plan, nil
 }
 
 // GetReapPlanAsync returns an instance of a type that can be used to get the
@@ -129,16 +203,23 @@ type FutureGetExpiryCommitmentResult chan *Response
 // Receive waits for the Response promised by the future and returns the expiry
 // commitment snapshot.
 func (r FutureGetExpiryCommitmentResult) Receive() (*btcjson.GetExpiryCommitmentResult, error) {
-	res, err := ReceiveFuture(r)
+	tip, err := receiveJSON[*btcjson.GetExpiryCommitmentResult](r, "enabled", "tip_height",
+		"enable_at_height", "active", "active_at_next_height")
 	if err != nil {
 		return nil, err
 	}
-
-	var result btcjson.GetExpiryCommitmentResult
-	if err := json.Unmarshal(res, &result); err != nil {
-		return nil, err
+	if tip.TipHeight < -1 || !tip.Enabled && (tip.Active || tip.ActiveAtNextHeight) {
+		return nil, errors.New("inconsistent expiry commitment status")
 	}
-	return &result, nil
+	if tip.Enabled {
+		if _, err := decodeChainHash(tip.Root); err != nil {
+			return nil, fmt.Errorf("invalid expiry commitment root: %w", err)
+		}
+		if _, err := decodeChainHash(tip.TipHash); err != nil {
+			return nil, fmt.Errorf("invalid expiry commitment tip: %w", err)
+		}
+	}
+	return tip, nil
 }
 
 // GetExpiryCommitmentAsync returns an instance of a type that can be used to

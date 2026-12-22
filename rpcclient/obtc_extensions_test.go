@@ -1,0 +1,168 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package rpcclient
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/btcsuite/btcd/btcjson"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExpiryRPCRequests(t *testing.T) {
+	id := strings.Repeat("10", 32)
+	cursor := id + ":4294967295"
+	start, end, maxItems := int32(12), int32(144), 20
+	minAmount := int64(9007199254740993)
+	page := btcjson.ListExpiringResult{
+		ExpiringUTXOs: []btcjson.ExpiringUTXOResult{{
+			TxID: id, Vout: math.MaxUint32, ExpiryHeight: 44, CreateHeight: 1,
+			BlocksToExpiry: -2, AmountSat: 1,
+		}},
+		StartHeight: start, EndHeight: end, TotalResults: 1,
+	}
+	empty := btcjson.ListExpiringResult{StartHeight: start, EndHeight: end, ExpiringUTXOs: []btcjson.ExpiringUTXOResult{}, NextHeight: &start, NextOutpoint: &cursor}
+	stats := btcjson.ExpiryIndexStatsResult{Disabled: true}
+	plan := btcjson.GetReapPlanResult{Height: 145, Enabled: true, Active: true, Picked: 1, TaxTotal: 1,
+		RefundTotal: 2, EstWeight: 500, MarkerHash: id}
+	commitment := btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: id, Root: id,
+		EnableAtHeight: 145, ActiveAtNextHeight: true}
+	client := scriptedRPC(t,
+		rpcStep{"listexpiring", "[]", replyJSON(t, page)},
+		rpcStep{"listexpiring", `[null,null,null,null,9007199254740993]`, replyJSON(t, empty)},
+		rpcStep{"listexpiring", fmt.Sprintf(`[12,144,20,%q]`, cursor), replyJSON(t, page)},
+		rpcStep{"getexpiryindexstats", "[]", replyJSON(t, stats)},
+		rpcStep{"getreapplan", "[]", replyJSON(t, plan)},
+		rpcStep{"getexpirycommitment", "[]", replyJSON(t, commitment)},
+	)
+	got, err := client.ListExpiring(nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, &page, got)
+	got, err = client.ListExpiring(nil, nil, nil, nil, &minAmount)
+	require.NoError(t, err)
+	require.Equal(t, &empty, got)
+	got, err = client.ListExpiring(&start, &end, &maxItems, &cursor)
+	require.NoError(t, err)
+	require.Equal(t, &page, got)
+	index, err := client.GetExpiryIndexStats()
+	require.NoError(t, err)
+	require.Equal(t, &stats, index)
+	next, err := client.GetReapPlan()
+	require.NoError(t, err)
+	require.Equal(t, &plan, next)
+	tip, err := client.GetExpiryCommitment()
+	require.NoError(t, err)
+	require.Equal(t, &commitment, tip)
+}
+
+func TestExpiryIndexStatsReplies(t *testing.T) {
+	for _, tip := range []int32{-1, 0, math.MaxInt32} {
+		want := btcjson.ExpiryIndexStatsResult{TipHeight: tip}
+		got, err := FutureGetExpiryIndexStatsResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
+	for _, data := range []string{"null", "{}", `{"disabled":false,"tip_height":null,"total_utxos":1,"total_expiry_keys":1}`,
+		`{"tip_height":0,"total_utxos":0,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":2,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":2,"total_utxos":1}`,
+		`{"disabled":false,"tip_height":-2,"total_utxos":0,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":0,"total_utxos":-1,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":0,"total_utxos":0,"total_expiry_keys":-1}`,
+		`{"disabled":false,"tip_height":"unknown","total_utxos":0,"total_expiry_keys":0}`,
+	} {
+		got, err := FutureGetExpiryIndexStatsResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+	offline := btcjson.NewRPCError(-1, "offline")
+	got, err := FutureGetExpiryIndexStatsResult(NewFutureError(offline)).Receive()
+	require.ErrorIs(t, err, offline)
+	require.Nil(t, got)
+}
+
+func TestExpiryReapPreview(t *testing.T) {
+	for _, want := range []btcjson.GetReapPlanResult{
+		{Height: 1, Reason: "disabled"},
+		{Height: 99, Enabled: true, Reason: "not yet active"},
+		{Height: 100, Enabled: true, Active: true},
+	} {
+		got, err := FutureGetReapPlanResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
+	for _, data := range []string{"null", "{}", `{"height":0,"enabled":false}`,
+		replyJSON(t, btcjson.GetReapPlanResult{Height: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{Active: true}),
+		replyJSON(t, btcjson.GetReapPlanResult{Picked: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{TaxTotal: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{RefundTotal: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{EstWeight: -1}),
+		replyJSON(t, btcjson.GetReapPlanResult{Enabled: true, Active: true, Picked: 1, MarkerHash: "00"}),
+		replyJSON(t, btcjson.GetReapPlanResult{Enabled: true, Active: true, Picked: 1}),
+	} {
+		got, err := FutureGetReapPlanResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+}
+
+func TestExpiryCommitmentReplies(t *testing.T) {
+	id := strings.Repeat("AB", 32)
+	for _, want := range []btcjson.GetExpiryCommitmentResult{
+		{},
+		{Enabled: true, Root: id, TipHash: id, TipHeight: 0, EnableAtHeight: 1, ActiveAtNextHeight: true},
+		{Enabled: true, Root: id, TipHash: id, TipHeight: math.MaxInt32, Active: true, ActiveAtNextHeight: true},
+	} {
+		got, err := FutureGetExpiryCommitmentResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
+	for _, data := range []string{"null", "{}", `{"enabled":true}`,
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Enabled: true, Root: "ab", TipHash: id}),
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Enabled: true, Root: id, TipHash: strings.Repeat("z", 64)}),
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Enabled: true, Root: id, TipHash: id, TipHeight: -2}),
+		replyJSON(t, btcjson.GetExpiryCommitmentResult{Active: true}),
+	} {
+		got, err := FutureGetExpiryCommitmentResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+}
+
+func TestExpiringPageIntegrity(t *testing.T) {
+	id := strings.Repeat("cd", 32)
+	row := fmt.Sprintf(`{"txid":%q,"vout":0,"expiry_height":0,"create_height":0,"blocks_to_expiry":0,"amount_sat":0}`, id)
+	page := fmt.Sprintf(`{"expiring_utxos":[%s],"start_height":0,"end_height":2,"total_results":1}`, row)
+	result, err := FutureListExpiringResult(snapshotResult(page)).Receive()
+	require.NoError(t, err)
+	require.Equal(t, []btcjson.ExpiringUTXOResult{{TxID: id}}, result.ExpiringUTXOs)
+	withCursor := func(suffix string) string { return page[:len(page)-1] + "," + suffix + "}" }
+	for _, data := range []string{"null", "{}", `{"expiring_utxos":null,"start_height":0,"end_height":0,"total_results":0}`,
+		strings.Replace(page, `"total_results":1`, `"total_results":0`, 1),
+		strings.Replace(page, `"start_height":0`, `"start_height":null`, 1),
+		strings.Replace(page, `"end_height":2`, `"end_height":-1`, 1),
+		strings.Replace(page, `"expiry_height":0`, `"expiry_height":3`, 1),
+		strings.Replace(page, `"create_height":0`, `"create_height":1`, 1),
+		strings.Replace(page, `"vout":0`, `"vout":null`, 1),
+		strings.Replace(page, `"blocks_to_expiry":0,`, "", 1),
+		strings.Replace(page, `"amount_sat":0`, `"amount_sat":-1`, 1),
+		strings.Replace(page, id, "0", 1),
+		strings.Replace(page, row, "null", 1),
+		withCursor(`"next_height":0`),
+		withCursor(`"next_outpoint":"tx:0"`),
+		withCursor(`"next_height":1,"next_outpoint":"bad"`),
+		withCursor(`"next_height":1,"next_outpoint":"bad:0"`),
+		withCursor(fmt.Sprintf(`"next_height":3,"next_outpoint":"%s:1"`, id)),
+		withCursor(fmt.Sprintf(`"next_height":1,"next_outpoint":"%s:4294967296"`, id)),
+	} {
+		got, err := FutureListExpiringResult(snapshotResult(data)).Receive()
+		require.Error(t, err, data)
+		require.Nil(t, got)
+	}
+}

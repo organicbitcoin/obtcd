@@ -172,40 +172,22 @@ var helpDescsEnUS = map[string]string{
 	// GetBlockChainInfoCmd help.
 	"getblockchaininfo--synopsis": "Returns information about the current blockchain state and the status of any active soft-fork deployments.",
 
-	// GetBlockChainInfoResult help.
-	"getblockchaininforesult-chain":                "The name of the chain the daemon is on (testnet, mainnet, etc)",
-	"getblockchaininforesult-blocks":               "The number of blocks in the best known chain",
-	"getblockchaininforesult-headers":              "The number of headers that we've gathered for in the best known chain",
-	"getblockchaininforesult-bestblockhash":        "The block hash for the latest block in the main chain",
-	"getblockchaininforesult-difficulty":           "The current chain difficulty",
-	"getblockchaininforesult-mediantime":           "The median time from the PoV of the best block in the chain",
-	"getblockchaininforesult-verificationprogress": "An estimate for how much of the best chain we've verified",
-	"getblockchaininforesult-pruned":               "A bool that indicates if the node is pruned or not",
-	"getblockchaininforesult-pruneheight":          "The lowest block retained in the current pruned chain",
-	"getblockchaininforesult-chainwork":            "The total cumulative work in the best chain",
-	"getblockchaininforesult-size_on_disk":         "The estimated size of the block and undo files on disk",
-	"getblockchaininforesult-initialblockdownload": "Estimate of whether this node is in Initial Block Download mode",
-	"getblockchaininforesult-softforks":            "The status of the super-majority soft-forks",
-	"getblockchaininforesult-unifiedsoftforks":     "The status of the super-majority soft-forks used by bitcoind on or after v0.19.0",
-
-	// SoftForkDescription help.
-	"softforkdescription-reject":  "The current activation status of the softfork",
-	"softforkdescription-version": "The block version that signals enforcement of this softfork",
-	"softforkdescription-id":      "The string identifier for the soft fork",
-	"-status":                     "A bool which indicates if the soft fork is active",
-
-	// SoftForks help.
-	"softforks-softforks":             "The status of the super-majority soft-forks",
-	"softforks-bip9_softforks":        "JSON object describing active BIP0009 deployments",
-	"softforks-bip9_softforks--key":   "bip9_softforks",
-	"softforks-bip9_softforks--value": "An object describing a particular BIP009 deployment",
-	"softforks-bip9_softforks--desc":  "The status of any defined BIP0009 soft-fork deployments",
-
-	// UnifiedSoftForks help.
-	"unifiedsoftforks-softforks":        "The status of the super-majority soft-forks used by bitcoind on or after v0.19.0",
-	"unifiedsoftforks-softforks--key":   "softforks",
-	"unifiedsoftforks-softforks--value": "An object describing an active softfork deployment used by bitcoind on or after v0.19.0",
-	"unifiedsoftforks-softforks--desc":  "JSON object describing an active softfork deployment used by bitcoind on or after v0.19.0",
+	// getBlockChainInfoResult help.
+	"getblockchaininforesult-chain":                 "The name of the chain the daemon is on",
+	"getblockchaininforesult-blocks":                "The number of blocks in the best known chain",
+	"getblockchaininforesult-headers":               "The number of headers in the best known chain",
+	"getblockchaininforesult-bestblockhash":         "The hash of the latest block in the best known chain",
+	"getblockchaininforesult-difficulty":            "The current chain difficulty",
+	"getblockchaininforesult-mediantime":            "Median time at the best block",
+	"getblockchaininforesult-pruned":                "Whether block pruning is enabled",
+	"getblockchaininforesult-softforks":             "Activation status by deployment name",
+	"getblockchaininforesult-softforks--key":        "deployment",
+	"getblockchaininforesult-softforks--value":      `{"type":"buried","height":n,"active":true|false}`,
+	"getblockchaininforesult-softforks--desc":       "Buried rules include their height. BIP9 entries include a bip9 object.",
+	"getblockchaininforesult-bip9_softforks":        "Separate deployment details for legacy clients",
+	"getblockchaininforesult-bip9_softforks--key":   "deployment",
+	"getblockchaininforesult-bip9_softforks--value": `{"status":"value",...}`,
+	"getblockchaininforesult-bip9_softforks--desc":  "The same details as the bip9 object under softforks",
 
 	// TxRawResult help.
 	"txrawresult-hex":           "Hex-encoded transaction",
@@ -819,6 +801,21 @@ var helpDescsEnUS = map[string]string{
 	"getexpirycommitmentresult-active_at_next_height": "True when expiry commitments will be required at tip_height+1",
 }
 
+// The help generator reflects fields and cannot see the custom JSON layout
+// or which optional Core fields this node omits. Keep the example aligned
+// with handleGetBlockChainInfo, checked by TestHelpChainInfoMatchesReply.
+type getBlockChainInfoResult struct {
+	Chain         string                                      `json:"chain"`
+	Blocks        int32                                       `json:"blocks"`
+	Headers       int32                                       `json:"headers"`
+	BestBlockHash string                                      `json:"bestblockhash"`
+	Difficulty    float64                                     `json:"difficulty"`
+	MedianTime    int64                                       `json:"mediantime"`
+	Pruned        bool                                        `json:"pruned"`
+	SoftForks     map[string]*btcjson.UnifiedSoftFork         `json:"softforks"`
+	Bip9SoftForks map[string]*btcjson.Bip9SoftForkDescription `json:"bip9_softforks"`
+}
+
 // rpcResultTypes specifies the result types that each RPC command can return.
 // This information is used to generate the help.  Each result type must be a
 // pointer to the type (or nil to indicate no return value).
@@ -838,7 +835,7 @@ var rpcResultTypes = map[string][]interface{}{
 	"getblockhash":           {(*string)(nil)},
 	"getblockheader":         {(*string)(nil), (*btcjson.GetBlockHeaderVerboseResult)(nil)},
 	"getblocktemplate":       {(*btcjson.GetBlockTemplateResult)(nil), (*string)(nil), nil},
-	"getblockchaininfo":      {(*btcjson.GetBlockChainInfoResult)(nil)},
+	"getblockchaininfo":      {(*getBlockChainInfoResult)(nil)},
 	"getchaintips":           {(*[]btcjson.GetChainTipsResult)(nil)},
 	"getcfilter":             {(*string)(nil)},
 	"getcfilterheader":       {(*string)(nil)},

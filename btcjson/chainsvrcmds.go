@@ -8,6 +8,7 @@
 package btcjson
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -301,20 +302,22 @@ func (h HashOrHeight) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements the json.Unmarshaler interface
 func (h *HashOrHeight) UnmarshalJSON(data []byte) error {
-	var unmarshalled interface{}
-	if err := json.Unmarshal(data, &unmarshalled); err != nil {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte{'"'}) {
+		var hash string
+		if err := json.Unmarshal(data, &hash); err != nil {
+			return err
+		}
+		h.Value = hash
+		return nil
+	}
+	var height *int
+	if err := json.Unmarshal(data, &height); err != nil {
 		return err
 	}
-
-	switch v := unmarshalled.(type) {
-	case float64:
-		h.Value = int(v)
-	case string:
-		h.Value = v
-	default:
-		return fmt.Errorf("invalid hash_or_height value: %v", unmarshalled)
+	if height == nil {
+		return fmt.Errorf("missing block hash or height")
 	}
-
+	h.Value = *height
 	return nil
 }
 
@@ -362,50 +365,49 @@ type TemplateRequest struct {
 	Rules []string `json:"rules,omitempty"`
 }
 
-// convertTemplateRequestField potentially converts the provided value as
-// needed.
-func convertTemplateRequestField(fieldName string, iface interface{}) (interface{}, error) {
-	switch val := iface.(type) {
-	case nil:
+// decodeTemplateLimit avoids the float64 conversion performed when
+// decoding a JSON number into an interface.
+func decodeTemplateLimit(name string, raw json.RawMessage) (any, error) {
+	switch string(raw) {
+	case "", "null":
 		return nil, nil
-	case bool:
-		return val, nil
-	case float64:
-		if val == float64(int64(val)) {
-			return int64(val), nil
-		}
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
 	}
 
-	str := fmt.Sprintf("the %s field must be unspecified, a boolean, or "+
-		"a 64-bit integer", fieldName)
-	return nil, makeError(ErrInvalidType, str)
+	var value int64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		msg := fmt.Sprintf("the %s field must be unspecified, a boolean, or a 64-bit integer", name)
+		return nil, makeError(ErrInvalidType, msg)
+	}
+	return value, nil
 }
 
-// UnmarshalJSON provides a custom Unmarshal method for TemplateRequest.  This
-// is necessary because the SigOpLimit and SizeLimit fields can only be specific
-// types.
+// UnmarshalJSON accepts boolean or signed integer limits. Decode into
+// a temporary request so a bad limit cannot change the caller's options.
 func (t *TemplateRequest) UnmarshalJSON(data []byte) error {
-	type templateRequest TemplateRequest
-
-	request := (*templateRequest)(t)
-	if err := json.Unmarshal(data, &request); err != nil {
+	type request TemplateRequest
+	var aux struct {
+		request
+		SigOps json.RawMessage `json:"sigoplimit"`
+		Size   json.RawMessage `json:"sizelimit"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 
-	// The SigOpLimit field can only be nil, bool, or int64.
-	val, err := convertTemplateRequestField("sigoplimit", request.SigOpLimit)
+	var err error
+	aux.SigOpLimit, err = decodeTemplateLimit("sigoplimit", aux.SigOps)
 	if err != nil {
 		return err
 	}
-	request.SigOpLimit = val
-
-	// The SizeLimit field can only be nil, bool, or int64.
-	val, err = convertTemplateRequestField("sizelimit", request.SizeLimit)
+	aux.SizeLimit, err = decodeTemplateLimit("sizelimit", aux.Size)
 	if err != nil {
 		return err
 	}
-	request.SizeLimit = val
-
+	*t = TemplateRequest(aux.request)
 	return nil
 }
 

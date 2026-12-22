@@ -1252,40 +1252,21 @@ func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan str
 		},
 	}
 
-	// Next, populate the response with information describing the current
-	// status of soft-forks deployed via the super-majority block
-	// signalling mechanism.
+	// The RPC client expects a unified softforks object from btcd.
+	// Keep the separate bip9_softforks map above for existing consumers.
 	height := chainSnapshot.Height
 	rules := chaincfg.ConsensusParamsAtHeight(params, height)
-	chainInfo.SoftForks.SoftForks = []*btcjson.SoftForkDescription{
-		{
-			ID:      "bip34",
-			Version: 2,
-			Reject: struct {
-				Status bool `json:"status"`
-			}{
-				Status: height >= rules.BIP0034Height,
-			},
-		},
-		{
-			ID:      "bip66",
-			Version: 3,
-			Reject: struct {
-				Status bool `json:"status"`
-			}{
-				Status: height >= rules.BIP0066Height,
-			},
-		},
-		{
-			ID:      "bip65",
-			Version: 4,
-			Reject: struct {
-				Status bool `json:"status"`
-			}{
-				Status: height >= rules.BIP0065Height,
-			},
-		},
+	buried := func(activation int32) *btcjson.UnifiedSoftFork {
+		return &btcjson.UnifiedSoftFork{
+			Type: "buried", Height: activation, Active: height >= activation,
+		}
 	}
+	forks := map[string]*btcjson.UnifiedSoftFork{
+		"bip34": buried(rules.BIP0034Height),
+		"bip65": buried(rules.BIP0065Height),
+		"bip66": buried(rules.BIP0066Height),
+	}
+	chainInfo.UnifiedSoftForks = &btcjson.UnifiedSoftForks{SoftForks: forks}
 
 	// Finally, query the BIP0009 version bits state for all currently
 	// defined BIP0009 soft-fork deployments.
@@ -1350,12 +1331,18 @@ func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan str
 		if ender, ok := deploymentDetails.DeploymentEnder.(*chaincfg.MedianTimeDeploymentEnder); ok {
 			endTime = ender.EndTime().Unix()
 		}
-		chainInfo.SoftForks.Bip9SoftForks[forkName] = &btcjson.Bip9SoftForkDescription{
+		description := &btcjson.Bip9SoftForkDescription{
 			Status:              strings.ToLower(statusString),
 			Bit:                 deploymentDetails.BitNumber,
 			StartTime2:          startTime,
 			Timeout:             endTime,
 			MinActivationHeight: int32(deploymentDetails.MinActivationHeight),
+		}
+		chainInfo.Bip9SoftForks[forkName] = description
+		forks[forkName] = &btcjson.UnifiedSoftFork{
+			Type:                    "bip9",
+			Active:                  deploymentStatus == blockchain.ThresholdActive,
+			BIP9SoftForkDescription: description,
 		}
 	}
 
@@ -2263,12 +2250,7 @@ func handleGetChainTips(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 
 	ret := make([]btcjson.GetChainTipsResult, 0, len(chainTips))
 	for _, chainTip := range chainTips {
-		ret = append(ret, struct {
-			Height    int32  "json:\"height\""
-			Hash      string "json:\"hash\""
-			BranchLen int32  "json:\"branchlen\""
-			Status    string "json:\"status\""
-		}{
+		ret = append(ret, btcjson.GetChainTipsResult{
 			Height:    chainTip.Height,
 			Hash:      chainTip.BlockHash.String(),
 			BranchLen: chainTip.BranchLen,

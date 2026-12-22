@@ -11,11 +11,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -37,23 +40,20 @@ type notificationState struct {
 	notifyNewTxVerbose bool
 	notifyReceived     map[string]struct{}
 	notifySpent        map[btcjson.OutPoint]struct{}
+
+	// A non-nil map distinguishes a deliberately empty filter from a
+	// connection on which no filter has ever been loaded.
+	filterAddresses map[string]struct{}
+	filterOutPoints map[btcjson.OutPoint]struct{}
 }
 
 // Copy returns a deep copy of the receiver.
 func (s *notificationState) Copy() *notificationState {
-	var stateCopy notificationState
-	stateCopy.notifyBlocks = s.notifyBlocks
-	stateCopy.notifyNewTx = s.notifyNewTx
-	stateCopy.notifyNewTxVerbose = s.notifyNewTxVerbose
-	stateCopy.notifyReceived = make(map[string]struct{})
-	for addr := range s.notifyReceived {
-		stateCopy.notifyReceived[addr] = struct{}{}
-	}
-	stateCopy.notifySpent = make(map[btcjson.OutPoint]struct{})
-	for op := range s.notifySpent {
-		stateCopy.notifySpent[op] = struct{}{}
-	}
-
+	stateCopy := *s
+	stateCopy.notifyReceived = maps.Clone(s.notifyReceived)
+	stateCopy.notifySpent = maps.Clone(s.notifySpent)
+	stateCopy.filterAddresses = maps.Clone(s.filterAddresses)
+	stateCopy.filterOutPoints = maps.Clone(s.filterOutPoints)
 	return &stateCopy
 }
 
@@ -63,6 +63,76 @@ func newNotificationState() *notificationState {
 		notifyReceived: make(map[string]struct{}),
 		notifySpent:    make(map[btcjson.OutPoint]struct{}),
 	}
+}
+
+// subscriptionChange snapshots only the fields needed to restore subscriptions.
+// SendCmd callers may reuse their inputs before the server replies. Apply the
+// change only on a successful reply, with the notification state lock held.
+func subscriptionChange(cmd any) func(*notificationState) {
+	switch v := cmd.(type) {
+	case *btcjson.LoadTxFilterCmd:
+		reload := v.Reload
+		addrs := slices.Clone(v.Addresses)
+		points := slices.Clone(v.OutPoints)
+		return func(s *notificationState) {
+			if reload || s.filterAddresses == nil {
+				s.filterAddresses = make(map[string]struct{})
+				s.filterOutPoints = make(map[btcjson.OutPoint]struct{})
+			}
+			for _, addr := range addrs {
+				s.filterAddresses[addr] = struct{}{}
+			}
+			for _, op := range points {
+				s.filterOutPoints[op] = struct{}{}
+			}
+		}
+
+	case *btcjson.NotifyBlocksCmd:
+		return func(s *notificationState) { s.notifyBlocks = true }
+	case *btcjson.StopNotifyBlocksCmd:
+		return func(s *notificationState) { s.notifyBlocks = false }
+
+	case *btcjson.NotifyNewTransactionsCmd:
+		verbose := v.Verbose != nil && *v.Verbose
+		return func(s *notificationState) {
+			s.notifyNewTx, s.notifyNewTxVerbose = true, verbose
+		}
+	case *btcjson.StopNotifyNewTransactionsCmd:
+		return func(s *notificationState) {
+			s.notifyNewTx, s.notifyNewTxVerbose = false, false
+		}
+
+	case *btcjson.NotifySpentCmd:
+		points := slices.Clone(v.OutPoints)
+		return func(s *notificationState) {
+			for _, op := range points {
+				s.notifySpent[op] = struct{}{}
+			}
+		}
+	case *btcjson.StopNotifySpentCmd:
+		points := slices.Clone(v.OutPoints)
+		return func(s *notificationState) {
+			for _, op := range points {
+				delete(s.notifySpent, op)
+			}
+		}
+
+	case *btcjson.NotifyReceivedCmd:
+		addrs := slices.Clone(v.Addresses)
+		return func(s *notificationState) {
+			for _, addr := range addrs {
+				s.notifyReceived[addr] = struct{}{}
+			}
+		}
+	case *btcjson.StopNotifyReceivedCmd:
+		addrs := slices.Clone(v.Addresses)
+		return func(s *notificationState) {
+			for _, addr := range addrs {
+				delete(s.notifyReceived, addr)
+			}
+		}
+	}
+	return nil
 }
 
 // newNilFutureResult returns a new future result channel that already has the
@@ -284,7 +354,7 @@ func (c *Client) handleNotification(ntfn *rawNotification) {
 		}
 
 		blockHeight, blockHeader, err :=
-			parseFilteredBlockDisconnectedParams(ntfn.Params)
+			parseFilteredBlockHeader(ntfn.Params)
 		if err != nil {
 			log.Warnf("Received invalid filtered block "+
 				"disconnected notification: %v", err)
@@ -525,7 +595,7 @@ func parseChainNtfnParams(params []json.RawMessage) (*chainhash.Hash,
 	}
 
 	// Create hash from block hash string.
-	blockHash, err := chainhash.NewHashFromStr(blockHashStr)
+	blockHash, err := decodeChainHash(blockHashStr)
 	if err != nil {
 		return nil, 0, time.Time{}, err
 	}
@@ -548,26 +618,10 @@ func parseFilteredBlockConnectedParams(params []json.RawMessage) (int32,
 		return 0, nil, nil, wrongNumParams(len(params))
 	}
 
-	// Unmarshal first parameter as an integer.
-	var blockHeight int32
-	err := unmarshalRequiredParam(params[0], &blockHeight)
+	blockHeight, blockHeader, err := parseFilteredBlockHeader(params)
 	if err != nil {
 		return 0, nil, nil, err
 	}
-
-	// Unmarshal second parameter as a slice of bytes.
-	blockHeaderBytes, err := parseHexParam(params[1])
-	if err != nil {
-		return 0, nil, nil, err
-	}
-
-	// Deserialize block header from slice of bytes.
-	var blockHeader wire.BlockHeader
-	err = blockHeader.Deserialize(bytes.NewReader(blockHeaderBytes))
-	if err != nil {
-		return 0, nil, nil, err
-	}
-
 	// Unmarshal third parameter as a slice of hex-encoded strings.
 	var hexTransactions []string
 	err = json.Unmarshal(params[2], &hexTransactions)
@@ -583,47 +637,35 @@ func parseFilteredBlockConnectedParams(params []json.RawMessage) (int32,
 			return 0, nil, nil, err
 		}
 
-		transactions[i], err = btcutil.NewTxFromBytes(transaction)
+		tx, err := rpcwire.DecodeTx(transaction)
 		if err != nil {
 			return 0, nil, nil, err
 		}
+		transactions[i] = btcutil.NewTx(tx)
 	}
 
-	return blockHeight, &blockHeader, transactions, nil
+	return blockHeight, blockHeader, transactions, nil
 }
 
-// parseFilteredBlockDisconnectedParams parses out the parameters included in a
-// filteredblockdisconnected notification.
-//
-// NOTE: This is a btcd extension ported from github.com/decred/dcrrpcclient
-// and requires a websocket connection.
-func parseFilteredBlockDisconnectedParams(params []json.RawMessage) (int32,
-	*wire.BlockHeader, error) {
+// Both filtered block notifications start with a height and an exact
+// length serialized header. A connection also carries matching transactions.
+func parseFilteredBlockHeader(params []json.RawMessage) (int32, *wire.BlockHeader, error) {
 	if len(params) < 2 {
 		return 0, nil, wrongNumParams(len(params))
 	}
-
-	// Unmarshal first parameter as an integer.
-	var blockHeight int32
-	err := unmarshalRequiredParam(params[0], &blockHeight)
-	if err != nil {
+	var height int32
+	if err := unmarshalRequiredParam(params[0], &height); err != nil {
 		return 0, nil, err
 	}
-
-	// Unmarshal second parameter as a slice of bytes.
-	blockHeaderBytes, err := parseHexParam(params[1])
-	if err != nil {
+	var value string
+	if err := unmarshalRequiredParam(params[1], &value); err != nil {
 		return 0, nil, err
 	}
-
-	// Deserialize block header from slice of bytes.
-	var blockHeader wire.BlockHeader
-	err = blockHeader.Deserialize(bytes.NewReader(blockHeaderBytes))
-	if err != nil {
+	var header wire.BlockHeader
+	if err := decodeBlockHeader(value, &header); err != nil {
 		return 0, nil, err
 	}
-
-	return blockHeight, &blockHeader, nil
+	return height, &header, nil
 }
 
 func parseHexParam(param json.RawMessage) ([]byte, error) {
@@ -666,9 +708,13 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 	// JSON object.
 	var block *btcjson.BlockDetails
 	if len(params) > 1 {
-		err = json.Unmarshal(params[1], &block)
-		if err != nil {
+		if err := json.Unmarshal(params[1], &block); err != nil {
 			return nil, nil, err
+		}
+		if block != nil {
+			if _, err := decodeChainHash(block.Hash); err != nil {
+				return nil, nil, fmt.Errorf("transaction block hash: %w", err)
+			}
 		}
 	}
 
@@ -677,8 +723,7 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 	if err != nil {
 		return nil, nil, err
 	}
-	var msgTx wire.MsgTx
-	err = msgTx.Deserialize(bytes.NewReader(serializedTx))
+	msgTx, err := rpcwire.DecodeTx(serializedTx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -686,7 +731,7 @@ func parseChainTxNtfnParams(params []json.RawMessage) (*btcutil.Tx,
 	// TODO: Change recvtx and redeemingtx callback signatures to use
 	// nicer types for details about the block (block hash as a
 	// chainhash.Hash, block time as a time.Time, etc.).
-	return btcutil.NewTx(&msgTx), block, nil
+	return btcutil.NewTx(msgTx), block, nil
 }
 
 // parseTxAcceptedNtfnParams parses out the transaction hash and total amount
@@ -713,13 +758,13 @@ func parseTxAcceptedNtfnParams(params []json.RawMessage) (*chainhash.Hash,
 	}
 
 	// Bounds check amount.
-	amt, err := btcutil.NewAmount(famt)
+	amt, err := rpcAmount(famt)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	// Decode string encoding of transaction sha.
-	txHash, err := chainhash.NewHashFromStr(txHashStr)
+	txHash, err := decodeChainHash(txHashStr)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -743,9 +788,9 @@ func parseTxAcceptedVerboseNtfnParams(params []json.RawMessage) (*btcjson.TxRawR
 		return nil, err
 	}
 
-	// TODO: change txacceptedverbose notification callbacks to use nicer
-	// types for all details about the transaction (i.e. decoding hashes
-	// from their string encoding).
+	if err := checkTxDetails(&rawTx, ""); err != nil {
+		return nil, err
+	}
 	return &rawTx, nil
 }
 
@@ -790,7 +835,7 @@ func parseAccountBalanceNtfnParams(params []json.RawMessage) (account string,
 	}
 
 	// Bounds check amount.
-	bal, err := btcutil.NewAmount(fbal)
+	bal, err := rpcAmount(fbal)
 	if err != nil {
 		return "", 0, false, err
 	}
@@ -873,32 +918,16 @@ func (r FutureNotifySpentResult) Receive() error {
 	return err
 }
 
-// notifySpentInternal is the same as notifySpentAsync except it accepts
-// the converted outpoints as a parameter so the client can more efficiently
-// recreate the previous notification state on reconnect.
-func (c *Client) notifySpentInternal(outpoints []btcjson.OutPoint) FutureNotifySpentResult {
-	// Not supported in HTTP POST mode.
-	if c.config.HTTPPostMode {
-		return newFutureError(ErrWebsocketsRequired)
+// notificationOutpoints validates every pointer before queueing a request.
+func notificationOutpoints(outpoints []*wire.OutPoint) ([]btcjson.OutPoint, error) {
+	ops := make([]btcjson.OutPoint, len(outpoints))
+	for i, op := range outpoints {
+		if op == nil {
+			return nil, fmt.Errorf("%w: missing outpoint %d", ErrInvalidParam, i)
+		}
+		ops[i] = btcjson.OutPoint{Hash: op.Hash.String(), Index: op.Index}
 	}
-
-	// Ignore the notification if the client is not interested in
-	// notifications.
-	if c.ntfnHandlers == nil {
-		return newNilFutureResult()
-	}
-
-	cmd := btcjson.NewNotifySpentCmd(outpoints)
-	return c.SendCmd(cmd)
-}
-
-// newOutPointFromWire constructs the btcjson representation of a transaction
-// outpoint from the wire type.
-func newOutPointFromWire(op *wire.OutPoint) btcjson.OutPoint {
-	return btcjson.OutPoint{
-		Hash:  op.Hash.String(),
-		Index: op.Index,
-	}
+	return ops, nil
 }
 
 // NotifySpentAsync returns an instance of a type that can be used to get the
@@ -922,9 +951,9 @@ func (c *Client) NotifySpentAsync(outpoints []*wire.OutPoint) FutureNotifySpentR
 		return newNilFutureResult()
 	}
 
-	ops := make([]btcjson.OutPoint, 0, len(outpoints))
-	for _, outpoint := range outpoints {
-		ops = append(ops, newOutPointFromWire(outpoint))
+	ops, err := notificationOutpoints(outpoints)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewNotifySpentCmd(ops)
 	return c.SendCmd(cmd)
@@ -1008,26 +1037,6 @@ func (r FutureNotifyReceivedResult) Receive() error {
 	return err
 }
 
-// notifyReceivedInternal is the same as notifyReceivedAsync except it accepts
-// the converted addresses as a parameter so the client can more efficiently
-// recreate the previous notification state on reconnect.
-func (c *Client) notifyReceivedInternal(addresses []string) FutureNotifyReceivedResult {
-	// Not supported in HTTP POST mode.
-	if c.config.HTTPPostMode {
-		return newFutureError(ErrWebsocketsRequired)
-	}
-
-	// Ignore the notification if the client is not interested in
-	// notifications.
-	if c.ntfnHandlers == nil {
-		return newNilFutureResult()
-	}
-
-	// Convert addresses to strings.
-	cmd := btcjson.NewNotifyReceivedCmd(addresses)
-	return c.SendCmd(cmd)
-}
-
 // NotifyReceivedAsync returns an instance of a type that can be used to get the
 // result of the RPC at some future time by invoking the Receive function on
 // the returned instance.
@@ -1049,10 +1058,9 @@ func (c *Client) NotifyReceivedAsync(addresses []btcutil.Address) FutureNotifyRe
 		return newNilFutureResult()
 	}
 
-	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return newFutureError(err)
 	}
 	cmd := btcjson.NewNotifyReceivedCmd(addrs)
 	return c.SendCmd(cmd)
@@ -1113,6 +1121,12 @@ func (c *Client) RescanAsync(startBlock *chainhash.Hash,
 	addresses []btcutil.Address,
 	outpoints []*wire.OutPoint) FutureRescanResult {
 
+	return c.rescanAsync(startBlock, addresses, outpoints, nil)
+}
+
+func (c *Client) rescanAsync(startBlock *chainhash.Hash, addresses []btcutil.Address,
+	outpoints []*wire.OutPoint, endBlock *string) FutureRescanResult {
+
 	// Not supported in HTTP POST mode.
 	if c.config.HTTPPostMode {
 		return newFutureError(ErrWebsocketsRequired)
@@ -1124,26 +1138,19 @@ func (c *Client) RescanAsync(startBlock *chainhash.Hash,
 		return newNilFutureResult()
 	}
 
-	// Convert block hashes to strings.
-	var startBlockHashStr string
+	var start string
 	if startBlock != nil {
-		startBlockHashStr = startBlock.String()
+		start = startBlock.String()
 	}
-
-	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
+	addrs, err := addressStrings(addresses, btcutil.Address.String)
+	if err != nil {
+		return newFutureError(err)
 	}
-
-	// Convert outpoints.
-	ops := make([]btcjson.OutPoint, 0, len(outpoints))
-	for _, op := range outpoints {
-		ops = append(ops, newOutPointFromWire(op))
+	ops, err := notificationOutpoints(outpoints)
+	if err != nil {
+		return newFutureError(err)
 	}
-
-	cmd := btcjson.NewRescanCmd(startBlockHashStr, addrs, ops, nil)
-	return c.SendCmd(cmd)
+	return c.SendCmd(btcjson.NewRescanCmd(start, addrs, ops, endBlock))
 }
 
 // Rescan rescans the block chain starting from the provided starting block to
@@ -1194,41 +1201,12 @@ func (c *Client) RescanEndBlockAsync(startBlock *chainhash.Hash,
 	addresses []btcutil.Address, outpoints []*wire.OutPoint,
 	endBlock *chainhash.Hash) FutureRescanResult {
 
-	// Not supported in HTTP POST mode.
-	if c.config.HTTPPostMode {
-		return newFutureError(ErrWebsocketsRequired)
-	}
-
-	// Ignore the notification if the client is not interested in
-	// notifications.
-	if c.ntfnHandlers == nil {
-		return newNilFutureResult()
-	}
-
-	// Convert block hashes to strings.
-	var startBlockHashStr, endBlockHashStr string
-	if startBlock != nil {
-		startBlockHashStr = startBlock.String()
-	}
+	// Preserve the legacy explicit empty end hash for a nil bound.
+	var end string
 	if endBlock != nil {
-		endBlockHashStr = endBlock.String()
+		end = endBlock.String()
 	}
-
-	// Convert addresses to strings.
-	addrs := make([]string, 0, len(addresses))
-	for _, addr := range addresses {
-		addrs = append(addrs, addr.String())
-	}
-
-	// Convert outpoints.
-	ops := make([]btcjson.OutPoint, 0, len(outpoints))
-	for _, op := range outpoints {
-		ops = append(ops, newOutPointFromWire(op))
-	}
-
-	cmd := btcjson.NewRescanCmd(startBlockHashStr, addrs, ops,
-		&endBlockHashStr)
-	return c.SendCmd(cmd)
+	return c.rescanAsync(startBlock, addresses, outpoints, &end)
 }
 
 // RescanEndHeight rescans the block chain starting from the provided starting
@@ -1288,9 +1266,12 @@ func (r FutureLoadTxFilterResult) Receive() error {
 func (c *Client) LoadTxFilterAsync(reload bool, addresses []btcutil.Address,
 	outPoints []wire.OutPoint) FutureLoadTxFilterResult {
 
-	addrStrs := make([]string, len(addresses))
-	for i, a := range addresses {
-		addrStrs[i] = a.EncodeAddress()
+	if c.config.HTTPPostMode {
+		return newFutureError(ErrWebsocketsRequired)
+	}
+	addrStrs, err := addressStrings(addresses, btcutil.Address.EncodeAddress)
+	if err != nil {
+		return newFutureError(err)
 	}
 	outPointObjects := make([]btcjson.OutPoint, len(outPoints))
 	for i := range outPoints {
