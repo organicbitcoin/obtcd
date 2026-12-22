@@ -14,6 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/addrmgr"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 // naTest is used to describe a test to be performed against the NetAddressKey
@@ -206,18 +207,13 @@ func TestAddLocalAddress(t *testing.T) {
 			true,
 		},
 	}
-	amgr := addrmgr.New("testaddlocaladdress", nil)
-	for x, test := range tests {
-		result := amgr.AddLocalAddress(&test.address, test.priority)
-		if result == nil && !test.valid {
-			t.Errorf("TestAddLocalAddress test #%d failed: %s should have "+
-				"been accepted", x, test.address.Addr.String())
-			continue
-		}
-		if result != nil && test.valid {
-			t.Errorf("TestAddLocalAddress test #%d failed: %s should not have "+
-				"been accepted", x, test.address.Addr.String())
-			continue
+	amgr := addrmgr.New(t.TempDir(), nil)
+	for _, test := range tests {
+		err := amgr.AddLocalAddress(&test.address, test.priority)
+		if test.valid {
+			require.NoError(t, err, test.address.Addr.String())
+		} else {
+			require.ErrorContains(t, err, "not routable", test.address.Addr.String())
 		}
 	}
 }
@@ -245,23 +241,31 @@ func TestAttempt(t *testing.T) {
 }
 
 func TestConnected(t *testing.T) {
-	n := addrmgr.New("testconnected", lookupFunc)
+	n := addrmgr.New(t.TempDir(), nil)
+	// Seed the actual manager with a stale address. Editing the
+	// snapshot returned by NetAddress cannot age the stored record.
+	old := time.Now().Add(-time.Hour)
+	addr := wire.NetAddressV2FromBytes(old, wire.SFNodeNetwork, net.ParseIP(someIP), 8333)
+	n.Connected(addr)
+	require.Zero(t, n.NumAddresses(), "unknown address must stay unknown")
+	n.AddAddress(addr, addr)
+	known := n.GetAddress()
+	require.NotNil(t, known)
+	before := known.NetAddress()
+	require.Equal(t, old, before.Timestamp)
 
-	// Add a new address and get it
-	err := n.AddAddressByIP(someIP + ":8333")
-	if err != nil {
-		t.Fatalf("Adding address failed: %v", err)
-	}
-	ka := n.GetAddress()
-	na := ka.NetAddress()
-	// make it an hour ago
-	na.Timestamp = time.Unix(time.Now().Add(time.Hour*-1).Unix(), 0)
+	started := time.Now()
+	n.Connected(before)
+	updated := known.NetAddress()
+	require.False(t, updated.Timestamp.Before(started))
+	require.False(t, updated.Timestamp.After(time.Now()))
+	require.Equal(t, old, before.Timestamp)
+	require.Equal(t, addr.Services, updated.Services)
 
-	n.Connected(na)
-
-	if !ka.NetAddress().Timestamp.After(na.Timestamp) {
-		t.Errorf("Address should have a new timestamp, but does not")
-	}
+	// A recently seen address is not refreshed again, even if the
+	// caller still holds and passes the original stale snapshot.
+	n.Connected(before)
+	require.Equal(t, updated.Timestamp, known.NetAddress().Timestamp)
 }
 
 func TestNeedMoreAddresses(t *testing.T) {

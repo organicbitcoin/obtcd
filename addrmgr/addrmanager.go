@@ -693,7 +693,7 @@ func (a *AddrManager) Attempt(addr *wire.NetAddressV2) {
 	ka.mtx.Unlock()
 }
 
-// Connected Marks the given address as currently connected and working at the
+// Connected marks the given address as currently connected and working at the
 // current time.  The address must already be known to AddrManager else it will
 // be ignored.
 func (a *AddrManager) Connected(addr *wire.NetAddressV2) {
@@ -711,7 +711,7 @@ func (a *AddrManager) Connected(addr *wire.NetAddressV2) {
 	if now.After(ka.na.Timestamp.Add(time.Minute * 20)) {
 		// ka.na is immutable, so replace it.
 		naCopy := *ka.na
-		naCopy.Timestamp = time.Now()
+		naCopy.Timestamp = now
 		ka.mtx.Lock()
 		ka.na = &naCopy
 		ka.mtx.Unlock()
