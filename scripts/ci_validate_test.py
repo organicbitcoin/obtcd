@@ -370,6 +370,33 @@ func TestB(t *testing.T) {}
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("extra", run.stdout)
 
+    def test_native_package_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="native tests ") as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            for package in ("store", "store/data", "sync", "other"):
+                base = root / package
+                base.mkdir()
+                (base / "test_test.go").write_text(
+                    'package example\nimport "testing"\nfunc TestRead(t *testing.T) {}\n'
+                )
+            options = ("--check-packages", "./store/...", "./sync", "--require", "TestRead")
+            events = [self.event("pass", "TestRead", "sample/" + path)
+                      for path in ("store", "store/data", "sync")]
+            run, summary = self.invoke(events, *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 3 top-level tests", summary)
+            for partial in (events[1:], events + events[:1],
+                            events + [self.event("pass", "TestRead", "sample/other")]):
+                run, summary = self.invoke(partial, *options, cwd=temp)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertNotIn("Verified", summary)
+            (root / "empty").mkdir()
+            (root / "empty" / "doc.go").write_text("package empty\n")
+            run, _ = self.invoke(events, "--check-packages", "./empty", cwd=temp)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertIn("No tests listed for", run.stdout)
+
     def test_matching_internal_and_external_test_names(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

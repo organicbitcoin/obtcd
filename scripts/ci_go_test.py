@@ -92,6 +92,8 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--check-modules", choices=("cover", "race"),
                        help="verify every selected top-level test in every Go module")
+    scope.add_argument("--check-packages", nargs="+", metavar="PACKAGE",
+                       help="verify all default tests in the given packages on this host")
     scope.add_argument("--check-tag", metavar="TAG",
                        help="require tests in every package that gains tests under TAG")
     scope.add_argument("--run-tag", metavar="TAG",
@@ -164,6 +166,11 @@ def main():
             if not tests:
                 empty.append(directory)
             expected.update(tests)
+    if args.check_packages:
+        expected.update(listed_tests(".", args.check_packages))
+        if not expected:
+            print("No tests listed for", *args.check_packages, file=sys.stderr)
+            return 1
     if args.check_tag:
         selected = dict(tagged_packages(args.check_tag))
         if not selected:
@@ -177,7 +184,8 @@ def main():
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
-    unexpected = observed - expected if args.check_modules or args.check_tag else Counter()
+    verifying = args.check_modules or args.check_tag or args.check_packages
+    unexpected = observed - expected if verifying else Counter()
     for directory, package, name in sorted(unexpected):
         print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
     if expected and not omitted and not unexpected:
