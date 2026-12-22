@@ -207,3 +207,44 @@ func TestStartStopConcurrent(t *testing.T) {
 	require.False(t, sm.IsCurrent())
 	require.Zero(t, sm.SyncPeerID())
 }
+
+// A caller that does not need completion can omit the channel. A later
+// request must still reach the handler, and cancellation must never wait
+// on a nil receiver.
+func TestOptionalPeerCompletions(t *testing.T) {
+	for _, stage := range []string{"running", "before start", "after stop"} {
+		for _, kind := range []string{"tx", "block"} {
+			t.Run(stage+"/"+kind, func(t *testing.T) {
+				sm := shutdownTestManager(t, 2)
+				finished := make(chan error, 1)
+				go func() {
+					switch stage {
+					case "running":
+						sm.Start()
+					case "after stop":
+						if err := sm.Stop(); err != nil {
+							finished <- err
+							return
+						}
+					}
+					// The unknown peer paths still complete every message.
+					if kind == "tx" {
+						sm.QueueTx(nil, nil, nil)
+					} else {
+						sm.QueueBlock(nil, nil, nil)
+					}
+					if stage == "running" {
+						sm.SyncPeerID()
+					}
+					finished <- sm.Stop()
+				}()
+				select {
+				case err := <-finished:
+					require.NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("omitted completion blocked sync work")
+				}
+			})
+		}
+	}
+}

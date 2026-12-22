@@ -1479,11 +1479,11 @@ out:
 
 			case *txMsg:
 				sm.handleTxMsg(msg)
-				msg.reply <- struct{}{}
+				signalProcessed(msg.reply)
 
 			case *blockMsg:
 				sm.handleBlockMsg(msg)
-				msg.reply <- struct{}{}
+				signalProcessed(msg.reply)
 
 			case *invMsg:
 				sm.handleInvMsg(msg)
@@ -1665,14 +1665,21 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 // ErrShutdown reports that a block could not be processed before shutdown.
 var ErrShutdown = errors.New("sync manager shutting down")
 
+// signalProcessed acknowledges a peer message if completion was requested.
+func signalProcessed(done chan<- struct{}) {
+	if done != nil {
+		done <- struct{}{}
+	}
+}
+
 // cancelQueued completes requests which will never reach the handler.
 // Only the receiver of a queued message owns its reply.
 func cancelQueued(m interface{}) {
 	switch msg := m.(type) {
 	case *txMsg:
-		msg.reply <- struct{}{}
+		signalProcessed(msg.reply)
 	case *blockMsg:
-		msg.reply <- struct{}{}
+		signalProcessed(msg.reply)
 	case getSyncPeerMsg:
 		msg.reply <- 0
 	case processBlockMsg:
@@ -1707,16 +1714,18 @@ func (sm *SyncManager) NewPeer(peer *peerpkg.Peer) {
 
 // QueueTx adds the passed transaction message and peer to the block handling
 // queue. Responds to the done channel argument after the tx message is
-// processed. Supply a buffered done channel or a waiting receiver so
-// completion can also be delivered immediately during shutdown.
+// processed. Pass nil to omit the notification. Otherwise supply a
+// buffered channel or a waiting receiver so completion can also be
+// delivered immediately during shutdown.
 func (sm *SyncManager) QueueTx(tx *btcutil.Tx, peer *peerpkg.Peer, done chan struct{}) {
 	sm.enqueue(&txMsg{tx: tx, peer: peer, reply: done})
 }
 
 // QueueBlock adds the passed block message and peer to the block handling
 // queue. Responds to the done channel argument after the block message is
-// processed. Supply a buffered done channel or a waiting receiver so
-// completion can also be delivered immediately during shutdown.
+// processed. Pass nil to omit the notification. Otherwise supply a
+// buffered channel or a waiting receiver so completion can also be
+// delivered immediately during shutdown.
 func (sm *SyncManager) QueueBlock(block *btcutil.Block, peer *peerpkg.Peer, done chan struct{}) {
 	sm.enqueue(&blockMsg{block: block, peer: peer, reply: done})
 }
