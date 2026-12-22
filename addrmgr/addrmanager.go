@@ -488,8 +488,9 @@ func (a *AddrManager) AddressCache() []*wire.NetAddressV2 {
 	return selected
 }
 
-// sampleAddresses uses reservoir sampling to limit the temporary storage
-// to the response size. Indexed addresses are immutable once published.
+// sampleAddresses picks a uniform subset of the index while holding the
+// read lock. One bit per entry and at most getAddrMax draws suffice.
+// Indexed addresses are immutable once published.
 func (a *AddrManager) sampleAddresses() []*wire.NetAddressV2 {
 	a.mtx.RLock()
 	defer a.mtx.RUnlock()
@@ -498,13 +499,26 @@ func (a *AddrManager) sampleAddresses() []*wire.NetAddressV2 {
 	if n == 0 {
 		return nil
 	}
-	selected := make([]*wire.NetAddressV2, n)
+	total := len(a.addrIndex)
+	// Floyd's sampling algorithm chooses n distinct map iteration
+	// positions with one random draw per position.
+	chosen := make([]uint64, (total+63)/64)
+	has := func(i int) bool {
+		return chosen[i/64]&(uint64(1)<<(i%64)) != 0
+	}
+	for i := total - n; i < total; i++ {
+		j := randv2.IntN(i + 1)
+		if has(j) {
+			j = i
+		}
+		chosen[j/64] |= uint64(1) << (j % 64)
+	}
+
+	selected := make([]*wire.NetAddressV2, 0, n)
 	i := 0
 	for _, ka := range a.addrIndex {
-		if i < n {
-			selected[i] = ka.na
-		} else if j := randv2.IntN(i + 1); j < n {
-			selected[j] = ka.na
+		if has(i) {
+			selected = append(selected, ka.na)
 		}
 		i++
 	}

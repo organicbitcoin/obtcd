@@ -117,3 +117,26 @@ func TestConcurrentAddressSamples(t *testing.T) {
 		require.Equal(t, wire.SFNodeWitness, got.Services)
 	}
 }
+
+func TestAddressSampleWordBoundaries(t *testing.T) {
+	a := New(t.TempDir(), nil)
+	now := time.Now().Truncate(time.Second)
+	for _, total := range []int{1, 4, 5, 63, 64, 65, 127, 128, 129, 1024, 1025} {
+		for i := len(a.addrIndex); i < total; i++ {
+			na := bucketAddress(i, now)
+			a.addrIndex[NetAddressKey(na)] = &KnownAddress{na: na}
+		}
+		for range 10 {
+			got := a.AddressCache()
+			require.Len(t, got, total*getAddrPercent/100)
+			seen := make(map[string]bool, len(got))
+			for _, na := range got {
+				key := NetAddressKey(na)
+				if seen[key] || a.addrIndex[key] == nil {
+					t.Fatalf("invalid sample for %d addresses, key %q", total, key)
+				}
+				seen[key] = true
+			}
+		}
+	}
+}
