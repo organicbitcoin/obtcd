@@ -14,7 +14,7 @@ help_scripts=(
 )
 
 # bash -n takes a single script. Further arguments become $1, $2, etc.
-for script in scripts/devnet-up.sh scripts/ci-validate.sh "${help_scripts[@]}" \
+for script in scripts/devnet-up.sh scripts/ci-validate.sh scripts/check_native_storage.sh "${help_scripts[@]}" \
     scripts/validation/run_tool.sh scripts/validation/devnet_replay_audit.sh \
     scripts/validation/devnet_sim_smoke.sh; do
     echo "Checking $script"

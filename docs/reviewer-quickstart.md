@@ -131,11 +131,13 @@ files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
 in the plain run.
 
-The **Build Matrix** also exercises native disk space errors, prune
-recovery and metadata flush retries on Linux, Windows and macOS. Each
-runner must report a pass for all three tests. The local workflow script
-runs these checks on the host and cross-compiles the node and CLI for
-all target platforms.
+The **Build Matrix** runs the default tests in `./database/...`,
+`./mempool` and `./netsync` on Linux, Windows and macOS. Each runner
+checks the results against its own Go test list. This covers native
+disk errors, prune recovery, interrupted writes and sync retries. Run
+`bash scripts/check_native_storage.sh` to repeat the checks on your
+host. The local workflow also cross-compiles the node and CLI for all
+target platforms.
 
 The **Unit coverage** job reports per-module and total statement coverage
 in the Actions summary. It counts each source range once across test

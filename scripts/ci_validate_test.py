@@ -60,7 +60,8 @@ class RunnerTests(unittest.TestCase):
             self.install(self.bin / name, TOOL)
         for name in SCRIPT_PATHS:
             self.install(self.scripts / name, "#!/usr/bin/env bash\nexit 0\n")
-        for name in ("ci-validate.sh", "for_each_go_module.sh", "check_script_entrypoints.sh"):
+        for name in ("ci-validate.sh", "for_each_go_module.sh", "check_script_entrypoints.sh",
+                     "check_native_storage.sh"):
             shutil.copy(ROOT / "scripts" / name, self.scripts)
         for module in (".", "btcec", "btcutil", "btcutil/psbt", "chaincfg/chainhash",
                        "scripts/validation", "v2transport"):
@@ -118,17 +119,19 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(calls.count(f"/{binary}-{target} "), 1, calls)
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
-        checks = "TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure"
-        self.assertIn(checks, calls)
-        self.assertIn(checks, workflow_text)
-        required = " ".join("--require " + name for name in checks.split("|"))
-        self.assertIn(required, calls)
-        self.assertIn(required, workflow_text)
+        self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
+        packages = "./database/... ./mempool ./netsync"
+        self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
+        self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
+        for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
+                     "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
+                     "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit"):
+            self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
 
     def test_native_storage_checks_are_required(self):
-        for fail in ("go test -json -count=1 -timeout=5m -run",
-                     "python3 -u scripts/ci_go_test.py --require TestStorageCapacityErrors"):
+        for fail in ("go test -mod=readonly -json -count=1 -timeout=10m",
+                     "python3 -u scripts/ci_go_test.py --check-packages"):
             with self.subTest(fail=fail):
                 run = self.invoke(fail)
                 self.assertNotEqual(run.returncode, 0)
