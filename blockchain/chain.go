@@ -208,6 +208,20 @@ func (b *BlockChain) HaveBlock(hash *chainhash.Hash) (bool, error) {
 	return exists || b.IsKnownOrphan(hash), nil
 }
 
+// NeedsBlock reports whether a download or import should submit this block
+// to ProcessBlock. Unlike HaveBlock, it accounts for interrupted connections
+// whose data is already on disk. This function is safe for concurrent access.
+func (b *BlockChain) NeedsBlock(hash *chainhash.Hash) (bool, error) {
+	b.chainLock.RLock()
+	defer b.chainLock.RUnlock()
+
+	have, err := b.HaveBlock(hash)
+	if err != nil {
+		return false, err
+	}
+	return !have || b.pendingBlock(hash) != nil, nil
+}
+
 // IsKnownOrphan returns whether the passed hash is currently a known orphan.
 // Keep in mind that only a limited number of orphans are held onto for a
 // limited amount of time, so this function must not be used as an absolute
