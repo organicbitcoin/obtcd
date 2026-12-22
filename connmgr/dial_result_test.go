@@ -58,3 +58,38 @@ func TestIncompleteDialResult(t *testing.T) {
 		})
 	}
 }
+
+type failedClose struct {
+	trackedConn
+	err error
+}
+
+func (c *failedClose) Close() error {
+	c.closes.Add(1)
+	return c.err
+}
+
+func TestConnectionCloseErrors(t *testing.T) {
+	for _, failure := range []error{net.ErrClosed, errors.New("close failed")} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			socket := &failedClose{err: failure}
+			connected := make(chan *ConnReq, 1)
+			disconnected := make(chan ConnState, 1)
+			cm, err := New(&Config{
+				Dial:            func(net.Addr) (net.Conn, error) { return socket, nil },
+				OnConnection:    func(c *ConnReq, _ net.Conn) { connected <- c },
+				OnDisconnection: func(c *ConnReq) { disconnected <- c.State() },
+			})
+			require.NoError(t, err)
+			cm.Start()
+			t.Cleanup(func() { cm.Stop(); cm.Wait() })
+			c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18565"}}
+			cm.Connect(c)
+			require.Same(t, c, waitForConnEvent(t, connected))
+			cm.Remove(c.ID())
+			require.Equal(t, ConnDisconnected, waitForConnEvent(t, disconnected))
+			require.Equal(t, int32(1), socket.closes.Load())
+			require.Nil(t, c.conn)
+		})
+	}
+}

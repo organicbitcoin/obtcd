@@ -111,13 +111,22 @@ func (c *ConnReq) stopRetry() {
 	}
 }
 
+// closeSocket releases a socket even if delivery was canceled. A peer can
+// already have closed its side of an established connection.
+func closeSocket(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		log.Debugf("Closing connection: %v", err)
+	}
+}
+
 // closeConn releases an established connection. Only the connection
 // handler owns this field.
 func (c *ConnReq) closeConn() {
-	if c.conn != nil {
-		c.conn.Close()
-		c.conn = nil
-	}
+	closeSocket(c.conn)
+	c.conn = nil
 }
 
 // ID returns a unique identifier for the connection request.
@@ -390,10 +399,9 @@ out:
 			case handleConnected:
 				connReq := msg.c
 
-				if pending[connReq.id] != connReq || atomic.LoadInt32(&cm.stop) != 0 {
-					if msg.conn != nil {
-						msg.conn.Close()
-					}
+				id := connReq.ID()
+				if pending[id] != connReq || atomic.LoadInt32(&cm.stop) != 0 {
+					closeSocket(msg.conn)
 					log.Debugf("Ignoring connection for "+
 						"canceled connreq=%v", connReq)
 					continue
@@ -401,12 +409,12 @@ out:
 
 				connReq.updateState(ConnEstablished)
 				connReq.conn = msg.conn
-				conns[connReq.id] = connReq
+				conns[id] = connReq
 				log.Debugf("Connected to %v", connReq)
 				connReq.retryDelay = 0
 				cm.failedAttempts = 0
 
-				delete(pending, connReq.id)
+				delete(pending, id)
 
 				if cm.cfg.OnConnection != nil {
 					go cm.cfg.OnConnection(connReq, msg.conn)
@@ -465,7 +473,7 @@ out:
 			case handleFailed:
 				connReq := msg.c
 
-				if pending[connReq.id] != connReq {
+				if pending[connReq.ID()] != connReq {
 					log.Debugf("Ignoring connection for "+
 						"canceled conn req: %v", connReq)
 					continue
@@ -590,9 +598,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 	if err != nil {
 		// A dial adapter can fail during setup after opening its socket.
 		// Release it even if the request has already been canceled.
-		if conn != nil {
-			_ = conn.Close()
-		}
+		closeSocket(conn)
 		cm.reportFailure(c, err)
 		return
 	}
@@ -600,7 +606,7 @@ func (cm *ConnManager) Connect(c *ConnReq) {
 	select {
 	case cm.requests <- handleConnected{c, conn}:
 	case <-cm.quit:
-		_ = conn.Close()
+		closeSocket(conn)
 	}
 }
 
@@ -676,9 +682,7 @@ func (cm *ConnManager) listenHandler(listener net.Listener) {
 			err = errors.New("accept returned no connection")
 		}
 		if err != nil {
-			if conn != nil {
-				_ = conn.Close()
-			}
+			closeSocket(conn)
 			if atomic.LoadInt32(&cm.stop) != 0 || errors.Is(err, net.ErrClosed) {
 				break
 			}
@@ -701,7 +705,7 @@ func (cm *ConnManager) listenHandler(listener net.Listener) {
 		// A listener can complete an accept concurrently with Close.
 		// Do not hand a new socket to the caller during shutdown.
 		if atomic.LoadInt32(&cm.stop) != 0 {
-			_ = conn.Close()
+			closeSocket(conn)
 			break
 		}
 		go cm.cfg.OnAccept(conn)
@@ -756,9 +760,9 @@ func (cm *ConnManager) Stop() {
 	// Stop all the listeners.  There will not be any listeners if
 	// listening is disabled.
 	for _, listener := range cm.cfg.Listeners {
-		// Ignore the error since this is shutdown and there is no way
-		// to recover anyways.
-		_ = listener.Close()
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			log.Warnf("Closing listener: %v", err)
+		}
 	}
 
 	log.Trace("Connection manager stopped")
