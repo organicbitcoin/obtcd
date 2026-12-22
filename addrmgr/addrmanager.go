@@ -937,6 +937,12 @@ func getReachabilityFrom(localAddr, remoteAddr *wire.NetAddressV2) int {
 		return Default
 	}
 
+	// The onion address uses an IPv6 container for legacy encoding.
+	// It does not provide a native or tunneled IPv6 route.
+	if IsOnionCatTor(localLna) && !IsIPv4(remoteLna) {
+		return Default
+	}
+
 	if IsRFC4380(remoteLna) {
 		if !IsRoutable(localAddr) {
 			return Default
