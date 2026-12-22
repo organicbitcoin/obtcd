@@ -203,6 +203,6 @@ The validation tools have their own Go module. Run the unit and integration chec
 (cd scripts/validation && go test -mod=readonly -count=1 -race ./...)
 go test -mod=readonly -count=1 -race ./scripts/validationfile ./scripts/validationrpc
 go test -mod=readonly -count=1 -tags=rpctest -timeout=8m \
-  -run '^Test(ExpiryValidatorCLI|ReplayAuditCLI|OperatorWrappers|TestnetSmokeRejectsRegtestNode|StatusWithOBTCNode)$' \
+  -run '^Test(ExpiryValidatorCLI|ReplayAuditCLI|OperatorWrappers|OperatorRunbookRPCExamples|TestnetSmokeRejectsRegtestNode|StatusWithOBTCNode)$' \
   ./integration ./cmd/obtc-status
 ```

@@ -8,11 +8,13 @@
 package integration
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg"
@@ -244,4 +246,57 @@ exec "$TEST_OBTC_CTL" --configfile=empty.conf "$@"
 		require.Contains(t, string(out), "[ OK ] "+method)
 	}
 	require.Contains(t, string(out), "SMOKE CHECK FAILED")
+}
+
+// TestOperatorRunbookRPCExamples replays the sample on a fresh isolated
+// node. The exact marker depends on the generated blocks. All the counts,
+// amounts and network settings are deterministic at the documented height.
+func TestOperatorRunbookRPCExamples(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join(repoRootFromIntegration(t), "NODE_OPERATOR_RUNBOOK.md"))
+	require.NoError(t, err)
+	_, section, ok := strings.Cut(strings.ReplaceAll(string(doc), "\r\n", "\n"),
+		"### Reproduce an expiry and REAP sample\n")
+	require.True(t, ok, "missing operator example")
+	section, _, _ = strings.Cut(section, "\n## ")
+	examples := strings.Split(section, "```json\n")
+	require.Len(t, examples, 3)
+
+	h, _ := validationNode(t)
+	rpc := h.RPCConfig()
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "btcctl.conf")
+	cert := filepath.Join(dir, "rpc.cert")
+	require.NoError(t, os.WriteFile(conf, []byte("rpcuser="+rpc.User+"\nrpcpass="+rpc.Pass+"\n"), 0600))
+	require.NoError(t, os.WriteFile(cert, rpc.Certificates, 0600))
+	ctl := buildValidationTool(t, "btcctl", "./cmd/btcctl")
+	call := func(method string) string {
+		t.Helper()
+		return runCLI(t, ctl, "--obtcregtest", "--configfile="+conf, "--rpcserver="+rpc.Host,
+			"--rpccert="+cert, method)
+	}
+
+	require.Equal(t, "144", call("getblockcount"))
+	require.Equal(t, "0", call("getconnectioncount"))
+	for i, method := range []string{"getexpiryindexstats", "getreapplan"} {
+		t.Run(method, func(t *testing.T) {
+			require.Contains(t, section, "obtc_reg_ctl "+method+"\n")
+			example, _, ok := strings.Cut(examples[i+1], "\n```")
+			require.True(t, ok, "missing closing fence")
+			var want, got map[string]any
+			require.NoError(t, json.Unmarshal([]byte(example), &want))
+			require.NoError(t, json.Unmarshal([]byte(call(method)), &got))
+			require.NotEmpty(t, want)
+			if method == "getreapplan" {
+				for _, obj := range []map[string]any{want, got} {
+					marker, ok := obj["marker_hash"].(string)
+					require.True(t, ok)
+					data, err := hex.DecodeString(marker)
+					require.NoError(t, err)
+					require.Len(t, data, 32)
+				}
+				delete(want, "marker_hash")
+			}
+			require.Subset(t, got, want)
+		})
+	}
 }
