@@ -931,6 +931,13 @@ func TestFlushOnPrune(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, firstRetained)
 	require.Equal(t, firstRetained+1, len(db.deleted)) // Includes the stale block.
+	// Offline fork checks must still see the active headers on both
+	// sides of a prune boundary, even with a pruned sibling at height 1.
+	for _, h := range []int{0, 1, firstRetained - 1, firstRetained, len(blocks) - 1} {
+		header, err := HeaderByHeightFromDB(db, int32(h))
+		require.NoError(t, err, "height %d", h)
+		require.Equal(t, *blocks[h].Hash(), header.BlockHash())
+	}
 	height, err := chain.BlockHeightByHash(&chain.utxoCache.lastFlushHash)
 	require.NoError(t, err)
 	require.LessOrEqual(t, int32(firstRetained), height)

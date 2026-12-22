@@ -131,6 +131,54 @@ func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) err
 	return nil
 }
 
+// VerifyForkAnchor checks the active-chain anchor, the first block after it
+// (when present) and the tip using a single read-only view. A reused node
+// database may still need migration or may no longer store old block bodies.
+func VerifyForkAnchor(db database.DB, height int32, expected chainhash.Hash, firstBits uint32) error {
+	return db.View(func(tx database.Tx) error {
+		snapshot, err := bestSnapshotInTx(tx)
+		if err != nil {
+			return fmt.Errorf("read database state: %w", err)
+		}
+		if snapshot.Height < height {
+			return fmt.Errorf("database height %d is below fork anchor %d", snapshot.Height, height)
+		}
+		anchor, err := dbFetchHashByHeight(tx, height)
+		if err != nil {
+			return fmt.Errorf("read fork anchor: %w", err)
+		}
+		if *anchor != expected {
+			return fmt.Errorf("fork anchor mismatch at height %d: got %s want %s", height, anchor, expected)
+		}
+
+		tip := *anchor
+		if snapshot.Height > height {
+			first, err := dbFetchHeaderByHeight(tx, height+1)
+			if err != nil {
+				return fmt.Errorf("read first block header: %w", err)
+			}
+			if first.PrevBlock != expected {
+				return fmt.Errorf("first block parent %s does not match fork anchor %s", first.PrevBlock, expected)
+			}
+			if first.Bits != firstBits {
+				return fmt.Errorf("first block has bits %08x, want %08x", first.Bits, firstBits)
+			}
+			tip = first.BlockHash()
+			if snapshot.Height > height+1 {
+				indexed, err := dbFetchHashByHeight(tx, snapshot.Height)
+				if err != nil {
+					return fmt.Errorf("read tip at height %d: %w", snapshot.Height, err)
+				}
+				tip = *indexed
+			}
+		}
+		if snapshot.Hash != tip {
+			return corruptBlockIndex("chain tip %s disagrees with active hash %s at height %d", snapshot.Hash, tip, snapshot.Height)
+		}
+		return nil
+	})
+}
+
 // HashByHeightFromDB returns the main-chain block hash at the provided height
 // directly from the database height index.
 func HashByHeightFromDB(db database.DB, height int32) (*chainhash.Hash, error) {

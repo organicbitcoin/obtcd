@@ -327,42 +327,15 @@ func verifyObtcMainNet72hDatabase(db database.DB) error {
 		return nil
 	}
 
-	snapshot, err := blockchain.BestSnapshotFromDB(db)
-	if err != nil {
-		return fmt.Errorf("verify obtcmainnet72h database state: %w", err)
-	}
-	forkHeight := chaincfg.ObtcMainNet72hForkHeight
-	if snapshot.Height < forkHeight {
-		return fmt.Errorf("obtcmainnet72h database height %d is below fork anchor %d",
-			snapshot.Height, forkHeight)
-	}
-
-	expectedHash, err := chainhash.NewHashFromStr(chaincfg.ObtcMainNet72hForkHash)
+	expected, err := chainhash.NewHashFromStr(chaincfg.ObtcMainNet72hForkHash)
 	if err != nil {
 		return fmt.Errorf("parse obtcmainnet72h fork hash: %w", err)
 	}
-	actualHash, err := blockchain.HashByHeightFromDB(db, forkHeight)
+	err = blockchain.VerifyForkAnchor(db, chaincfg.ObtcMainNet72hForkHeight,
+		*expected, chaincfg.ObtcMainNet72hParams.ForkDAAForkResetBits)
 	if err != nil {
-		return fmt.Errorf("read obtcmainnet72h fork anchor: %w", err)
+		return fmt.Errorf("verify obtcmainnet72h database: %w", err)
 	}
-	if !actualHash.IsEqual(expectedHash) {
-		return fmt.Errorf("obtcmainnet72h fork anchor mismatch at height %d: got %s want %s",
-			forkHeight, actualHash, expectedHash)
-	}
-
-	if snapshot.Height > forkHeight {
-		firstHeader, err := blockchain.HeaderByHeightFromDB(
-			db, chaincfg.ObtcMainNet72hFirstBlockHeight,
-		)
-		if err != nil {
-			return fmt.Errorf("read obtcmainnet72h first block header: %w", err)
-		}
-		if firstHeader.Bits != chaincfg.ObtcMainNet72hParams.ForkDAAForkResetBits {
-			return fmt.Errorf("obtcmainnet72h first block has bits %08x, want %08x",
-				firstHeader.Bits, chaincfg.ObtcMainNet72hParams.ForkDAAForkResetBits)
-		}
-	}
-
 	return nil
 }
 

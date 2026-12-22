@@ -1425,7 +1425,26 @@ func dbFetchHeaderByHeight(dbTx database.Tx, height int32) (*wire.BlockHeader, e
 		return nil, err
 	}
 
-	return dbFetchHeaderByHash(dbTx, hash)
+	// Pruning removes block bodies but preserves blockheaderidx. A
+	// pre-migration database may only have the original block files.
+	var header *wire.BlockHeader
+	if index := dbTx.Metadata().Bucket(blockIndexBucketName); index != nil {
+		key := blockIndexKey(hash, uint32(height))
+		var status blockStatus
+		header, status, err = deserializeBlockRow(index.Get(key))
+		if err == nil && status.KnownInvalid() {
+			return nil, corruptBlockIndex("invalid active block at height %d", height)
+		}
+	} else {
+		header, err = dbFetchHeaderByHash(dbTx, hash)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if header.BlockHash() != *hash {
+		return nil, corruptBlockIndex("block header does not match height index at %d", height)
+	}
+	return header, nil
 }
 
 // dbFetchBlockByNode uses an existing database transaction to retrieve the
