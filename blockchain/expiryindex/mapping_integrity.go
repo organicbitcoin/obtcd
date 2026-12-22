@@ -101,7 +101,7 @@ func checkDisputedMapping(tx database.Tx, op *wire.OutPoint) error {
 // read snapshot as the counters. Only explicit audits pay for the random
 // lookups. Each strict key must match a unique reverse key and both expiry
 // entries, and all four buckets must have the same cardinality.
-func auditStrictMappings(tx database.Tx, want uint64) error {
+func auditStrictMappings(tx database.Tx, want uint64, interrupt <-chan struct{}) error {
 	meta := tx.Metadata()
 	forward := meta.Bucket(bktReapStrictCandidates)
 	reverse := meta.Bucket(bktOutpoint2ReapStrict)
@@ -113,6 +113,9 @@ func auditStrictMappings(tx database.Tx, want uint64) error {
 	var n uint64
 	cursor := forward.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
+		if isInterruptRequested(interrupt) {
+			return errRebuildInterrupted
+		}
 		key := cursor.Key()
 		height, _, op, err := decodeReapStrictCompositeKey(key)
 		if err != nil {
@@ -134,6 +137,9 @@ func auditStrictMappings(tx database.Tx, want uint64) error {
 	n = 0
 	cursor = reverse.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
+		if isInterruptRequested(interrupt) {
+			return errRebuildInterrupted
+		}
 		n++
 	}
 	if n != want {

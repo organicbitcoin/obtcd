@@ -240,7 +240,7 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 		return fmt.Errorf("failed to inspect index stats: %w", err)
 	}
 	if !statsInitialized {
-		if err := migrateIndexStats(dbTx); err != nil {
+		if err := migrateIndexStats(dbTx, idx.interrupt); err != nil {
 			return fmt.Errorf("failed to initialize index stats: %w", err)
 		}
 	}
@@ -1260,7 +1260,7 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 		if !initialized {
 			return fmt.Errorf("persisted expiry index stats are not initialized")
 		}
-		scanned, err := scanIndexStats(dbTx)
+		scanned, err := scanIndexStats(dbTx, nil)
 		if err != nil {
 			return err
 		}
@@ -1269,7 +1269,7 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 				persisted.totalUTXOs, persisted.totalExpiryKeys,
 				scanned.totalUTXOs, scanned.totalExpiryKeys)
 		}
-		if err := auditStrictMappings(dbTx, scanned.totalUTXOs); err != nil {
+		if err := auditStrictMappings(dbTx, scanned.totalUTXOs, nil); err != nil {
 			return err
 		}
 		audited, err = makeExpiryIndexStats(tipHeight, scanned)
@@ -1292,7 +1292,7 @@ func makeExpiryIndexStats(tipHeight int32,
 	}, nil
 }
 
-func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
+func scanIndexStats(dbTx database.Tx, interrupt <-chan struct{}) (persistedIndexStats, error) {
 	const progressInterval = uint64(10_000_000)
 	started := time.Now()
 	var stats persistedIndexStats
@@ -1302,6 +1302,9 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 	}
 	cursor := outpointBucket.Cursor()
 	for found := cursor.First(); found; found = cursor.Next() {
+		if isInterruptRequested(interrupt) {
+			return stats, errRebuildInterrupted
+		}
 		if len(cursor.Key()) != outPointEncodedSize {
 			return stats, fmt.Errorf("invalid outpoint key length: got %d, expected %d",
 				len(cursor.Key()), outPointEncodedSize)
@@ -1328,6 +1331,9 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 	)
 	cursor = expiryBucket.Cursor()
 	for found := cursor.First(); found; found = cursor.Next() {
+		if isInterruptRequested(interrupt) {
+			return stats, errRebuildInterrupted
+		}
 		key := cursor.Key()
 		if len(key) != expiryOutpointCompositeKeySize {
 			return stats, fmt.Errorf("invalid expiry composite key length: got %d, expected %d",
@@ -1359,15 +1365,27 @@ func scanIndexStats(dbTx database.Tx) (persistedIndexStats, error) {
 // count in the two expiry buckets does not establish that the ordered REAP
 // candidates and reverse mappings agree. Verify them in the same transaction
 // before publishing the counters that mark migration complete.
-func migrateIndexStats(dbTx database.Tx) error {
-	stats, err := scanIndexStats(dbTx)
+func migrateIndexStats(dbTx database.Tx, interrupt <-chan struct{}) error {
+	if isInterruptRequested(interrupt) {
+		return errRebuildInterrupted
+	}
+	stats, err := scanIndexStats(dbTx, interrupt)
 	if err != nil {
 		return err
 	}
-	if err := auditStrictMappings(dbTx, stats.totalUTXOs); err != nil {
+	if err := auditStrictMappings(dbTx, stats.totalUTXOs, interrupt); err != nil {
 		return err
 	}
-	return dbPutIndexStats(dbTx, stats)
+	if isInterruptRequested(interrupt) {
+		return errRebuildInterrupted
+	}
+	if err := dbPutIndexStats(dbTx, stats); err != nil {
+		return err
+	}
+	if isInterruptRequested(interrupt) {
+		return errRebuildInterrupted
+	}
+	return nil
 }
 
 func (idx *ExpiryIndex) ensurePersistedStats() error {
@@ -1396,7 +1414,7 @@ func (idx *ExpiryIndex) ensurePersistedStats() error {
 		if found {
 			return nil
 		}
-		return migrateIndexStats(dbTx)
+		return migrateIndexStats(dbTx, idx.interrupt)
 	})
 	if err != nil {
 		return err
