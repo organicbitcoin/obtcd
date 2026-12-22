@@ -283,6 +283,8 @@ type SyncManager struct {
 	rejectedTxns     map[chainhash.Hash]struct{}
 	requestedTxns    requestOwners
 	requestedBlocks  requestOwners
+	deferred         requestRetries
+	deferredCount    int
 	peerStates       map[*peerpkg.Peer]*peerSyncState
 	lastProgressTime time.Time
 
@@ -532,6 +534,18 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
+	// A temporary read error may have interrupted the only announcement
+	// of a block or transaction. Retry even when we are caught up and
+	// have no selected sync peer. New errors wait for the next tick.
+	if sm.phase == syncByInv && sm.deferredCount != 0 {
+		pending := sm.deferred
+		sm.deferred, sm.deferredCount = nil, 0
+		sm.retryInventory(pending)
+		if sm.stopErr != nil {
+			return
+		}
+	}
+
 	// A connected peer can become usable without a new connection.
 	syncPeer := sm.syncPeer.Load()
 	if syncPeer == nil {
@@ -638,6 +652,19 @@ func (r requestRetries) add(id int32, kind wire.InvType, hash chainhash.Hash) {
 	}
 }
 
+// Keep at most one inventory message worth of local retries across all
+// peers. Only retain identifiers, never the incoming message or a peer.
+func (sm *SyncManager) deferInventory(id int32, kind wire.InvType, hash chainhash.Hash) {
+	if id == 0 || sm.deferredCount >= wire.MaxInvPerMsg {
+		return
+	}
+	if sm.deferred == nil {
+		sm.deferred = make(requestRetries)
+	}
+	sm.deferred.add(id, kind, hash)
+	sm.deferredCount++
+}
+
 func (sm *SyncManager) retryInventory(retries requestRetries) {
 	if len(retries) == 0 || sm.phase != syncByInv {
 		return
@@ -658,10 +685,15 @@ func (sm *SyncManager) retryInventory(retries requestRetries) {
 				}
 			}
 			have, err := sm.haveInventory(iv)
+			if iv.Type == wire.InvTypeBlock && peer == active && (err != nil || !have) {
+				// Time waiting on our database is not a peer stall.
+				sm.lastProgressTime = time.Now()
+			}
 			if err != nil {
 				if sm.recordStorageFailure(err) {
 					return
 				}
+				sm.deferInventory(state.id, iv.Type, iv.Hash)
 				continue
 			}
 			if !have {
@@ -1355,6 +1387,9 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			log.Warnf("Unexpected failure when checking for "+
 				"existing inventory during inv message "+
 				"processing: %v", err)
+			if kind != wire.InvTypeBlock || witness {
+				sm.deferInventory(state.id, kind, iv.Hash)
+			}
 			continue
 		}
 		if !haveInv {
