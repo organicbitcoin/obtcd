@@ -97,6 +97,10 @@ func TestMissingSpendJournalBucket(t *testing.T) {
 	spent, err := chain.FetchSpendJournal(block)
 	require.NoError(t, err)
 	require.Empty(t, spent)
+	for _, missing := range []*btcutil.Block{nil, btcutil.NewBlock(&wire.MsgBlock{})} {
+		_, err = chain.FetchSpendJournal(missing)
+		require.ErrorContains(t, err, "requires a block")
+	}
 	check := func(err error) {
 		t.Helper()
 		var dbErr database.Error
@@ -242,8 +246,14 @@ func TestBlockReadMatchesIndex(t *testing.T) {
 	check(chain.BlockByHash(tip.Hash()))
 	raw, err := tip.Bytes()
 	require.NoError(t, err)
-	record := blockRecordTx{data: append(bytes.Clone(raw), 0)}
-	check(dbFetchBlockByNode(record, chain.bestChain.Tip()))
+	for _, data := range [][]byte{
+		append(bytes.Clone(raw), 0),
+		raw[:len(raw)-1],
+		raw[:blockHdrSize],
+		append(bytes.Clone(raw[:blockHdrSize]), 0),
+	} {
+		check(dbFetchBlockByNode(blockRecordTx{data: data}, chain.bestChain.Tip()))
+	}
 	_, err = reloadChainIndex(chain, chain.db)
 	require.Error(t, err)
 

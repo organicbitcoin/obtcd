@@ -457,6 +457,9 @@ func dbSpendJournalBucket(dbTx database.Tx) (database.Bucket, error) {
 // was the final output spend in the containing transaction.  It is up to the
 // caller to handle this properly by looking the information up in the utxo set.
 func dbFetchSpendJournalEntry(dbTx database.Tx, block *btcutil.Block) ([]SpentTxOut, error) {
+	if block == nil || block.MsgBlock() == nil || len(block.MsgBlock().Transactions) == 0 {
+		return nil, fmt.Errorf("spend journal lookup requires a block with transactions")
+	}
 	spendBucket, err := dbSpendJournalBucket(dbTx)
 	if err != nil {
 		return nil, err
@@ -1564,7 +1567,12 @@ func dbFetchBlockByNode(dbTx database.Tx, node *blockNode) (*btcutil.Block, erro
 	r := bytes.NewReader(blockBytes)
 	block, err := btcutil.NewBlockFromReader(r)
 	if err != nil {
-		return nil, err
+		return nil, database.Error{
+			ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("cannot decode stored block %s at height %d: %v",
+				node.hash, node.height, err),
+			Err: err,
+		}
 	}
 	if *block.Hash() != node.hash {
 		return nil, corruptBlockIndex("stored block hash mismatch at height %d: got %s, expected %s",
@@ -1572,6 +1580,9 @@ func dbFetchBlockByNode(dbTx database.Tx, node *blockNode) (*btcutil.Block, erro
 	}
 	if r.Len() != 0 {
 		return nil, corruptBlockIndex("trailing data in block %s at height %d", node.hash, node.height)
+	}
+	if len(block.MsgBlock().Transactions) == 0 {
+		return nil, corruptBlockIndex("stored block %s at height %d has no transactions", node.hash, node.height)
 	}
 	block.SetHeight(node.height)
 
