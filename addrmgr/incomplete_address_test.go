@@ -18,7 +18,7 @@ func TestIncompleteNetworkAddresses(t *testing.T) {
 			require.False(t, IsValid(&wire.NetAddress{IP: ip}), "size %d", len(ip))
 		}
 		require.NotPanics(t, func() { require.False(t, IsValid(nil)) })
-		for _, ip := range []net.IP{net.IP{8, 8, 4, 4}, net.ParseIP("8.8.4.4"), net.ParseIP("2001:470::1")} {
+		for _, ip := range []net.IP{{8, 8, 4, 4}, net.ParseIP("8.8.4.4"), net.ParseIP("2001:470::1")} {
 			require.True(t, IsValid(&wire.NetAddress{IP: ip}))
 		}
 	})
