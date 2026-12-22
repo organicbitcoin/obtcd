@@ -56,3 +56,39 @@ func TestDistinctPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestParentTraversalBeforeResolvingNewOutputs(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	if err := os.MkdirAll(filepath.Join(data, "blocks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	want, err := Resolve(filepath.Join(dir, "reports", "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Resolve(data + filepath.FromSlash("/../reports/a"))
+	if err != nil || got != want {
+		t.Fatalf("ordinary parent %q, want %q (%v)", got, want, err)
+	}
+	if _, err := Resolve(filepath.Join(dir, "new..directory", "a")); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "current")
+	if err := os.Symlink(filepath.Join(data, "blocks"), link); err != nil {
+		t.Skip(err)
+	}
+	parent := link + filepath.FromSlash("/..")
+	actual, err := os.Stat(parent)
+	if err != nil {
+		t.Skip(err)
+	}
+	lexical, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Resolve(parent + filepath.FromSlash("/reports/a"))
+	if (err == nil) != os.SameFile(actual, lexical) {
+		t.Errorf("wrong traversal result: %v", err)
+	}
+}

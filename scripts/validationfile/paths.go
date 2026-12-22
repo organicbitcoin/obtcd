@@ -9,11 +9,30 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Resolve follows existing symlinks, including in the parent of an output
 // directory that has yet to be created. A dangling symlink is an error.
 func Resolve(path string) (string, error) {
+	// Abs and Join remove parent components lexically. Traversing a
+	// symlink followed by ".." can reach a different directory on disk.
+	// Check the prefix through the last ".." before cleaning the name.
+	const up = "/.."
+	if i := strings.LastIndex(filepath.ToSlash(path)+"/", up+"/"); i >= 0 {
+		parent := path[:i+len(up)]
+		real, err := os.Stat(parent)
+		if err != nil {
+			return "", err
+		}
+		clean, err := os.Stat(filepath.Clean(parent))
+		if err != nil {
+			return "", err
+		}
+		if !os.SameFile(real, clean) {
+			return "", fmt.Errorf("ambiguous parent directory in %q", path)
+		}
+	}
 	p, err := filepath.Abs(path)
 	if err != nil {
 		return "", err

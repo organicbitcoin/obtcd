@@ -167,7 +167,10 @@ The comparison applies to blocks containing REAP in the report interval.
   damage and provides no authentication. Use trusted local files. A clean
   replay from genesis gives an independent check of a resumed result.
 - Use distinct paths for the RPC certificate, reports, cache directory and
-  checkpoint. Create report directories first. Reports and checkpoints use
+  checkpoint. Create report directories first. Avoid names that differ
+  only in case. A parent traversal through a symlink is rejected if its
+  physical and cleaned paths lead to different directories. Reports and
+  checkpoints use
   a private temporary file in the destination directory, file sync and
   rename. Replaceable cache files skip per-block sync.
 

@@ -1604,6 +1604,12 @@ func printText(out *validationfile.Printer, report *auditReport) {
 
 func outputReport(cfg *config, report *auditReport, stdout io.Writer) error {
 	if cfg.OutputFile != "" {
+		// At startup neither file may exist. Once a checkpoint has
+		// been written, SameFile can detect aliases on filesystems
+		// that ignore case or normalize file names.
+		if err := validationfile.CheckDistinct(cfg.OutputFile, cfg.CheckpointFile); err != nil {
+			return err
+		}
 		if err := validationfile.WriteJSON(cfg.OutputFile, report); err != nil {
 			return fmt.Errorf("write JSON report: %w", err)
 		}
