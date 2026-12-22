@@ -32,6 +32,10 @@ func TestStorageCapacityErrors(t *testing.T) {
 	corruption := database.Error{ErrorCode: database.ErrCorruption}
 	require.True(t, storageUnavailable(&corruption))
 	require.True(t, storageUnavailable(fmt.Errorf("load: %w", corruption)))
+	rollback := database.Error{ErrorCode: database.ErrDriverSpecific}
+	require.True(t, storageUnavailable(errors.Join(rollback, corruption)))
+	rollback.Err = fmt.Errorf("commit: %w", corruption)
+	require.True(t, storageUnavailable(rollback))
 	require.False(t, storageUnavailable(database.Error{ErrorCode: database.ErrBlockNotFound}))
 	require.False(t, storageUnavailable(errors.New("temporary read error")))
 	require.False(t, storageUnavailable(nil))

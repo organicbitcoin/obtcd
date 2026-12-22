@@ -1477,12 +1477,7 @@ func storageUnavailable(err error) bool {
 			return true
 		}
 	}
-	var dbErr database.Error
-	if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrCorruption {
-		return true
-	}
-	var ptr *database.Error
-	return errors.As(err, &ptr) && ptr != nil && ptr.ErrorCode == database.ErrCorruption
+	return database.IsCorruption(err)
 }
 
 // recordStorageFailure is called only from the block handler. Local

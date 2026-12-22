@@ -194,6 +194,35 @@ func (e Error) Error() string {
 // encountered while rolling back a failed write.
 func (e Error) Unwrap() error { return e.Err }
 
+// IsCorruption reports whether any database operation in err detected
+// corruption. A failed rollback can wrap or precede the original error,
+// so checking only the first matching database Error can miss the cause.
+func IsCorruption(err error) bool {
+	for err != nil {
+		switch e := err.(type) {
+		case Error:
+			if e.ErrorCode == ErrCorruption {
+				return true
+			}
+			err = e.Err
+		case *Error:
+			return e != nil && IsCorruption(*e)
+		case interface{ Unwrap() []error }:
+			for _, cause := range e.Unwrap() {
+				if IsCorruption(cause) {
+					return true
+				}
+			}
+			return false
+		case interface{ Unwrap() error }:
+			err = e.Unwrap()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // makeError creates an Error given a set of arguments.  The error code must
 // be one of the error codes provided by this package.
 func makeError(c ErrorCode, desc string, err error) Error {
