@@ -605,15 +605,18 @@ func (p *Peer) ID() int32 {
 	return id
 }
 
-// NA returns the peer network address.
+// NA returns a snapshot of the peer network address, or nil while
+// an inbound connection is still being initialized.
 //
 // This function is safe for concurrent access.
 func (p *Peer) NA() *wire.NetAddressV2 {
 	p.flagsMtx.Lock()
-	na := p.na
-	p.flagsMtx.Unlock()
-
-	return na
+	defer p.flagsMtx.Unlock()
+	if p.na == nil {
+		return nil
+	}
+	na := *p.na
+	return &na
 }
 
 // Addr returns the peer address.
@@ -2621,8 +2624,8 @@ func newPeerBase(origCfg *Config, inbound bool) *Peer {
 	return &p
 }
 
-// NewInboundPeer returns a new inbound bitcoin peer. Use Start to begin
-// processing incoming and outgoing messages.
+// NewInboundPeer returns an inbound peer. Pass its socket to
+// AssociateConnection to begin negotiation.
 func NewInboundPeer(cfg *Config) *Peer {
 	return newPeerBase(cfg, true)
 }
@@ -2631,9 +2634,6 @@ func NewInboundPeer(cfg *Config) *Peer {
 // onion services require a HostToNetAddress callback. Without one, addr
 // must contain an IPv4 or IPv6 literal and port.
 func NewOutboundPeer(cfg *Config, addr string) (*Peer, error) {
-	p := newPeerBase(cfg, false)
-	p.addr = addr
-
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -2644,6 +2644,12 @@ func NewOutboundPeer(cfg *Config, addr string) (*Peer, error) {
 		return nil, err
 	}
 
+	if host == "" || port == 0 {
+		return nil, fmt.Errorf("invalid outbound endpoint %q", addr)
+	}
+
+	p := newPeerBase(cfg, false)
+	p.addr = addr
 	if cfg.HostToNetAddress != nil {
 		na, err := cfg.HostToNetAddress(host, uint16(port), 0)
 		if err != nil {
@@ -2652,7 +2658,8 @@ func NewOutboundPeer(cfg *Config, addr string) (*Peer, error) {
 		if na == nil || na.Addr == nil {
 			return nil, errors.New("HostToNetAddress returned no address")
 		}
-		p.na = na
+		snapshot := *na
+		p.na = &snapshot
 	} else {
 		ip := net.ParseIP(host)
 		if ip == nil {

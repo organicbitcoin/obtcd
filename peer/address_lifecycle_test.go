@@ -128,3 +128,50 @@ func TestMissingInboundAddress(t *testing.T) {
 		require.Nil(t, got)
 	}
 }
+
+func TestPeerAddressSnapshot(t *testing.T) {
+	for _, source := range []string{"callback", "caller", "inbound"} {
+		t.Run(source, func(t *testing.T) {
+			na := wire.NetAddressV2FromBytes(time.Unix(1, 0), wire.SFNodeNetwork, net.IPv4(127, 0, 0, 1), 18555)
+			var p *Peer
+			if source == "inbound" {
+				p = NewInboundPeer(&Config{})
+				require.Nil(t, p.NA())
+				p.AssociateConnection(newAssociationConn(t))
+			} else {
+				cfg := Config{HostToNetAddress: func(string, uint16, wire.ServiceFlag) (*wire.NetAddressV2, error) { return na, nil }}
+				var err error
+				p, err = NewOutboundPeer(&cfg, "node.invalid:18555")
+				require.NoError(t, err)
+			}
+			defer p.Disconnect()
+			view := p.NA()
+			want := *view
+			if source == "callback" {
+				view = na
+			}
+			view.Port = 12
+			view.Timestamp = time.Time{}
+			view.Services = wire.SFNodeBloom
+			view.Addr = nil
+			require.Equal(t, &want, p.NA())
+		})
+	}
+}
+
+func TestOutboundEndpointBeforeLookup(t *testing.T) {
+	calls := 0
+	cfg := Config{HostToNetAddress: func(_ string, port uint16, _ wire.ServiceFlag) (*wire.NetAddressV2, error) {
+		calls++
+		return wire.NetAddressV2FromBytes(time.Now(), 0, net.IPv4(127, 0, 0, 1), port), nil
+	}}
+	for _, addr := range []string{":18555", "node.invalid:0", "node.invalid:65536"} {
+		p, err := NewOutboundPeer(&cfg, addr)
+		if p != nil {
+			p.Disconnect()
+		}
+		require.Error(t, err, addr)
+		require.Nil(t, p)
+	}
+	require.Zero(t, calls)
+}
