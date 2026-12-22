@@ -9,7 +9,63 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/btcsuite/btcd/btcjson"
+	"github.com/stretchr/testify/require"
 )
+
+func TestDevnetBlockQuerySnapshot(t *testing.T) {
+	for _, selection := range []string{"height", "tip", "hash", "other network", "extension", "read error"} {
+		t.Run(selection, func(t *testing.T) {
+			src, node, f := diagnosticsFixture(t, 2)
+			fetcher := rpcDevnetBlockFetcher{cfg: src.cfg}
+			height, hash := "1", ""
+			id := f.blocks[1].BlockHash().String()
+			switch selection {
+			case "tip":
+				height = ""
+			case "hash", "other network":
+				hash = id
+			}
+			f.change(func() {
+				f.intercept = func(method string, count int, value any) any {
+					switch method {
+					case "getbestblockhash":
+						return f.blocks[2].BlockHash().String()
+					case "getblock":
+						// Switch at the same height while returning the
+						// original block. A hash query remains meaningful.
+						if selection == "extension" {
+							f.blocks = append(f.blocks, diagnosticChild(f.blocks[2], 3))
+						} else {
+							f.blocks[1] = diagnosticChild(f.blocks[0], 11)
+							f.blocks[2] = diagnosticChild(f.blocks[1], 12)
+						}
+					case "getblockchaininfo":
+						if selection == "other network" {
+							info := value.(btcjson.GetBlockChainInfoResult)
+							info.Chain = "obtctestnet"
+							return info
+						}
+					case "getblockhash":
+						if selection == "read error" && count == 2 {
+							return nil
+						}
+					}
+					return value
+				}
+			})
+			got, err := fetcher.FetchBlock(context.Background(), node, height, hash, devnetBlockViewModeRaw)
+			if selection == "hash" || selection == "extension" {
+				require.NoError(t, err)
+				require.Equal(t, id, got.BlockHash)
+				return
+			}
+			require.Error(t, err)
+			require.Nil(t, got)
+		})
+	}
+}
 
 func TestDevnetBlockQueryBoundaries(t *testing.T) {
 	src, node, f := diagnosticsFixture(t, 2)
