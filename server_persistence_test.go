@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
@@ -110,12 +111,16 @@ func TestShutdownFailureSharedByWaiters(t *testing.T) {
 
 type failNextUpdateDB struct {
 	database.DB
-	fail atomic.Bool
-	err  error
+	fail       atomic.Bool
+	err        error
+	beforeFail func()
 }
 
 func (db *failNextUpdateDB) Update(f func(database.Tx) error) error {
 	if db.fail.CompareAndSwap(true, false) {
+		if db.beforeFail != nil {
+			db.beforeFail()
+		}
 		return db.err
 	}
 	return db.DB.Update(f)
@@ -141,4 +146,49 @@ func TestShutdownUTXOFlushFailure(t *testing.T) {
 	require.ErrorContains(t, err, "flush UTXO cache")
 	require.ErrorIs(t, s.syncManager.Stop(), db.err)
 	require.ErrorIs(t, s.Stop(), db.err)
+}
+
+// Closing a late connection must not wait behind disk I/O. Other Stop
+// callers, on the other hand, need the final persistence result.
+func TestHandoffDuringShutdownFlush(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	db := &failNextUpdateDB{
+		DB: startupDB(t), err: errors.New("slow final flush"),
+		beforeFail: func() { close(entered); <-release },
+	}
+	cfg.DisableListen, cfg.DisableRPC = true, true
+	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	s.Start()
+	t.Cleanup(func() { unblock(); _ = s.Stop(); s.WaitForShutdown() })
+	require.Zero(t, s.ConnectedCount())
+	db.fail.Store(true)
+	results := make(chan error, 2)
+	go func() { results <- s.Stop() }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not start its final flush")
+	}
+	c := newHandoffConn(t)
+	go func() { results <- s.Stop() }()
+	go s.inboundPeerConnected(c)
+	select {
+	case <-c.closed:
+		require.Zero(t, c.remoteCalls.Load())
+	case err := <-results:
+		t.Fatalf("premature shutdown result: %v", err)
+	case <-time.After(time.Second):
+		t.Error("late socket was held by the final flush")
+	}
+	unblock()
+	for range 2 {
+		select {
+		case result := <-results:
+			require.ErrorIs(t, result, db.err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown result not delivered")
+		}
+	}
 }

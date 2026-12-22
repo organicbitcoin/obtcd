@@ -220,7 +220,7 @@ type server struct {
 	shutdownSched int32
 	startupTime   int64
 
-	lifecycleMu          sync.Mutex // Serializes Start and Stop.
+	lifecycleMu          sync.Mutex // Serializes Start and peer registration with the shutdown transition.
 	chainParams          *chaincfg.Params
 	addrManager          *addrmgr.AddrManager
 	connManager          *connmgr.ConnManager
@@ -243,7 +243,7 @@ type server struct {
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
 	shutdownDone         chan struct{}
-	shutdownErr          error // The first Stop result, protected by lifecycleMu.
+	shutdownErr          error // Published by closing shutdownDone.
 	peerStopErr          error // Set by peerHandler before wg.Done, read after wg.Wait.
 	mappingStopErr       error // Set by upnpUpdateThread before wg.Done.
 	nat                  NAT
@@ -2543,10 +2543,13 @@ func (s *server) Start() {
 // Stop gracefully shuts down the server by stopping and disconnecting all
 // peers and the main listener. Repeated calls return the original result.
 func (s *server) Stop() error {
+	// No new workers can register after this transition. Release the
+	// lock before waiting on I/O so late handoffs can close promptly.
 	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-
-	if !atomic.CompareAndSwapInt32(&s.shutdown, 0, 1) {
+	first := atomic.CompareAndSwapInt32(&s.shutdown, 0, 1)
+	s.lifecycleMu.Unlock()
+	if !first {
+		<-s.shutdownDone
 		return s.shutdownErr
 	}
 
