@@ -8,6 +8,7 @@ package blockchain
 import (
 	"container/list"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -1988,6 +1989,9 @@ type Config struct {
 // New returns a BlockChain instance using the provided configuration details.
 func New(config *Config) (*BlockChain, error) {
 	// Enforce required config fields.
+	if config == nil {
+		return nil, AssertError("blockchain.New config is nil")
+	}
 	if config.DB == nil {
 		return nil, AssertError("blockchain.New database is nil")
 	}
@@ -1996,6 +2000,30 @@ func New(config *Config) (*BlockChain, error) {
 	}
 	if config.TimeSource == nil {
 		return nil, AssertError("blockchain.New timesource is nil")
+	}
+	params := config.ChainParams
+	if params.GenesisBlock == nil || params.GenesisHash == nil ||
+		params.GenesisBlock.BlockHash() != *params.GenesisHash {
+		return nil, AssertError("blockchain.New missing or inconsistent genesis block")
+	}
+	if params.PowLimit == nil || params.PowLimit.Sign() <= 0 {
+		return nil, AssertError("blockchain.New invalid proof of work limit")
+	}
+
+	// Target times are used in whole seconds. Reject empty, truncated or
+	// overflowing windows before writing any state to a fresh database.
+	targetTimespan := int64(params.TargetTimespan / time.Second)
+	targetTimePerBlock := int64(params.TargetTimePerBlock / time.Second)
+	adjustmentFactor := params.RetargetAdjustmentFactor
+	if targetTimePerBlock <= 0 || targetTimespan < targetTimePerBlock ||
+		targetTimespan/targetTimePerBlock > math.MaxInt32 {
+		return nil, AssertError("blockchain.New invalid retarget interval")
+	}
+	if adjustmentFactor <= 0 || targetTimespan > math.MaxInt64/adjustmentFactor {
+		return nil, AssertError("blockchain.New invalid retarget adjustment factor")
+	}
+	if params.MinerConfirmationWindow == 0 || params.MinerConfirmationWindow > math.MaxInt32 {
+		return nil, AssertError("blockchain.New invalid miner confirmation window")
 	}
 
 	// Generate a checkpoint by height map from the provided checkpoints
@@ -2018,10 +2046,6 @@ func New(config *Config) (*BlockChain, error) {
 		}
 	}
 
-	params := config.ChainParams
-	targetTimespan := int64(params.TargetTimespan / time.Second)
-	targetTimePerBlock := int64(params.TargetTimePerBlock / time.Second)
-	adjustmentFactor := params.RetargetAdjustmentFactor
 	b := BlockChain{
 		checkpoints:         checkpoints,
 		checkpointsByHeight: checkpointsByHeight,
