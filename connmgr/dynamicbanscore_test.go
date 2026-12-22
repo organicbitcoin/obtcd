@@ -39,6 +39,9 @@ func TestDynamicBanScoreLifetime(t *testing.T) {
 	base := time.Now()
 
 	r := bs.increase(0, math.MaxUint32, base)
+	if r != math.MaxUint32 {
+		t.Fatalf("initial score = %d, want MaxUint32", r)
+	}
 	r = bs.int(base.Add(Lifetime * time.Second))
 	if r != 3 { // 3, not 4 due to precision loss and truncating 3.999...
 		t.Errorf("Pre max age check with MaxUint32 failed - %d", r)
@@ -121,5 +124,39 @@ func TestDynamicBanScoreFractionalDecay(t *testing.T) {
 	}
 	if got := s.increase(0, 2, base.Add((Lifetime+61)*time.Second)); got != 2 {
 		t.Fatalf("expired transient score persisted, got %d", got)
+	}
+}
+
+func TestDynamicBanScoreUpperBound(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	const max = math.MaxUint32
+	for _, tc := range []struct {
+		name                  string
+		persistent, transient uint32
+		afterExpiry           uint32
+	}{
+		{"persistent", max, 0, max},
+		{"transient", 0, max, 0},
+		{"combined", max / 2, max / 2, max - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s DynamicBanScore
+			for i := 0; i < 2; i++ {
+				got := s.increase(tc.persistent, tc.transient, now)
+				if got < tc.persistent || got < tc.transient {
+					t.Fatalf("score decreased on update %d, got %d", i+1, got)
+				}
+			}
+			if got := s.int(now); got != max {
+				t.Fatalf("got %d, want %d", got, uint32(max))
+			}
+			if got := s.int(now.Add((Lifetime + 1) * time.Second)); got != tc.afterExpiry {
+				t.Fatalf("after expiry got %d, want %d", got, tc.afterExpiry)
+			}
+			s.Reset()
+			if got := s.Int(); got != 0 {
+				t.Fatalf("score after reset = %d", got)
+			}
+		})
 	}
 }
