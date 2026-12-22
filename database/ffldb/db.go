@@ -850,6 +850,10 @@ func (b *bucket) ForEach(fn func(k, v []byte) error) error {
 		}
 	}
 
+	// A callback may have ended a manually managed transaction.
+	if err := b.tx.checkClosed(); err != nil {
+		return err
+	}
 	return b.tx.snapshot.err()
 }
 
@@ -886,6 +890,9 @@ func (b *bucket) ForEachBucket(fn func(k []byte) error) error {
 		}
 	}
 
+	if err := b.tx.checkClosed(); err != nil {
+		return err
+	}
 	return b.tx.snapshot.err()
 }
 

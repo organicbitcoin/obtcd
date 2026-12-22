@@ -20,6 +20,33 @@ func cursorStore(t *testing.T) *db {
 	return raw.(*db)
 }
 
+func TestIterationEndsWithTransaction(t *testing.T) {
+	db := cursorStore(t)
+	name := []byte("coins")
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b, err := tx.Metadata().CreateBucket(name)
+		if err != nil {
+			return err
+		}
+		if _, err := b.CreateBucket([]byte("spent")); err != nil {
+			return err
+		}
+		return b.Put([]byte("tip"), []byte("value"))
+	}))
+	for _, buckets := range []bool{false, true} {
+		tx, err := db.Begin(false)
+		require.NoError(t, err)
+		b := tx.Metadata().Bucket(name)
+		if buckets {
+			err = b.ForEachBucket(func([]byte) error { return tx.Rollback() })
+		} else {
+			err = b.ForEach(func([]byte, []byte) error { return tx.Rollback() })
+		}
+		_ = tx.Rollback()
+		requireRegionError(t, err, database.ErrTxClosed)
+	}
+}
+
 func TestCursorDeleteTransactionState(t *testing.T) {
 	db := cursorStore(t)
 	name, key, value := []byte("coins"), []byte("row"), []byte("value")
