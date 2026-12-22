@@ -1,0 +1,100 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package connmgr
+
+import (
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// IDs are monotonic even when a pending target is withdrawn. Only live
+// targets should reduce the number of automatic requests made at Start.
+func TestStartupOutboundSlots(t *testing.T) {
+	manual := mockAddr{"tcp", "127.0.0.1:18555"}
+	automatic := mockAddr{"tcp", "127.0.0.1:18556"}
+	connected := make(chan *ConnReq, 6)
+	var lookups atomic.Int32
+	cm, err := New(&Config{
+		TargetOutbound: 2,
+		GetNewAddress: func() (net.Addr, error) {
+			lookups.Add(1)
+			return automatic, nil
+		},
+		Dial:         mockDialer,
+		OnConnection: func(c *ConnReq, _ net.Conn) { connected <- c },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { cm.Stop(); cm.Wait() })
+	removed, live := &ConnReq{Addr: manual, Permanent: true}, &ConnReq{Addr: manual, Permanent: true}
+	for _, c := range []*ConnReq{removed, live} {
+		go cm.Connect(c)
+		require.Eventually(t, func() bool { return c.ID() != 0 }, time.Second, time.Millisecond)
+	}
+	require.NotEqual(t, removed.ID(), live.ID())
+	cm.RemoveRequest(removed)
+	cm.RemoveRequest(removed)
+	cm.Start()
+	a := waitForConnEvent(t, connected)
+	b := waitForConnEvent(t, connected)
+	if a == live {
+		a, b = b, a
+	}
+	require.Same(t, live, b)
+	require.Equal(t, automatic, a.Addr)
+	require.Greater(t, a.ID(), live.ID())
+	require.Equal(t, ConnCanceled, removed.State())
+	require.Equal(t, int32(1), lookups.Load())
+}
+
+func TestWithdrawBeforeStartup(t *testing.T) {
+	cm, err := New(&Config{Dial: mockDialer})
+	require.NoError(t, err)
+	t.Cleanup(func() { cm.Stop(); cm.Wait() })
+	c := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}}
+	returned := make(chan struct{})
+	go func() { cm.Connect(c); close(returned) }()
+	require.Eventually(t, func() bool { return c.ID() != 0 }, time.Second, time.Millisecond)
+	cm.RemoveRequest(c)
+	waitForConnEvent(t, returned)
+	require.Equal(t, ConnCanceled, c.State())
+}
+
+func TestStartupRemovalByID(t *testing.T) {
+	for _, op := range []string{"remove", "disconnect", "stop"} {
+		t.Run(op, func(t *testing.T) {
+			var dials atomic.Int32
+			cm, err := New(&Config{Dial: func(addr net.Addr) (net.Conn, error) {
+				dials.Add(1)
+				return mockDialer(addr)
+			}})
+			require.NoError(t, err)
+			t.Cleanup(func() { cm.Stop(); cm.Wait() })
+			req := &ConnReq{Addr: mockAddr{"tcp", "127.0.0.1:18555"}, Permanent: true}
+			done := make(chan struct{})
+			go func() { cm.Connect(req); close(done) }()
+			require.Eventually(t, func() bool { return req.ID() != 0 }, time.Second, time.Millisecond)
+			canceled := make(chan struct{})
+			go func() {
+				defer close(canceled)
+				switch op {
+				case "remove":
+					cm.Remove(req.ID())
+				case "disconnect":
+					cm.Disconnect(req.ID())
+				case "stop":
+					cm.Stop()
+				}
+			}()
+			waitForConnEvent(t, canceled)
+			waitForConnEvent(t, done)
+			cm.Start()
+			require.Equal(t, ConnCanceled, req.State())
+			require.Zero(t, dials.Load())
+		})
+	}
+}

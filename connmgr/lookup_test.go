@@ -78,6 +78,9 @@ func TestCanceledAddressLookup(t *testing.T) {
 			})
 			require.NoError(t, err)
 			defer cm.Stop()
+			// Simulate the running handler path. Before Start requests
+			// are staged directly instead of sent over cm.requests.
+			cm.started = true
 			done := make(chan struct{})
 			go func() { cm.NewConnReq(); close(done) }()
 			m := waitForConnEvent(t, cm.requests).(registerPending)
