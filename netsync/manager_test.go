@@ -33,6 +33,13 @@ func createNetsyncTestChain(t *testing.T, params *chaincfg.Params,
 		require.NoError(t, db.Close())
 	})
 
+	return testChainWithDB(t, db, params, checkpoints...)
+}
+
+func testChainWithDB(t *testing.T, db database.DB, params *chaincfg.Params,
+	checkpoints ...chaincfg.Checkpoint) *blockchain.BlockChain {
+
+	t.Helper()
 	chain, err := blockchain.New(&blockchain.Config{
 		DB:               db,
 		Checkpoints:      checkpoints,

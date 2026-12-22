@@ -1,0 +1,145 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package netsync
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
+)
+
+// Inject one or more failed membership checks for a particular header.
+// Chain construction, header linkage and all other DB operations are real.
+type headerReadDB struct {
+	database.DB
+	hash      chainhash.Hash
+	remaining int
+}
+
+type headerReadTx struct {
+	database.Tx
+	db *headerReadDB
+}
+
+func (db *headerReadDB) View(fn func(database.Tx) error) error {
+	return db.DB.View(func(tx database.Tx) error { return fn(&headerReadTx{tx, db}) })
+}
+
+func (tx *headerReadTx) HasBlock(hash *chainhash.Hash) (bool, error) {
+	if tx.db.remaining > 0 && tx.db.hash == *hash {
+		tx.db.remaining--
+		return false, errors.New("temporary block index read failure")
+	}
+	return tx.Tx.HasBlock(hash)
+}
+
+func headerLookupManager(t *testing.T) (*SyncManager, *headerReadDB, []*btcutil.Block) {
+	t.Helper()
+	params := &chaincfg.ObtcRegTestParams
+	blocks := syncBlocks(t, params, 3)
+	store, err := database.Create("ffldb", filepath.Join(t.TempDir(), "blocks"), params.Net)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	db := &headerReadDB{DB: store}
+	chain := testChainWithDB(t, db, params, chaincfg.Checkpoint{Height: 3, Hash: blocks[2].Hash()})
+	sm, err := New(&Config{Chain: chain, ChainParams: params, MaxPeers: 1})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sm.Stop()) })
+	_, notifier := newReorgPool(sm, func() int32 { return chain.BestSnapshot().Height })
+	sm.peerNotifier = &headerNotifier{notifier}
+	return sm, db, blocks
+}
+
+func TestHeaderLookupRecovery(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		name, index := "mid-batch", 1
+		if first {
+			name, index = "first", 0
+		}
+		t.Run(name, func(t *testing.T) {
+			sm, db, blocks := headerLookupManager(t)
+			params, chain := sm.chainParams, sm.chain
+			p, r := observeSyncPeer(t, params, 3, syncServices)
+			sm.handleNewPeerMsg(p)
+			requireHeaderRequest(t, r, params.GenesisHash, blocks[2].Hash())
+			db.hash, db.remaining = *blocks[index].Hash(), 2
+			sendSyncHeaders(t, sm, p, blocks...)
+			require.Equal(t, 1, db.remaining)
+			require.Len(t, sm.requestedBlocks, index)
+			if index > 0 {
+				requireBlockRequests(t, r, blocks[:index]...)
+			}
+			require.NotNil(t, sm.startHeader)
+			require.Equal(t, &db.hash, sm.startHeader.Value.(*headerNode).hash)
+			// A repeated local failure should not penalize the peer.
+			sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Second)
+			sm.handleStallSample()
+			require.Zero(t, db.remaining)
+			require.True(t, p.Connected())
+			require.Len(t, sm.requestedBlocks, index)
+			sm.handleStallSample()
+			requireBlockRequests(t, r, blocks[index:]...)
+			require.Len(t, sm.requestedBlocks, len(blocks))
+			require.Nil(t, sm.startHeader)
+			sm.handleStallSample()
+			require.True(t, p.Connected())
+			for _, block := range blocks {
+				sm.handleBlockMsg(&blockMsg{peer: p, block: block})
+			}
+			require.Equal(t, *blocks[2].Hash(), chain.BestSnapshot().Hash)
+			require.Empty(t, sm.requestedBlocks)
+			require.Equal(t, syncByInv, sm.phase)
+		})
+	}
+}
+
+func TestHeaderLookupMissingResponse(t *testing.T) {
+	sm, db, blocks := headerLookupManager(t)
+	p, r := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(p)
+	requireHeaderRequest(t, r, sm.chainParams.GenesisHash, blocks[2].Hash())
+	sendSyncHeaders(t, sm, p, blocks...)
+	requireBlockRequests(t, r, blocks...)
+	db.hash, db.remaining = *blocks[0].Hash(), 1
+	missingInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeBlock, Hash: db.hash})
+	require.Zero(t, db.remaining)
+	require.True(t, sm.retryHeaderLookup)
+	require.Equal(t, syncHeaderBlocks, sm.phase)
+	sm.handleStallSample()
+	require.False(t, sm.retryHeaderLookup)
+	require.Equal(t, syncByInv, sm.phase)
+	req := nextRequest(t, r.blocks)
+	require.Equal(t, sm.chainParams.GenesisHash, req.BlockLocatorHashes[0])
+	require.Equal(t, zeroHash, req.HashStop)
+	require.True(t, p.Connected())
+}
+
+func TestHeaderLookupPeerChange(t *testing.T) {
+	sm, db, blocks := headerLookupManager(t)
+	p, r := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(p)
+	requireHeaderRequest(t, r, sm.chainParams.GenesisHash, blocks[2].Hash())
+	db.hash, db.remaining = *blocks[0].Hash(), 1
+	sendSyncHeaders(t, sm, p, blocks...)
+	require.True(t, sm.retryHeaderLookup)
+	p.Disconnect()
+	sm.handleDonePeerMsg(p)
+	require.False(t, sm.retryHeaderLookup)
+	require.Nil(t, sm.startHeader)
+	require.Empty(t, sm.requestedBlocks)
+	sm.handleStallSample()
+	other, requests := observeSyncPeer(t, sm.chainParams, 3, syncServices)
+	sm.handleNewPeerMsg(other)
+	requireHeaderRequest(t, requests, sm.chainParams.GenesisHash, blocks[2].Hash())
+	sendSyncHeaders(t, sm, other, blocks...)
+	requireBlockRequests(t, requests, blocks...)
+}

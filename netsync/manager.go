@@ -282,6 +282,7 @@ type SyncManager struct {
 	phase              syncPhase
 	headerList         *list.List
 	startHeader        *list.Element
+	retryHeaderLookup  bool // a local read stopped the current download plan
 	nextCheckpoint     *chaincfg.Checkpoint
 
 	// An optional fee estimator.
@@ -293,6 +294,7 @@ func (sm *SyncManager) resetHeaderState() {
 	sm.phase = syncByInv
 	sm.headerList.Init()
 	sm.startHeader = nil
+	sm.retryHeaderLookup = false
 	sm.nextCheckpoint = nil
 }
 
@@ -527,6 +529,13 @@ func (sm *SyncManager) handleStallSample() {
 		if len(sm.peerStates) > 0 && !sm.chain.IsCurrent() {
 			sm.startSync()
 		}
+		return
+	}
+
+	// A paused download due to a local index read is not a peer
+	// stall. Retry once per sample even when no replies remain.
+	if sm.retryHeaderLookup {
+		sm.advanceHeaderBlocks()
 		return
 	}
 
@@ -927,6 +936,12 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	if sm.phase != syncHeaderBlocks {
 		return
 	}
+	retry := sm.retryHeaderLookup
+	if retry {
+		// Give the peer a full response interval after local recovery.
+		sm.retryHeaderLookup = false
+		sm.lastProgressTime = time.Now()
+	}
 	peer := sm.syncPeer.Load()
 	state := sm.peerStates[peer]
 	best := sm.chain.BestSnapshot()
@@ -951,7 +966,7 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 		sm.requestFromTip(peer, best)
 		return
 	}
-	if sm.startHeader != nil && (first == sm.startHeader ||
+	if sm.startHeader != nil && (retry || first == sm.startHeader ||
 		len(state.requestedBlocks) < minInFlightBlocks) {
 		sm.fetchHeaderBlocks()
 	}
@@ -963,7 +978,13 @@ func (sm *SyncManager) advanceHeaderBlocks() {
 	if first == sm.startHeader || sm.requestedBlocks[*hash].owner != nil {
 		return
 	}
-	if have, err := sm.chain.HaveBlock(hash); err != nil || have {
+	have, err := sm.chain.HaveBlock(hash)
+	if err != nil {
+		log.Warnf("Failed to check missing header block %s: %v", hash, err)
+		sm.retryHeaderLookup = true
+		return
+	}
+	if have {
 		return
 	}
 	sm.resetHeaderState()
@@ -994,9 +1015,10 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 	}
 	size := min(slots, sm.headerList.Len())
 	gdmsg := wire.NewMsgGetDataSizeHint(uint(size))
-	for sm.startHeader != nil && len(gdmsg.InvList) < slots {
+	// Only advance the cursor after a successful membership check.
+	// An earlier part of the batch can still be sent on a read error.
+	for ; sm.startHeader != nil && len(gdmsg.InvList) < slots; sm.startHeader = sm.startHeader.Next() {
 		node := sm.startHeader.Value.(*headerNode)
-		sm.startHeader = sm.startHeader.Next()
 		if sm.requestedBlocks[*node.hash].owner == state {
 			continue
 		}
@@ -1005,11 +1027,16 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 		if err != nil {
 			log.Warnf("Failed to check inventory for block %s: %v",
 				node.hash, err)
+			sm.retryHeaderLookup = true
+			break
 		}
 		if !haveInv {
+			if err := gdmsg.AddInvVect(iv); err != nil {
+				log.Warnf("Could not queue header block %s: %v", node.hash, err)
+				break
+			}
 			sm.requestedBlocks.add(state, state.requestedBlocks,
 				*node.hash, maxRequestedBlocks)
-			gdmsg.AddInvVect(iv)
 		}
 	}
 	if len(gdmsg.InvList) > 0 {
