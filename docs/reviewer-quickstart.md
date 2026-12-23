@@ -140,7 +140,9 @@ its own Go test list. This covers native disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
 subprocess also exits with an unflushed block at height 145. Its parent
 reopens the database, replays that block and verifies the recovered state
-after a clean restart. Run
+after a clean restart. A separate restart test detaches and reconsiders
+two blocks, then checks the UTXO set, retained block data and all four
+optional indexes. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.

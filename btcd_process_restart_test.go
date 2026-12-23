@@ -136,11 +136,11 @@ func TestNodeProcessRestart(t *testing.T) {
 		need, err := s.chain.NeedsBlock(block.Hash())
 		require.NoError(t, err)
 		require.True(t, need)
-		checkRestartIndexes(t, s, block, false)
+		checkRestartIndexes(t, s, block, blockMissing)
 		orphan, err := s.syncManager.ProcessBlock(block, blockchain.BFNone)
 		require.NoError(t, err)
 		require.False(t, orphan)
-		checkRestartIndexes(t, s, block, true)
+		checkRestartIndexes(t, s, block, blockActive)
 		after = restartExpiryState(t, s)
 		require.Equal(t, *block.Hash(), after.Snapshot.TipHash)
 	})
@@ -152,25 +152,35 @@ func TestNodeProcessRestart(t *testing.T) {
 		need, err := s.chain.NeedsBlock(block.Hash())
 		require.NoError(t, err)
 		require.False(t, need)
-		checkRestartIndexes(t, s, block, true)
+		checkRestartIndexes(t, s, block, blockActive)
 	})
 	restored, err := os.ReadFile(file)
 	require.NoError(t, err)
 	require.Equal(t, unflushed, restored)
 }
 
+type restartBlockState uint8
+
+const (
+	blockMissing restartBlockState = iota
+	blockDetached
+	blockActive
+)
+
 // The block body, optional indexes and UTXO view must agree on every
 // reopen. Check both the new refund and the output it replaces.
-func checkRestartIndexes(t *testing.T, s *server, block *btcutil.Block, connected bool) {
+func checkRestartIndexes(t *testing.T, s *server, block *btcutil.Block, state restartBlockState) {
 	t.Helper()
 	require.Len(t, block.Transactions(), 2)
+	connected := state == blockActive
 	want := 0
 	if connected {
 		want = len(block.Transactions())
 	}
 	have, err := s.chain.HaveBlock(block.Hash())
 	require.NoError(t, err)
-	require.Equal(t, connected, have)
+	require.Equal(t, state != blockMissing, have)
+	require.Equal(t, connected, s.chain.MainChainHasBlock(block.Hash()))
 	for _, tx := range block.Transactions() {
 		got, hash, err := s.txIndex.FetchTransaction(tx.Hash())
 		require.NoError(t, err)
@@ -214,4 +224,48 @@ func checkRestartIndexes(t *testing.T, s *server, block *btcutil.Block, connecte
 		require.NoError(t, err)
 		require.Equal(t, unspent, entry != nil && !entry.IsSpent(), op)
 	}
+}
+
+// Keep both bodies in the block store while the operator detaches
+// and later restores a two-block branch across clean shutdowns.
+func TestNodeBranchRestart(t *testing.T) {
+	args := restartNodeArgs(t)
+	var first, last *btcutil.Block
+	var before, after expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 144)
+		before = restartExpiryState(t, s)
+		first = generateRestartBlocks(t, s, 1)
+		last = generateRestartBlocks(t, s, 1)
+		after = restartExpiryState(t, s)
+	})
+	path := filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb")
+	original, err := os.ReadFile(path)
+	require.NoError(t, err)
+	check := func(s *server, want expiryForkState, state restartBlockState) {
+		t.Helper()
+		require.Equal(t, want, restartExpiryState(t, s))
+		for _, b := range []*btcutil.Block{first, last} {
+			checkRestartIndexes(t, s, b, state)
+			need, err := s.chain.NeedsBlock(b.Hash())
+			require.NoError(t, err)
+			require.False(t, need)
+		}
+	}
+	withRestartNode(t, args, func(s *server) {
+		check(s, after, blockActive)
+		require.NoError(t, s.chain.InvalidateBlock(first.Hash()))
+		check(s, before, blockDetached)
+	})
+	withRestartNode(t, args, func(s *server) {
+		check(s, before, blockDetached)
+		require.NoError(t, s.chain.ReconsiderBlock(first.Hash()))
+		check(s, after, blockActive)
+	})
+	withRestartNode(t, args, func(s *server) {
+		check(s, after, blockActive)
+	})
+	restored, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, original, restored)
 }

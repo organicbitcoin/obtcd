@@ -131,7 +131,7 @@ class RunnerTests(unittest.TestCase):
                      "TestFlatFileActiveWriter", "TestReconcileCursorBehindIndex",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
-                     "TestNodeProcessRestart",
+                     "TestNodeProcessRestart", "TestNodeBranchRestart",
                      "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",
                      "TestFinishOutputFile", "TestPublishPairRollback",
                      "TestDirectExportCloseFailure", "TestExportManifestFailure",
