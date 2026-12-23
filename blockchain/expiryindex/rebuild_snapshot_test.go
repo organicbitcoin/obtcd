@@ -256,11 +256,12 @@ func TestIncrementalCatchUpInterruptAtJournal(t *testing.T) {
 	require.EqualValues(t, 2, height)
 }
 
-// Change the checkpoint inside the first write after scanning genesis.
+// Change a checkpoint record inside the first write after scanning genesis.
 // The change must roll back together with the rejected finalization.
 type checkpointChange struct {
 	database.DB
 	change bool
+	remove string
 }
 
 func (db *checkpointChange) Update(fn func(database.Tx) error) error {
@@ -269,7 +270,11 @@ func (db *checkpointChange) Update(fn func(database.Tx) error) error {
 	}
 	db.change = false
 	return db.DB.Update(func(tx database.Tx) error {
-		if err := tx.Metadata().Put([]byte("utxostateconsistency"), make([]byte, chainhash.HashSize)); err != nil {
+		if db.remove != "" {
+			if err := tx.Metadata().DeleteBucket([]byte(db.remove)); err != nil {
+				return err
+			}
+		} else if err := tx.Metadata().Put([]byte("utxostateconsistency"), make([]byte, chainhash.HashSize)); err != nil {
 			return err
 		}
 		return fn(tx)
@@ -288,6 +293,17 @@ func (s shiftAfterScan) ForEachUTXOAtTip(h int32, fn func(wire.OutPoint, int32, 
 }
 
 func TestRebuildRechecksNodeSnapshotOnPublish(t *testing.T) {
+	for _, tc := range []struct{ name, bucket string }{
+		{"checkpoint", ""}, {"reverse", "hashidx"}, {"forward", "heightidx"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRebuildRechecksSnapshot(t, tc.bucket)
+		})
+	}
+}
+
+func testRebuildRechecksSnapshot(t *testing.T, bucket string) {
+	t.Helper()
 	db, idx := snapshotIndex(t)
 	chain, err := blockchain.New(&blockchain.Config{
 		DB: db, ChainParams: idx.params,
@@ -295,7 +311,7 @@ func TestRebuildRechecksNodeSnapshotOnPublish(t *testing.T) {
 	})
 	require.NoError(t, err)
 	source := blockchain.NewExpiryChainAccessor(chain)
-	store := &checkpointChange{DB: db}
+	store := &checkpointChange{DB: db, remove: bucket}
 	idx.db = store
 	idx.chain = shiftAfterScan{source, store}
 	require.ErrorIs(t, idx.Init(), errRebuildSnapshot)

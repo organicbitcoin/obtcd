@@ -191,11 +191,7 @@ func run(cfg *config) (report *result, err error) {
 	}); err != nil {
 		return nil, fmt.Errorf("verify source UTXO checkpoint on a cleanly stopped copy: %w", err)
 	}
-	tip, err := blockchain.HashByHeightFromDB(sourceDB, snapshot.Height)
-	if err != nil {
-		return nil, fmt.Errorf("read source tip mapping: %w", err)
-	}
-	if int32(cfg.ForkHeight) > snapshot.Height || *tip != snapshot.Hash {
+	if int32(cfg.ForkHeight) > snapshot.Height {
 		return nil, errors.New("source snapshot disagrees with the main chain height index")
 	}
 

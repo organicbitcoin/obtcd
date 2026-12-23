@@ -142,8 +142,9 @@ func snapshotUtxoBucket(tx database.Tx) (database.Bucket, error) {
 	return dbUtxoBucket(tx)
 }
 
-// VerifyUTXOCheckpoint verifies the durable source snapshot within the
-// transaction used to publish an index derived from that snapshot.
+// VerifyUTXOCheckpoint verifies the durable checkpoint, active block
+// mappings and UTXO table within the transaction that publishes an index
+// derived from that snapshot.
 func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) error {
 	snapshot, err := bestSnapshotInTx(tx)
 	if err != nil {
@@ -152,6 +153,9 @@ func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) err
 	if snapshot.Height != height || snapshot.Hash != hash ||
 		snapshot.UTXOStateHash == nil || *snapshot.UTXOStateHash != hash {
 		return fmt.Errorf("UTXO checkpoint does not match block %s at height %d", hash, height)
+	}
+	if err := checkBestMappings(tx, hash, height); err != nil {
+		return err
 	}
 	_, err = snapshotUtxoBucket(tx)
 	return err
