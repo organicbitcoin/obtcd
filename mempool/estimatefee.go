@@ -391,10 +391,21 @@ func (ef *FeeEstimator) RegisterBlock(block *btcutil.Block) error {
 
 // LastKnownHeight returns the height of the last block which was registered.
 func (ef *FeeEstimator) LastKnownHeight() int32 {
-	ef.mtx.Lock()
-	defer ef.mtx.Unlock()
+	ef.mtx.RLock()
+	defer ef.mtx.RUnlock()
 
 	return ef.lastKnownHeight
+}
+
+// TracksTip reports whether the last registered block matches both the
+// height and hash of a chain tip. When no rollback record remains, the
+// height alone cannot identify the branch that supplied the samples.
+func (ef *FeeEstimator) TracksTip(height int32, hash chainhash.Hash) bool {
+	ef.mtx.RLock()
+	defer ef.mtx.RUnlock()
+
+	n := len(ef.dropped)
+	return ef.lastKnownHeight == height && n > 0 && ef.dropped[n-1].hash == hash
 }
 
 // Rollback unregisters a recently registered block from the FeeEstimator.

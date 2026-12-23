@@ -3098,9 +3098,10 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		return nil, fmt.Errorf("read fee estimator: %w", err)
 	}
 
-	// If no feeEstimator has been found, or if the one that has been found
-	// is behind somehow, create a new one and start over.
-	if s.feeEstimator == nil || s.feeEstimator.LastKnownHeight() != s.chain.BestSnapshot().Height {
+	// A restored chain can have a different tip at the same height.
+	// Reuse samples only when their last block is still the active tip.
+	tip := s.chain.BestSnapshot()
+	if s.feeEstimator == nil || !s.feeEstimator.TracksTip(tip.Height, tip.Hash) {
 		s.feeEstimator = mempool.NewFeeEstimator(
 			mempool.DefaultEstimateFeeMaxRollback,
 			mempool.DefaultEstimateFeeMinRegisteredBlocks)

@@ -23,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/database/ffldb"
+	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -1064,4 +1065,43 @@ func TestNodeForkSwitchRestart(t *testing.T) {
 		})
 		require.Equal(t, replacement, readRestartLedger(t))
 	}
+}
+
+func TestNodeFeeWindowRestart(t *testing.T) {
+	args := restartMiningArgs(t)
+	var previous, replacement *btcutil.Block
+	var saved []byte
+	withRestartNode(t, args, func(s *server) {
+		previous = generateRestartBlocks(t, s, 4)
+		require.Equal(t, previous.Height(), s.feeEstimator.LastKnownHeight())
+	})
+	withRestartDB(t, func(db database.DB) {
+		saved = storedEstimate(t, db)
+		require.NotEmpty(t, saved)
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, previous.Height(), s.feeEstimator.LastKnownHeight())
+		require.NoError(t, s.chain.InvalidateBlock(previous.Hash()))
+		replacement = generateRestartBlocks(t, s, 1)
+		require.Equal(t, previous.Height(), replacement.Height())
+		require.NotEqual(t, *previous.Hash(), *replacement.Hash())
+	})
+	// Restore only the fee cache from the earlier stop. Each database
+	// component is readable and the heights match, but the tips differ.
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Put(mempool.EstimateFeeDatabaseKey, saved)
+		}))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, *replacement.Hash(), s.chain.BestSnapshot().Hash)
+		fresh := mempool.NewFeeEstimator(2, 1)
+		require.Equal(t, fresh.LastKnownHeight(), s.feeEstimator.LastKnownHeight())
+		require.Empty(t, storedEstimate(t, s.db))
+		tip := generateRestartBlocks(t, s, 1)
+		require.Equal(t, tip.Height(), s.feeEstimator.LastKnownHeight())
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, replacement.Height()+1, s.feeEstimator.LastKnownHeight())
+	})
 }
