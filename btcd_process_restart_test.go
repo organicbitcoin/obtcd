@@ -573,6 +573,7 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 	base := append(restartMiningArgs(t), "--expiryindex")
 	args := append(slices.Clone(base), "--prune=1536")
 	var old, tip *btcutil.Block
+	var firstHeight int32
 	var want expiryForkState
 	withRestartNode(t, args, func(s *server) {
 		ffldb.TstRunWithMaxBlockFileSize(s.db, fileSize, func() {
@@ -592,6 +593,8 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, removed, *old.Hash())
 			require.NotContains(t, removed, *tip.Hash())
+			// This fixture has a single branch starting at genesis.
+			firstHeight = int32(len(removed))
 		})
 	})
 	require.NoFileExists(t, filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb"))
@@ -617,6 +620,28 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 	withRestartNode(t, args, func(s *server) {
 		require.Equal(t, want, restartExpiryState(t, s))
 		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+		first, err := s.chain.BlockByHeight(firstHeight)
+		require.NoError(t, err)
+		_, err = s.chain.BlockByHeight(firstHeight - 1)
+		require.True(t, rpcBlockMissing(err))
+		// The parent needed for the final disconnect is gone. Check
+		// that a failed rollback leaves even the newest block active.
+		err = s.chain.InvalidateBlock(first.Hash())
+		require.True(t, rpcBlockMissing(err), "rollback error: %v", err)
+		require.Equal(t, tip.Height(), s.chain.BestSnapshot().Height)
+		require.Equal(t, want, restartExpiryState(t, s))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+		require.Equal(t, want, restartExpiryState(t, s))
+		// Rolling back one block less and restoring the branch works.
+		next, err := s.chain.BlockHashByHeight(firstHeight + 1)
+		require.NoError(t, err)
+		require.NoError(t, s.chain.InvalidateBlock(next))
+		require.Equal(t, firstHeight, s.chain.BestSnapshot().Height)
+		require.NoError(t, s.chain.ReconsiderBlock(next))
+		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+		require.Equal(t, want, restartExpiryState(t, s))
 	})
 
 	// A stopped drop leaves a durable marker even when all of the

@@ -752,12 +752,12 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	return b.utxoCache.flush(FlushIfNeeded, b.BestSnapshot())
 }
 
-// disconnectBlock handles disconnecting the passed node/block from the end of
-// the main (best) chain. The journal must be the one used by
+// disconnectBlock detaches the tip and publishes its previously loaded
+// parent. The journal must be the one used by
 // disconnectTransactions, including any recovered legacy output metadata.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
+func (b *BlockChain) disconnectBlock(node *blockNode, block, prevBlock *btcutil.Block,
 	view *UtxoViewpoint, stxos []SpentTxOut, updates branchUpdates) error {
 	// Make sure the node being disconnected is the end of the best chain.
 	if !node.hash.IsEqual(&b.bestChain.Tip().hash) {
@@ -765,20 +765,10 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
 			"block at the end of the main chain")
 	}
 
-	// Load the previous block since some details for it are needed below.
 	prevNode := node.parent
-	var prevBlock *btcutil.Block
-	err := b.db.View(func(dbTx database.Tx) error {
-		var err error
-		prevBlock, err = dbFetchBlockByNode(dbTx, prevNode)
-		return err
-	})
-	if err != nil {
-		return err
-	}
 
 	// Write any block status changes to DB before updating best state.
-	err = b.index.flushToDB()
+	err := b.index.flushToDB()
 	if err != nil {
 		return err
 	}
@@ -929,6 +919,23 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 	oldBest := tip
 	newBest := tip
 
+	// Each detach needs its parent's body to construct the next best
+	// state. All but the fork point are already in detachBlocks. Load
+	// the fork point before changing the tip, since a pruned node can
+	// have all the blocks to detach but no longer have their parent.
+	var forkBlock *btcutil.Block
+	if last := detachNodes.Back(); last != nil {
+		fork := last.Value.(*blockNode).parent
+		err := b.db.View(func(tx database.Tx) error {
+			var err error
+			forkBlock, err = dbFetchBlockByNode(tx, fork)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	// Each successful step can drop the chain lock to notify subscribers.
 	// A callback may extend the active chain or invalidate the verified
 	// candidate. Check before using the next precomputed journal or view.
@@ -980,7 +987,11 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 		if n == invalidate {
 			updates = b.branchStatuses(n, b.index.InactiveTips(b.bestChain), true)
 		}
-		err = b.disconnectBlock(n, block, view, stxos, updates)
+		parent := forkBlock
+		if i+1 < len(detachBlocks) {
+			parent = detachBlocks[i+1]
+		}
+		err = b.disconnectBlock(n, block, parent, view, stxos, updates)
 		if err != nil {
 			return err
 		}
