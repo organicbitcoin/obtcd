@@ -301,7 +301,10 @@ func (idx *CfIndex) entryByBlockHash(filterTypeKeys [][]byte,
 		entry = bytes.Clone(data)
 		return nil
 	})
-	return entry, err
+	if err != nil {
+		return nil, err
+	}
+	return entry, nil
 }
 
 // entriesByBlockHashes batch fetches a filter index entry of a particular type
@@ -325,7 +328,10 @@ func (idx *CfIndex) entriesByBlockHashes(filterTypeKeys [][]byte,
 		}
 		return nil
 	})
-	return entries, err
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // FilterByBlockHash returns the serialized contents of a block's basic or

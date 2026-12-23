@@ -490,7 +490,10 @@ func (idx *TxIndex) TxBlockRegion(hash *chainhash.Hash) (*database.BlockRegion, 
 		region, err = dbFetchTxIndexEntry(dbTx, hash)
 		return err
 	})
-	return region, err
+	if err != nil {
+		return nil, err
+	}
+	return region, nil
 }
 
 // FetchTransaction resolves a transaction and its containing block in one
