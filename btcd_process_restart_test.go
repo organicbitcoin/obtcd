@@ -706,16 +706,27 @@ func readRestartLedger(t *testing.T) restartLedger {
 		for _, candidate := range result.Expiry.Candidates {
 			amounts[candidate.OutPoint] = candidate.Amount
 		}
+		var total int64
 		require.NoError(t, blockchain.ForEachUTXOInDB(db, func(entry blockchain.UTXOSnapshotEntry) error {
 			amount, ok := amounts[entry.OutPoint]
 			require.True(t, ok, "missing expiry row for %s", entry.OutPoint)
 			require.Equal(t, entry.Amount, amount, entry.OutPoint)
 			delete(amounts, entry.OutPoint)
+			total += entry.Amount
 			result.UTXOs = append(result.UTXOs, entry)
 			return nil
 		}))
 		require.Empty(t, amounts)
 		require.Len(t, result.UTXOs, result.Expiry.Stats.TotalUTXOs)
+
+		// This fixture mines only coinbases and REAP transactions.
+		// Fees move to the miner and the genesis output is unspendable.
+		// Check the total independently of both persisted indexes.
+		var issued int64
+		for height := int32(1); height <= best.Height; height++ {
+			issued += blockchain.CalcBlockSubsidy(height, activeNetParams.Params)
+		}
+		require.Equal(t, issued, total, "durable UTXO value at height %d", best.Height)
 	})
 	return result
 }
@@ -726,7 +737,10 @@ func TestNodeRefundHistoryRestart(t *testing.T) {
 	const lifetime = 144
 	rounds := 3
 	if os.Getenv("OBTC_TEST_LARGE_REORG") == "1" {
-		rounds = 14
+		// Exercise refund chains long after the block subsidy reaches
+		// zero, including the 64th regtest halving interval.
+		rounds = 70
+		require.Zero(t, blockchain.CalcBlockSubsidy(int32(rounds*lifetime+1), &chaincfg.ObtcRegTestParams))
 	}
 	lastHeight := int32(rounds*lifetime + 1)
 	t.Logf("replaying %d blocks across %d refund rounds through height %d", lastHeight-lifetime, rounds, lastHeight)

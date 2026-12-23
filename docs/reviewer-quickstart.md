@@ -187,10 +187,12 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=1 python3 scripts/ci_coverage.py
 
 Run `make check-chain-recovery` separately to exercise the 1,088-block
 competing branch and an expiry bucket with 100,000 outputs. It also
-extends the node restart test from three to fourteen refund rounds. The
-node mines to height 2,017 on OBTC regtest, detaches 1,873 blocks and
-restores them after a restart. The test compares every stored UTXO and
-expiry entry at both tips. Allow several GiB of temporary disk space.
+extends the node restart test from three to 70 refund rounds. The node
+mines to height 10,081 on OBTC regtest, detaches 9,937 blocks and restores
+them after a restart. This crosses the point where the regtest subsidy
+reaches zero. The test compares every stored UTXO and expiry entry at both
+tips and checks the total value against cumulative block subsidies.
+Allow several GiB of temporary disk space.
 The build matrix also checks the node and
 command-line client for Linux, Windows and both macOS architectures.
 
