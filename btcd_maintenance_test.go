@@ -13,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/blockchain/indexers"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -263,4 +264,72 @@ func TestNodeMainDatabaseRestore(t *testing.T) {
 			require.Equal(t, data, restored)
 		})
 	}
+}
+
+func TestNodeMainBlockFileFlushFailure(t *testing.T) {
+	block := btcutil.NewBlock(generatePeerBlock(t))
+	args := append(nodeMainArgs(t), "--expiryindex")
+	genesis := runMaintenanceNode(t, args)
+	file := filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb")
+	original, err := os.ReadFile(file)
+	require.NoError(t, err)
+	var complete []byte
+	submit := func(shorten bool) error {
+		t.Helper()
+		os.Args = args
+		ready := make(chan *server)
+		done := make(chan error, 1)
+		go func() { done <- btcdMain(ready) }()
+		var node *server
+		select {
+		case node = <-ready:
+		case err := <-done:
+			t.Fatalf("exited before database handoff: %v", err)
+		case <-time.After(15 * time.Second):
+			t.Fatal("waiting for database handoff")
+		}
+		// Stop the worker and wait for database closure even if an
+		// assertion aborts the subtest before the explicit shutdown.
+		joined := false
+		defer func() {
+			if !joined {
+				_ = node.Stop()
+				<-done
+			}
+		}()
+		require.Equal(t, genesis.TipHash, node.chain.BestSnapshot().Hash)
+		orphan, err := node.syncManager.ProcessBlock(block, blockchain.BFNone)
+		require.NoError(t, err)
+		require.False(t, orphan)
+		require.Equal(t, *block.Hash(), node.chain.BestSnapshot().Hash)
+		if shorten {
+			complete, err = os.ReadFile(file)
+			require.NoError(t, err)
+			require.Greater(t, len(complete), len(original))
+			require.NoError(t, os.Truncate(file, int64(len(complete)-1)))
+		}
+		_ = node.Stop()
+		select {
+		case err := <-done:
+			joined = true
+			require.Nil(t, logRotator)
+			return err
+		case <-time.After(15 * time.Second):
+			joined = true
+			t.Fatal("waiting for database close")
+		}
+		return nil
+	}
+	err = submit(true)
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, "close block database")
+	require.NoError(t, os.WriteFile(file, complete, 0600))
+	// The failed flush must leave metadata at the previous checkpoint.
+	// Reopen reconciles its tail and the same valid block can be resubmitted.
+	require.NoError(t, submit(false))
+	tip := runMaintenanceNode(t, args)
+	require.Equal(t, *block.Hash(), tip.TipHash)
+	got, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.Equal(t, complete, got)
 }
