@@ -16,8 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const netsyncJoinTimeout = time.Minute
-
 func TestNetsyncSyncsToLongerCompetingBranch(t *testing.T) {
 	shorter := newNetsyncHarness(t)
 	longer := newNetsyncHarness(t)
@@ -184,18 +182,8 @@ func newNetsyncHarness(t *testing.T) *rpctest.Harness {
 
 func joinBlocks(t *testing.T, nodes ...*rpctest.Harness) {
 	t.Helper()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- rpctest.JoinNodes(nodes, rpctest.Blocks)
-	}()
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(netsyncJoinTimeout):
-		t.Fatalf("nodes never synchronized their best chains")
-	}
+	// JoinNodes bounds each RPC and the complete wait with one deadline.
+	require.NoError(t, rpctest.JoinNodes(nodes, rpctest.Blocks))
 }
 
 func disconnectPeer(t *testing.T, from *rpctest.Harness) {
