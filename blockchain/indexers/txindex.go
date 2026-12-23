@@ -107,13 +107,8 @@ func dbPutBlockIDIndexEntry(dbTx database.Tx, hash *chainhash.Hash, id uint32) e
 	return idIndex.Put(serializedID[:], hash[:])
 }
 
-// dbRemoveBlockIDIndexEntry uses an existing database transaction remove index
-// entries from the hash to id and id to hash mappings for the provided hash.
-func dbRemoveBlockIDIndexEntry(dbTx database.Tx, hash *chainhash.Hash) error {
-	id, err := dbVerifiedBlockID(dbTx, hash)
-	if err != nil {
-		return err
-	}
+// dbRemoveBlockIDIndexEntry removes both mappings for a verified ID.
+func dbRemoveBlockIDIndexEntry(dbTx database.Tx, hash *chainhash.Hash, id uint32) error {
 	meta := dbTx.Metadata()
 	if err := meta.Bucket(idByHashIndexBucketName).Delete(hash[:]); err != nil {
 		return err
@@ -289,29 +284,16 @@ func dbAddTxIndexEntries(dbTx database.Tx, block *btcutil.Block, blockID uint32)
 	return nil
 }
 
-// dbRemoveTxIndexEntry uses an existing database transaction to remove the most
-// recent transaction index entry for the given hash.
-func dbRemoveTxIndexEntry(dbTx database.Tx, txHash *chainhash.Hash) error {
-	txIndex := dbTx.Metadata().Bucket(txIndexKey)
-	serializedData := txIndex.Get(txHash[:])
-	if len(serializedData) == 0 {
-		return fmt.Errorf("can't remove non-existent transaction %s "+
-			"from the transaction index", txHash)
+// checkTxLocation verifies that the current location belongs to this
+// exact transaction in the indexed block. A stale mapping must not be
+// silently removed when the block is detached.
+func checkTxLocation(bucket database.Bucket, txid *chainhash.Hash, id uint32, loc wire.TxLoc) error {
+	var expected [txEntrySize]byte
+	putTxIndexEntry(expected[:], id, loc)
+	if !bytes.Equal(bucket.Get(txid[:]), expected[:]) {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("missing or inconsistent transaction index location for %s in block ID %d", txid, id)}
 	}
-
-	return txIndex.Delete(txHash[:])
-}
-
-// dbRemoveTxIndexEntries uses an existing database transaction to remove the
-// latest transaction entry for every transaction in the passed block.
-func dbRemoveTxIndexEntries(dbTx database.Tx, block *btcutil.Block) error {
-	for _, tx := range block.Transactions() {
-		err := dbRemoveTxIndexEntry(dbTx, tx.Hash())
-		if err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
@@ -372,13 +354,10 @@ func (idx *TxIndex) checkResumePoint(tx database.Tx, hash *chainhash.Hash) error
 	if bucket == nil {
 		return database.Error{ErrorCode: database.ErrCorruption, Description: "missing transaction index bucket"}
 	}
-	var expected [txEntrySize]byte
 	for i, loc := range locs {
 		txid := block.Transactions[i].TxHash()
-		putTxIndexEntry(expected[:], id, loc)
-		if !bytes.Equal(bucket.Get(txid[:]), expected[:]) {
-			return database.Error{ErrorCode: database.ErrCorruption,
-				Description: fmt.Sprintf("missing or inconsistent transaction index location for %s at tip %s", txid, hash)}
+		if err := checkTxLocation(bucket, &txid, id, loc); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -506,15 +485,31 @@ func (idx *TxIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 		return err
 	}
 
-	// Remove all of the transactions in the block from the index.
-	if err := dbRemoveTxIndexEntries(dbTx, block); err != nil {
+	id, err := dbVerifiedBlockID(dbTx, block.Hash())
+	if err != nil {
 		return err
+	}
+
+	// Derive the contiguous locations from the decoded transactions.
+	// Include witness bytes without deserializing the block again.
+	bucket := dbTx.Metadata().Bucket(txIndexKey)
+	txs := block.Transactions()
+	start := wire.MaxBlockHeaderPayload + wire.VarIntSerializeSize(uint64(len(txs)))
+	for _, tx := range txs {
+		loc := wire.TxLoc{TxStart: start, TxLen: tx.MsgTx().SerializeSize()}
+		if err := checkTxLocation(bucket, tx.Hash(), id, loc); err != nil {
+			return err
+		}
+		if err := bucket.Delete(tx.Hash()[:]); err != nil {
+			return err
+		}
+		start += loc.TxLen
 	}
 
 	if err := dbRestoreBIP30Location(dbTx, block); err != nil {
 		return err
 	}
-	return dbRemoveBlockIDIndexEntry(dbTx, block.Hash())
+	return dbRemoveBlockIDIndexEntry(dbTx, block.Hash(), id)
 }
 
 // TxBlockRegion returns the block region for the provided transaction hash

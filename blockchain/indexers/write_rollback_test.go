@@ -4,6 +4,7 @@
 package indexers
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
@@ -163,5 +164,56 @@ func TestOptionalIndexWriteRollback(t *testing.T) {
 	require.Equal(t, block.Hash(), regions[len(regions)-1].Hash)
 	for _, idx := range indexes {
 		assertIndexerTip(t, db, idx, block.Hash(), block.Height())
+	}
+}
+
+func TestIndexDisconnectLocations(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	db := createIndexersTestDB(t, params)
+	indexes := []Indexer{NewTxIndex(db), NewAddrIndex(db, params), NewCfIndex(db, params)}
+	manager := NewManager(db, indexes)
+	initIndexesAtTip(t, db, &chainhash.Hash{}, -1, indexes...)
+	_, script := testAddressAndScript(t, params, 3)
+	first := makeTestBlock(chainhash.Hash{}, 101, 0, makeCoinbaseTx(0, script, 5000))
+	tip := makeTestBlock(*first.Hash(), 102, 1, makeCoinbaseTx(1, script, 5000))
+	for _, block := range []*btcutil.Block{first, tip} {
+		storeBlock(t, db, block)
+		require.NoError(t, db.Update(func(tx database.Tx) error { return manager.ConnectBlock(tx, block, nil) }))
+	}
+	undo := func(tx database.Tx) error { return manager.DisconnectBlock(tx, tip, nil) }
+	good := optionalIndexRows(t, db)
+	txKey := tip.Transactions()[0].Hash()[:]
+	for _, tc := range []struct {
+		name        string
+		bucket, key []byte
+		field       int
+	}{
+		{"transaction block", txIndexKey, txKey, 0},
+		{"transaction offset", txIndexKey, txKey, 4},
+		{"transaction length", txIndexKey, txKey, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			put := func(row []byte) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return tx.Metadata().Bucket(tc.bucket).Put(tc.key, row)
+				}))
+			}
+			original := []byte(good[string(tc.bucket)][string(tc.key)])
+			require.NotEmpty(t, original)
+			changed := bytes.Clone(original)
+			changed[len(changed)-txEntrySize+tc.field]--
+			put(changed)
+			before := optionalIndexRows(t, db)
+			err := db.Update(undo)
+			require.True(t, database.IsCorruption(err), "got %v", err)
+			require.Equal(t, before, optionalIndexRows(t, db))
+			put(original)
+			require.Equal(t, good, optionalIndexRows(t, db))
+		})
+	}
+	require.NoError(t, db.Update(undo))
+	for _, idx := range indexes {
+		assertIndexerTip(t, db, idx, first.Hash(), first.Height())
 	}
 }
