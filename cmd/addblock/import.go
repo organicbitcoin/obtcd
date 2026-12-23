@@ -117,6 +117,11 @@ func (bi *blockImporter) processBlock(serializedBlock []byte) (bool, error) {
 		return false, err
 	}
 	if !needed {
+		// Side-chain and operator-detached records are known to the
+		// node too. Only skip an existing prefix of the active chain.
+		if !bi.chain.MainChainHasBlock(blockHash) {
+			return false, fmt.Errorf("stored block %s is outside the active chain", blockHash)
+		}
 		return false, nil
 	}
 
