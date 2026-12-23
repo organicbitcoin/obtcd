@@ -103,7 +103,7 @@ class RunnerTests(unittest.TestCase):
         for mode in ("cover", "race"):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
-        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", calls)
+        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync", calls)
         self.assertIn("make check-operator-tests", calls)
         self.assertIn("python3 scripts/ci_coverage.py", calls)
         rpc_test = "python3 -u scripts/ci_go_test.py --run-tag rpctest"
@@ -111,7 +111,7 @@ class RunnerTests(unittest.TestCase):
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: " + rpc_test, workflow_text)
-        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", workflow_text)
+        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync", workflow_text)
         for mode in ("cover", "race"):
             self.assertIn(f"unit-{mode} GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules {mode}", workflow_text)
         for binary in ("btcd", "btcctl"):
@@ -128,14 +128,15 @@ class RunnerTests(unittest.TestCase):
         for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
                      "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
-                     "TestFlatFileActiveWriter", "TestReconcileCursorBehindIndex",
+                     "TestFlatFileActiveWriter", "TestFlatFileRollbackPrefix",
+                     "TestReconcileCursorBehindIndex", "TestReconcileLocationKey",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",
                      "TestFinishOutputFile", "TestPublishPairRollback",
                      "TestDirectExportCloseFailure", "TestExportManifestFailure",
-                     "TestPreviewSummaryFailure", "TestRPCExportIntermediateTip",
+                     "TestPreviewSummaryFailure", "TestExportOutputFailure", "TestRPCExportIntermediateTip",
                      "TestRehearsalCLI", "TestShadowCommand"):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)

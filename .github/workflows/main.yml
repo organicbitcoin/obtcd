@@ -244,7 +244,7 @@ jobs:
 
       - name: Run rpctest integration
         shell: bash
-        run: python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC
+        run: python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync
 
   vet:
     name: Code Quality

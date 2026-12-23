@@ -135,7 +135,7 @@ unit:
 
 #? unit-rpctest: Run and verify all packages with additional rpctest files
 unit-rpctest:
-	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC'
+	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync'
 
 #? unit-cover: Run unit coverage tests
 unit-cover:

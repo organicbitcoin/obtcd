@@ -129,7 +129,11 @@ For a plain run, `make unit` runs each module's default tests and then
 `make unit-rpctest`. The latter discovers packages with additional test
 files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
-in the plain run.
+in the plain run. The RPC job requires a chain snapshot test and
+`TestOBTCExpiryBranchSync`. The latter compares a newly synchronized
+node with the two nodes that mined competing branches across the first
+REAP transaction. It checks every indexed output and the next REAP plan
+before and after the next block.
 
 The **Build Matrix** runs the default tests in the root node package,
 `./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and

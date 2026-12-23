@@ -91,10 +91,12 @@ if [[ $1 == list ]]; then
 fi
 if [[ " $* " == *" -list "* ]]; then
     echo '{"Action":"output","Output":"TestOBTCChainSnapshotRPC","Package":"sample"}'
+    echo '{"Action":"output","Output":"TestOBTCExpiryBranchSync","Package":"sample"}'
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
     echo '{"Action":"pass","Test":"TestOBTCChainSnapshotRPC","Package":"sample"}'
+    echo '{"Action":"pass","Test":"TestOBTCExpiryBranchSync","Package":"sample"}'
     echo "$*" >> "$TEST_ROOT/tagged"
     exit 0
 fi
@@ -142,7 +144,7 @@ fi
         tagged = (self.root / "tagged").read_text().splitlines()
         self.assertEqual(len(tagged), 1)
         self.assertIn("-p 1 -tags=rpctest", tagged[0])
-        self.assertIn("Verified 1 top-level tests", result.stdout)
+        self.assertIn("Verified 2 top-level tests", result.stdout)
         (self.root / "tagged").unlink()
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)

@@ -18,12 +18,13 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
-        --require TestFlatFileActiveWriter --require TestReconcileCursorBehindIndex \
+        --require TestFlatFileActiveWriter --require TestFlatFileRollbackPrefix \
+        --require TestReconcileCursorBehindIndex --require TestReconcileLocationKey \
         --require TestRebuildStorageCapacity --require TestManagerInitResume \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestSubmitBlockStorageRetry --require TestSendRawTransactionStorageRetry \
         --require TestFinishOutputFile --require TestPublishPairRollback \
         --require TestDirectExportCloseFailure --require TestExportManifestFailure \
-        --require TestPreviewSummaryFailure --require TestRPCExportIntermediateTip \
+        --require TestPreviewSummaryFailure --require TestExportOutputFailure --require TestRPCExportIntermediateTip \
         --require TestRehearsalCLI --require TestShadowCommand

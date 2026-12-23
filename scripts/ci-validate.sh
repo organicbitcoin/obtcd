@@ -245,7 +245,7 @@ job_rpctest() {
 
     print_status "Running rpctest integration suite"
     python3 -u scripts/ci_go_test.py --run-tag rpctest |
-        python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC || return 1
+        python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync || return 1
 }
 
 job_quality() {
