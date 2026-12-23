@@ -2905,7 +2905,11 @@ func (s *rpcServer) changeBranch(hash *chainhash.Hash, apply func(*chainhash.Has
 	if atomic.LoadInt32(&s.shutdown) != 0 {
 		return btcjson.NewRPCError(btcjson.ErrRPCVerify, "Cannot change branches during shutdown")
 	}
-	return apply(hash)
+	err := apply(hash)
+	if database.IsStorageError(err) {
+		return rpcDatabaseError(err, "Database failure during branch change")
+	}
+	return err
 }
 
 // handleInvalidateBlock implements the invalidateblock command.

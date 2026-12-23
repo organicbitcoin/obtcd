@@ -315,3 +315,42 @@ func TestSubmitBlockCombinedFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "rejected: duplicate", got)
 }
+
+func TestRPCBranchStorageRetry(t *testing.T) {
+	db := &failNextUpdateDB{DB: startupDB(t), err: database.Error{
+		ErrorCode: database.ErrDriverSpecific, Description: "interrupted branch write",
+	}}
+	s := startBranchServer(t, db)
+	tip := generateRestartBlocks(t, s, 2)
+	first, err := s.chain.BlockHashByHeight(1)
+	require.NoError(t, err)
+	for _, change := range []struct {
+		event blockchain.NotificationType
+		apply func() (interface{}, error)
+		want  chainhash.Hash
+	}{
+		{blockchain.NTBlockDisconnected, func() (interface{}, error) {
+			return handleInvalidateBlock(s.rpcServer, btcjson.NewInvalidateBlockCmd(first.String()), nil)
+		}, *activeNetParams.GenesisHash},
+		{blockchain.NTBlockConnected, func() (interface{}, error) {
+			return handleReconsiderBlock(s.rpcServer, btcjson.NewReconsiderBlockCmd(first.String()), nil)
+		}, *tip.Hash()},
+	} {
+		// Interrupt the second write after the first block committed.
+		sub := s.chain.SubscribeWithCancel(func(n *blockchain.Notification) {
+			if n.Type == change.event && s.chain.BestSnapshot().Height == 1 {
+				db.fail.Store(true)
+			}
+		})
+		got, err := change.apply()
+		<-sub.Cancel()
+		require.Nil(t, got)
+		require.False(t, db.fail.Load())
+		require.Equal(t, *first, s.chain.BestSnapshot().Hash)
+		requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+		got, err = change.apply()
+		require.NoError(t, err)
+		require.Nil(t, got)
+		require.Equal(t, change.want, s.chain.BestSnapshot().Hash)
+	}
+}

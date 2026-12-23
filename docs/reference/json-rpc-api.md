@@ -67,6 +67,13 @@ check can report individual rejections. After an interrupted submission,
 check the chain tip and mempool before deciding whether to resubmit.
 A parent can commit before processing a waiting child fails.
 
+For `invalidateblock` and `reconsiderblock`, a database error (`-20`)
+can leave a multi-block change partly complete. Check the tip after
+restoring storage, then repeat the command with the original block hash
+if the change is still needed. During shutdown the node finishes an
+active change before checkpointing. A command still waiting to begin
+returns `-25` if its connection remains open.
+
 ## Shared RPC reference
 
 1. [Overview](#Overview)<br />

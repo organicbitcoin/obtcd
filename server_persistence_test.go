@@ -341,10 +341,8 @@ func TestShutdownRPCBranchChange(t *testing.T) {
 	}
 }
 
-// The chain releases its lock between notifications during a multi-block
-// reattach. Shutdown must wait for the entire operator command.
-func TestShutdownRPCDrainBranch(t *testing.T) {
-	db := startupDB(t)
+func startBranchServer(t *testing.T, db database.DB) *server {
+	t.Helper()
 	cfg.DisableListen = true
 	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), activeNetParams.Params)
 	require.NoError(t, err)
@@ -353,6 +351,15 @@ func TestShutdownRPCDrainBranch(t *testing.T) {
 	require.NoError(t, err)
 	s.Start()
 	t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+	require.Zero(t, s.ConnectedCount())
+	return s
+}
+
+// The chain releases its lock between notifications during a multi-block
+// reattach. Shutdown must wait for the entire operator command.
+func TestShutdownRPCDrainBranch(t *testing.T) {
+	db := startupDB(t)
+	s := startBranchServer(t, db)
 	tip := generateRestartBlocks(t, s, 2)
 	first, err := s.chain.BlockHashByHeight(1)
 	require.NoError(t, err)
