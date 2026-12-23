@@ -14,6 +14,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/btcsuite/btcd/cmd/internal/outputfile"
 )
 
 // A snapshot becomes visible only after we finish the gzip stream.
@@ -78,7 +80,7 @@ func (w *jsonlGzipWriter) finish(publish func(string) error) error {
 	f := w.file
 	w.file = nil
 	defer os.Remove(f.Name())
-	if err := errors.Join(w.err, w.gz.Close(), f.Close()); err != nil {
+	if err := outputfile.Finish(f, errors.Join(w.err, w.gz.Close())); err != nil {
 		return err
 	}
 	return publish(f.Name())
