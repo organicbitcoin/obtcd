@@ -272,7 +272,9 @@ type SyncManager struct {
 	stopOnce         sync.Once
 	stopErr          error // written by the block handler before wg.Done
 	storageFailed    chan struct{}
-	reacceptFailed   chan error // fatal input reads on external chain callbacks
+	reacceptFailed   chan struct{} // closed on the first fatal disconnected input read
+	reacceptOnce     sync.Once
+	reacceptErr      error // published by closing reacceptFailed
 	beforeFinalFlush func()
 	wg               sync.WaitGroup
 	quit             chan struct{}
@@ -980,6 +982,12 @@ func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.Behav
 		}
 	}
 	if err != nil && sm.recordStorageFailure(err) {
+		return orphan, connected, err
+	}
+	// A disconnect callback can run synchronously inside ProcessBlock.
+	// Preserve the block's own result, but stop before continuing sync.
+	if failure := sm.reacceptError(); failure != nil {
+		sm.stopErr = failure
 		return orphan, connected, err
 	}
 	if sm.checkOrphanFailures() {
@@ -1720,6 +1728,18 @@ func (sm *SyncManager) StorageFailed() <-chan struct{} {
 	return sm.storageFailed
 }
 
+// A disconnect can occur before Start or outside the block handler. A
+// closed channel lets both the handler and later callbacks observe the
+// first failure without consuming the signal needed by the other.
+func (sm *SyncManager) reacceptError() error {
+	select {
+	case <-sm.reacceptFailed:
+		return sm.reacceptErr
+	default:
+		return nil
+	}
+}
+
 // recordStorageFailure is called only from the block handler. Local
 // database errors are independent of block and transaction validity.
 func (sm *SyncManager) recordStorageFailure(err error) bool {
@@ -1755,6 +1775,13 @@ out:
 			if atomic.LoadInt32(&sm.shutdown) != 0 {
 				cancelQueued(m)
 				break out
+			}
+			// A queued request and a fatal storage notification can
+			// both be ready. Do not start new work in that case.
+			if err := sm.reacceptError(); err != nil {
+				cancelQueued(m)
+				sm.stopErr = err
+				break
 			}
 			switch msg := m.(type) {
 			case *newPeerMsg:
@@ -1806,8 +1833,8 @@ out:
 				close(msg.paused)
 				select {
 				case <-msg.unpause:
-				case err := <-sm.reacceptFailed:
-					sm.stopErr = err
+				case <-sm.reacceptFailed:
+					sm.stopErr = sm.reacceptErr
 				case <-sm.quit:
 					break out
 				}
@@ -1818,8 +1845,8 @@ out:
 			}
 		case <-orphanFailures:
 			sm.checkOrphanFailures()
-		case err := <-sm.reacceptFailed:
-			sm.stopErr = err
+		case <-sm.reacceptFailed:
+			sm.stopErr = sm.reacceptErr
 
 		case <-stallTicker.C:
 			sm.handleStallSample()
@@ -1944,6 +1971,9 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 		// estimator independently of whether a pool was configured.
 		if sm.txMemPool != nil {
 			for _, tx := range block.Transactions()[1:] {
+				if sm.reacceptError() != nil {
+					break
+				}
 				missing, _, err := sm.txMemPool.MaybeAcceptTransaction(tx, false, false)
 				if err != nil || len(missing) != 0 {
 					// Also remove any remaining dependent transactions.
@@ -1953,10 +1983,10 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 					// An operator can drive this callback outside the
 					// block handler. Retain the first failure without
 					// waiting for the handler or racing its stopErr.
-					select {
-					case sm.reacceptFailed <- fmt.Errorf("restore disconnected transaction %s: %w", tx.Hash(), err):
-					default:
-					}
+					sm.reacceptOnce.Do(func() {
+						sm.reacceptErr = fmt.Errorf("restore disconnected transaction %s: %w", tx.Hash(), err)
+						close(sm.reacceptFailed)
+					})
 					break
 				}
 			}
@@ -2103,10 +2133,8 @@ func (sm *SyncManager) Stop() error {
 		}
 		// An external disconnect may have finished after the handler
 		// stopped, or before it started.
-		select {
-		case err := <-sm.reacceptFailed:
+		if err := sm.reacceptError(); err != nil && !errors.Is(sm.stopErr, err) {
 			sm.stopErr = errors.Join(sm.stopErr, err)
-		default:
 		}
 
 		// DonePeer can be left in the cancelled queue. Release the
@@ -2205,7 +2233,7 @@ func New(config *Config) (*SyncManager, error) {
 		headerList:         list.New(),
 		quit:               make(chan struct{}),
 		storageFailed:      make(chan struct{}),
-		reacceptFailed:     make(chan error, 1),
+		reacceptFailed:     make(chan struct{}),
 		beforeFinalFlush:   config.BeforeFinalFlush,
 		feeEstimator:       config.FeeEstimator,
 	}

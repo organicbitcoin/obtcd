@@ -403,7 +403,7 @@ func TestOperatorBranchTransactionRetry(t *testing.T) {
 }
 
 func TestDisconnectedTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"active", "paused", "before start", "transient"} {
+	for _, mode := range []string{"active", "paused", "before start", "queued", "transient"} {
 		t.Run(mode, func(t *testing.T) {
 			params := &chaincfg.ObtcRegTestParams
 			code := database.ErrCorruption
@@ -423,7 +423,7 @@ func TestDisconnectedTransactionStorageFailure(t *testing.T) {
 			sm, err := New(&Config{Chain: chain, TxMemPool: pool, MaxPeers: 1})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = sm.Stop() })
-			if mode != "before start" {
+			if mode != "before start" && mode != "queued" {
 				sm.Start()
 			}
 			if mode == "paused" {
@@ -441,10 +441,29 @@ func TestDisconnectedTransactionStorageFailure(t *testing.T) {
 			require.True(t, pool.IsEmpty())
 			switch mode {
 			case "transient":
+				sm.handleBlockchainNotification(notification)
+				require.Equal(t, 2, read)
 				require.NoError(t, sm.Stop())
 				return
 			case "before start":
 				sm.handleBlockchainNotification(notification)
+				require.Equal(t, 1, read)
+			case "queued":
+				// Both a block and the previous disconnect failure
+				// are ready when the handler first runs. Always stop
+				// before processing the queued request.
+				reply := make(chan processBlockResponse, 1)
+				sm.enqueue(processBlockMsg{
+					block: btcutil.NewBlock(params.GenesisBlock.Copy()),
+					reply: reply,
+				})
+				sm.Start()
+				select {
+				case result := <-reply:
+					require.ErrorIs(t, result.err, ErrShutdown)
+				case <-time.After(3 * time.Second):
+					t.Fatal("queued request did not complete during shutdown")
+				}
 			default:
 				select {
 				case <-sm.StorageFailed():
@@ -454,6 +473,7 @@ func TestDisconnectedTransactionStorageFailure(t *testing.T) {
 			}
 			require.ErrorIs(t, sm.Stop(), failure)
 			require.ErrorContains(t, sm.Stop(), tx.Hash().String())
+			require.Equal(t, 1, read)
 		})
 	}
 }
