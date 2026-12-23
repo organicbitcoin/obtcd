@@ -1832,7 +1832,16 @@ func (tx *transaction) writePendingAndCommit() error {
 	wc.RLock()
 	oldBlkFileNum := wc.curFileNum
 	oldBlkOffset := wc.curOffset
+	var checkErr error
+	if len(tx.pendingBlockData) != 0 {
+		wc.curFile.RLock()
+		checkErr = tx.db.store.checkActiveFile()
+		wc.curFile.RUnlock()
+	}
 	wc.RUnlock()
+	if checkErr != nil {
+		return checkErr
+	}
 
 	// Preserve the original commit error if cleanup also fails.
 	rollback := func(cause error) error {

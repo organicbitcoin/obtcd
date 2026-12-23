@@ -677,6 +677,32 @@ func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32)
 	return s.readBlockData(loc.blockFileNum, readOffset, numBytes)
 }
 
+// checkActiveFile verifies an already open writer. The first open checks
+// the committed length, but an open descriptor can outlive a file restore
+// or a mount change. A successful WriteAt or Sync on that descriptor would
+// then advance the index past the available bytes. Hold both cursor locks.
+func (s *blockStore) checkActiveFile() error {
+	wc := s.writeCursor
+	file, ok := wc.curFile.file.(*os.File)
+	if !ok {
+		// No writer yet, or an in-memory file without a filesystem path.
+		return nil
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		return makeDbErr(database.ErrDriverSpecific, "stat active block writer", err)
+	}
+	current, err := os.Stat(blockFilePath(s.basePath, wc.curFileNum))
+	if err != nil && !os.IsNotExist(err) {
+		return makeDbErr(database.ErrDriverSpecific, "stat active block path", err)
+	}
+	if err != nil || !os.SameFile(opened, current) || current.Size() < int64(wc.curOffset) {
+		desc := fmt.Sprintf("active block file %d changed at offset %d", wc.curFileNum, wc.curOffset)
+		return makeDbErr(database.ErrCorruption, desc, err)
+	}
+	return nil
+}
+
 // syncBlocks performs a file system sync on the flat file associated with the
 // store's current write cursor.  It is safe to call even when there is not a
 // current write file in which case it will have no effect.
@@ -695,6 +721,9 @@ func (s *blockStore) syncBlocks() error {
 	defer wc.curFile.RUnlock()
 	if wc.curFile.file == nil {
 		return nil
+	}
+	if err := s.checkActiveFile(); err != nil {
+		return err
 	}
 
 	// Sync the file to disk.

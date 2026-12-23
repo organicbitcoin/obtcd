@@ -385,3 +385,71 @@ func TestFlatFileFirstAppend(t *testing.T) {
 		})
 	}
 }
+
+func TestFlatFileActiveWriter(t *testing.T) {
+	for _, mode := range []string{"append", "rollover", "flush", "replace"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			f.db.store.maxBlockFileSize = maxBlockFileSize
+			insert := func(n uint32) error {
+				msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+				msg.Header.Nonce = n
+				return f.db.Update(func(tx database.Tx) error { return tx.StoreBlock(btcutil.NewBlock(msg)) })
+			}
+			require.NoError(t, insert(recoveryBlocks))
+			wc := f.db.store.writeCursor
+			require.NotNil(t, wc.curFile.file)
+			fileNum, end := wc.curFileNum, wc.curOffset
+			file := blockFilePath(f.path, fileNum)
+			old, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Len(t, old, int(end))
+			if mode == "rollover" {
+				f.db.store.maxBlockFileSize = end
+			}
+			active := wc.curFile.file
+			if mode == "replace" {
+				// Model an open handle to an older copy without relying
+				// on whether the host permits renaming an open file.
+				other, err := os.Create(file + ".saved")
+				require.NoError(t, err)
+				_, err = other.Write(old)
+				require.NoError(t, err)
+				wc.curFile.file = other
+			} else {
+				require.NoError(t, os.Truncate(file, int64(end)-1))
+			}
+			if mode == "flush" {
+				err = f.db.cache.flush()
+			} else {
+				err = insert(recoveryBlocks + 1)
+			}
+			if mode == "replace" {
+				require.NoError(t, wc.curFile.file.Close())
+				wc.curFile.file = active
+			} else {
+				require.NoError(t, os.WriteFile(file, old, 0600))
+			}
+			require.True(t, database.IsCorruption(err), "accepted changed active file: %v", err)
+			require.Equal(t, fileNum, wc.curFileNum)
+			require.Equal(t, end, wc.curOffset)
+			require.NoFileExists(t, blockFilePath(f.path, fileNum+1))
+			require.NoError(t, insert(recoveryBlocks+1))
+			f.reopen(t)
+			f.checkCurrent(t, false)
+			for _, n := range []uint32{recoveryBlocks, recoveryBlocks + 1} {
+				msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+				msg.Header.Nonce = n
+				b := btcutil.NewBlock(msg)
+				want, err := b.Bytes()
+				require.NoError(t, err)
+				require.NoError(t, f.db.View(func(tx database.Tx) error {
+					got, err := tx.FetchBlock(b.Hash())
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+					return nil
+				}))
+			}
+		})
+	}
+}
