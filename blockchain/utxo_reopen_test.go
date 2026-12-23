@@ -310,3 +310,58 @@ func TestExpirySnapshotUsesOneReadView(t *testing.T) {
 		}
 	}
 }
+
+type stopRecoveryDB struct {
+	database.DB
+	stop    chan struct{}
+	onWrite bool
+}
+
+func (db stopRecoveryDB) View(fn func(database.Tx) error) error {
+	err := db.DB.View(fn)
+	if !db.onWrite {
+		close(db.stop)
+	}
+	return err
+}
+func (db stopRecoveryDB) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		if db.onWrite {
+			close(db.stop)
+		}
+		return fn(tx)
+	})
+}
+
+func TestUtxoRecoveryMarkerInterrupt(t *testing.T) {
+	for _, stage := range []string{"read existing", "read missing", "waiting for writer"} {
+		t.Run(stage, func(t *testing.T) {
+			db := syntheticUTXODatabase(t, 0)
+			tip := &blockNode{hash: chainhash.Hash{0x72}}
+			var want []byte
+			if stage == "read existing" {
+				want = tip.hash[:]
+				require.NoError(t, db.Update(func(tx database.Tx) error { return dbPutUtxoStateConsistency(tx, &tip.hash) }))
+			}
+			stop := make(chan struct{})
+			cache := newUtxoCache(stopRecoveryDB{db, stop, stage == "waiting for writer"}, 1<<20)
+			chain := &BlockChain{utxoCache: cache}
+			err := chain.InitConsistentState(tip, stop)
+			require.ErrorIs(t, err, ErrInterruptRequested)
+			require.Zero(t, cache.lastFlushHash)
+			require.Zero(t, cache.lastFlushTime)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.Equal(t, want, dbFetchUtxoStateConsistency(tx))
+				return nil
+			}))
+			cache.db = db
+			require.NoError(t, chain.InitConsistentState(tip, nil))
+			require.Equal(t, tip.hash, cache.lastFlushHash)
+			require.NotZero(t, cache.lastFlushTime)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.Equal(t, tip.hash[:], dbFetchUtxoStateConsistency(tx))
+				return nil
+			}))
+		})
+	}
+}

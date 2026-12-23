@@ -540,12 +540,18 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	}); err != nil {
 		return fmt.Errorf("read UTXO recovery point: %w", err)
 	}
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
 
 	// If no status was found, the database is old and didn't have a cached utxo
 	// state yet. In that case, we set the status to the best state and write
 	// this to the database.
 	if statusBytes == nil {
 		err := s.db.Update(func(dbTx database.Tx) error {
+			if interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
 			return dbPutUtxoStateConsistency(dbTx, &tip.hash)
 		})
 		if err != nil {
