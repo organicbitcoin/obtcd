@@ -142,3 +142,46 @@ func TestReindexExpiryIndexRestartAfterReset(t *testing.T) {
 		return err
 	}))
 }
+
+type failedClearView struct {
+	database.DB
+	err error
+}
+
+func (db failedClearView) View(fn func(database.Tx) error) error {
+	err := db.DB.View(fn)
+	if errors.Is(err, errIndexClearing) {
+		return errors.Join(err, db.err)
+	}
+	return err
+}
+
+func TestInterruptedClearReadFailure(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	stop := make(chan struct{})
+	wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+		return meta
+	}}
+	require.ErrorIs(t, ReindexExpiryIndexWithInterrupt(wrapped, stop), ErrRebuildInterrupted)
+	before := readExpiryRecords(t, db)
+	require.NotEmpty(t, before[string(bktOutpoint2Expiry)])
+	// The clear marker was visible, but finishing its read transaction
+	// failed. Do not start a batch until that read succeeds.
+	failure := database.Error{ErrorCode: database.ErrDriverSpecific, Description: "incomplete metadata view"}
+	idx.db = failedClearView{db, failure}
+	err := idx.Init()
+	require.ErrorIs(t, err, failure)
+	require.False(t, idx.initialized)
+	require.Equal(t, before, readExpiryRecords(t, db))
+
+	idx.db = db
+	require.NoError(t, idx.Init())
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+}

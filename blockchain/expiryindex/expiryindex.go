@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/errutil"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -1411,7 +1412,9 @@ func (idx *ExpiryIndex) ensurePersistedStats() error {
 		initialized = found
 		return err
 	}); err != nil {
-		if errors.Is(err, errIndexClearing) {
+		// A managed view can report the marker alongside a failed
+		// metadata read. Only a clean marker permits further deletes.
+		if errors.Is(err, errIndexClearing) && errutil.SingleCause(err) && !database.IsStorageError(err) {
 			return clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
 		}
 		return err
