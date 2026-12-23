@@ -14,6 +14,8 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,9 +136,11 @@ func TestNodeProcessRestart(t *testing.T) {
 		need, err := s.chain.NeedsBlock(block.Hash())
 		require.NoError(t, err)
 		require.True(t, need)
+		checkRestartIndexes(t, s, block, false)
 		orphan, err := s.syncManager.ProcessBlock(block, blockchain.BFNone)
 		require.NoError(t, err)
 		require.False(t, orphan)
+		checkRestartIndexes(t, s, block, true)
 		after = restartExpiryState(t, s)
 		require.Equal(t, *block.Hash(), after.Snapshot.TipHash)
 	})
@@ -148,8 +152,66 @@ func TestNodeProcessRestart(t *testing.T) {
 		need, err := s.chain.NeedsBlock(block.Hash())
 		require.NoError(t, err)
 		require.False(t, need)
+		checkRestartIndexes(t, s, block, true)
 	})
 	restored, err := os.ReadFile(file)
 	require.NoError(t, err)
 	require.Equal(t, unflushed, restored)
+}
+
+// The block body, optional indexes and UTXO view must agree on every
+// reopen. Check both the new refund and the output it replaces.
+func checkRestartIndexes(t *testing.T, s *server, block *btcutil.Block, connected bool) {
+	t.Helper()
+	require.Len(t, block.Transactions(), 2)
+	want := 0
+	if connected {
+		want = len(block.Transactions())
+	}
+	have, err := s.chain.HaveBlock(block.Hash())
+	require.NoError(t, err)
+	require.Equal(t, connected, have)
+	for _, tx := range block.Transactions() {
+		got, hash, err := s.txIndex.FetchTransaction(tx.Hash())
+		require.NoError(t, err)
+		if connected {
+			require.Equal(t, block.Hash(), hash)
+			require.NotNil(t, got)
+			require.Equal(t, tx.Hash(), got.Hash())
+		} else {
+			require.Nil(t, got)
+			require.Nil(t, hash)
+		}
+	}
+	regions, skipped, err := s.addrIndex.TxRegionsForAddress(nil, cfg.miningAddrs[0], 0, 1000, false)
+	require.NoError(t, err)
+	require.Zero(t, skipped)
+	var matches []database.BlockRegion
+	for _, region := range regions {
+		if *region.Hash == *block.Hash() {
+			matches = append(matches, region)
+		}
+	}
+	require.Len(t, matches, want)
+	for i, region := range matches {
+		tx := block.Transactions()[i]
+		indexed, err := s.txIndex.TxBlockRegion(tx.Hash())
+		require.NoError(t, err)
+		require.Equal(t, indexed, &region)
+	}
+	filter, err := s.cfIndex.FilterByBlockHash(block.Hash(), wire.GCSFilterRegular)
+	require.NoError(t, err)
+	require.Equal(t, connected, len(filter) != 0)
+	header, err := s.cfIndex.FilterHeaderByBlockHash(block.Hash(), wire.GCSFilterRegular)
+	require.NoError(t, err)
+	require.Equal(t, connected, len(header) != 0)
+	reap := block.Transactions()[1]
+	require.Len(t, reap.MsgTx().TxIn, 1)
+	old := reap.MsgTx().TxIn[0].PreviousOutPoint
+	refund := wire.OutPoint{Hash: *reap.Hash()}
+	for op, unspent := range map[wire.OutPoint]bool{old: !connected, refund: connected} {
+		entry, err := s.chain.FetchUtxoEntry(op)
+		require.NoError(t, err)
+		require.Equal(t, unspent, entry != nil && !entry.IsSpent(), op)
+	}
 }
