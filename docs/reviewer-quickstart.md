@@ -151,10 +151,13 @@ its own Go test list. This covers native disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
 subprocess also exits with an unflushed block at height 145. Its parent
 reopens the database, replays that block and verifies the recovered state
-after a clean restart. Another test starts from a committed chain tip
-two blocks ahead of the UTXO checkpoint. The branch restart test
-detaches and reconsiders two blocks, then checks the UTXO set, retained
-block data and all four optional indexes. Run
+after a clean restart. The checkpoint tests start with a committed tip
+two blocks ahead of the UTXO set and repeat recovery with a 146-block
+gap and an explicit expiry index rebuild. Branch tests interrupt a
+two-block detach or reattach, restart the node and repeat the original
+operation. They check retained block data, UTXOs, the expiry index and
+the optional transaction, address and compact filter indexes. The RPC
+tests also check shutdown during a branch change. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.
