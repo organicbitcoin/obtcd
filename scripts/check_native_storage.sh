@@ -10,7 +10,8 @@ export PYTHONUTF8=1
 
 packages=(
     ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient .
-    ./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
+    ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint
+    ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
     ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
     ./integration/rpctest ./internal/...
 )
@@ -46,6 +47,14 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestNodeReindexSourceRecovery --require TestReindexExpiryWaitingForWriter \
         --require TestNodeForkSwitchRestart --require TestNodeOptionalIndexRepair \
         --require TestOptionalIndexWriteRollback --require TestTxIndexResumePoint --require TestFilterIndexResumePoint \
+        --require TestGetTxOutSameBlockSpend --require TestProcessBlockFinalMembership \
+        --require TestBlockLocationIdentity --require TestPendingBlockBufferReuse --require TestStoreBlockAfterBufferReuse \
+        --require TestGetTxOutInterruptedRead --require TestGetBlockInterruptedRead --require TestAddressQueryStopsBetweenParents \
+        --require TestVerifyChainTipChange --require TestRPCBlockLookupIdentity --require TestNodeFeeWindowRestart --require TestFeeWindowTip \
+        --require TestOfflineForkMappings --require TestRebuildRechecksNodeSnapshotOnPublish \
+        --require TestPruneInfoTipMappings --require TestChainInfoWaitingForWriter \
+        --require TestAddBlockCLISmoke --require TestImportResume --require TestFindCheckpointCandidates \
+        --require TestImportDetachedRecord --require TestImportResumesStoredBlock --require TestImportCompletionWaitsForFlush \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \

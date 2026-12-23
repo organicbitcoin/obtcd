@@ -130,7 +130,8 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
         packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient . "
-                    "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
+                    "./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint "
+                    "./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
                     "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
                     "./integration/rpctest ./internal/...")
         self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
@@ -165,6 +166,14 @@ class RunnerTests(unittest.TestCase):
                      "TestNodeReindexSourceRecovery", "TestReindexExpiryWaitingForWriter",
                      "TestNodeForkSwitchRestart", "TestNodeOptionalIndexRepair",
                      "TestOptionalIndexWriteRollback", "TestTxIndexResumePoint", "TestFilterIndexResumePoint",
+                     "TestGetTxOutSameBlockSpend", "TestProcessBlockFinalMembership",
+                     "TestBlockLocationIdentity", "TestPendingBlockBufferReuse", "TestStoreBlockAfterBufferReuse",
+                     "TestGetTxOutInterruptedRead", "TestGetBlockInterruptedRead", "TestAddressQueryStopsBetweenParents",
+                     "TestVerifyChainTipChange", "TestRPCBlockLookupIdentity", "TestNodeFeeWindowRestart", "TestFeeWindowTip",
+                     "TestOfflineForkMappings", "TestRebuildRechecksNodeSnapshotOnPublish",
+                     "TestPruneInfoTipMappings", "TestChainInfoWaitingForWriter",
+                     "TestAddBlockCLISmoke", "TestImportResume", "TestFindCheckpointCandidates",
+                     "TestImportDetachedRecord", "TestImportResumesStoredBlock", "TestImportCompletionWaitsForFlush",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",

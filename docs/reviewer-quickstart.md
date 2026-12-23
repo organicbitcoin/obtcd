@@ -148,9 +148,9 @@ checkpoint and expiry index tip before any restart.
 The **Build Matrix** runs the default tests in the root node package,
 `./database/...`, `./mempool`, `./netsync`, `./blockchain/...`, `./mining/...`,
 `./wire`, `./btcjson` and `./rpcclient` on Linux, Windows and macOS. It also exercises
-RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`
-and the UTXO export, parameter scan, fork rehearsal and shadow index
-command tests. Each runner checks the results against
+RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`,
+`addblock`, `findcheckpoint` and the UTXO export, parameter scan, fork
+rehearsal and shadow index command tests. Each runner checks the results against
 its own Go test list. This covers native disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
 subprocess also exits with an unflushed block at height 145. Its parent
@@ -176,10 +176,13 @@ results until migration finishes, even if the UTXO checkpoint still
 matches the tip. Startup tests also interrupt genesis creation, legacy
 record repair and index resets while waiting for a database writer.
 
-Transaction
-queries cover branch changes and the short interval when a committed
-transaction is still present in the mempool. The Unix socket client test
-runs on Linux and macOS. Run
+The import tests reuse a single buffer across a batch and verify the
+stored records after reopening. The snapshot tests check both directions
+of the block index before export and again when a rebuild commits.
+Restart tests also distinguish fee samples from different branches at
+the same height. Transaction queries cover branch changes and the short
+interval when a committed transaction is still present in the mempool.
+The Unix socket client test runs on Linux and macOS. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.
