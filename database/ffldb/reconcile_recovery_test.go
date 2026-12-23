@@ -13,7 +13,9 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
 )
@@ -353,4 +355,47 @@ func TestReconcileSingleFileRestore(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+// A location with an incomplete key cannot be read back by block
+// hash. Verify the same index invariant on recovery and pruning before
+// removing any uncommitted bytes.
+func TestReconcileLocationKey(t *testing.T) {
+	for _, size := range []int{chainhash.HashSize - 1, chainhash.HashSize, chainhash.HashSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			hash := f.blocks[0].Hash()
+			key := append(hash[:], byte(0))[:size]
+			require.NoError(t, f.db.Update(func(tx database.Tx) error {
+				idx := tx.(*transaction).blockIdxBucket
+				loc := append([]byte(nil), idx.Get(hash[:])...)
+				require.Len(t, loc, blockLocSize)
+				if err := idx.Delete(hash[:]); err != nil {
+					return err
+				}
+				// Old records may have extra bytes after the location.
+				return idx.Put(key, append(loc, make([]byte, wire.MaxBlockHeaderPayload)...))
+			}))
+			n := f.db.store.writeCursor.curFileNum
+			require.NoError(t, f.db.Close())
+			f.db = nil
+			tail := blockFilePath(f.path, n+1)
+			require.NoError(t, os.WriteFile(tail, []byte("uncommitted"), 0600))
+			opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			if opened != nil {
+				f.db = opened.(*db)
+			}
+			if size == chainhash.HashSize {
+				require.NoError(t, err)
+				require.NoFileExists(t, tail)
+				f.checkCurrent(t, false)
+				return
+			}
+			require.True(t, database.IsCorruption(err), "reopened incomplete block index: %v", err)
+			require.Nil(t, opened)
+			data, err := os.ReadFile(tail)
+			require.NoError(t, err)
+			require.Equal(t, "uncommitted", string(data))
+		})
+	}
 }

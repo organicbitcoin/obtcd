@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
@@ -98,6 +99,11 @@ func (b *blockFileBounds) checkIndex(snapshot *dbCacheSnapshot) error {
 	rows := snapshot.NewIterator(util.BytesPrefix(blockIdxBucketID[:]))
 	defer rows.Release()
 	for ok := rows.First(); ok; ok = rows.Next() {
+		// The snapshot iterator includes the bucket ID, unlike
+		// the bucket cursor used when pruning.
+		if len(rows.Key()) != len(blockIdxBucketID)+chainhash.HashSize {
+			return makeDbErr(database.ErrCorruption, "invalid block hash length in block index", nil)
+		}
 		loc, err := deserializeBlockLoc(rows.Value())
 		if err != nil {
 			return err
