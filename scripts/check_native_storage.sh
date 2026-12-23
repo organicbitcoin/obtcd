@@ -21,7 +21,7 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestFlatFileActiveWriter --require TestReconcileCursorBehindIndex \
         --require TestRebuildStorageCapacity --require TestManagerInitResume \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
-        --require TestNodeProcessRestart --require TestNodeBranchRestart \
+        --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestSubmitBlockStorageRetry --require TestSendRawTransactionStorageRetry \
         --require TestFinishOutputFile --require TestPublishPairRollback \
         --require TestDirectExportCloseFailure --require TestExportManifestFailure \

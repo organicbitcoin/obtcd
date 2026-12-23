@@ -74,31 +74,57 @@ func restartExpiryState(t *testing.T, s *server) expiryForkState {
 	}})
 }
 
+const (
+	restartChildEnv  = "OBTCD_TEST_UNCLEAN_RESTART"
+	restartChildExit = 37
+)
+
+// Only the subprocess exits without running the usual node cleanup.
+func exitDuringRestart(t *testing.T, prepare func(*server)) {
+	t.Helper()
+	if os.Getenv(restartChildEnv) != t.Name() {
+		return
+	}
+	dir, err := os.Getwd()
+	require.NoError(t, err)
+	defaultHomeDir = dir
+	require.Greater(t, len(os.Args), 3)
+	require.Equal(t, "--", os.Args[2])
+	withRestartNode(t, os.Args[3:], func(s *server) {
+		prepare(s)
+		os.Exit(restartChildExit)
+	})
+	t.Fatal("child did not exit at the write boundary")
+}
+
+func runInterruptedNode(t *testing.T, args []string) {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, append([]string{"-test.run=^" + t.Name() + "$", "--"}, args...)...)
+	cmd.Dir = defaultHomeDir
+	cmd.Env = append(os.Environ(), restartChildEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit, "%s", out)
+	require.Equal(t, restartChildExit, exit.ExitCode(), "%s", out)
+}
+
 // The child writes the first block with a REAP transaction, then
 // exits without running Stop or Close. The parent keeps the database.
 func TestNodeProcessRestart(t *testing.T) {
-	const child = "OBTCD_TEST_UNCLEAN_RESTART"
-	const interrupted = 37
 	const replay = "replay.block"
-	if os.Getenv(child) == "child" {
-		dir, err := os.Getwd()
+	exitDuringRestart(t, func(s *server) {
+		require.EqualValues(t, 144, s.chain.BestSnapshot().Height)
+		block := generateRestartBlocks(t, s, 1)
+		require.EqualValues(t, 145, s.chain.BestSnapshot().Height)
+		require.Len(t, block.Transactions(), 2)
+		raw, err := block.Bytes()
 		require.NoError(t, err)
-		defaultHomeDir = dir
-		require.Greater(t, len(os.Args), 3)
-		require.Equal(t, "--", os.Args[2])
-		withRestartNode(t, os.Args[3:], func(s *server) {
-			require.EqualValues(t, 144, s.chain.BestSnapshot().Height)
-			block := generateRestartBlocks(t, s, 1)
-			require.EqualValues(t, 145, s.chain.BestSnapshot().Height)
-			require.Len(t, block.Transactions(), 2)
-			raw, err := block.Bytes()
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(replay, raw, 0600))
-			os.Exit(interrupted)
-		})
-		t.Fatal("child did not exit at the write boundary")
-	}
-
+		require.NoError(t, os.WriteFile(replay, raw, 0600))
+	})
 	args := restartNodeArgs(t)
 	var before, after expiryForkState
 	withRestartNode(t, args, func(s *server) {
@@ -108,17 +134,7 @@ func TestNodeProcessRestart(t *testing.T) {
 	file := filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb")
 	committed, err := os.ReadFile(file)
 	require.NoError(t, err)
-	exe, err := os.Executable()
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, append([]string{"-test.run=^TestNodeProcessRestart$", "--"}, args...)...)
-	cmd.Dir = defaultHomeDir
-	cmd.Env = append(os.Environ(), child+"=child")
-	out, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	require.ErrorAs(t, err, &exit, "%s", out)
-	require.Equal(t, interrupted, exit.ExitCode(), "%s", out)
+	runInterruptedNode(t, args)
 	raw, err := os.ReadFile(filepath.Join(defaultHomeDir, replay))
 	require.NoError(t, err)
 	block, err := btcutil.NewBlockFromBytes(raw)
@@ -268,4 +284,49 @@ func TestNodeBranchRestart(t *testing.T) {
 	restored, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, original, restored)
+}
+
+// Flush only the database cache in the child. This makes the gap
+// between a committed tip and an older UTXO checkpoint deterministic
+// without waiting for ffldb's timer or filling its entire write cache.
+func TestNodeCheckpointRestart(t *testing.T) {
+	exitDuringRestart(t, func(s *server) {
+		generateRestartBlocks(t, s, 2)
+		require.NoError(t, s.db.Close())
+	})
+
+	args := restartNodeArgs(t)
+	var base *btcutil.Block
+	withRestartNode(t, args, func(s *server) {
+		base = generateRestartBlocks(t, s, 144)
+	})
+	runInterruptedNode(t, args)
+	db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), chaincfg.ObtcRegTestParams.Net)
+	require.NoError(t, err)
+	stale, err := blockchain.BestSnapshotFromDB(db)
+	require.NoError(t, db.Close())
+	require.NoError(t, err)
+	require.EqualValues(t, 146, stale.Height)
+	require.Equal(t, base.Hash(), stale.UTXOStateHash)
+	var recovered expiryForkState
+	for i := 0; i < 2; i++ {
+		withRestartNode(t, args, func(s *server) {
+			tip, err := blockchain.BestSnapshotFromDB(s.db)
+			require.NoError(t, err)
+			require.Equal(t, stale.Hash, tip.Hash)
+			require.Equal(t, stale.TotalTxns, tip.TotalTxns)
+			require.Equal(t, &tip.Hash, tip.UTXOStateHash)
+			for height := int32(145); height <= 146; height++ {
+				block, err := s.chain.BlockByHeight(height)
+				require.NoError(t, err)
+				checkRestartIndexes(t, s, block, blockActive)
+			}
+			state := restartExpiryState(t, s)
+			if i == 0 {
+				recovered = state
+			} else {
+				require.Equal(t, recovered, state)
+			}
+		})
+	}
 }
