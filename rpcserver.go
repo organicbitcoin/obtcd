@@ -1269,17 +1269,19 @@ func softForkStatus(state blockchain.ThresholdState) (string, error) {
 
 // handleGetBlockChainInfo implements the getblockchaininfo command.
 func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	// Obtain a snapshot of the current best known blockchain state. We'll
-	// populate the response to this call primarily from this snapshot.
 	params := s.cfg.ChainParams
-	chain := s.cfg.Chain
-	chainSnapshot := chain.BestSnapshot()
+	snapshot, err := s.cfg.Chain.ChainInfo()
+	if err != nil {
+		return nil, internalRPCError(err.Error(), "Failed to obtain deployment status")
+	}
+	chainSnapshot := snapshot.Best
 
 	chainInfo := &btcjson.GetBlockChainInfoResult{
 		Chain:         params.Name,
 		Blocks:        chainSnapshot.Height,
 		Headers:       chainSnapshot.Height,
 		BestBlockHash: chainSnapshot.Hash.String(),
+		ChainWork:     fmt.Sprintf("%064x", snapshot.WorkSum),
 		Difficulty:    getDifficultyRatio(chainSnapshot.Bits, params),
 		MedianTime:    chainSnapshot.MedianTime.Unix(),
 		Pruned:        cfg.Prune != 0,
@@ -1338,13 +1340,7 @@ func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan str
 			}
 		}
 
-		// Query the chain for the current status of the deployment as
-		// identified by its deployment ID.
-		deploymentStatus, err := chain.ThresholdState(uint32(deployment))
-		if err != nil {
-			context := "Failed to obtain deployment status"
-			return nil, internalRPCError(err.Error(), context)
-		}
+		deploymentStatus := snapshot.Deployments[deployment]
 
 		// Attempt to convert the current deployment status into a
 		// human readable string. If the status is unrecognized, then a

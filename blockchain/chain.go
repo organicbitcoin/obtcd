@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"sync"
 	"time"
@@ -1379,6 +1380,32 @@ func (b *BlockChain) IsCurrent() bool {
 	defer b.chainLock.RUnlock()
 
 	return b.isCurrent()
+}
+
+// ChainInfo describes a single tip and the deployment states for its
+// successor. Best is shared and immutable. WorkSum is a private copy.
+type ChainInfo struct {
+	Best        *BestState
+	WorkSum     *big.Int
+	Deployments [chaincfg.DefinedDeployments]ThresholdState
+}
+
+// ChainInfo returns a consistent snapshot even when the best branch
+// changes at a deployment boundary.
+func (b *BlockChain) ChainInfo() (*ChainInfo, error) {
+	b.chainLock.Lock()
+	defer b.chainLock.Unlock()
+
+	tip := b.bestChain.Tip()
+	info := &ChainInfo{Best: b.BestSnapshot(), WorkSum: new(big.Int).Set(tip.workSum)}
+	for id := range info.Deployments {
+		state, err := b.deploymentState(tip, uint32(id))
+		if err != nil {
+			return nil, err
+		}
+		info.Deployments[id] = state
+	}
+	return info, nil
 }
 
 // BestSnapshot returns information about the current best chain block and

@@ -177,6 +177,7 @@ var helpDescsEnUS = map[string]string{
 	"getblockchaininforesult-blocks":                "The number of blocks in the best known chain",
 	"getblockchaininforesult-headers":               "The number of headers in the best known chain",
 	"getblockchaininforesult-bestblockhash":         "The hash of the latest block in the best known chain",
+	"getblockchaininforesult-chainwork":             "Total accumulated work through the best block in hexadecimal",
 	"getblockchaininforesult-difficulty":            "The current chain difficulty",
 	"getblockchaininforesult-mediantime":            "Median time at the best block",
 	"getblockchaininforesult-pruned":                "Whether block pruning is enabled",
@@ -810,6 +811,7 @@ type getBlockChainInfoResult struct {
 	Blocks        int32                                       `json:"blocks"`
 	Headers       int32                                       `json:"headers"`
 	BestBlockHash string                                      `json:"bestblockhash"`
+	ChainWork     string                                      `json:"chainwork"`
 	Difficulty    float64                                     `json:"difficulty"`
 	MedianTime    int64                                       `json:"mediantime"`
 	Pruned        bool                                        `json:"pruned"`
