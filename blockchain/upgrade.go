@@ -532,7 +532,7 @@ func migrateLegacyUTXO(cursor database.Cursor, dest database.Bucket) (int, error
 // orderly interrupt. A restart can continue from the first remaining row.
 func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 	// Use the original names even if a future version renames the buckets.
-	v1BucketName := []byte("utxoset")
+	v1BucketName := legacyUtxoSetBucketName
 	v2BucketName := []byte("utxosetv2")
 	const maxUtxos = 200000
 	log.Infof("Upgrading utxo set to v2.  This will take a while...")

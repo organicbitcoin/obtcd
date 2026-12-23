@@ -299,3 +299,37 @@ func TestDirectExportCloseFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectExportInterruptedMigration(t *testing.T) {
+	path, hashes := exportDatabase(t, 103, true)
+	cfg := dbConfig(t, path, hashes, "--no-preview")
+	require.NoError(t, run(cfg))
+	data := utxoPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	report := manifestPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	before, manifest := readExportFile(t, data), readExportFile(t, report)
+	setVersion := func(version byte) {
+		t.Helper()
+		db, err := database.Open(cfg.DBType, path, chaincfg.RegressionNetParams.Net)
+		require.NoError(t, err)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Put([]byte("utxosetversion"), []byte{version, 0, 0, 0})
+		}))
+		require.NoError(t, db.Close())
+	}
+	cfg.StartHeight = 146
+	for _, version := range []byte{1, 3} {
+		setVersion(version)
+		for _, allowStale := range []bool{false, true} {
+			cfg.AllowStaleUTXO = allowStale
+			require.Error(t, run(cfg))
+			require.Equal(t, before, readExportFile(t, data))
+			require.Equal(t, manifest, readExportFile(t, report))
+			items, err := os.ReadDir(cfg.OutDir)
+			require.NoError(t, err)
+			require.Len(t, items, 2)
+		}
+	}
+	setVersion(2)
+	require.NoError(t, run(cfg))
+	require.NotEqual(t, before, readExportFile(t, data))
+}

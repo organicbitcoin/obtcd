@@ -72,6 +72,9 @@ var (
 	// unspent transaction output set.
 	utxoSetBucketName = []byte("utxosetv2")
 
+	// legacyUtxoSetBucketName holds outputs still waiting for migration.
+	legacyUtxoSetBucketName = []byte("utxoset")
+
 	// byteOrder is the preferred byte order used for serializing numeric
 	// fields for storage in the database.
 	byteOrder = binary.LittleEndian

@@ -117,6 +117,24 @@ func bestSnapshotInTx(dbTx database.Tx) (*DBBestSnapshot, error) {
 	return snapshot, nil
 }
 
+// snapshotUtxoBucket rejects partially migrated data. A migration can
+// leave a current-looking checkpoint and just a prefix of the outputs
+// in the new bucket. A standalone output table may lack node metadata.
+func snapshotUtxoBucket(tx database.Tx) (database.Bucket, error) {
+	version, err := dbUtxoVersion(tx)
+	if err != nil {
+		return nil, err
+	}
+	if version < latestUtxoSetBucketVersion {
+		meta := tx.Metadata()
+		if version != 0 || meta.Get(chainStateKeyName) != nil || meta.Bucket(legacyUtxoSetBucketName) != nil {
+			return nil, database.Error{ErrorCode: database.ErrInvalid,
+				Description: "UTXO migration incomplete, finish node startup before reading the snapshot"}
+		}
+	}
+	return dbUtxoBucket(tx)
+}
+
 // VerifyUTXOCheckpoint verifies the durable source snapshot within the
 // transaction used to publish an index derived from that snapshot.
 func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) error {
@@ -128,7 +146,8 @@ func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) err
 		snapshot.UTXOStateHash == nil || *snapshot.UTXOStateHash != hash {
 		return fmt.Errorf("UTXO checkpoint does not match block %s at height %d", hash, height)
 	}
-	return nil
+	_, err = snapshotUtxoBucket(tx)
+	return err
 }
 
 // VerifyForkAnchor checks the active-chain anchor, the first block after it
@@ -236,7 +255,7 @@ func walkUTXOSet(db database.DB, fn func(wire.OutPoint, *UtxoEntry) error) error
 // walkUTXOSetInTx lets callers verify the checkpoint and read every row
 // from the same database snapshot.
 func walkUTXOSetInTx(tx database.Tx, fn func(wire.OutPoint, *UtxoEntry) error) error {
-	b, err := dbUtxoBucket(tx)
+	b, err := snapshotUtxoBucket(tx)
 	if err != nil {
 		return err
 	}
