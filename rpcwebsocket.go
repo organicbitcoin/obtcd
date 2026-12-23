@@ -1582,6 +1582,7 @@ out:
 		if batchedRequest {
 			var results []json.RawMessage
 			var reply json.RawMessage
+			var written chan bool
 			if !c.serviceRequestSem.acquire(c.quit) {
 				break out
 			}
@@ -1713,16 +1714,7 @@ out:
 					}
 				}
 
-				// Lookup the websocket extension for the command, if it doesn't
-				// exist fallback to handling the command as a standard command.
-				var resp interface{}
-				wsHandler, ok := wsHandlers[cmd.method]
-				if ok {
-					resp, err = wsHandler(c, cmd.cmd)
-				} else {
-					resp, err = c.server.standardCmdResult(cmd, c.quit)
-				}
-
+				resp, err := c.dispatchCommand(cmd, &written)
 				if errors.Is(err, ErrClientQuit) {
 					break out
 				}
@@ -1740,7 +1732,7 @@ out:
 				}
 			}
 			if payload := rpcReplies(results, true); payload != nil {
-				c.SendMessage(payload, nil)
+				c.SendMessage(payload, written)
 			}
 			c.serviceRequestSem.release()
 		}
@@ -1749,23 +1741,46 @@ out:
 	rpcsLog.Tracef("Websocket client input handler done for %s", c.addr)
 }
 
+// dispatchCommand runs one command. A whole batch shares a single write
+// acknowledgment. Start the timeout here so a later command or a blocked
+// send queue cannot hold up an accepted stop indefinitely.
+func (c *wsClient) dispatchCommand(r *parsedRPCCmd, written *chan bool) (interface{}, error) {
+	if handler, ok := wsHandlers[r.method]; ok {
+		return handler(c, r.cmd)
+	}
+	if r.method != "stop" {
+		return c.server.standardCmdResult(r, c.quit)
+	}
+	if *written == nil {
+		// The output handler must still be able to report completion
+		// after the deadline or after the client disconnects.
+		*written = make(chan bool, 1)
+		c.wg.Add(1)
+		go c.stopAfterReply(*written)
+	}
+	return rpcStopReply, nil
+}
+
+func (c *wsClient) stopAfterReply(written <-chan bool) {
+	defer c.wg.Done()
+	timer := time.NewTimer(rpcShutdownWriteTimeout)
+	defer timer.Stop()
+	select {
+	case <-written:
+	case <-c.quit:
+	case <-timer.C:
+	case <-c.server.quit:
+		return
+	}
+	c.server.requestShutdown()
+}
+
 // serviceRequest services a parsed RPC request by looking up and executing the
 // appropriate RPC handler.  The response is marshalled and sent to the
 // websocket client.
 func (c *wsClient) serviceRequest(r *parsedRPCCmd) {
-	var (
-		result interface{}
-		err    error
-	)
-
-	// Lookup the websocket extension for the command and if it doesn't
-	// exist fallback to handling the command as a standard command.
-	wsHandler, ok := wsHandlers[r.method]
-	if ok {
-		result, err = wsHandler(c, r.cmd)
-	} else {
-		result, err = c.server.standardCmdResult(r, c.quit)
-	}
+	var written chan bool
+	result, err := c.dispatchCommand(r, &written)
 	if errors.Is(err, ErrClientQuit) {
 		return
 	}
@@ -1775,7 +1790,7 @@ func (c *wsClient) serviceRequest(r *parsedRPCCmd) {
 			"command: %v", r.method, err)
 		return
 	}
-	c.SendMessage(reply, nil)
+	c.SendMessage(reply, written)
 }
 
 // notificationQueueHandler handles the queuing of outgoing notifications for

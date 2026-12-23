@@ -3606,13 +3606,20 @@ func handleSignMessageWithPrivKey(s *rpcServer, cmd interface{}, closeChan <-cha
 	return base64.StdEncoding.EncodeToString(sig), nil
 }
 
-// handleStop implements the stop command.
-func handleStop(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
+const rpcStopReply = "btcd stopping."
+
+func (s *rpcServer) requestShutdown() {
 	select {
 	case s.requestProcessShutdown <- struct{}{}:
 	default:
 	}
-	return "btcd stopping.", nil
+}
+
+// handleStop implements the stop command over HTTP. The HTTP connection
+// already has a write grace period during shutdown.
+func handleStop(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
+	s.requestShutdown()
+	return rpcStopReply, nil
 }
 
 // handleSubmitBlock implements the submitblock command.

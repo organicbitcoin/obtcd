@@ -620,8 +620,14 @@ Example Return|`{`<br />&nbsp;&nbsp;`"bytes": 310768,`<br />&nbsp;&nbsp;`"size":
 |---|---|
 |Method|stop|
 |Parameters|None|
-|Description|Shutdown btcd.|
+|Description|Request a graceful shutdown. Wait for the process to exit successfully before reopening or copying its database.|
 |Returns|`"btcd stopping."` (string)|
+
+The reply acknowledges the request. The final database flush can still
+fail. On WebSocket connections the node allows up to two seconds for
+the reply or batch to be written. Shutdown proceeds even if the caller
+disconnects or the write times out.
+
 [Return to Overview](#MethodOverview)<br />
 
 ***

@@ -441,3 +441,25 @@ func TestWebsocketClientSlots(t *testing.T) {
 		})
 	}
 }
+
+func TestWebsocketStopDisconnect(t *testing.T) {
+	s := &rpcServer{requestProcessShutdown: make(chan struct{}, 1), quit: make(chan int)}
+	client := newNotificationClient(s)
+	cmd := &parsedRPCCmd{jsonrpc: btcjson.RpcVersion2, id: 1, method: "stop", cmd: btcjson.NewStopCmd()}
+	client.serviceRequest(cmd)
+	reply := <-client.sendChan
+	require.NotNil(t, reply.doneChan)
+	// Disconnect before the writer can acknowledge the queued reply.
+	close(client.quit)
+	client.WaitForShutdown()
+	select {
+	case <-s.RequestedProcessShutdown():
+	default:
+		t.Fatal("an accepted stop was lost on disconnect")
+	}
+	select {
+	case reply.doneChan <- false:
+	default:
+		t.Fatal("late write completion would have blocked the output handler")
+	}
+}
