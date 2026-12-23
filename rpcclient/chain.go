@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -163,6 +164,9 @@ func (r FutureGetBlockResult) Receive() (*wire.MsgBlock, error) {
 	if reader.Len() != 0 {
 		return nil, fmt.Errorf("getblock returned %d trailing bytes", reader.Len())
 	}
+	if len(msgBlock.Transactions) == 0 {
+		return nil, errors.New("getblock returned a block without transactions")
+	}
 	if r.hash != "" && msgBlock.BlockHash().String() != r.hash {
 		return nil, fmt.Errorf("getblock returned a different block than %s", r.hash)
 	}
@@ -232,6 +236,9 @@ func (r FutureGetBlockVerboseResult) Receive() (*btcjson.GetBlockVerboseResult, 
 	if err := checkBlockResultHash(blockResult.Hash, r.hash); err != nil {
 		return nil, err
 	}
+	if len(blockResult.Tx) == 0 {
+		return nil, errors.New("getblock returned no transaction IDs")
+	}
 	for i, txid := range blockResult.Tx {
 		if _, err := decodeChainHash(txid); err != nil {
 			return nil, fmt.Errorf("getblock tx[%d]: %w", i, err)
@@ -295,6 +302,9 @@ func (r FutureGetBlockVerboseTxResult) Receive() (*btcjson.GetBlockVerboseTxResu
 	}
 
 	// Core uses tx, while obtcd and older backends return rawtx.
+	if len(blockResult.Tx) == 0 && len(blockResult.RawTx) == 0 {
+		return nil, errors.New("getblock returned no transaction details")
+	}
 	for _, entries := range [][]btcjson.TxRawResult{blockResult.Tx, blockResult.RawTx} {
 		for i := range entries {
 			if _, err := decodeChainHash(entries[i].Txid); err != nil {
