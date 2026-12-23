@@ -284,6 +284,8 @@ func checkPruning(db database.DB, c *config) error {
 			return errors.New("--txindex cannot be enabled on a previously pruned database")
 		case pruned && c.AddrIndex:
 			return errors.New("--addrindex cannot be enabled on a previously pruned database")
+		case pruned && indexers.CfIndexDropPending(tx):
+			return errors.New("compact filter index drop interrupted on a pruned database, finish with --dropcfindex then restart with --nocfilters")
 		case pruned && !indexes.CfIndex && !c.NoCFilters:
 			return errors.New("compact filters require unpruned history to initialize, use --nocfilters with this database")
 		case indexes.CfIndex && c.NoCFilters:

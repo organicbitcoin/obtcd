@@ -386,6 +386,14 @@ func DropCfIndex(db database.DB, interrupt <-chan struct{}) error {
 	return dropIndex(db, cfIndexParentBucketKey, cfIndexName, interrupt)
 }
 
+// CfIndexDropPending reports an interrupted drop even when the parent
+// bucket still exists. Enabling this index would resume the drop and
+// then require historical block data to rebuild it.
+func CfIndexDropPending(tx database.Tx) bool {
+	tips := tx.Metadata().Bucket(indexTipsBucketName)
+	return tips != nil && tips.Get(indexDropKey(cfIndexParentBucketKey)) != nil
+}
+
 // CfIndexInitialized returns true if the cfindex has been created previously.
 func CfIndexInitialized(db database.DB) bool {
 	var exists bool

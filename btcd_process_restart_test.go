@@ -14,6 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
+	"github.com/btcsuite/btcd/blockchain/indexers"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -604,5 +605,41 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 	withRestartNode(t, args, func(s *server) {
 		require.Equal(t, want, restartExpiryState(t, s))
 		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+	})
+
+	// A stopped drop leaves a durable marker even when all of the
+	// original filter buckets still exist. Rebuilding them would need
+	// the historical blocks that were just pruned.
+	func() {
+		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		stop := make(chan struct{})
+		wrapped := interruptedStartupDB{db, stop, blockchain.ErrInterruptRequested}
+		require.ErrorIs(t, indexers.DropCfIndex(wrapped, stop), blockchain.ErrInterruptRequested)
+	}()
+	bad := append(slices.Clone(args), "--reindex-expiry")
+	for _, options := range [][]string{bad, append(slices.Clone(args), "--nocfilters")} {
+		err := requireNodeStartupError(t, options)
+		require.ErrorContains(t, err, "--dropcfindex")
+		require.ErrorContains(t, err, "--nocfilters")
+	}
+	func() {
+		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		filter, err := indexers.NewCfIndex(db, activeNetParams.Params).FilterByBlockHash(old.Hash(), wire.GCSFilterRegular)
+		require.NoError(t, err)
+		require.NotEmpty(t, filter)
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		require.Equal(t, want, readExpiryIndexState(t, idx))
+	}()
+	os.Args = append(slices.Clone(args), "--dropcfindex")
+	require.NoError(t, btcdMain(nil))
+	require.ErrorContains(t, requireNodeStartupError(t, args), "--nocfilters")
+	withRestartNode(t, append(slices.Clone(args), "--nocfilters"), func(s *server) {
+		require.Nil(t, s.cfIndex)
+		require.Equal(t, want, restartExpiryState(t, s))
 	})
 }
