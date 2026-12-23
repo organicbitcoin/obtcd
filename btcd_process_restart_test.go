@@ -436,6 +436,40 @@ func TestNodeOfflineIndexCatchup(t *testing.T) {
 	withRestartNode(t, indexed, func(s *server) {
 		check(s, longer, replacement, old)
 	})
+
+	// Keep only the transaction index online across another switch.
+	// Its block IDs can now refer to a different branch by the time
+	// the address index is asked to undo its old rows.
+	txOnly := append(slices.Clone(args), "--txindex", "--nocfilters", "--expiryindex")
+	for _, step := range []struct {
+		want             expiryForkState
+		active, detached *btcutil.Block
+	}{
+		{shorter, old, replacement},
+		{longer, replacement, old},
+	} {
+		withRestartNode(t, txOnly, func(s *server) {
+			require.NotNil(t, s.txIndex)
+			require.Nil(t, s.addrIndex)
+			require.Nil(t, s.cfIndex)
+			if step.active == old {
+				require.NoError(t, s.chain.InvalidateBlock(replacement.Hash()))
+			} else {
+				require.NoError(t, s.chain.ReconsiderBlock(replacement.Hash()))
+			}
+			require.Equal(t, step.want, restartExpiryState(t, s))
+			_, hash, err := s.txIndex.FetchTransaction(step.active.Transactions()[1].Hash())
+			require.NoError(t, err)
+			require.Equal(t, step.active.Hash(), hash)
+		})
+		before := readRestartLedger(t)
+		for range 2 {
+			withRestartNode(t, indexed, func(s *server) {
+				check(s, step.want, step.active, step.detached)
+			})
+			require.Equal(t, before, readRestartLedger(t))
+		}
+	}
 }
 
 // The selection flag can change across restarts without a rebuild.
