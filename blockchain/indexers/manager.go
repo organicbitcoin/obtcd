@@ -101,6 +101,13 @@ type indexTipChecker interface {
 	CheckIndexTip(database.Tx, chainhash.Hash, int32) error
 }
 
+// Indexes without a private tip can still verify the records needed to
+// resume at the manager's tip. Do this once after offline rollbacks,
+// including when no further blocks need indexing.
+type resumePointChecker interface {
+	checkResumePoint(database.Tx, *chainhash.Hash) error
+}
+
 func dbCheckIndexerTip(tx database.Tx, indexer Indexer, hash *chainhash.Hash, height int32) error {
 	if checker, ok := indexer.(indexTipChecker); ok {
 		return checker.CheckIndexTip(tx, *hash, height)
@@ -530,6 +537,11 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 			hash, height, err := dbFetchIndexerTip(dbTx, idxKey)
 			if err != nil {
 				return err
+			}
+			if checker, ok := indexer.(resumePointChecker); ok && height >= 0 {
+				if err := checker.checkResumePoint(dbTx, hash); err != nil {
+					return err
+				}
 			}
 
 			log.Debugf("Current %s tip (height %d, hash %v)",

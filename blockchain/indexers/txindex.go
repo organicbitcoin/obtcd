@@ -344,6 +344,17 @@ func (idx *TxIndex) Init() error {
 	return idx.db.View(checkTxIndexBuckets)
 }
 
+// Both directions are required to read transactions at this tip and
+// allocate the next block ID. Existing databases can have gaps in IDs.
+func (idx *TxIndex) checkResumePoint(tx database.Tx, hash *chainhash.Hash) error {
+	_, err := dbVerifiedBlockID(tx, hash)
+	if err == errNoBlockIDEntry {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("missing transaction index block ID mapping for tip %s", hash)}
+	}
+	return err
+}
+
 // Key returns the database key to use for the index as a byte slice.
 //
 // This is part of the Indexer interface.

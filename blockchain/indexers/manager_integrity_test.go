@@ -91,3 +91,46 @@ func TestManagerRequiresActiveTipAtStoredHeight(t *testing.T) {
 	require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
 	assertIndexerTip(t, db, source, source.hash, 0)
 }
+
+// A matching manager height alone cannot guarantee that the transaction
+// index can look up the last block or derive an ID for its successor.
+func TestTxIndexResumePoint(t *testing.T) {
+	for _, bucket := range [][]byte{idByHashIndexBucketName, hashByIDIndexBucketName} {
+		t.Run(string(bucket), func(t *testing.T) {
+			db, chain := indexResumeChain(t, 3)
+			tip := chain.BestSnapshot()
+			idx := NewTxIndex(db)
+			resume := func() error {
+				return NewManager(db, []Indexer{NewTxIndex(db)}).Init(chain, nil)
+			}
+			require.NoError(t, resume())
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			var id uint32
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				var err error
+				id, err = dbVerifiedBlockID(tx, &tip.Hash)
+				if err != nil {
+					return err
+				}
+				key := tip.Hash[:]
+				if string(bucket) == string(hashByIDIndexBucketName) {
+					key = byteOrder.AppendUint32(nil, id)
+				}
+				return tx.Metadata().Bucket(bucket).Delete(key)
+			}))
+			var bad database.Error
+			require.ErrorAs(t, resume(), &bad)
+			require.Equal(t, database.ErrCorruption, bad.ErrorCode)
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutBlockIDIndexEntry(tx, &tip.Hash, id)
+			}))
+			require.NoError(t, resume())
+			block, err := chain.BlockByHeight(tip.Height)
+			require.NoError(t, err)
+			_, got, err := idx.FetchTransaction(block.Transactions()[0].Hash())
+			require.NoError(t, err)
+			require.Equal(t, &tip.Hash, got)
+		})
+	}
+}
