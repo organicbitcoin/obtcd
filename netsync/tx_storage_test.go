@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/wire"
@@ -286,4 +287,59 @@ func TestLocalBlockExpiresTransactionRejections(t *testing.T) {
 	announceInventory(t, sm, p, item)
 	require.Equal(t, []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, tx.Hash())},
 		nextRequest(t, received.data).InvList)
+}
+
+// Operator branch changes bypass SyncManager.ProcessBlock. Exercise all
+// three places where stale rejection state could suppress a transaction.
+func TestOperatorBranchTransactionRetry(t *testing.T) {
+	for _, mode := range []string{"announcement", "deferred", "in flight"} {
+		t.Run(mode, func(t *testing.T) {
+			sm, _ := inventoryLookupManager(t)
+			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			blocks := syncBlocks(t, sm.chainParams, 2)
+			for _, block := range blocks {
+				_, connected, err := sm.processBlock(block, blockchain.BFNone)
+				require.NoError(t, err)
+				require.True(t, connected)
+			}
+			confirmed, notify := newReorgPool(sm, func() int32 { return sm.chain.BestSnapshot().Height })
+			sm.peerNotifier = &headerNotifier{notify}
+			for i, change := range []func(*chainhash.Hash) error{sm.chain.InvalidateBlock, sm.chain.ReconsiderBlock} {
+				funding := reorgSpend(wire.OutPoint{Index: uint32(i + 1)}, 50000)
+				prev := wire.OutPoint{Hash: *funding.Hash()}
+				confirmed[prev] = funding
+				tx := reorgSpend(prev, 40000)
+				item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+				if mode == "in flight" {
+					announceInventory(t, sm, p, item)
+					require.Contains(t, sm.requestedTxns, item.Hash)
+					require.Equal(t, item.Hash, nextRequest(t, received.data).InvList[0].Hash)
+				}
+				// Cache a previous verdict at this tip. Repeated offers
+				// for this tip alone should remain suppressed.
+				sm.rejectedTxns[item.Hash] = struct{}{}
+				if mode != "in flight" {
+					announceInventory(t, sm, p, item)
+					require.NotContains(t, sm.requestedTxns, item.Hash)
+				}
+				require.NoError(t, change(blocks[1].Hash()))
+				switch mode {
+				case "announcement":
+					announceInventory(t, sm, p, item)
+				case "deferred":
+					sm.deferInventory(p.ID(), wire.InvTypeTx, item.Hash)
+					sm.handleStallSample()
+				}
+				if mode != "in flight" {
+					require.Contains(t, sm.requestedTxns, item.Hash)
+					require.Equal(t, item.Hash, nextRequest(t, received.data).InvList[0].Hash)
+				}
+				sm.handleTxMsg(&txMsg{peer: p, tx: tx})
+				require.True(t, sm.txMemPool.IsTransactionInPool(tx.Hash()))
+				require.Empty(t, sm.requestedTxns)
+				require.Empty(t, sm.rejectedTxns)
+			}
+		})
+	}
 }

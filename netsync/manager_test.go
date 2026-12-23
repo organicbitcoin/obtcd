@@ -56,9 +56,11 @@ func testChainWithDB(t *testing.T, db database.DB, params *chaincfg.Params,
 func newTestSyncManager(t *testing.T, params *chaincfg.Params) *SyncManager {
 	t.Helper()
 
+	chain := createNetsyncTestChain(t, params)
 	return &SyncManager{
-		chain:           createNetsyncTestChain(t, params),
+		chain:           chain,
 		chainParams:     params,
+		rejectedTip:     chain.BestSnapshot(),
 		rejectedTxns:    make(map[chainhash.Hash]struct{}),
 		requestedTxns:   make(requestOwners),
 		requestedBlocks: make(requestOwners),

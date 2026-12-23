@@ -281,6 +281,7 @@ type SyncManager struct {
 
 	// These fields should only be accessed from the blockHandler thread
 	rejectedTxns     map[chainhash.Hash]struct{}
+	rejectedTip      *blockchain.BestState
 	requestedTxns    requestOwners
 	requestedBlocks  requestOwners
 	orphanSources    map[chainhash.Hash]orphanSource
@@ -764,6 +765,7 @@ func (sm *SyncManager) retryInventory(retries requestRetries) {
 
 func (sm *SyncManager) retryFromPeer(peer *peerpkg.Peer, state *peerSyncState, items []wire.InvVect) {
 	active := sm.syncPeer.Load()
+	sm.updateRejectionTip(sm.chain.BestSnapshot())
 	// The chain or pool may have caught up since the announcement.
 	for i := range items {
 		iv := &items[i]
@@ -886,6 +888,7 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	if sm.txMemPool == nil {
 		return
 	}
+	sm.updateRejectionTip(sm.chain.BestSnapshot())
 	if _, exists = sm.rejectedTxns[*txHash]; exists {
 		log.Debugf("Ignoring previously rejected "+
 			"transaction %v from %s", txHash, peer)
@@ -940,6 +943,17 @@ func (sm *SyncManager) current() bool {
 	return peer == nil || sm.chain.BestSnapshot().Height >= peer.LastBlock()
 }
 
+// Operator actions such as invalidateblock can change the active chain
+// outside the sync handler. Refresh once per batch or delivery and keep
+// the cache exclusively on the handler goroutine. If the tip changes
+// during admission, the next lookup also expires that result.
+func (sm *SyncManager) updateRejectionTip(tip *blockchain.BestState) {
+	if sm.rejectedTip != tip {
+		clear(sm.rejectedTxns)
+		sm.rejectedTip = tip
+	}
+}
+
 // The chain owns the bounded orphan pool and the block bodies. Keep
 // only the IDs needed for another download if a child's write fails.
 type orphanSource struct {
@@ -956,8 +970,8 @@ func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.Behav
 	// A transaction rejected at one tip can be valid at the next.
 	// Local submission and partial success (a parent committed before
 	// a child's write failed) can both change the tip.
-	if sm.chain.BestSnapshot() != before {
-		clear(sm.rejectedTxns)
+	if after := sm.chain.BestSnapshot(); after != before {
+		sm.updateRejectionTip(after)
 		if err != nil {
 			// ProcessBlock's first result is only defined on success.
 			connected = sm.chain.MainChainHasBlock(block.Hash())
@@ -1554,6 +1568,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		}
 	}
 
+	sm.updateRejectionTip(sm.chain.BestSnapshot())
 	// Request the advertised inventory if we don't already have it.  Also,
 	// request parent blocks of orphans if we receive one we already have.
 	// Finally, attempt to detect potential stalls due to long side chains
@@ -2071,6 +2086,7 @@ func (sm *SyncManager) Stop() error {
 		sm.orphanSources = nil
 		sm.deferred, sm.deferredCount = nil, 0
 		sm.rejectedTxns = nil
+		sm.rejectedTip = nil
 		sm.resetHeaderState()
 	})
 	return sm.stopErr
@@ -2133,6 +2149,7 @@ func New(config *Config) (*SyncManager, error) {
 		chainParams:        params,
 		disableCheckpoints: config.DisableCheckpoints,
 		rejectedTxns:       make(map[chainhash.Hash]struct{}),
+		rejectedTip:        config.Chain.BestSnapshot(),
 		requestedTxns:      make(requestOwners),
 		requestedBlocks:    make(requestOwners),
 		peerStates:         make(map[*peerpkg.Peer]*peerSyncState),
