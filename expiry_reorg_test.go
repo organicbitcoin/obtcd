@@ -63,12 +63,17 @@ type expiryForkState struct {
 
 func readExpiryForkState(t *testing.T, s *rpcServer) expiryForkState {
 	t.Helper()
-	idx := s.cfg.ExpiryIndex
+	state := readExpiryIndexState(t, s.cfg.ExpiryIndex)
+	best := s.cfg.Chain.BestSnapshot()
+	require.Equal(t, best.Height, state.Snapshot.TipHeight)
+	require.Equal(t, best.Hash, state.Snapshot.TipHash)
+	return state
+}
+
+func readExpiryIndexState(t *testing.T, idx *expiryindex.ExpiryIndex) expiryForkState {
+	t.Helper()
 	snap, err := idx.GetAccumulatorSnapshot()
 	require.NoError(t, err)
-	best := s.cfg.Chain.BestSnapshot()
-	require.Equal(t, best.Height, snap.TipHeight)
-	require.Equal(t, best.Hash, snap.TipHash)
 	stats, err := idx.GetStats()
 	require.NoError(t, err)
 	audit, err := idx.AuditStats()

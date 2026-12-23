@@ -494,3 +494,56 @@ func TestNodeInterruptedBranchRestart(t *testing.T) {
 		checkRestartIndexes(t, s, last, blockActive)
 	})
 }
+
+// A rebuild must use the replayed UTXO set. The cache on disk predates
+// both the first refund at 145 and the next spend of that refund at 289.
+func TestNodeCheckpointReindex(t *testing.T) {
+	exitDuringRestart(t, func(s *server) {
+		generateRestartBlocks(t, s, 146)
+		require.NoError(t, s.db.Close())
+	})
+	args := restartNodeArgs(t)
+	var base *btcutil.Block
+	withRestartNode(t, args, func(s *server) {
+		base = generateRestartBlocks(t, s, 144)
+	})
+	runInterruptedNode(t, args)
+	var want expiryForkState
+	func() {
+		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		snapshot, err := blockchain.BestSnapshotFromDB(db)
+		require.NoError(t, err)
+		require.EqualValues(t, 290, snapshot.Height)
+		require.Equal(t, base.Hash(), snapshot.UTXOStateHash)
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		want = readExpiryIndexState(t, idx)
+		require.Equal(t, snapshot.Hash, want.Snapshot.TipHash)
+	}()
+
+	for _, startup := range [][]string{append(slices.Clone(args), "--reindex-expiry"), args} {
+		withRestartNode(t, startup, func(s *server) {
+			require.Equal(t, want, restartExpiryState(t, s))
+			tip, err := blockchain.BestSnapshotFromDB(s.db)
+			require.NoError(t, err)
+			require.Equal(t, &want.Snapshot.TipHash, tip.UTXOStateHash)
+			first, err := s.chain.BlockByHeight(145)
+			require.NoError(t, err)
+			next, err := s.chain.BlockByHeight(289)
+			require.NoError(t, err)
+			require.Len(t, first.Transactions(), 2)
+			require.Len(t, next.Transactions(), 2)
+			refund := wire.OutPoint{Hash: *first.Transactions()[1].Hash()}
+			var spent []wire.OutPoint
+			for _, in := range next.Transactions()[1].MsgTx().TxIn {
+				spent = append(spent, in.PreviousOutPoint)
+			}
+			require.Contains(t, spent, refund)
+			entry, err := s.chain.FetchUtxoEntry(refund)
+			require.NoError(t, err)
+			require.True(t, entry == nil || entry.IsSpent())
+		})
+	}
+}
