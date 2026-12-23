@@ -229,7 +229,8 @@ func TestUtxoCacheReplayResumesFromPartialFlush(t *testing.T) {
 	retry := &replayBlockDB{DB: chain.db}
 	chain.utxoCache = newUtxoCache(retry, 1<<20)
 	require.NoError(t, chain.InitConsistentState(tip, nil))
-	require.Equal(t, len(blocks)-6, retry.reads)
+	// Check the height 6 anchor and replay only the following blocks.
+	require.Equal(t, 1+len(blocks)-6, retry.reads)
 	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
 	require.NoError(t, assertConsistencyState(chain, &tip.hash))
 	require.NoError(t, assertNbEntriesOnDisk(chain, len(blocks)))
@@ -364,4 +365,36 @@ func TestUtxoRecoveryMarkerInterrupt(t *testing.T) {
 			}))
 		})
 	}
+}
+
+func TestRecoveryCheckpointAnchor(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	prefix := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 2, 1)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	base := prefix[1]
+	extra := branchBlocks(t, chain, base, 3, 2)
+	tip := chain.bestChain.Tip()
+	require.NoError(t, assertConsistencyState(chain, base.Hash()))
+	set := func(block *btcutil.Block) {
+		t.Helper()
+		require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+			return dbPutUtxoStateConsistency(tx, block.Hash())
+		}))
+	}
+	// The height 3 hash is on the right branch, but the table was
+	// restored from height 2. Replaying only 4 and 5 would omit 3.
+	set(extra[0])
+	chain.utxoCache = newUtxoCache(chain.db, 1<<20)
+	chain.utxoCache.maxTotalMemoryUsage = 1
+	err := chain.InitConsistentState(tip, nil)
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, extra[0].Hash().String())
+	require.Zero(t, chain.utxoCache.lastFlushHash)
+	require.NoError(t, assertConsistencyState(chain, extra[0].Hash()))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 2))
+	set(base)
+	require.NoError(t, chain.InitConsistentState(tip, nil))
+	require.NoError(t, assertConsistencyState(chain, &tip.hash))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 5))
 }

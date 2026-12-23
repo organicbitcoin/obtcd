@@ -677,6 +677,18 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			"hash that is not in best chain: %v", statusHash))
 	}
 
+	// A marker can name a valid ancestor while the table belongs to
+	// another height. Check the starting block before skipping over it.
+	// Pruning flushes before removing a checkpoint block.
+	if lastFlushNode.height > 0 {
+		err := s.db.View(func(tx database.Tx) error {
+			return checkUtxoTip(tx, lastFlushNode, interrupt)
+		})
+		if err != nil {
+			return fmt.Errorf("verify UTXO recovery point: %w", err)
+		}
+	}
+
 	// Pruning must retain the blocks needed to replay from the persisted
 	// checkpoint. Only a successful flush during or after replay can move
 	// this horizon forward, even if the entire replay fits in memory.
