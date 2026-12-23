@@ -223,7 +223,7 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 
 	// The manager's tip can be absent while the expiry database already
 	// exists. Preserve its schema version for Init to inspect before reset.
-	version, err := dbGetIndexVersion(dbTx)
+	version, err := checkedIndexVersion(dbTx)
 	if err != nil {
 		return fmt.Errorf("failed to read index version: %w", err)
 	}
@@ -270,7 +270,7 @@ func (idx *ExpiryIndex) Init() error {
 	var storedVersion uint16
 	err := idx.db.View(func(dbTx database.Tx) error {
 		// Check index version compatibility
-		version, err := dbGetIndexVersion(dbTx)
+		version, err := checkedIndexVersion(dbTx)
 		if err != nil {
 			return fmt.Errorf("failed to get index version: %w", err)
 		}
