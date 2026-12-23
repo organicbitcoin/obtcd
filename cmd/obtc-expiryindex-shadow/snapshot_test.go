@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/cmd/internal/rehearsal"
 	"github.com/btcsuite/btcd/database"
@@ -42,11 +43,17 @@ func shadowFixture(t *testing.T, mutate func(database.Tx) error) *config {
 }
 
 func TestShadowSourceCheckpoint(t *testing.T) {
-	for _, tc := range []string{"missing", "stale", "malformed"} {
+	for _, tc := range []string{"missing", "stale", "malformed", "migrating", "future", "no table"} {
 		t.Run(tc, func(t *testing.T) {
 			cfg := shadowFixture(t, func(tx database.Tx) error {
 				key := []byte("utxostateconsistency")
 				switch tc {
+				case "migrating":
+					return tx.Metadata().Put([]byte("utxosetversion"), []byte{1, 0, 0, 0})
+				case "future":
+					return tx.Metadata().Put([]byte("utxosetversion"), []byte{3, 0, 0, 0})
+				case "no table":
+					return tx.Metadata().DeleteBucket([]byte("utxosetv2"))
 				case "missing":
 					return tx.Metadata().Delete(key)
 				case "stale":
@@ -193,4 +200,38 @@ func TestShadowHeightBounds(t *testing.T) {
 		})
 		require.Error(t, err, opt)
 	}
+}
+
+func TestShadowResetDuringSourceMigration(t *testing.T) {
+	cfg := shadowFixture(t, nil)
+	first, err := run(cfg)
+	require.NoError(t, err)
+	cfg.ResetIndex = true
+	net := chaincfg.RegressionNetParams.Net
+	setVersion := func(version byte) {
+		t.Helper()
+		db, err := database.Open(cfg.DBType, cfg.SourceDBPath, net)
+		require.NoError(t, err)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Put([]byte("utxosetversion"), []byte{version, 0, 0, 0})
+		}))
+		require.NoError(t, db.Close())
+	}
+	setVersion(1)
+	report, err := run(cfg)
+	require.ErrorContains(t, err, "migration")
+	require.Nil(t, report)
+	db, err := database.Open(cfg.DBType, cfg.IndexDBPath, net)
+	require.NoError(t, err)
+	idx, err := expiryindex.NewExpiryIndex(db, &chaincfg.ObtcMainNetParams)
+	require.NoError(t, err)
+	hash, height, err := idx.IndexTip()
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.Equal(t, first.SourceBestHash, hash.String())
+	require.Zero(t, height)
+	setVersion(2)
+	report, err = run(cfg)
+	require.NoError(t, err)
+	require.Equal(t, first.SourceBestHash, report.SourceBestHash)
 }
