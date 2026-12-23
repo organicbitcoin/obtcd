@@ -1298,6 +1298,19 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	// everything from scratch or upgrade certain buckets.
 	var initialized, hasBlockIndex bool
 	err := b.db.View(func(dbTx database.Tx) error {
+		// Check both formats before creating, migrating or repairing
+		// chain records. Legacy journals have no version marker.
+		version, err := dbFetchVersion(dbTx, spendJournalVersionKeyName)
+		if err != nil {
+			return err
+		}
+		if version > latestSpendJournalBucketVersion {
+			return database.Error{ErrorCode: database.ErrInvalid,
+				Description: fmt.Sprintf("unsupported spend journal version %d", version)}
+		}
+		if _, err := dbUtxoVersion(dbTx); err != nil {
+			return err
+		}
 		initialized = dbTx.Metadata().Get(chainStateKeyName) != nil
 		hasBlockIndex = dbTx.Metadata().Bucket(blockIndexBucketName) != nil
 		if !initialized && hasBlockIndex {

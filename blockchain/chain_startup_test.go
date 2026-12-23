@@ -374,3 +374,62 @@ func TestStartupAtomicRecordRepair(t *testing.T) {
 	_, err = reloadChainIndex(chain, abortCacheDB{chain.db})
 	require.NoError(t, err)
 }
+
+func TestStartupStorageVersions(t *testing.T) {
+	chain, p := newSnapshotChain(t)
+	blocks, _ := buildOBTCBlocks(t, chain, 3)
+	tip := blocks[len(blocks)-1]
+	key := blockIndexKey(tip.Hash(), uint32(tip.Height()))
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		headers := tx.Metadata().Bucket(blockIndexBucketName)
+		row := bytes.Clone(headers.Get(key))
+		row[blockHdrSize] &^= byte(statusValid)
+		return headers.Put(key, row)
+	}))
+	for _, tc := range []struct {
+		name  string
+		key   []byte
+		value []byte
+		code  database.ErrorCode
+	}{
+		{"newer journal", spendJournalVersionKeyName, []byte{2, 0, 0, 0}, database.ErrInvalid},
+		{"truncated journal", spendJournalVersionKeyName, []byte{1}, database.ErrCorruption},
+		{"zero journal", spendJournalVersionKeyName, make([]byte, 4), database.ErrCorruption},
+		{"newer UTXO set", utxoSetVersionKeyName, []byte{3, 0, 0, 0}, database.ErrInvalid},
+		{"truncated UTXO set", utxoSetVersionKeyName, []byte{2}, database.ErrCorruption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var original []byte
+			require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+				original = bytes.Clone(tx.Metadata().Get(tc.key))
+				return tx.Metadata().Put(tc.key, tc.value)
+			}))
+			t.Cleanup(func() {
+				require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+					return tx.Metadata().Put(tc.key, original)
+				}))
+			})
+			// Version checks must precede even a routine status repair.
+			fresh, err := New(&Config{DB: abortCacheDB{chain.db}, ChainParams: p, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+			require.Nil(t, fresh)
+			var dbErr database.Error
+			require.ErrorAs(t, err, &dbErr)
+			require.Equal(t, tc.code, dbErr.ErrorCode)
+			require.False(t, diskBranchStatus(t, chain, tip).KnownValid())
+			require.NoError(t, chain.db.View(func(tx database.Tx) error {
+				require.Equal(t, tc.value, tx.Metadata().Get(tc.key))
+				return nil
+			}))
+		})
+	}
+	// A legacy database without a journal version still uses the original
+	// layout. Preserve that compatibility as well as current version 1.
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error { return tx.Metadata().Delete(spendJournalVersionKeyName) }))
+	fresh, err := New(&Config{DB: chain.db, ChainParams: p, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+	require.NoError(t, err)
+	require.Equal(t, chain.BestSnapshot(), fresh.BestSnapshot())
+	require.True(t, diskBranchStatus(t, fresh, tip).KnownValid())
+	require.NoError(t, fresh.InvalidateBlock(tip.Hash()))
+	require.NoError(t, fresh.ReconsiderBlock(tip.Hash()))
+	assertBestRecord(t, fresh)
+}

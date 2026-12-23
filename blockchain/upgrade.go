@@ -604,25 +604,31 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 	return nil
 }
 
+// dbUtxoVersion is also used before startup repairs any block metadata.
+func dbUtxoVersion(tx database.Tx) (uint32, error) {
+	version, err := dbFetchVersion(tx, utxoSetVersionKeyName)
+	if err != nil {
+		return 0, err
+	}
+	if version > latestUtxoSetBucketVersion {
+		return 0, database.Error{ErrorCode: database.ErrInvalid,
+			Description: fmt.Sprintf("unsupported UTXO set version %d", version)}
+	}
+	if version == latestUtxoSetBucketVersion && tx.Metadata().Bucket(utxoSetBucketName) == nil {
+		return 0, database.Error{ErrorCode: database.ErrCorruption,
+			Description: "missing current UTXO bucket"}
+	}
+	return version, nil
+}
+
 // maybeUpgradeDbBuckets verifies the UTXO schema before the cache and optional
 // indexes start reading it. Unversioned chain databases used the legacy bucket.
 func (b *BlockChain) maybeUpgradeDbBuckets(interrupt <-chan struct{}) error {
 	var version uint32
 	err := b.db.View(func(tx database.Tx) error {
 		var err error
-		version, err = dbFetchVersion(tx, utxoSetVersionKeyName)
-		if err != nil {
-			return err
-		}
-		if version > latestUtxoSetBucketVersion {
-			return database.Error{ErrorCode: database.ErrInvalid,
-				Description: fmt.Sprintf("unsupported UTXO set version %d", version)}
-		}
-		if version == latestUtxoSetBucketVersion && tx.Metadata().Bucket(utxoSetBucketName) == nil {
-			return database.Error{ErrorCode: database.ErrCorruption,
-				Description: "missing current UTXO bucket"}
-		}
-		return nil
+		version, err = dbUtxoVersion(tx)
+		return err
 	})
 	if err != nil {
 		return err
