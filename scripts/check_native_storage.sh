@@ -44,6 +44,8 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestUTXOSnapshotRequiresCompletedMigration --require TestDirectExportInterruptedMigration \
         --require TestShadowResetDuringSourceMigration --require TestShadowResetPreservesPartialNodeState \
         --require TestNodeReindexSourceRecovery --require TestReindexExpiryWaitingForWriter \
+        --require TestNodeForkSwitchRestart --require TestNodeOptionalIndexRepair \
+        --require TestOptionalIndexWriteRollback --require TestTxIndexResumePoint --require TestFilterIndexResumePoint \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \

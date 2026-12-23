@@ -209,6 +209,10 @@ mines to height 10,081 on OBTC regtest, detaches 9,937 blocks and restores
 them after a restart. This crosses the point where the regtest subsidy
 reaches zero. The test compares every stored UTXO and expiry entry at both
 tips and checks the total value against cumulative block subsidies.
+The recovery job requires the corresponding named subtests in the Go
+results. The large fork case counts the actual disconnect and connect
+notifications in both directions. A run with the normal short fixtures
+fails the recovery job even if all three parent tests pass.
 Allow several GiB of temporary disk space.
 The build matrix also checks the node and
 command-line client for Linux, Windows and both macOS architectures.

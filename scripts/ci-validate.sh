@@ -183,7 +183,9 @@ job_recovery() {
     print_status "Running full chain reorganization and expiry rollback"
     make check-chain-recovery GOTEST='go test -json' |
         python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
-            --require TestNodeRefundHistoryRestart || return 1
+            --require TestNodeRefundHistoryRestart --require TestFullBlocks/reorg-1088 \
+            --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
+            --require TestNodeRefundHistoryRestart/rounds-70 || return 1
 }
 
 job_obtc_tests() {

@@ -18,7 +18,6 @@ import (
 )
 
 func TestSingleExpiryKeyTheoreticalMaxPressure(t *testing.T) {
-	const blockHeight = 150
 	const scanPageSize = 1024
 
 	// Exercise full pages and a one-entry final page in ordinary runs.
@@ -31,7 +30,13 @@ func TestSingleExpiryKeyTheoreticalMaxPressure(t *testing.T) {
 		}
 		theoreticalMaxOutputs = count
 	}
+	t.Run("outputs-"+strconv.Itoa(theoreticalMaxOutputs), func(t *testing.T) {
+		testSingleExpiryKeyPressure(t, theoreticalMaxOutputs, scanPageSize)
+	})
+}
 
+func testSingleExpiryKeyPressure(t *testing.T, theoreticalMaxOutputs, scanPageSize int) {
+	const blockHeight = 150
 	db, teardown, err := createCoreTestDB()
 	if err != nil {
 		t.Fatalf("create db: %v", err)

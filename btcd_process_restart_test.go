@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -763,15 +764,23 @@ func readRestartLedger(t *testing.T) restartLedger {
 // The refund created at 145 is spent at 289 and its successor at 433.
 // Detach the entire interval, restart, then replay it from retained data.
 func TestNodeRefundHistoryRestart(t *testing.T) {
-	const lifetime = 144
 	rounds := 3
 	if os.Getenv("OBTC_TEST_LARGE_REORG") == "1" {
+		rounds = 70
+	}
+	t.Run("rounds-"+strconv.Itoa(rounds), func(t *testing.T) {
+		testNodeRefundHistory(t, rounds)
+	})
+}
+
+func testNodeRefundHistory(t *testing.T, rounds int) {
+	const lifetime = 144
+	lastHeight := int32(rounds*lifetime + 1)
+	if rounds == 70 {
 		// Exercise refund chains long after the block subsidy reaches
 		// zero, including the 64th regtest halving interval.
-		rounds = 70
-		require.Zero(t, blockchain.CalcBlockSubsidy(int32(rounds*lifetime+1), &chaincfg.ObtcRegTestParams))
+		require.Zero(t, blockchain.CalcBlockSubsidy(lastHeight, &chaincfg.ObtcRegTestParams))
 	}
-	lastHeight := int32(rounds*lifetime + 1)
 	t.Logf("replaying %d blocks across %d refund rounds through height %d", lastHeight-lifetime, rounds, lastHeight)
 	args := restartNodeArgs(t)
 	withRestartNode(t, args, func(s *server) {

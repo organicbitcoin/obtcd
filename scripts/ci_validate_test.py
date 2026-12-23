@@ -113,6 +113,11 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(rpc_test, calls)
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
+        for scenario in ("TestFullBlocks/reorg-1088",
+                         "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000",
+                         "TestNodeRefundHistoryRestart/rounds-70"):
+            self.assertIn("--require " + scenario, calls)
+            self.assertIn("--require " + scenario, workflow_text)
         self.assertIn("run: " + rpc_test, workflow_text)
         self.assertIn(required_rpc, workflow_text)
         self.assertIn("run: make unit-rpctest-race", workflow_text)
@@ -158,6 +163,8 @@ class RunnerTests(unittest.TestCase):
                      "TestUTXOSnapshotRequiresCompletedMigration", "TestDirectExportInterruptedMigration",
                      "TestShadowResetDuringSourceMigration", "TestShadowResetPreservesPartialNodeState",
                      "TestNodeReindexSourceRecovery", "TestReindexExpiryWaitingForWriter",
+                     "TestNodeForkSwitchRestart", "TestNodeOptionalIndexRepair",
+                     "TestOptionalIndexWriteRollback", "TestTxIndexResumePoint", "TestFilterIndexResumePoint",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",

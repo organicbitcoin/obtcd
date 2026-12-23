@@ -139,7 +139,9 @@ jobs:
         run: |
           make check-chain-recovery GOTEST='go test -json' |
             python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
-              --require TestNodeRefundHistoryRestart
+              --require TestNodeRefundHistoryRestart --require TestFullBlocks/reorg-1088 \
+              --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
+              --require TestNodeRefundHistoryRestart/rounds-70
 
   test-obtc:
     name: OBTC Integration Tests
