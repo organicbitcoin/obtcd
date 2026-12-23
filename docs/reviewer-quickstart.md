@@ -144,8 +144,8 @@ separate regtest nodes. It checks each reply, exit status, UTXO
 checkpoint and expiry index tip before any restart.
 
 The **Build Matrix** runs the default tests in the root node package,
-`./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and
-`./blockchain/expiryindex` on Linux, Windows and macOS. It also exercises
+`./database/...`, `./mempool`, `./netsync`, `./blockchain/...` and
+`./mining/...` on Linux, Windows and macOS. It also exercises
 RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`
 and the UTXO export, parameter scan, fork rehearsal and shadow index
 command tests. Each runner checks the results against
@@ -161,8 +161,10 @@ operation. They check retained block data, UTXOs, the expiry index and
 the optional transaction, address and compact filter indexes. A pruned
 fixture removes old block files before rebuilding the expiry index.
 The tests cover interrupted compact filter removal with and without
-the history needed for a rebuild. The RPC tests also check shutdown
-during a branch change. Run
+the history needed for a rebuild. They also verify that a missing fork
+point leaves the tip unchanged. The RPC tests check both operator and
+storage-triggered shutdown during a branch change. The final UTXO
+checkpoint must match the last committed block. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.

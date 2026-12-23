@@ -9,7 +9,7 @@ if [[ "${RUNNER_OS:-}" == Windows ]]; then python=python; fi
 export PYTHONUTF8=1
 
 packages=(
-    ./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex .
+    ./database/... ./mempool ./netsync ./blockchain/... ./mining/... .
     ./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
     ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
     ./integration/rpctest ./internal/...
@@ -20,6 +20,9 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
         --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
+        --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \
+        --require TestForkPointReadRetry --require TestConnectStatusRollback \
+        --require TestExpiryReorgPreflightRetry --require TestBranchStatusWriteFailure \
         --require TestFlatFileActiveWriter --require TestFlatFileRollbackPrefix \
         --require TestReconcileCursorBehindIndex --require TestReconcileLocationKey \
         --require TestRebuildStorageCapacity --require TestManagerInitResume \
@@ -30,7 +33,9 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestNodePrunedExpiryRestart --require TestNodeResumeFilterDrop \
         --require TestNodeRefundHistoryRestart --require TestWebsocketStopReply \
         --require TestShutdownRPCBranchChange --require TestShutdownRPCDrainBranch \
-        --require TestRPCBranchStorageRetry \
+        --require TestRPCBranchStorageRetry --require TestRPCBranchStorageShutdown \
+        --require TestRPCTransactionStorageShutdown --require TestRPCStorageFailureBeforeStop \
+        --require TestStorageShutdownRPCDrainBranch --require TestFinalCheckpointStopsBranchChanges \
         --require TestSubmitBlockStorageRetry --require TestSendRawTransactionStorageRetry \
         --require TestFinishOutputFile --require TestPublishPairRollback \
         --require TestDirectExportCloseFailure --require TestExportManifestFailure \

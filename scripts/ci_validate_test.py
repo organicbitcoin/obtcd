@@ -124,7 +124,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
-        packages = ("./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex . "
+        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... . "
                     "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
                     "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
                     "./integration/rpctest ./internal/...")
@@ -134,6 +134,9 @@ class RunnerTests(unittest.TestCase):
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
                      "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
                      "TestInventoryHandoffStorageFailure", "TestOrphanTransactionStorageFailure",
+                     "TestDisconnectedTransactionStorageFailure", "TestGenerateRetriesChangedParent",
+                     "TestForkPointReadRetry", "TestConnectStatusRollback",
+                     "TestExpiryReorgPreflightRetry", "TestBranchStatusWriteFailure",
                      "TestFlatFileActiveWriter", "TestFlatFileRollbackPrefix",
                      "TestReconcileCursorBehindIndex", "TestReconcileLocationKey",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
@@ -144,7 +147,9 @@ class RunnerTests(unittest.TestCase):
                      "TestNodePrunedExpiryRestart", "TestNodeResumeFilterDrop",
                      "TestWebsocketStopReply",
                      "TestShutdownRPCBranchChange", "TestShutdownRPCDrainBranch",
-                     "TestRPCBranchStorageRetry",
+                     "TestRPCBranchStorageRetry", "TestRPCBranchStorageShutdown",
+                     "TestRPCTransactionStorageShutdown", "TestRPCStorageFailureBeforeStop",
+                     "TestStorageShutdownRPCDrainBranch", "TestFinalCheckpointStopsBranchChanges",
                      "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",
                      "TestFinishOutputFile", "TestPublishPairRollback",
                      "TestDirectExportCloseFailure", "TestExportManifestFailure",
