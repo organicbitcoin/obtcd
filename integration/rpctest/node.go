@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -215,21 +216,30 @@ func (n *node) stopAfter(grace time.Duration) error {
 	if runtime.GOOS == "windows" {
 		signal = os.Kill
 	}
-	if err := n.cmd.Process.Signal(signal); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return err
+	signalErr := n.cmd.Process.Signal(signal)
+	if signalErr != nil && !errors.Is(signalErr, os.ErrProcessDone) {
+		return signalErr
 	}
 	// A refused or failed RPC connection does not imply the child has
 	// exited. Do not leave an unresponsive test node blocking teardown.
 	process := n.cmd.Process
-	timer := time.AfterFunc(grace, func() {
-		_ = process.Kill()
-	})
+	timer := time.AfterFunc(grace, func() { _ = process.Kill() })
 	defer timer.Stop()
 	err := n.cmd.Wait()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		// The requested signal can produce a non-zero exit status.
-		return nil
+		// Only the signal requested by the harness is expected.
+		// A node can instead report a flush error or a race at exit.
+		if signalErr == nil {
+			if runtime.GOOS == "windows" && exitErr.ExitCode() == 1 {
+				// os.Kill uses TerminateProcess with status 1.
+				return nil
+			}
+			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == signal {
+				return nil
+			}
+		}
+		return fmt.Errorf("unexpected test node exit: %w", err)
 	}
 	return err
 }
