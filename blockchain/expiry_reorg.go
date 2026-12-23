@@ -5,6 +5,7 @@ package blockchain
 
 import (
 	"container/list"
+	"errors"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -57,8 +58,10 @@ func (b *BlockChain) verifyExpiryReorg(detach, attach []*btcutil.Block,
 		return err
 	}
 	defer func() {
-		if rollbackErr := tx.Rollback(); err == nil {
-			err = rollbackErr
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			// A temporary view failure must not mask a terminal
+			// database error while discarding the prospective fork.
+			err = errors.Join(err, rollbackErr)
 		}
 	}()
 	tip := b.bestChain.Tip()
