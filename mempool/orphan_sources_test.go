@@ -51,7 +51,9 @@ func TestOrphanPromotionReadRetry(t *testing.T) {
 		require.True(t, pool.IsTransactionInPool(other.Hash()))
 		require.False(t, pool.HaveTransaction(child.Hash()))
 		require.Equal(t, !rule, pool.IsOrphanInPool(leaf.Hash()))
+		require.Equal(t, !rule, len(pool.OrphanFailuresReady()) != 0)
 		failures := pool.TakeOrphanFailures()
+		require.Empty(t, pool.OrphanFailuresReady())
 		if rule {
 			require.Empty(t, failures)
 		} else {
@@ -230,7 +232,9 @@ func TestOrphanFailureLimit(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, added, 1)
 		}
+		require.Len(t, pool.OrphanFailuresReady(), 1)
 		failures := pool.TakeOrphanFailures()
+		require.Empty(t, pool.OrphanFailuresReady())
 		require.Len(t, failures, 1)
 		require.ErrorIs(t, failures[0].Err, cause)
 		require.Equal(t, Tag(2), failures[0].Tag)

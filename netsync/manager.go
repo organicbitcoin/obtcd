@@ -1738,6 +1738,10 @@ func (sm *SyncManager) blockHandler() {
 	defer sm.wg.Done()
 	stallTicker := time.NewTicker(stallSampleInterval)
 	defer stallTicker.Stop()
+	var orphanFailures <-chan struct{}
+	if sm.txMemPool != nil {
+		orphanFailures = sm.txMemPool.OrphanFailuresReady()
+	}
 
 out:
 	for {
@@ -1808,6 +1812,9 @@ out:
 				log.Warnf("Invalid message type in block "+
 					"handler: %T", msg)
 			}
+		case <-orphanFailures:
+			sm.checkOrphanFailures()
+
 		case <-stallTicker.C:
 			sm.handleStallSample()
 

@@ -150,7 +150,7 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 	for _, mode := range []string{
 		"parent", "local", "confirmed", "already-arrived", "source-left",
 		"fatal", "combined", "combined fatal", "interrupted",
-		"stop", "fatal stop", "fatal flush", "fatal sample", "fatal block",
+		"stop", "fatal stop", "fatal flush", "fatal sample", "fatal block", "fatal idle",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			sm, db := inventoryLookupManager(t)
@@ -210,12 +210,23 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 				require.NoError(t, msg.AddTransaction(sm.chainParams.GenesisBlock.Transactions[0]))
 				require.NoError(t, msg.AddTransaction(parent.MsgTx()))
 				sm.handleBlockchainNotification(&blockchain.Notification{Type: blockchain.NTBlockConnected, Data: btcutil.NewBlock(msg)})
-			case "stop", "fatal stop", "fatal flush", "fatal sample", "fatal block":
+			case "stop", "fatal stop", "fatal flush", "fatal sample", "fatal block", "fatal idle":
 				// Local acceptance can release a child while the sync
 				// handler is idle, or just as the node shuts down.
 				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable child UTXO"}
 				if mode != "stop" {
 					failure = cause
+				}
+				switch mode {
+				case "fatal idle":
+					sm.Start()
+					require.True(t, sm.IsCurrent())
+				case "stop", "fatal stop", "fatal flush":
+					if mode == "fatal flush" {
+						db.failAfterStore = sm.chainParams.GenesisHash
+					}
+					sm.Start()
+					defer close(sm.Pause())
 				}
 				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
 				require.NoError(t, err)
@@ -227,21 +238,17 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 					require.ErrorIs(t, sm.stopErr, cause)
 				case "fatal block":
 					block := syncBlocks(t, sm.chainParams, 1)[0]
-					sm.Start()
-					orphan, err := sm.ProcessBlock(block, blockchain.BFNone)
+					orphan, connected, err := sm.processBlock(block, blockchain.BFNone)
 					require.NoError(t, err)
 					require.False(t, orphan)
+					require.True(t, connected)
+					require.ErrorIs(t, sm.stopErr, cause)
+				case "fatal idle":
 					select {
 					case <-sm.StorageFailed():
 					case <-time.After(5 * time.Second):
-						t.Fatal("local child failure not reported after block")
+						t.Fatal("idle handler waiting for the next stall sample")
 					}
-				default:
-					if mode == "fatal flush" {
-						db.failAfterStore = sm.chainParams.GenesisHash
-					}
-					sm.Start()
-					defer close(sm.Pause())
 				}
 				err = sm.Stop()
 				if mode == "stop" {

@@ -201,14 +201,15 @@ type TxPool struct {
 	// The following variables must only be used atomically.
 	lastUpdated int64 // last main pool update in Unix nanoseconds
 
-	mtx            sync.RWMutex
-	cfg            Config
-	pool           map[chainhash.Hash]*TxDesc
-	orphans        map[chainhash.Hash]*orphanTx
-	orphansByPrev  map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
-	orphanFailures []OrphanFailure
-	outpoints      map[wire.OutPoint]*btcutil.Tx
-	freeRelay      relayUsage
+	mtx                sync.RWMutex
+	cfg                Config
+	pool               map[chainhash.Hash]*TxDesc
+	orphans            map[chainhash.Hash]*orphanTx
+	orphansByPrev      map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
+	orphanFailures     []OrphanFailure
+	orphanFailureReady chan struct{}
+	outpoints          map[wire.OutPoint]*btcutil.Tx
+	freeRelay          relayUsage
 
 	// nextExpireScan is the time after which the orphan pool will be
 	// scanned in order to evict orphans.  This is NOT a hard deadline as
@@ -1010,6 +1011,13 @@ func (mp *TxPool) MaybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit bool) 
 	return hashes, txD, err
 }
 
+// OrphanFailuresReady wakes the sync manager when a local submission
+// promotes an orphan outside the sync handler. A single notification
+// covers all reports pending until TakeOrphanFailures drains them.
+func (mp *TxPool) OrphanFailuresReady() <-chan struct{} {
+	return mp.orphanFailureReady
+}
+
 // TakeOrphanFailures drains local failures encountered during orphan
 // promotion. This includes promotions triggered by local submissions or
 // block notifications. The sync manager consumes this list during
@@ -1019,6 +1027,14 @@ func (mp *TxPool) TakeOrphanFailures() []OrphanFailure {
 	defer mp.mtx.Unlock()
 	failures := mp.orphanFailures
 	mp.orphanFailures = nil
+	if len(failures) != 0 {
+		// The handler may have taken the reports synchronously while
+		// processing a transaction or block. Retire its pending wakeup.
+		select {
+		case <-mp.orphanFailureReady:
+		default:
+		}
+	}
 	return failures
 }
 
@@ -1028,6 +1044,13 @@ func (mp *TxPool) recordOrphanFailure(hash chainhash.Hash, err error) {
 	failure := OrphanFailure{Hash: hash, Tag: mp.orphans[hash].tag, Err: err}
 	if len(mp.orphanFailures) < mp.cfg.Policy.MaxOrphanTxs {
 		mp.orphanFailures = append(mp.orphanFailures, failure)
+		if len(mp.orphanFailures) == 1 {
+			// Never wait for the handler while holding the pool lock.
+			select {
+			case mp.orphanFailureReady <- struct{}{}:
+			default:
+			}
+		}
 	} else if len(mp.orphanFailures) > 0 && database.IsStorageUnavailable(err) {
 		mp.orphanFailures[0] = failure
 	}
@@ -1835,11 +1858,12 @@ func (mp *TxPool) validateRelayFeeMet(tx *btcutil.Tx, txFee, txSize int64,
 // transactions until they are mined into a block.
 func New(cfg *Config) *TxPool {
 	return &TxPool{
-		cfg:            *cfg,
-		pool:           make(map[chainhash.Hash]*TxDesc),
-		orphans:        make(map[chainhash.Hash]*orphanTx),
-		orphansByPrev:  make(map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx),
-		nextExpireScan: time.Now().Add(orphanExpireScanInterval),
-		outpoints:      make(map[wire.OutPoint]*btcutil.Tx),
+		cfg:                *cfg,
+		pool:               make(map[chainhash.Hash]*TxDesc),
+		orphans:            make(map[chainhash.Hash]*orphanTx),
+		orphanFailureReady: make(chan struct{}, 1),
+		orphansByPrev:      make(map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx),
+		nextExpireScan:     time.Now().Add(orphanExpireScanInterval),
+		outpoints:          make(map[wire.OutPoint]*btcutil.Tx),
 	}
 }
