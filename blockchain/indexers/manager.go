@@ -101,6 +101,22 @@ type indexTipChecker interface {
 	CheckIndexTip(database.Tx, chainhash.Hash, int32) error
 }
 
+func dbCheckIndexerTip(tx database.Tx, indexer Indexer, hash *chainhash.Hash, height int32) error {
+	if checker, ok := indexer.(indexTipChecker); ok {
+		return checker.CheckIndexTip(tx, *hash, height)
+	}
+	return nil
+}
+
+// Check the updated private state before publishing the manager tip. A
+// failed read rolls back both the index entries and their progress marker.
+func dbCommitIndexerTip(tx database.Tx, indexer Indexer, hash *chainhash.Hash, height int32) error {
+	if err := dbCheckIndexerTip(tx, indexer, hash, height); err != nil {
+		return err
+	}
+	return dbPutIndexerTip(tx, indexer.Key(), hash, height)
+}
+
 // dbIndexConnectBlock adds all of the index entries associated with the
 // given block using the provided indexer and updates the tip of the indexer
 // accordingly.  An error will be returned if the current tip for the indexer is
@@ -125,10 +141,8 @@ func dbIndexConnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Block
 			curTipHash, block.Hash()))
 	}
 
-	if checker, ok := indexer.(indexTipChecker); ok {
-		if err := checker.CheckIndexTip(dbTx, *curTipHash, height); err != nil {
-			return err
-		}
+	if err := dbCheckIndexerTip(dbTx, indexer, curTipHash, height); err != nil {
+		return err
 	}
 
 	// Notify the indexer with the connected block so it can index it.
@@ -137,7 +151,7 @@ func dbIndexConnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Block
 	}
 
 	// Update the current index tip.
-	return dbPutIndexerTip(dbTx, idxKey, block.Hash(), block.Height())
+	return dbCommitIndexerTip(dbTx, indexer, block.Hash(), block.Height())
 }
 
 // dbIndexDisconnectBlock removes all of the index entries associated with the
@@ -164,10 +178,8 @@ func dbIndexDisconnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Bl
 			curTipHash, block.Hash()))
 	}
 
-	if checker, ok := indexer.(indexTipChecker); ok {
-		if err := checker.CheckIndexTip(dbTx, *curTipHash, height); err != nil {
-			return err
-		}
+	if err := dbCheckIndexerTip(dbTx, indexer, curTipHash, height); err != nil {
+		return err
 	}
 
 	// Notify the indexer with the disconnected block so it can remove all
@@ -178,7 +190,7 @@ func dbIndexDisconnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Bl
 
 	// Update the current index tip.
 	prevHash := &block.MsgBlock().Header.PrevBlock
-	return dbPutIndexerTip(dbTx, idxKey, prevHash, block.Height()-1)
+	return dbCommitIndexerTip(dbTx, indexer, prevHash, block.Height()-1)
 }
 
 // Manager defines an index manager that manages multiple optional indexes and
@@ -321,7 +333,7 @@ func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer) 
 	}
 
 	err = m.db.Update(func(dbTx database.Tx) error {
-		return dbPutIndexerTip(dbTx, indexer.Key(), hash, height)
+		return dbCommitIndexerTip(dbTx, indexer, hash, height)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to synchronize %s tip: %w",

@@ -290,3 +290,59 @@ func TestManagerOfflineResume(t *testing.T) {
 		assertIndexerTip(t, db, idx, &three, 3)
 	}
 }
+
+// The index can report a tip from its own rebuild. CheckIndexTip reads
+// that index's private rows in the same transaction as the manager write.
+type checkedResumeIndex struct {
+	*resumeIndex
+	source *btcutil.Block
+	check  func(database.Tx, chainhash.Hash, int32) error
+}
+
+func (i *checkedResumeIndex) IndexTip() (*chainhash.Hash, int32, error) {
+	return i.source.Hash(), i.source.Height(), nil
+}
+func (i *checkedResumeIndex) CheckIndexTip(tx database.Tx, hash chainhash.Hash, height int32) error {
+	return i.check(tx, hash, height)
+}
+
+func TestManagerCommitTip(t *testing.T) {
+	db, chain := indexResumeChain(t, 1)
+	genesis, err := chain.BlockByHeight(0)
+	require.NoError(t, err)
+	child, err := chain.BlockByHeight(1)
+	require.NoError(t, err)
+	failure := errors.New("private tip unavailable")
+	idx := &checkedResumeIndex{resumeIndex: &resumeIndex{name: "private", hook: func(string) error { return nil }}, source: genesis}
+	manager := NewManager(db, []Indexer{idx})
+	reject := genesis
+	idx.check = func(tx database.Tx, h chainhash.Hash, height int32) error {
+		present := tx.Metadata().Bucket(idx.Key()).Get(child.Hash()[:]) != nil
+		if present {
+			require.Equal(t, *child.Hash(), h)
+			require.Equal(t, int32(1), height)
+		} else {
+			require.Equal(t, *genesis.Hash(), h)
+			require.Zero(t, height)
+		}
+		if reject != nil && *reject.Hash() == h {
+			return failure
+		}
+		return nil
+	}
+	require.ErrorIs(t, manager.Init(chain, nil), failure)
+	assertIndexerTip(t, db, idx, &chainhash.Hash{}, -1)
+	reject = child
+	require.ErrorIs(t, manager.Init(chain, nil), failure)
+	assertIndexerTip(t, db, idx, genesis.Hash(), 0)
+	reject = nil
+	require.NoError(t, manager.Init(chain, nil))
+	assertIndexerTip(t, db, idx, child.Hash(), 1)
+	undo := func(tx database.Tx) error { return manager.DisconnectBlock(tx, child, nil) }
+	reject = genesis
+	require.ErrorIs(t, db.Update(undo), failure)
+	assertIndexerTip(t, db, idx, child.Hash(), 1)
+	reject = nil
+	require.NoError(t, db.Update(undo))
+	assertIndexerTip(t, db, idx, genesis.Hash(), 0)
+}
