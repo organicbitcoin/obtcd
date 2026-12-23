@@ -78,9 +78,7 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 		// Publish the acceptance exactly once, but stop further writes.
 		// The parent is now a duplicate, so release its immediate
 		// children for redelivery. Their own descendants stay queued.
-		for len(b.prevOrphans[node.hash]) > 0 {
-			b.removeOrphanBlock(b.prevOrphans[node.hash][0])
-		}
+		b.releaseOrphanChildren(node.hash)
 	}
 
 	// Notify the caller that the new block was accepted into the block

@@ -72,6 +72,15 @@ func (b *BlockChain) blockExists(hash *chainhash.Hash) (bool, error) {
 	return exists, err
 }
 
+// releaseOrphanChildren makes immediate children eligible for redelivery
+// if their accepted parent will not be processed again. The chain lock
+// must be held for writes.
+func (b *BlockChain) releaseOrphanChildren(parent chainhash.Hash) {
+	for len(b.prevOrphans[parent]) > 0 {
+		b.removeOrphanBlock(b.prevOrphans[parent][0])
+	}
+}
+
 // processOrphans determines if there are any orphans which depend on the passed
 // block hash (they are no longer orphans if true) and potentially accepts them.
 // It repeats the process for the newly accepted blocks (to detect further
@@ -125,6 +134,15 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 					processErr = err
 				} else {
 					processErr = errors.Join(processErr, err)
+				}
+				if database.IsStorageUnavailable(err) {
+					// Stop writing immediately. Siblings and children
+					// of already accepted blocks need fresh delivery.
+					b.releaseOrphanChildren(*processHash)
+					for _, ready := range processHashes {
+						b.releaseOrphanChildren(*ready)
+					}
+					return processErr
 				}
 				continue
 			}

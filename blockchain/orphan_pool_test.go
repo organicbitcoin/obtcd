@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -131,15 +132,37 @@ func TestOrphanBranchRecovery(t *testing.T) {
 	require.Equal(t, *blocks[5].Hash(), tip)
 }
 
+type orphanStorageDB struct {
+	abortHeaderDB
+	failed      bool
+	laterWrites int
+}
+
+func (db *orphanStorageDB) Update(f func(database.Tx) error) error {
+	if db.failed {
+		db.laterWrites++
+	}
+	err := db.abortHeaderDB.Update(f)
+	if err == errTestIndexAbort {
+		db.failed = true
+		return database.Error{ErrorCode: database.ErrCorruption, Description: "block storage unavailable", Err: err}
+	}
+	return err
+}
+
 // Two ordinary branches arrive out of order. An interrupted write for
 // one child must not strand its sibling or the sibling's queued descendants.
 func TestOrphanSiblingWriteRetry(t *testing.T) {
-	for _, failedFirst := range []bool{false, true} {
-		name := "after sibling"
-		if failedFirst {
-			name = "before sibling"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		failedFirst, fatal bool
+	}{
+		{"after sibling", false, false},
+		{"before sibling", true, false},
+		{"storage loss after sibling", false, true},
+		{"storage loss before sibling", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			chain, _, done := utxoCacheTestChain(t.Name())
 			defer done()
 			genesis, err := chain.BlockByHeight(0)
@@ -157,7 +180,7 @@ func TestOrphanSiblingWriteRetry(t *testing.T) {
 			sibling.SetHeight(child.Height())
 			waiting, ready := next(child), next(sibling)
 			order := []*btcutil.Block{ready, waiting, sibling, child}
-			if failedFirst {
+			if test.failedFirst {
 				order[2], order[3] = order[3], order[2]
 			}
 			for _, block := range order {
@@ -168,9 +191,29 @@ func TestOrphanSiblingWriteRetry(t *testing.T) {
 			db := chain.db
 			failed := abortHeaderDB{db, blockIndexKey(child.Hash(), 2)}
 			chain.db, chain.index.db = failed, failed
+			store := &orphanStorageDB{abortHeaderDB: failed}
+			if test.fatal {
+				chain.db, chain.index.db = store, store
+			}
 			_, _, err = chain.ProcessBlock(parent, BFNoPoWCheck)
 			chain.db, chain.index.db = db, db
 			require.ErrorIs(t, err, errTestIndexAbort)
+			if test.fatal {
+				require.True(t, database.IsStorageUnavailable(err))
+				require.Zero(t, store.laterWrites)
+				// Release only children of already accepted parents.
+				// The other descendants can still wait for redelivery.
+				retry := ready
+				if test.failedFirst {
+					retry = sibling
+					require.True(t, chain.IsKnownOrphan(ready.Hash()))
+				}
+				require.False(t, chain.IsKnownOrphan(retry.Hash()))
+				main, orphan, err := chain.ProcessBlock(retry, BFNoPoWCheck)
+				require.NoError(t, err)
+				require.True(t, main)
+				require.False(t, orphan)
+			}
 			require.Equal(t, *ready.Hash(), chain.BestSnapshot().Hash)
 			require.Len(t, chain.orphans, 1)
 			require.True(t, chain.IsKnownOrphan(waiting.Hash()))
