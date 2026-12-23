@@ -434,6 +434,10 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 	if len(nextResult.ExpiringUTXOs) == 0 || !beforeOutput(result.ExpiringUTXOs[0], nextResult.ExpiringUTXOs[0]) {
 		return details, errors.New("pagination did not advance beyond the first output")
 	}
+	if result.TipHash != nextResult.TipHash ||
+		result.ExpiringUTXOs[0].tipHeight() != nextResult.ExpiringUTXOs[0].tipHeight() {
+		return details, errors.New("expiry page tip changed during pagination, repeat the check")
+	}
 
 	first := result.ExpiringUTXOs[0].outpoint()
 	for _, row := range nextResult.ExpiringUTXOs {
@@ -647,6 +651,7 @@ type expiryRow struct {
 }
 
 type expiryPage struct {
+	TipHash       string      `json:"tip_hash"`
 	StartHeight   int32       `json:"start_height"`
 	EndHeight     int32       `json:"end_height"`
 	TotalResults  int         `json:"total_results"`
@@ -664,7 +669,16 @@ type expiryOutpoint struct {
 // only one height, even if the rows would otherwise be in scan order.
 func (r expiryRow) outpoint() expiryOutpoint { return expiryOutpoint{r.TxID, *r.Vout} }
 
+// Use only after validating the offset. This also works on older nodes
+// that do not return a tip hash with each page.
+func (r expiryRow) tipHeight() int64 {
+	return int64(*r.ExpiryHeight) - *r.BlocksToExpiry
+}
+
 func (p *expiryPage) checkRows() error {
+	if p.TipHash != "" && (len(p.TipHash) != 64 || strings.Trim(p.TipHash, "0123456789abcdef") != "") {
+		return errors.New("invalid listexpiring tip hash")
+	}
 	seen := make(map[expiryOutpoint]struct{}, len(p.ExpiringUTXOs))
 	var tip int64
 	for i, row := range p.ExpiringUTXOs {
@@ -688,12 +702,12 @@ func (p *expiryPage) checkRows() error {
 		if remaining > int64(h) || remaining < int64(h)-math.MaxInt32 {
 			return fmt.Errorf("invalid expiry offset at row %d", i)
 		}
-		if int64(*row.CreateHeight) > int64(h)-remaining {
+		if int64(*row.CreateHeight) > row.tipHeight() {
 			return fmt.Errorf("creation height exceeds the page tip at row %d", i)
 		}
 		if i == 0 {
-			tip = int64(h) - remaining
-		} else if int64(h)-remaining != tip || !beforeOutput(p.ExpiringUTXOs[i-1], row) {
+			tip = row.tipHeight()
+		} else if row.tipHeight() != tip || !beforeOutput(p.ExpiringUTXOs[i-1], row) {
 			return fmt.Errorf("inconsistent tip or output order at listexpiring row %d", i)
 		}
 	}

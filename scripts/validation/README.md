@@ -190,7 +190,9 @@ The smoke check verifies the reported testnet name and height, the peer
 list, one active chain tip and nonnegative mempool counts. Unavailable,
 disabled or malformed index statistics produce a warning by default.
 `--strict-expiryindex` makes these cases fail. Use the validator for
-index alignment and pagination checks.
+index alignment and pagination checks. If the tip changes between the two
+pagination requests, repeat the check on a stable tip. Older nodes only
+provide enough information to compare the heights of the two pages.
 
 ## Exit status and development checks
 
