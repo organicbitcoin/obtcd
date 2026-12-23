@@ -536,15 +536,18 @@ func (b *BlockChain) FlushUtxoCache(mode FlushMode) error {
 // block. A restored tip marker can be newer than the accompanying table.
 // Applying spends in order also covers outputs spent in the same block.
 func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) error {
-	if tip.height == 0 {
-		// The genesis coinbase is never entered in the UTXO set.
-		return nil
-	}
-	block, err := dbFetchBlockByNode(tx, tip)
+	bucket, err := dbUtxoBucket(tx)
 	if err != nil {
 		return err
 	}
-	bucket, err := dbUtxoBucket(tx)
+	if tip.height == 0 {
+		// The genesis coinbase is never entered in the UTXO set.
+		if bucket.Cursor().First() {
+			return corruptBlockIndex("nonempty UTXO table at genesis checkpoint %s", tip.hash)
+		}
+		return nil
+	}
+	block, err := dbFetchBlockByNode(tx, tip)
 	if err != nil {
 		return err
 	}
@@ -680,13 +683,11 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	// A marker can name a valid ancestor while the table belongs to
 	// another height. Check the starting block before skipping over it.
 	// Pruning flushes before removing a checkpoint block.
-	if lastFlushNode.height > 0 {
-		err := s.db.View(func(tx database.Tx) error {
-			return checkUtxoTip(tx, lastFlushNode, interrupt)
-		})
-		if err != nil {
-			return fmt.Errorf("verify UTXO recovery point: %w", err)
-		}
+	err = s.db.View(func(tx database.Tx) error {
+		return checkUtxoTip(tx, lastFlushNode, interrupt)
+	})
+	if err != nil {
+		return fmt.Errorf("verify UTXO recovery point: %w", err)
 	}
 
 	// Pruning must retain the blocks needed to replay from the persisted

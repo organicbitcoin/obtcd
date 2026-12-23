@@ -143,8 +143,8 @@ func snapshotUtxoBucket(tx database.Tx) (database.Bucket, error) {
 }
 
 // VerifyUTXOCheckpoint verifies the durable checkpoint, active block
-// mappings and UTXO table within the transaction that publishes an index
-// derived from that snapshot.
+// mappings and outpoints touched by the tip within one transaction.
+// Callers can check the same snapshot before scanning and at publication.
 func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) error {
 	snapshot, err := bestSnapshotInTx(tx)
 	if err != nil {
@@ -157,8 +157,10 @@ func VerifyUTXOCheckpoint(tx database.Tx, height int32, hash chainhash.Hash) err
 	if err := checkBestMappings(tx, hash, height); err != nil {
 		return err
 	}
-	_, err = snapshotUtxoBucket(tx)
-	return err
+	if _, err := snapshotUtxoBucket(tx); err != nil {
+		return err
+	}
+	return checkUtxoTip(tx, &blockNode{hash: hash, height: height}, nil)
 }
 
 // VerifyForkAnchor checks the active-chain anchor, the first block after it

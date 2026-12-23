@@ -398,3 +398,74 @@ func TestRecoveryCheckpointAnchor(t *testing.T) {
 	require.NoError(t, assertConsistencyState(chain, &tip.hash))
 	require.NoError(t, assertNbEntriesOnDisk(chain, 5))
 }
+
+func TestCheckpointSnapshotTip(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 3, 1)
+	tip := blocks[2]
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	reward := tip.Transactions()[0]
+	op := wire.OutPoint{Hash: *reward.Hash()}
+	edit := func(restore bool) {
+		t.Helper()
+		require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+			bucket, err := dbUtxoBucket(tx)
+			if err != nil {
+				return err
+			}
+			if !restore {
+				return dbDeleteUtxoEntry(bucket, op)
+			}
+			return dbPutUtxoEntry(bucket, op, NewUtxoEntry(reward.MsgTx().TxOut[0], tip.Height(), true))
+		}))
+	}
+	scan := func() (chainhash.Hash, int, error) {
+		t.Helper()
+		n := 0
+		hash, err := NewExpiryChainAccessor(chain).ForEachUTXOAtTip(tip.Height(), func(wire.OutPoint, int32, int64) error {
+			n++
+			return nil
+		})
+		return hash, n, err
+	}
+	edit(false)
+	hash, n, err := scan()
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.Zero(t, hash)
+	require.Zero(t, n)
+	edit(true)
+	hash, n, err = scan()
+	require.NoError(t, err)
+	require.Equal(t, *tip.Hash(), hash)
+	require.Equal(t, 3, n)
+}
+
+func TestGenesisCheckpointTable(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	genesis := chain.bestChain.Tip()
+	op := wire.OutPoint{Hash: p.GenesisBlock.Transactions[0].TxHash()}
+	update := func(add bool) {
+		t.Helper()
+		require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+			b, err := dbUtxoBucket(tx)
+			if err != nil {
+				return err
+			}
+			if !add {
+				return dbDeleteUtxoEntry(b, op)
+			}
+			return dbPutUtxoEntry(b, op, NewUtxoEntry(wire.NewTxOut(500, []byte{0x51}), 1, true))
+		}))
+	}
+	update(true)
+	verify := func() error {
+		return chain.db.View(func(tx database.Tx) error { return VerifyUTXOCheckpoint(tx, 0, *p.GenesisHash) })
+	}
+	require.True(t, database.IsCorruption(verify()))
+	require.True(t, database.IsCorruption(chain.InitConsistentState(genesis, nil)))
+	update(false)
+	require.NoError(t, verify())
+	require.NoError(t, chain.InitConsistentState(genesis, nil))
+}

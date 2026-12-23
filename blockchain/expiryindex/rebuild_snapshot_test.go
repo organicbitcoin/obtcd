@@ -270,7 +270,14 @@ func (db *checkpointChange) Update(fn func(database.Tx) error) error {
 	}
 	db.change = false
 	return db.DB.Update(func(tx database.Tx) error {
-		if db.remove != "" {
+		if db.remove == "output" {
+			// A later snapshot's first output cannot coexist with
+			// an otherwise valid checkpoint at genesis.
+			bucket := tx.Metadata().Bucket([]byte("utxosetv2"))
+			if err := bucket.Put(make([]byte, 33), []byte{2, 1, 7, 0x51}); err != nil {
+				return err
+			}
+		} else if db.remove != "" {
 			if err := tx.Metadata().DeleteBucket([]byte(db.remove)); err != nil {
 				return err
 			}
@@ -295,6 +302,7 @@ func (s shiftAfterScan) ForEachUTXOAtTip(h int32, fn func(wire.OutPoint, int32, 
 func TestRebuildRechecksNodeSnapshotOnPublish(t *testing.T) {
 	for _, tc := range []struct{ name, bucket string }{
 		{"checkpoint", ""}, {"reverse", "hashidx"}, {"forward", "heightidx"},
+		{"UTXO table", "output"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testRebuildRechecksSnapshot(t, tc.bucket)
