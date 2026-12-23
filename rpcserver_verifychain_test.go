@@ -20,6 +20,7 @@ type verifyReadDB struct {
 	read     []chainhash.Hash
 	fail     *chainhash.Hash
 	redirect map[chainhash.Hash]chainhash.Hash
+	record   []byte
 	onRead   func()
 }
 
@@ -42,6 +43,9 @@ func (tx verifyReadTx) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
 	}
 	if wrong, ok := tx.db.redirect[*hash]; ok {
 		return tx.Tx.FetchBlock(&wrong)
+	}
+	if tx.db.record != nil {
+		return tx.db.record, nil
 	}
 	return tx.Tx.FetchBlock(hash)
 }

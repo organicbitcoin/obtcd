@@ -1166,7 +1166,6 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	var serialized string
 	var blk *btcutil.Block
 	var blockSize int
-	var decodeErr error
 	err = s.cfg.DB.View(func(dbTx database.Tx) error {
 		data, err := dbTx.FetchBlock(hash)
 		if err != nil {
@@ -1175,12 +1174,29 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		if s.requestInterrupted(closeChan) {
 			return ErrClientQuit
 		}
+		// Metadata below comes from the requested hash. Require the
+		// same block from the data store for every verbosity, including
+		// raw replies that otherwise skip deserialization.
+		reader := bytes.NewReader(data)
 		if raw {
+			var header wire.BlockHeader
+			if err := header.Deserialize(reader); err != nil {
+				return fmt.Errorf("decode header of block %s: %w", hash, err)
+			}
+			if header.BlockHash() != *hash {
+				return fmt.Errorf("unexpected header for block %s", hash)
+			}
 			serialized = hex.EncodeToString(data)
 			return nil
 		}
 		blockSize = len(data)
-		blk, decodeErr = btcutil.NewBlockFromReader(bytes.NewReader(data))
+		blk, err = btcutil.NewBlockFromReader(reader)
+		if err != nil {
+			return fmt.Errorf("decode stored block %s: %w", hash, err)
+		}
+		if *blk.Hash() != *hash || reader.Len() != 0 {
+			return fmt.Errorf("unexpected record for block %s", hash)
+		}
 		return nil
 	})
 	if err == ErrClientQuit {
@@ -1198,10 +1214,6 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	if raw {
 		return serialized, nil
 	}
-	if decodeErr != nil {
-		context := "Failed to deserialize block"
-		return nil, internalRPCError(decodeErr.Error(), context)
-	}
 
 	info, err := s.cfg.Chain.BlockInfoByHash(hash)
 	if err != nil {
@@ -1217,7 +1229,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	params := s.cfg.ChainParams
 	blockHeader := &blk.MsgBlock().Header
 	blockReply := btcjson.GetBlockVerboseResult{
-		Hash:          c.Hash,
+		Hash:          hash.String(),
 		Version:       blockHeader.Version,
 		VersionHex:    fmt.Sprintf("%08x", blockHeader.Version),
 		MerkleRoot:    blockHeader.MerkleRoot.String(),
@@ -1467,7 +1479,7 @@ func handleGetBlockHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct
 
 	params := s.cfg.ChainParams
 	blockHeaderReply := btcjson.GetBlockHeaderVerboseResult{
-		Hash:          c.Hash,
+		Hash:          hash.String(),
 		Confirmations: info.Confirmations,
 		Height:        info.Height,
 		Version:       blockHeader.Version,

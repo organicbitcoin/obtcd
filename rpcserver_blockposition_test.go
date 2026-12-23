@@ -4,12 +4,14 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,5 +87,67 @@ func TestRPCUnknownBlockPosition(t *testing.T) {
 		var rpcErr *btcjson.RPCError
 		require.ErrorAs(t, err, &rpcErr)
 		require.Equal(t, btcjson.ErrRPCBlockNotFound, rpcErr.Code)
+	}
+}
+
+func TestRPCBlockLookupIdentity(t *testing.T) {
+	s := newPreviewRPC(t, 3, 0)
+	hash := s.cfg.Chain.BestSnapshot().Hash
+	previous, err := s.cfg.Chain.BlockHashByHeight(2)
+	require.NoError(t, err)
+	tracked := &verifyReadDB{DB: s.cfg.DB}
+	s.cfg.DB = tracked
+	for v := 0; v <= 2; v++ {
+		cmd := btcjson.NewGetBlockCmd(hash.String(), &v)
+		expected, err := handleGetBlock(s, cmd, nil)
+		require.NoError(t, err)
+		tracked.redirect = map[chainhash.Hash]chainhash.Hash{hash: *previous}
+		got, err := handleGetBlock(s, cmd, nil)
+		requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+		require.Nil(t, got)
+		tracked.redirect = nil
+		got, err = handleGetBlock(s, cmd, nil)
+		require.NoError(t, err)
+		require.Equal(t, expected, got)
+	}
+
+	// A short header, a body cut off after the header and a read that
+	// spans the next record all indicate a failed storage read.
+	block, err := s.cfg.Chain.BlockByHash(&hash)
+	require.NoError(t, err)
+	record, err := block.Bytes()
+	require.NoError(t, err)
+	for _, read := range []struct {
+		verbosity int
+		data      []byte
+	}{
+		{0, record[:wire.MaxBlockHeaderPayload-1]},
+		{1, record[:wire.MaxBlockHeaderPayload]},
+		{2, append(record[:len(record):len(record)], record...)},
+	} {
+		tracked.record = read.data
+		cmd := btcjson.NewGetBlockCmd(hash.String(), &read.verbosity)
+		got, err := handleGetBlock(s, cmd, nil)
+		requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+		require.Nil(t, got)
+	}
+	tracked.record = nil
+
+	// Alternate accepted spellings must use the same canonical hash in
+	// header, block and transaction results.
+	genesis := s.cfg.ChainParams.GenesisHash.String()
+	query := strings.ToUpper(strings.TrimLeft(genesis, "0"))
+	require.NotEqual(t, genesis, query)
+	header, err := handleGetBlockHeader(s, btcjson.NewGetBlockHeaderCmd(query, nil), nil)
+	require.NoError(t, err)
+	require.Equal(t, genesis, header.(btcjson.GetBlockHeaderVerboseResult).Hash)
+	for v := 1; v <= 2; v++ {
+		reply, err := handleGetBlock(s, btcjson.NewGetBlockCmd(query, &v), nil)
+		require.NoError(t, err)
+		block := reply.(btcjson.GetBlockVerboseResult)
+		require.Equal(t, genesis, block.Hash)
+		for _, tx := range block.RawTx {
+			require.Equal(t, block.Hash, tx.BlockHash)
+		}
 	}
 }
