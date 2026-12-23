@@ -272,6 +272,7 @@ type SyncManager struct {
 	stopOnce       sync.Once
 	stopErr        error // written by the block handler before wg.Done
 	storageFailed  chan struct{}
+	reacceptFailed chan error // fatal input reads on external chain callbacks
 	wg             sync.WaitGroup
 	quit           chan struct{}
 
@@ -1804,6 +1805,8 @@ out:
 				close(msg.paused)
 				select {
 				case <-msg.unpause:
+				case err := <-sm.reacceptFailed:
+					sm.stopErr = err
 				case <-sm.quit:
 					break out
 				}
@@ -1814,6 +1817,8 @@ out:
 			}
 		case <-orphanFailures:
 			sm.checkOrphanFailures()
+		case err := <-sm.reacceptFailed:
+			sm.stopErr = err
 
 		case <-stallTicker.C:
 			sm.handleStallSample()
@@ -1937,6 +1942,16 @@ func (sm *SyncManager) handleBlockchainNotification(notification *blockchain.Not
 				if err != nil || len(missing) != 0 {
 					// Also remove any remaining dependent transactions.
 					sm.txMemPool.RemoveTransaction(tx, true)
+				}
+				if database.IsStorageUnavailable(err) {
+					// An operator can drive this callback outside the
+					// block handler. Retain the first failure without
+					// waiting for the handler or racing its stopErr.
+					select {
+					case sm.reacceptFailed <- fmt.Errorf("restore disconnected transaction %s: %w", tx.Hash(), err):
+					default:
+					}
+					break
 				}
 			}
 		}
@@ -2080,6 +2095,13 @@ func (sm *SyncManager) Stop() error {
 		if sm.subscription != nil {
 			<-sm.subscription.Cancel()
 		}
+		// An external disconnect may have finished after the handler
+		// stopped, or before it started.
+		select {
+		case err := <-sm.reacceptFailed:
+			sm.stopErr = errors.Join(sm.stopErr, err)
+		default:
+		}
 
 		// DonePeer can be left in the cancelled queue. Release the
 		// remaining peers and their work without initiating retries.
@@ -2177,6 +2199,7 @@ func New(config *Config) (*SyncManager, error) {
 		headerList:         list.New(),
 		quit:               make(chan struct{}),
 		storageFailed:      make(chan struct{}),
+		reacceptFailed:     make(chan error, 1),
 		feeEstimator:       config.FeeEstimator,
 	}
 
