@@ -37,8 +37,14 @@ separate output directory for each range at a given snapshot, since the
 filenames use the snapshot height and hash.
 
 The exporter checks the chain tip before and after scanning and compares
-each nonempty page's height with the starting tip. The manifest records
-the first differing page as `first_changed_page`, starting at 1. If the tip changes,
+each nonempty page's height with the starting tip. It also checks the
+index tip hash on every page, including empty pages, when the node reports
+it. In that case the manifest records `page_tip_hashes: true`. Older nodes
+omit this hash, so a temporary change at the same height may go undetected.
+The exporter rejects a mix of pages with and without tip hashes.
+
+The manifest records the first differing page as `first_changed_page`,
+starting at 1. If the tip changes,
 the command fails by default and preserves any existing snapshot or manifest
 for the starting tip. In a fresh directory it writes a diagnostic sample with
 `snapshot_stable` set to `false`. Use `--allow-moving-tip` only when deliberately

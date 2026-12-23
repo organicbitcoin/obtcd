@@ -123,11 +123,13 @@ func TestRPCExportPagination(t *testing.T) {
 	tip := testExportTip(7)
 	a, b, c := testExportRow(144, 2, 0), testExportRow(144, 10, 5), testExportRow(151, 1, 7)
 	page := exportPage(0, 151, true, a, b)
+	last := exportPage(144, 151, false, c)
+	page.TipHash, last.TipHash = tip.BestBlockHash, tip.BestBlockHash
 	cfg := exportConfig(t, true, []exportReply{
 		{"getblockchaininfo", "", tip},
 		{"getexpiryindexstats", "", exportStats(3)},
 		{"listexpiring", "[0,151,2]", page},
-		{"listexpiring", fmt.Sprintf("[144,151,2,%q]", *page.NextOutpoint), exportPage(144, 151, false, c)},
+		{"listexpiring", fmt.Sprintf("[144,151,2,%q]", *page.NextOutpoint), last},
 		{"getblockchaininfo", "", tip},
 	})
 	if err := run(cfg); err != nil {
@@ -135,6 +137,9 @@ func TestRPCExportPagination(t *testing.T) {
 	}
 	var m exportManifest
 	readReport(t, manifestPathFor(cfg.OutDir, 7, tip.BestBlockHash), &m)
+	if !m.PageTipHashes {
+		t.Fatal("missing per-page tip checks")
+	}
 	if !m.SnapshotStable || m.StartHeight != 0 || m.EndHeight != 151 || m.RowCount != 3 || m.StatsTotalUTXOs != 3 || m.SumAmountSat != 12 || m.FirstExpiryHeight != 144 || m.LastExpiryHeight != 151 || m.PageSize != 2 || m.Pages != 2 {
 		t.Fatalf("manifest %+v", m)
 	}
@@ -214,6 +219,8 @@ func TestRPCExportRejectsBrokenPages(t *testing.T) {
 	a, b := testExportRow(144, 1, 1), testExportRow(144, 2, 2)
 	last := exportPage(0, 151, false, a)
 	first := exportPage(0, 151, true, a)
+	identified, second := first, exportPage(144, 151, false, b)
+	identified.TipHash, second.TipHash = tip.BestBlockHash, tip.BestBlockHash
 	lastReply := exportReply{"getblockchaininfo", "", tip}
 	full := func(value any) exportReply { return exportReply{"listexpiring", "[0,151,2]", value} }
 	next := func(value any) exportReply {
@@ -249,6 +256,8 @@ func TestRPCExportRejectsBrokenPages(t *testing.T) {
 	}{
 		{"rpc failure", 1, []exportReply{full(nil)}},
 		{"later page failure", 2, []exportReply{full(first), next(nil)}},
+		{"tip metadata lost", 2, []exportReply{full(identified), next(exportPage(144, 151, false, b))}},
+		{"tip metadata added", 2, []exportReply{full(first), next(second)}},
 		{"final tip failure", 1, []exportReply{full(last), {"getblockchaininfo", "", nil}}},
 		{"short full scan", 2, []exportReply{full(last), lastReply}},
 		{"wrong start", 1, []exportReply{full(exportPage(1, 151, false, a))}},
@@ -424,14 +433,17 @@ func TestRPCExportMovingTipPreservesPrevious(t *testing.T) {
 
 func TestRPCExportIntermediateTip(t *testing.T) {
 	tip := testExportTip(7)
-	for _, change := range []string{"advanced", "rewound"} {
+	for _, change := range []string{"advanced", "rewound", "same height"} {
 		t.Run(change, func(t *testing.T) {
 			first := exportPage(0, 151, true, testExportRow(144, 1, 2))
 			next := exportPage(144, 151, false, testExportRow(145, 2, 3))
-			if change == "advanced" {
+			switch change {
+			case "advanced":
 				next.ExpiringUTXOs[0].BlocksToExpiry--
-			} else {
+			case "rewound":
 				next.ExpiringUTXOs[0].BlocksToExpiry++
+			case "same height":
+				first.TipHash, next.TipHash = tip.BestBlockHash, testExportTip(8).BestBlockHash
 			}
 			// The tip returns to the original block before the last probe.
 			script := []exportReply{
@@ -460,6 +472,41 @@ func TestRPCExportIntermediateTip(t *testing.T) {
 				t.Errorf("unmarked mixed snapshot: %+v", m)
 			}
 			checkGzipHashes(t, snapshot, m.SHA256, m.FileSHA256)
+		})
+	}
+}
+
+func TestRPCExportPageTipEmpty(t *testing.T) {
+	tip := testExportTip(7)
+	for _, tc := range []struct {
+		name, hash string
+		moved      bool
+	}{
+		{"legacy", "", false},
+		{"unchanged", tip.BestBlockHash, false},
+		{"switched", testExportTip(8).BestBlockHash, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := exportPage(0, 151, false)
+			page.TipHash = tc.hash
+			cfg := exportConfig(t, false, []exportReply{
+				{"getblockchaininfo", "", tip},
+				{"getexpiryindexstats", "", exportStats(0)},
+				{"listexpiring", "[0,151,2]", page},
+				{"getblockchaininfo", "", tip},
+			}, "--no-preview")
+			err := run(cfg)
+			if (err != nil) != tc.moved || err != nil && !strings.Contains(err.Error(), "page 1") {
+				t.Errorf("unexpected empty page export result: %v", err)
+			}
+			var m exportManifest
+			readReport(t, manifestPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash), &m)
+			if m.SnapshotStable == tc.moved || m.RowCount != 0 || (m.FirstChangedPage != 0) != tc.moved {
+				t.Errorf("unexpected empty page report: %+v", m)
+			}
+			if m.PageTipHashes != (tc.hash != "") {
+				t.Error("wrong tip metadata indicator")
+			}
 		})
 	}
 }

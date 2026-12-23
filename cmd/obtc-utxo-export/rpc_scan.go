@@ -52,6 +52,16 @@ func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlG
 			page.TotalResults > limit {
 			return fmt.Errorf("inconsistent range or count on listexpiring page %d", m.Pages)
 		}
+		// The index tip also covers empty pages and same-height forks.
+		// A legacy node omits it consistently for the entire scan.
+		if m.Pages == 1 {
+			m.PageTipHashes = page.TipHash != ""
+		} else if m.PageTipHashes != (page.TipHash != "") {
+			return fmt.Errorf("inconsistent tip_hash presence on listexpiring page %d", m.Pages)
+		}
+		if m.FirstChangedPage == 0 && page.TipHash != "" && page.TipHash != m.SnapshotHash {
+			m.FirstChangedPage = m.Pages
+		}
 		// The RPC client checks that each row implies the same height
 		// within a page. Also compare across pages in case the tip moves
 		// and returns to the starting block before the final probe.

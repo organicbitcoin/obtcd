@@ -20,6 +20,7 @@ type exportManifest struct {
 	SnapshotHash                 string    `json:"snapshot_hash"`
 	SnapshotStable               bool      `json:"snapshot_stable"`
 	FirstChangedPage             int64     `json:"first_changed_page,omitempty"`
+	PageTipHashes                bool      `json:"page_tip_hashes,omitempty"`
 	FinalHeight                  int32     `json:"final_height"`
 	FinalHash                    string    `json:"final_hash"`
 	ForkHeight                   int32     `json:"fork_height,omitempty"`
