@@ -215,10 +215,10 @@ func TestAddressQueryFailures(t *testing.T) {
 	cmd := &btcjson.SearchRawTransactionsCmd{Address: addrs[0], VinExtra: btcjson.Int(1)}
 	bad := txs[1].MsgTx().Copy()
 	bad.TxIn[1].PreviousOutPoint.Index = 99
-	_, err := createVinListPrevOut(s, bad, s.cfg.ChainParams, true, nil)
+	_, err := createVinListPrevOut(s, bad, s.cfg.ChainParams, true, nil, nil)
 	requireQueryCode(t, err, btcjson.ErrRPCInternal.Code)
 	bad.TxIn[0].PreviousOutPoint.Hash = chainhash.Hash{0xff}
-	_, err = createVinListPrevOut(s, bad, s.cfg.ChainParams, true, nil)
+	_, err = createVinListPrevOut(s, bad, s.cfg.ChainParams, true, nil, nil)
 	requireQueryCode(t, err, btcjson.ErrRPCNoTxInfo)
 	s.cfg.TxIndex = nil
 	_, err = handleSearchRawTransactions(s, cmd, nil)

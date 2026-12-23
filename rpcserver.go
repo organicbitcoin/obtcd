@@ -3054,7 +3054,7 @@ type retrievedTx struct {
 
 // fetchInputTxos fetches the outpoints from all transactions referenced by the
 // inputs to the passed transaction using the transaction index and the mempool.
-func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut, error) {
+func fetchInputTxos(s *rpcServer, tx *wire.MsgTx, closeChan <-chan struct{}) (map[wire.OutPoint]wire.TxOut, error) {
 	originOutputs := make(map[wire.OutPoint]wire.TxOut, len(tx.TxIn))
 	// Consecutive inputs often spend different outputs of one parent.
 	// Keep only the most recent parent so memory use stays bounded.
@@ -3063,6 +3063,10 @@ func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut,
 	for i, in := range tx.TxIn {
 		origin := in.PreviousOutPoint
 		if parent == nil || lastHash != origin.Hash {
+			// A single history row can require many separate reads.
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
 			var err error
 			parent, _, err = fetchRPCTransaction(s, &origin.Hash)
 			if err != nil {
@@ -3082,7 +3086,8 @@ func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut,
 
 // createVinListPrevOut returns a slice of JSON objects for the inputs of the
 // passed transaction.
-func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.Params, vinExtra bool, filterAddrMap map[string]struct{}) ([]btcjson.VinPrevOut, error) {
+func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.Params,
+	vinExtra bool, filterAddrMap map[string]struct{}, closeChan <-chan struct{}) ([]btcjson.VinPrevOut, error) {
 	// Coinbase transactions only have a single txin by definition.
 	if blockchain.IsCoinBaseTx(mtx) {
 		// Only include the transaction if the filter map is empty
@@ -3108,13 +3113,16 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 	var originOutputs map[wire.OutPoint]wire.TxOut
 	if vinExtra || len(filterAddrMap) > 0 {
 		var err error
-		originOutputs, err = fetchInputTxos(s, mtx)
+		originOutputs, err = fetchInputTxos(s, mtx, closeChan)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	for _, txIn := range mtx.TxIn {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		// The disassembled string will contain [error] inline
 		// if the script doesn't fully parse, so ignore the
 		// error here.
@@ -3415,7 +3423,7 @@ func searchRawTransactions(s *rpcServer, c *btcjson.SearchRawTransactionsCmd,
 		result.Vsize = strconv.FormatInt(mempool.GetTxVirtualSize(tx), 10)
 		result.Weight = strconv.FormatInt(blockchain.GetTransactionWeight(tx), 10)
 		result.Vin, err = createVinListPrevOut(s, mtx, params, vinExtra,
-			filterAddrMap)
+			filterAddrMap, closeChan)
 		if err != nil {
 			return nil, err
 		}

@@ -250,7 +250,7 @@ func TestAddressRPCBorrowsOnlyDuringRead(t *testing.T) {
 		for i := uint32(0); i < 2; i++ {
 			msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *id, Index: i}, nil, nil))
 		}
-		rows, err := fetchInputTxos(s, msg)
+		rows, err := fetchInputTxos(s, msg, nil)
 		require.NoError(t, err)
 		for i, in := range msg.TxIn {
 			require.Equal(t, *all[1].MsgTx().TxOut[i], rows[in.PreviousOutPoint])
@@ -271,7 +271,7 @@ func TestAddressRPCRejectsMisdirectedLocation(t *testing.T) {
 	require.Nil(t, got)
 	msg := wire.NewMsgTx(1)
 	msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *id}, nil, nil))
-	_, err = fetchInputTxos(s, msg)
+	_, err = fetchInputTxos(s, msg, nil)
 	require.Error(t, err)
 }
 
@@ -303,5 +303,50 @@ func TestAddressPageIndexFailure(t *testing.T) {
 			require.Len(t, pending, len(all)-3)
 			return err
 		}))
+	}
+}
+
+func TestAddressQueryStopsBetweenParents(t *testing.T) {
+	s, addr, all := addressRPCFixture(t)
+	s.cfg.TxMemPool = &mempool.TxPool{}
+	msg := wire.NewMsgTx(1)
+	view := blockchain.NewUtxoViewpoint()
+	for _, parent := range all[:3] {
+		op := wire.OutPoint{Hash: *parent.Hash()}
+		msg.AddTxIn(wire.NewTxIn(&op, nil, nil))
+		view.Entries()[op] = blockchain.NewUtxoEntry(parent.MsgTx().TxOut[0], 1, true)
+	}
+	msg.AddTxOut(wire.NewTxOut(250, all[0].MsgTx().TxOut[0].PkScript))
+	s.cfg.AddrIndex.AddUnconfirmedTx(btcutil.NewTx(msg), view)
+	db := &rescanViewDB{DB: s.cfg.DB}
+	s.cfg.TxIndex = indexers.NewTxIndex(db)
+	cmd := &btcjson.SearchRawTransactionsCmd{
+		Address: addr.EncodeAddress(), VinExtra: btcjson.Int(1),
+		Reverse: btcjson.Bool(true), Count: btcjson.Int(1),
+	}
+	want, err := handleSearchRawTransactions(s, cmd, nil)
+	require.NoError(t, err)
+	require.Len(t, want.([]btcjson.SearchRawTransactionsResult)[0].Vin, 3)
+	for _, shutdown := range []bool{false, true} {
+		stop := make(chan struct{})
+		s.quit = make(chan int)
+		readSecond := false
+		db.after = func() {
+			if shutdown {
+				close(s.quit)
+			} else {
+				close(stop)
+			}
+			db.after = func() { readSecond = true }
+		}
+		got, err := handleSearchRawTransactions(s, cmd, stop)
+		require.ErrorIs(t, err, ErrClientQuit)
+		require.Nil(t, got)
+		require.False(t, readSecond, "continued resolving parents after cancellation")
+		db.after = nil
+		s.quit = make(chan int)
+		got, err = handleSearchRawTransactions(s, cmd, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
 	}
 }
