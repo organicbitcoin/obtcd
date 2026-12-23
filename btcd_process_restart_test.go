@@ -861,3 +861,58 @@ func TestNodeExpirySchemaRestart(t *testing.T) {
 		})
 	}
 }
+
+// A rebuild cannot use the UTXO set until the source chain can open,
+// verify the operator's checkpoints and finish any outstanding replay.
+func TestNodeReindexSourceRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		key    string
+		value  []byte
+		reason string
+	}{
+		{"spendjournalversion", binary.LittleEndian.AppendUint32(nil, 2), "unsupported spend journal version"},
+		{"utxosetversion", binary.LittleEndian.AppendUint32(nil, 3), "unsupported UTXO set version"},
+		{"utxostateconsistency", make([]byte, chainhash.HashSize), "unknown UTXO recovery point"},
+		{"checkpoint", nil, "does not match checkpoint"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			args := append(restartMiningArgs(t), "--expiryindex")
+			var want expiryForkState
+			withRestartNode(t, args, func(s *server) {
+				generateRestartBlocks(t, s, 146)
+				want = restartExpiryState(t, s)
+			})
+
+			rebuild := append(slices.Clone(args), "--reindex-expiry")
+			bad := slices.Clone(rebuild)
+			var original []byte
+			if tc.key == "checkpoint" {
+				bad = append(bad, "--addcheckpoint=145:"+want.Snapshot.TipHash.String())
+			} else {
+				withRestartDB(t, func(db database.DB) {
+					require.NoError(t, db.Update(func(tx database.Tx) error {
+						original = slices.Clone(tx.Metadata().Get([]byte(tc.key)))
+						require.NotEmpty(t, original)
+						return tx.Metadata().Put([]byte(tc.key), tc.value)
+					}))
+				})
+			}
+			require.ErrorContains(t, requireNodeStartupError(t, bad), tc.reason)
+			withRestartDB(t, func(db database.DB) {
+				idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+				require.NoError(t, err)
+				require.Equal(t, want, readExpiryIndexState(t, idx))
+				if original != nil {
+					require.NoError(t, db.Update(func(tx database.Tx) error {
+						return tx.Metadata().Put([]byte(tc.key), original)
+					}))
+				}
+			})
+			for _, startup := range [][]string{rebuild, args} {
+				withRestartNode(t, startup, func(s *server) {
+					require.Equal(t, want, restartExpiryState(t, s))
+				})
+			}
+		})
+	}
+}

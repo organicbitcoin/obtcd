@@ -176,21 +176,6 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		return err
 	}
 
-	if cfg.ReindexExpiry {
-		btcdLog.Warnf("Resetting ExpiryIndex state due to --reindex-expiry")
-		err := expiryindex.ReindexExpiryIndexWithInterrupt(db, interrupt)
-		if startupInterrupted(err, interrupt) {
-			return nil
-		}
-		if err != nil {
-			btcdLog.Errorf("%v", err)
-			return err
-		}
-		if interruptRequested(interrupt) {
-			return nil
-		}
-	}
-
 	// The config file is already created if it did not exist and the log
 	// file has already been opened by now so we only need to allow
 	// creating rpc cert and key files if they don't exist.

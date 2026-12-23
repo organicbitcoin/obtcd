@@ -3059,6 +3059,13 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 			if s.expiryIndex != nil {
 				accessor := blockchain.NewExpiryChainAccessor(chain)
 				s.expiryIndex.SetChainAccessor(accessor)
+
+				// Wait for chain and checkpoint validation, UTXO
+				// migration and recovery before discarding the
+				// previous index. Init will rebuild from this tip.
+				if cfg.ReindexExpiry {
+					return expiryindex.ReindexExpiryIndexWithInterrupt(db, interrupt)
+				}
 			}
 			return nil
 		},
