@@ -668,9 +668,10 @@ func (m *Manager) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 func (m *Manager) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxo []blockchain.SpentTxOut) error {
 
-	// Call each of the currently active optional indexes with the block
-	// being disconnected so they can update accordingly.
-	for _, index := range m.enabledIndexes {
+	// Undo in reverse dependency order as in offline recovery. The
+	// address index must see the transaction index's block ID until
+	// the address rows have been checked and removed.
+	for _, index := range slices.Backward(m.enabledIndexes) {
 		err := dbIndexDisconnectBlock(dbTx, index, block, stxo)
 		if err != nil {
 			return err

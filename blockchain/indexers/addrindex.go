@@ -5,6 +5,7 @@
 package indexers
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -784,7 +785,7 @@ func (idx *AddrIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	}
 
 	// Get the internal block ID associated with the block.
-	blockID, err := dbFetchBlockIDByHash(dbTx, block.Hash())
+	blockID, err := dbVerifiedBlockID(dbTx, block.Hash())
 	if err != nil {
 		return err
 	}
@@ -813,6 +814,59 @@ func (idx *AddrIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	return nil
 }
 
+// checkAddressTail matches the newest rows for each address to the
+// transactions in the block. Merely removing the expected count could
+// delete older history if the most recent row was lost in a restore.
+func checkAddressTail(bucket internalBucket, entries writeIndexData, locs []wire.TxLoc, id uint32) error {
+	var expected [txEntrySize]byte
+	for key, indexes := range entries {
+		var data []byte
+		var level uint8
+		for _, i := range slices.Backward(indexes) {
+			if len(data) == 0 {
+				var err error
+				data, err = readAddressLevel(bucket, key, level)
+				if err != nil {
+					return err
+				}
+				if len(data) == 0 {
+					return database.Error{ErrorCode: database.ErrCorruption,
+						Description: fmt.Sprintf("missing address index location for %x", key)}
+				}
+				level++
+			}
+			start := len(data) - txEntrySize
+			row := data[start:]
+			data = data[:start]
+			// When the transaction index alone followed a different
+			// fork, its old ID may be gone. All rows for this detached
+			// block must still agree on the same nonzero ID.
+			if id == 0 {
+				id = byteOrder.Uint32(row)
+			}
+			putTxIndexEntry(expected[:], id, locs[i])
+			if id == 0 || !bytes.Equal(row, expected[:]) {
+				return database.Error{ErrorCode: database.ErrCorruption,
+					Description: fmt.Sprintf("inconsistent address index location for %x at block ID %d", key, id)}
+			}
+		}
+		// An extra copy would leave a dangling row once the block ID
+		// is removed. The previous transaction may be one level up.
+		if len(data) == 0 {
+			var err error
+			data, err = readAddressLevel(bucket, key, level)
+			if err != nil {
+				return err
+			}
+		}
+		if len(data) > 0 && byteOrder.Uint32(data[len(data)-txEntrySize:]) == id {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("extra address index location for %x at block ID %d", key, id)}
+		}
+	}
+	return nil
+}
+
 // DisconnectBlock is invoked by the index manager when a block has been
 // disconnected from the main chain.  This indexer removes the address mappings
 // each transaction in the block involve.
@@ -830,6 +884,26 @@ func (idx *AddrIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	// Remove all of the index entries for each address.
 	bucket, err := requiredIndexBucket(dbTx.Metadata(), addrIndexKey)
 	if err != nil {
+		return err
+	}
+	id, err := dbVerifiedBlockID(dbTx, block.Hash())
+	if err == errNoBlockIDEntry {
+		tip, _, err := dbFetchIndexerTip(dbTx, txIndexKey)
+		if err != nil {
+			return err
+		}
+		if *tip == *block.Hash() {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("missing transaction index block ID for address tip %s", tip)}
+		}
+	} else if err != nil {
+		return err
+	}
+	locs, err := block.TxLoc()
+	if err != nil {
+		return err
+	}
+	if err := checkAddressTail(bucket, addrsToTxns, locs, id); err != nil {
 		return err
 	}
 	for addrKey, txIdxs := range addrsToTxns {

@@ -173,7 +173,10 @@ func TestIndexDisconnectLocations(t *testing.T) {
 	indexes := []Indexer{NewTxIndex(db), NewAddrIndex(db, params), NewCfIndex(db, params)}
 	manager := NewManager(db, indexes)
 	initIndexesAtTip(t, db, &chainhash.Hash{}, -1, indexes...)
-	_, script := testAddressAndScript(t, params, 3)
+	addr, script := testAddressAndScript(t, params, 3)
+	addrKey, err := addrToKey(addr)
+	require.NoError(t, err)
+	level := keyForLevel(addrKey, 0)
 	first := makeTestBlock(chainhash.Hash{}, 101, 0, makeCoinbaseTx(0, script, 5000))
 	tip := makeTestBlock(*first.Hash(), 102, 1, makeCoinbaseTx(1, script, 5000))
 	for _, block := range []*btcutil.Block{first, tip} {
@@ -191,6 +194,11 @@ func TestIndexDisconnectLocations(t *testing.T) {
 		{"transaction block", txIndexKey, txKey, 0},
 		{"transaction offset", txIndexKey, txKey, 4},
 		{"transaction length", txIndexKey, txKey, 8},
+		{"address block", addrIndexKey, level[:], 0},
+		{"address offset", addrIndexKey, level[:], 4},
+		{"address length", addrIndexKey, level[:], 8},
+		{"previous address entry only", addrIndexKey, level[:], -1},
+		{"duplicate address entry", addrIndexKey, level[:], -2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			put := func(row []byte) {
@@ -202,10 +210,22 @@ func TestIndexDisconnectLocations(t *testing.T) {
 			original := []byte(good[string(tc.bucket)][string(tc.key)])
 			require.NotEmpty(t, original)
 			changed := bytes.Clone(original)
-			changed[len(changed)-txEntrySize+tc.field]--
+			switch tc.field {
+			case -2:
+				changed = append(changed, original[len(original)-txEntrySize:]...)
+			case -1:
+				changed = changed[:len(changed)-txEntrySize]
+			default:
+				changed[len(changed)-txEntrySize+tc.field]--
+			}
 			put(changed)
 			before := optionalIndexRows(t, db)
-			err := db.Update(undo)
+			err := db.Update(func(tx database.Tx) error {
+				if err := undo(tx); err != nil {
+					return err
+				}
+				return errors.New("inconsistent locations accepted")
+			})
 			require.True(t, database.IsCorruption(err), "got %v", err)
 			require.Equal(t, before, optionalIndexRows(t, db))
 			put(original)

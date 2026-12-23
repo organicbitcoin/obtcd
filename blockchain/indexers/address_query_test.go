@@ -151,3 +151,34 @@ func BenchmarkAddressPage(b *testing.B) {
 		}
 	}
 }
+
+func TestAddressTailSpansLevels(t *testing.T) {
+	const blockID = 57
+	var key [addrKeySize]byte
+	for _, count := range []int{1, 8, 9, 17, 25, 129} {
+		bucket := &addrIndexBucket{levels: make(map[[levelKeySize]byte][]byte)}
+		var locs []wire.TxLoc
+		entries := make(writeIndexData)
+		// The preceding block's history fills the first level exactly.
+		for i := range level0MaxEntries {
+			require.NoError(t, dbPutAddrIndexEntry(bucket, key, blockID-1, wire.TxLoc{TxStart: 81 + i*80, TxLen: 80}))
+		}
+		for i := range count {
+			loc := wire.TxLoc{TxStart: 82 + i*96, TxLen: 96}
+			require.NoError(t, dbPutAddrIndexEntry(bucket, key, blockID, loc))
+			entries[key] = append(entries[key], i)
+			locs = append(locs, loc)
+		}
+		for _, id := range []uint32{blockID, 0} {
+			require.NoError(t, checkAddressTail(bucket, entries, locs, id))
+			locs[0].TxLen++
+			require.True(t, database.IsCorruption(checkAddressTail(bucket, entries, locs, id)))
+			locs[0].TxLen--
+			entries[key] = entries[key][1:]
+			require.True(t, database.IsCorruption(checkAddressTail(bucket, entries, locs, blockID)))
+			entries[key] = append([]int{0}, entries[key]...)
+		}
+		require.NoError(t, dbRemoveAddrIndexEntries(bucket, key, count))
+		require.True(t, database.IsCorruption(checkAddressTail(bucket, entries, locs, blockID)))
+	}
+}
