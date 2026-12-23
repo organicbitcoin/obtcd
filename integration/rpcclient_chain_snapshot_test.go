@@ -7,6 +7,7 @@
 package integration
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg"
@@ -33,6 +34,15 @@ func TestOBTCChainSnapshotRPC(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, hash)
 		require.Equal(t, height, gotHeight)
+		info, err := h.Client.GetBlockChainInfo()
+		require.NoError(t, err)
+		require.Equal(t, height, info.Blocks)
+		require.Equal(t, want.String(), info.BestBlockHash)
+		// At the fixed regtest target each block, including genesis,
+		// contributes two units. Detached work must disappear.
+		require.Equal(t, fmt.Sprintf("%064x", 2*(height+1)), info.ChainWork)
+		require.False(t, info.Pruned)
+		require.Zero(t, info.PruneHeight)
 		best, err := h.Client.GetBestBlockHash()
 		require.NoError(t, err)
 		require.Equal(t, want, best)
