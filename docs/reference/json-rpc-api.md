@@ -61,7 +61,8 @@ query after recovery. Avoid caching the response as a missing record.
 
 For `submitblock`, `sendrawtransaction` and `testmempoolaccept`, code
 `-20` indicates a local storage failure. Other processing failures can
-return `-25`. A failed acceptance check aborts the whole batch. A completed
+return `-25`, including an interruption reported alongside a rule check.
+A failed acceptance check aborts the whole batch. A completed
 check can report individual rejections. After an interrupted submission,
 check the chain tip and mempool before deciding whether to resubmit.
 A parent can commit before processing a waiting child fails.

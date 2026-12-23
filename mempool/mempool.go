@@ -21,6 +21,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/errutil"
 	"github.com/btcsuite/btcd/mining"
 	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/btcsuite/btcd/txscript"
@@ -1073,10 +1074,10 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 					// A rule rejection invalidates the branch. A local
 					// read failure only needs this transaction to be
 					// delivered again. Keep its descendants queued.
-					// A joined storage error also needs reporting even
-					// when another cause carries a rejection code.
+					// A rejection code from one part of a failed
+					// operation cannot decide the whole branch.
 					_, rejected := extractRejectCode(err)
-					rejected = rejected && !database.IsStorageError(err)
+					rejected = rejected && !database.IsStorageError(err) && errutil.SingleCause(err)
 					if !rejected {
 						mp.recordOrphanFailure(*tx.Hash(), err)
 					}

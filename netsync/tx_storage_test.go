@@ -18,10 +18,10 @@ import (
 )
 
 func TestTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"temporary", "corruption", "requested", "alternate", "headers", "combined", "combined fatal"} {
+	for _, mode := range []string{"temporary", "corruption", "requested", "alternate", "headers", "combined", "combined fatal", "interrupted"} {
 		t.Run(mode, func(t *testing.T) {
 			params := &chaincfg.ObtcRegTestParams
-			requested := mode == "requested" || mode == "alternate" || mode == "headers" || mode == "combined"
+			requested := mode == "requested" || mode == "alternate" || mode == "headers" || mode == "combined" || mode == "interrupted"
 			if requested {
 				params = currentSyncParams()
 			}
@@ -37,6 +37,9 @@ func TestTransactionStorageFailure(t *testing.T) {
 					failure = database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary UTXO failure"}
 				}
 				failure = errors.Join(mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}}, failure)
+			}
+			if mode == "interrupted" {
+				failure = errors.Join(blockchain.ErrInterruptRequested, mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}})
 			}
 			unavailable := true
 			pool := mempool.New(&mempool.Config{
@@ -143,7 +146,7 @@ func TestTransactionStorageFailure(t *testing.T) {
 }
 
 func TestOrphanTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"parent", "local", "confirmed", "already-arrived", "source-left", "fatal", "combined", "combined fatal"} {
+	for _, mode := range []string{"parent", "local", "confirmed", "already-arrived", "source-left", "fatal", "combined", "combined fatal", "interrupted"} {
 		t.Run(mode, func(t *testing.T) {
 			sm, _ := inventoryLookupManager(t)
 			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
@@ -188,6 +191,9 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 				require.True(t, pool.IsOrphanInPool(tx.Hash()))
 			}
 			failure = errors.New("temporary child view failure")
+			if mode == "interrupted" {
+				failure = errors.Join(blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut}, blockchain.ErrInterruptRequested)
+			}
 			if mode == "combined" {
 				failure = errors.Join(blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut},
 					database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary child view failure"})

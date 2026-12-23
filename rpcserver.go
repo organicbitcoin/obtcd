@@ -39,6 +39,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/errutil"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/mining"
 	"github.com/btcsuite/btcd/mining/cpuminer"
@@ -356,7 +357,7 @@ func rpcSubmissionError(err error, context string, rule any) *btcjson.RPCError {
 	if database.IsStorageError(err) {
 		return rpcDatabaseError(err, context)
 	}
-	if errors.As(err, rule) {
+	if errutil.SingleCause(err) && errors.As(err, rule) {
 		return nil
 	}
 	rpcsLog.Errorf("%s: %v", context, err)

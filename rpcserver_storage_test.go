@@ -234,6 +234,8 @@ func TestSendRawTransactionStorageRetry(t *testing.T) {
 		{fmt.Errorf("disk full: %w", syscall.ENOSPC), btcjson.ErrRPCDatabase},
 		{errors.Join(mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}},
 			database.Error{ErrorCode: database.ErrDriverSpecific, Description: "failed to close view"}), btcjson.ErrRPCDatabase},
+		{errors.Join(mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}},
+			blockchain.ErrInterruptRequested), btcjson.ErrRPCVerify},
 		{errors.New("temporary failure"), btcjson.ErrRPCVerify},
 	} {
 		db.fail = tc.cause
@@ -297,6 +299,15 @@ func TestSubmitBlockCombinedFailure(t *testing.T) {
 		capture.err = cause
 		got, err := handleSubmitBlock(s, cmd, nil)
 		requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+		require.Nil(t, got)
+	}
+	for _, cause := range []error{
+		errors.Join(rule, blockchain.ErrInterruptRequested),
+		fmt.Errorf("process blocks: %w", errors.Join(errors.New("index not ready"), rule)),
+	} {
+		capture.err = cause
+		got, err := handleSubmitBlock(s, cmd, nil)
+		requireQueryCode(t, err, btcjson.ErrRPCVerify)
 		require.Nil(t, got)
 	}
 	capture.err = fmt.Errorf("process block: %w", rule)
