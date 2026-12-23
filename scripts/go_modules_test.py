@@ -70,7 +70,8 @@ class CoverageProfiles(unittest.TestCase):
 class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
                     "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
-                    "TestHarness", "TestRPCNodeStop")
+                    "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot")
+    tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension")
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="module checks ")
@@ -100,7 +101,7 @@ if [[ " $* " == *" -list "* ]]; then
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
-    for name in $TEST_TAGGED_NAMES; do
+    for name in $TEST_TAGGED_SUBTESTS $TEST_TAGGED_NAMES; do
         printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$name"
     done
     echo "$CGO_ENABLED $OBTC_RPCTEST_RACE $GOFLAGS $GORACE" >> "$TEST_ROOT/tag-env"
@@ -121,6 +122,7 @@ fi
         env = dict(
             os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
             TEST_TAGGED_NAMES=" ".join(self.tagged_tests),
+            TEST_TAGGED_SUBTESTS=" ".join(self.tagged_subtests),
             TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
         )
         result = subprocess.run(
@@ -157,6 +159,15 @@ fi
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "tagged").exists())
+
+    def test_tagged_snapshot_requires_both_outcomes(self):
+        cases = self.tagged_subtests
+        for i, missing in enumerate(cases):
+            with self.subTest(missing=missing):
+                self.tagged_subtests = cases[:i] + cases[i+1:]
+                result, _ = self.invoke(["make", "unit-rpctest"])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Missing required tests " + missing, result.stdout)
 
     def test_tagged_race_build(self):
         result, _ = self.invoke(["make", "unit-rpctest-race"])

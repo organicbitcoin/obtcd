@@ -69,6 +69,11 @@ fi
         --require TestRecoveryTipCoins --require TestCheckpointSameBlockSpends --require TestRecoveryCheckpointAnchor \
         --require TestCheckpointSnapshotTip --require TestGenesisCheckpointTable --require TestDirectExportTipCoins \
         --require TestRunConfiguredNode --require TestOBTCCandidateRules --require TestDeploymentEffectiveHeight \
+        --require TestOrphanTransactionStorageFailure/fatal_pause --require TestOrphanTransactionStorageFailure/fatal_queue \
+        --require TestOrphanTransactionStorageFailure/transient_pause --require TestDisconnectedTransactionStorageFailure/queued \
+        --require TestDisconnectedTransactionStorageFailure/before_start --require TestInformationalCommands/--help \
+        --require TestChainSnapshotBlocks --require TestBlockTransactionEntries --require TestBatchLegacyGetBlock \
+        --require TestUTXOReadCompletion --require TestInitialCheckpointWriteInterrupt --require TestReplayFlushInterrupt \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \

@@ -110,7 +110,7 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
-        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop"
+        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop --require TestWalletSyncSnapshot/growth --require TestWalletSyncSnapshot/empty_extension"
         self.assertIn(required_rpc, calls)
         self.assertIn("make unit-rpctest-race", calls)
         self.assertIn("make check-operator-tests", calls)
@@ -183,6 +183,11 @@ class RunnerTests(unittest.TestCase):
                      "TestRecoveryTipCoins", "TestCheckpointSameBlockSpends", "TestRecoveryCheckpointAnchor",
                      "TestCheckpointSnapshotTip", "TestGenesisCheckpointTable", "TestDirectExportTipCoins",
                      "TestRunConfiguredNode", "TestOBTCCandidateRules", "TestDeploymentEffectiveHeight",
+                     "TestOrphanTransactionStorageFailure/fatal_pause", "TestOrphanTransactionStorageFailure/fatal_queue",
+                     "TestOrphanTransactionStorageFailure/transient_pause", "TestDisconnectedTransactionStorageFailure/queued",
+                     "TestDisconnectedTransactionStorageFailure/before_start", "TestInformationalCommands/--help",
+                     "TestChainSnapshotBlocks", "TestBlockTransactionEntries", "TestBatchLegacyGetBlock",
+                     "TestUTXOReadCompletion", "TestInitialCheckpointWriteInterrupt", "TestReplayFlushInterrupt",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",

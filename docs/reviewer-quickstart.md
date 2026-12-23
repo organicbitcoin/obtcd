@@ -121,7 +121,8 @@ make unit-rpctest
 
 The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,
-skips (including subtests) and unfinished runs fail the job. The normal Go
+skips (including subtests) and unfinished runs fail the job. A repeated
+start before the matching result also fails, even for a subtest. The normal Go
 run includes fuzz seeds and examples with expected output. Run benchmarks
 and sustained fuzzing separately.
 
@@ -132,6 +133,8 @@ tests that require the default build, such as the harness startup checks,
 in the plain run. The RPC job checks chain work and pruning over live RPC, including
 the zero prune height on a new node. It follows an indexed transaction
 from the mempool through confirmation, rollback and reactivation. The
+simulator fixture extends its chain with a coinbase-only block and checks
+that a missing transaction list leaves the previous snapshot unchanged. The
 `TestOBTCExpiryBranchSync` test compares a newly synchronized
 node with the two nodes that mined competing branches across the first
 REAP transaction. It checks every indexed output and the next REAP plan
@@ -165,11 +168,16 @@ gap and an explicit expiry index rebuild. Removing a spend journal or
 substituting a checkpoint from a later height must stop recovery before
 the node advances the affected checkpoint or resets a working index.
 The tests restore the missing data and repeat normal startup.
+The startup tests also interrupt a replay flush while waiting for the
+writer, while staging UTXO rows and while writing the checkpoint. Each
+retry starts at the last committed checkpoint. Normal shutdown still
+requires the final flush. The sync tests cover fatal storage errors
+while processing is paused or a block is already waiting in the queue.
 
 Branch tests interrupt a two-block detach or reattach, restart the node
-and repeat the original
-operation. They check retained block data, UTXOs, the expiry index and
-the optional transaction, address and compact filter indexes. They also
+and repeat the original operation. They check retained block data, UTXOs,
+the expiry index and the optional transaction, address and compact filter
+indexes. They also
 switch branches with just the transaction index enabled, then bring the
 address and filter indexes back online. Resume checks cover the position
 of each indexed transaction, the newest address rows and the reconstructed
