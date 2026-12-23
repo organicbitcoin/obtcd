@@ -120,12 +120,16 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
-        packages = "./database/... ./mempool ./netsync"
+        packages = "./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex ."
         self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
         self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
         for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
-                     "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit"):
+                     "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
+                     "TestFlatFileActiveWriter", "TestReconcileCursorBehindIndex",
+                     "TestRebuildStorageCapacity", "TestManagerInitResume",
+                     "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
+                     "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry"):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
 

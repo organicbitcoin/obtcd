@@ -301,7 +301,7 @@ jobs:
           cd cmd/btcctl
           go build
 
-      - name: Test native storage, mempool and sync recovery
+      - name: Test native storage, indexes, sync and node recovery
         shell: bash
         run: bash scripts/check_native_storage.sh
 

@@ -131,10 +131,11 @@ files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
 in the plain run.
 
-The **Build Matrix** runs the default tests in `./database/...`,
-`./mempool` and `./netsync` on Linux, Windows and macOS. Each runner
+The **Build Matrix** runs the default tests in the root node package,
+`./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and
+`./blockchain/expiryindex` on Linux, Windows and macOS. Each runner
 checks the results against its own Go test list. This covers native
-disk errors, prune recovery, interrupted writes and sync retries. Run
+disk errors, prune recovery, index rebuilds, RPC retries and shutdown. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.
