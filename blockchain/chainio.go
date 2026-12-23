@@ -1316,8 +1316,8 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 		}
 		initialized = dbTx.Metadata().Get(chainStateKeyName) != nil
 		hasBlockIndex = dbTx.Metadata().Bucket(blockIndexBucketName) != nil
-		if !initialized && hasBlockIndex {
-			return corruptBlockIndex("missing best chain record for existing block index")
+		if !initialized && HasChainState(dbTx) {
+			return corruptBlockIndex("missing best chain record for existing chain data")
 		}
 		if initialized {
 			_, err := dbSpendJournalBucket(dbTx)

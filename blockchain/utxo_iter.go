@@ -66,7 +66,14 @@ func (b *BlockChain) ForEachUTXOWithAmount(fn func(outpoint wire.OutPoint,
 func HasChainState(tx database.Tx) bool {
 	meta := tx.Metadata()
 	return meta.Get(chainStateKeyName) != nil ||
+		meta.Get(utxoStateConsistencyKeyName) != nil ||
+		meta.Get(utxoSetVersionKeyName) != nil ||
+		meta.Get(spendJournalVersionKeyName) != nil ||
 		meta.Bucket(blockIndexBucketName) != nil ||
+		meta.Bucket(hashIndexBucketName) != nil ||
+		meta.Bucket(heightIndexBucketName) != nil ||
+		meta.Bucket(spendJournalBucketName) != nil ||
+		meta.Bucket(legacyUtxoSetBucketName) != nil ||
 		meta.Bucket(utxoSetBucketName) != nil
 }
 

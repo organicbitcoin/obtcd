@@ -433,3 +433,38 @@ func TestStartupStorageVersions(t *testing.T) {
 	require.NoError(t, fresh.ReconsiderBlock(tip.Hash()))
 	assertBestRecord(t, fresh)
 }
+
+func TestStartupPreservesIncompleteChainState(t *testing.T) {
+	p := chaincfg.ObtcRegTestParams
+	for _, key := range [][]byte{legacyUtxoSetBucketName, utxoStateConsistencyKeyName, spendJournalVersionKeyName, hashIndexBucketName} {
+		t.Run(string(key), func(t *testing.T) {
+			db := deploymentTestDB(t, &p)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				switch string(key) {
+				case string(utxoStateConsistencyKeyName):
+					return dbPutUtxoStateConsistency(tx, &chainhash.Hash{33})
+				case string(spendJournalVersionKeyName):
+					return dbPutVersion(tx, key, latestSpendJournalBucketVersion)
+				default:
+					_, err := tx.Metadata().CreateBucket(key)
+					return err
+				}
+			}))
+			cfg := &Config{DB: db, ChainParams: &p, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20}
+			fresh, err := New(cfg)
+			require.Nil(t, fresh)
+			var dbErr database.Error
+			require.ErrorAs(t, err, &dbErr)
+			require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.True(t, HasChainState(tx))
+				require.Nil(t, tx.Metadata().Get(chainStateKeyName))
+				require.Nil(t, tx.Metadata().Bucket(blockIndexBucketName))
+				require.True(t, tx.Metadata().Bucket(key) != nil || tx.Metadata().Get(key) != nil)
+				exists, err := tx.HasBlock(p.GenesisHash)
+				require.False(t, exists)
+				return err
+			}))
+		})
+	}
+}

@@ -458,3 +458,29 @@ func TestShadowResetRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestShadowResetPreservesPartialNodeState(t *testing.T) {
+	for _, name := range []string{"utxoset", "hashidx", "heightidx", "spendjournal", "utxosetversion", "spendjournalversion", "utxostateconsistency"} {
+		t.Run(name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				switch name {
+				case "utxosetversion", "spendjournalversion", "utxostateconsistency":
+					return tx.Metadata().Put([]byte(name), []byte{1, 0, 0, 0})
+				default:
+					_, err := tx.Metadata().CreateBucket([]byte(name))
+					return err
+				}
+			}))
+			before := readExpiryRecords(t, db)
+			source := func(visit func(ShadowUTXO) error) error {
+				return errors.New("source opened before checking destination")
+			}
+			opts := ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: &chainhash.Hash{33}, BatchSize: 1}
+			stats, err := BuildShadowIndexFromUTXO(db, idx.params, source, opts)
+			require.Nil(t, stats)
+			require.ErrorContains(t, err, "node database")
+			require.Equal(t, before, readExpiryRecords(t, db))
+		})
+	}
+}
