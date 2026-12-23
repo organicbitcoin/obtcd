@@ -34,6 +34,7 @@ func attachRPCPool(s *rpcServer) *mempool.TxPool {
 			MaxSigOpCostPerTx: blockchain.MaxBlockSigOpsCost / 4,
 		},
 		ChainParams:    s.cfg.ChainParams,
+		AddrIndex:      s.cfg.AddrIndex,
 		FetchUtxoView:  chain.FetchUtxoView,
 		BestHeight:     func() int32 { return chain.BestSnapshot().Height },
 		MedianTimePast: func() time.Time { return chain.BestSnapshot().MedianTime },

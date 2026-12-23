@@ -45,7 +45,8 @@ func newPreviewRPC(t testing.TB, height int32, outputs int) *rpcServer {
 	return newPreviewOnDB(t, db, height, outputs)
 }
 
-func newPreviewOnDB(t testing.TB, db database.DB, height int32, outputs int) *rpcServer {
+func newPreviewOnDB(t testing.TB, db database.DB, height int32, outputs int,
+	extra ...indexers.Indexer) *rpcServer {
 	t.Helper()
 	params := chaincfg.ObtcRegTestParams
 	idx, err := expiryindex.NewExpiryIndex(db, &params)
@@ -58,7 +59,7 @@ func newPreviewOnDB(t testing.TB, db database.DB, height int32, outputs int) *rp
 	chain, err := blockchain.New(&blockchain.Config{
 		DB: db, ChainParams: &params, TimeSource: clock,
 		UtxoCacheMaxSize: 8 << 20, SigCache: sig, HashCache: hashes,
-		ReapPrefixSource: idx, IndexManager: indexers.NewManager(db, []indexers.Indexer{idx}),
+		ReapPrefixSource: idx, IndexManager: indexers.NewManager(db, append([]indexers.Indexer{idx}, extra...)),
 		IndexManagerSetup: func(c *blockchain.BlockChain) error {
 			idx.SetChainAccessor(blockchain.NewExpiryChainAccessor(c))
 			return nil

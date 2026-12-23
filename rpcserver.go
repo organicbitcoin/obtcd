@@ -2699,10 +2699,21 @@ func handleGetRawMempool(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 	return hashStrings, nil
 }
 
-// fetchRPCTransaction returns an owned transaction. An unconfirmed entry
-// has no associated block. Resolve the location and bytes together when
-// consulting the disk index.
+// fetchRPCTransaction prefers the indexed transaction once its block commits.
+// It can still be in the mempool until notifications have been delivered.
+// An unconfirmed entry has no associated block.
 func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chainhash.Hash, error) {
+	if s.cfg.TxIndex != nil {
+		tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
+		if err != nil {
+			// A missing block here means we could not read an indexed
+			// region. Only a genuine index miss can use the pool.
+			return nil, nil, rpcDatabaseError(err, "Could not read indexed transaction")
+		}
+		if tx != nil {
+			return tx, block, nil
+		}
+	}
 	if tx, err := s.cfg.TxMemPool.FetchTransaction(hash); err == nil {
 		return tx, nil, nil
 	}
@@ -2712,16 +2723,7 @@ func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chai
 			Message: "The transaction index must be enabled to query the blockchain (specify --txindex)",
 		}
 	}
-	tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
-	if err != nil {
-		// A missing index entry returns a nil transaction below. A
-		// missing block here means we could not read an indexed region.
-		return nil, nil, rpcDatabaseError(err, "Could not read indexed transaction")
-	}
-	if tx == nil {
-		return nil, nil, rpcNoTxInfoError(hash)
-	}
-	return tx, block, nil
+	return nil, nil, rpcNoTxInfoError(hash)
 }
 
 // handleGetRawTransaction implements the getrawtransaction command.
@@ -3004,8 +3006,7 @@ type retrievedTx struct {
 }
 
 // fetchInputTxos fetches the outpoints from all transactions referenced by the
-// inputs to the passed transaction by checking the transaction mempool first
-// then the transaction index for those already mined into blocks.
+// inputs to the passed transaction using the transaction index and the mempool.
 func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut, error) {
 	originOutputs := make(map[wire.OutPoint]wire.TxOut, len(tx.TxIn))
 	// Consecutive inputs often spend different outputs of one parent.
