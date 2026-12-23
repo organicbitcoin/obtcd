@@ -917,3 +917,47 @@ func TestNodeReindexSourceRecovery(t *testing.T) {
 		})
 	}
 }
+
+// A restore can retain both the manager tip and every bucket while
+// missing records at that tip. Recover using the normal offline commands.
+func TestNodeOptionalIndexRepair(t *testing.T) {
+	args := restartMiningArgs(t)
+	startup := append(slices.Clone(args), "--txindex", "--addrindex", "--expiryindex")
+	var block *btcutil.Block
+	withRestartNode(t, startup, func(s *server) {
+		block = generateRestartBlocks(t, s, 145)
+		checkRestartIndexes(t, s, block, blockActive)
+	})
+	before := readRestartLedger(t)
+	for _, tc := range []struct {
+		drop    string
+		buckets []string
+		reason  string
+	}{
+		{"--droptxindex", []string{"idbyhashidx"}, "transaction index block ID"},
+		{"--dropcfindex", []string{"cfindexparentbucket", "cf0headerbyhashidx"}, "committed filter entry"},
+	} {
+		withRestartDB(t, func(db database.DB) {
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				b := tx.Metadata()
+				for _, name := range tc.buckets {
+					b = b.Bucket([]byte(name))
+					require.NotNil(t, b)
+				}
+				require.NotEmpty(t, b.Get(block.Hash()[:]))
+				return b.Delete(block.Hash()[:])
+			}))
+		})
+		require.ErrorContains(t, requireNodeStartupError(t, startup), tc.reason)
+		require.Equal(t, before, readRestartLedger(t))
+
+		os.Args = append(slices.Clone(args), tc.drop)
+		require.NoError(t, btcdMain(nil))
+		for range 2 {
+			withRestartNode(t, startup, func(s *server) {
+				checkRestartIndexes(t, s, block, blockActive)
+			})
+			require.Equal(t, before, readRestartLedger(t))
+		}
+	}
+}

@@ -253,6 +253,15 @@ Earlier disconnects can already have committed.
 
 ### Interrupted index rebuild or delayed pruning
 
+Startup checks the block ID mappings at the transaction index tip and
+the filter, hash and header records at the compact filter index tip.
+These checks cover the resume point only. For missing records, preserve
+the original database and check the restored copy's block history first.
+If the problem is confined to an optional index and the full history is
+available, test rebuilding that index on the copy. Remove the corresponding
+enable flags during the drop, then restore them on the next start. Compare
+the results of indexed queries at the same tip after another restart.
+
 On a stopped database, review both the config file and the command line
 before using index removal options. The node processes **all** selected
 options and exits. Earlier versions could exit after the first drop.
