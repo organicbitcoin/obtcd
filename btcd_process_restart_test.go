@@ -388,19 +388,7 @@ func TestNodeOfflineIndexCatchup(t *testing.T) {
 	check := func(s *server, want expiryForkState, active, detached *btcutil.Block) {
 		t.Helper()
 		require.Equal(t, want, restartExpiryState(t, s))
-		checkRestartIndexes(t, s, active, blockActive)
-		oldReward := detached.Transactions()[0].Hash()
-		region, err := s.txIndex.TxBlockRegion(oldReward)
-		require.NoError(t, err)
-		require.Nil(t, region)
-		filter, err := s.cfIndex.FilterByBlockHash(detached.Hash(), wire.GCSFilterRegular)
-		require.NoError(t, err)
-		require.Empty(t, filter)
-		entries, _, err := s.addrIndex.TxRegionsForAddress(nil, cfg.miningAddrs[0], 0, 1000, false)
-		require.NoError(t, err)
-		for _, entry := range entries {
-			require.NotEqual(t, detached.Hash(), entry.Hash)
-		}
+		checkReplacedIndexes(t, s, active, detached)
 	}
 	withRestartNode(t, indexed, func(s *server) {
 		check(s, longer, replacement, old)
@@ -959,5 +947,112 @@ func TestNodeOptionalIndexRepair(t *testing.T) {
 			})
 			require.Equal(t, before, readRestartLedger(t))
 		}
+	}
+}
+
+// Both branches carry the same refund. Verify its current location and
+// check that the old block and its distinct mining reward are unindexed.
+func checkReplacedIndexes(t *testing.T, s *server, active, detached *btcutil.Block) {
+	t.Helper()
+	require.False(t, s.chain.MainChainHasBlock(detached.Hash()))
+	require.Equal(t, active.Transactions()[1].Hash(), detached.Transactions()[1].Hash())
+	checkRestartIndexes(t, s, active, blockActive)
+	oldReward := detached.Transactions()[0].Hash()
+	region, err := s.txIndex.TxBlockRegion(oldReward)
+	require.NoError(t, err)
+	require.Nil(t, region)
+	filter, err := s.cfIndex.FilterByBlockHash(detached.Hash(), wire.GCSFilterRegular)
+	require.NoError(t, err)
+	require.Empty(t, filter)
+	entries, _, err := s.addrIndex.TxRegionsForAddress(nil, cfg.miningAddrs[0], 0, 1000, false)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.NotEqual(t, detached.Hash(), entry.Hash)
+	}
+}
+
+// Interrupt a switch between two mined branches at each side of the
+// fork point. The first refund has the same transaction ID on both
+// branches, but the transaction and address indexes must move its location.
+func TestNodeForkSwitchRestart(t *testing.T) {
+	const rootEnv = "OBTCD_TEST_FORK_ROOT"
+	const stepEnv = "OBTCD_TEST_FORK_STEP"
+	exitDuringRestart(t, func(s *server) {
+		root, err := chainhash.NewHashFromStr(os.Getenv(rootEnv))
+		require.NoError(t, err)
+		s.chain.Subscribe(func(n *blockchain.Notification) {
+			switch os.Getenv(stepEnv) {
+			case "detach":
+				if n.Type != blockchain.NTBlockDisconnected || s.chain.BestSnapshot().Height != 145 {
+					return
+				}
+			case "fork":
+				if n.Type != blockchain.NTBlockDisconnected || s.chain.BestSnapshot().Height != 144 {
+					return
+				}
+			case "attach":
+				if n.Type != blockchain.NTBlockConnected || s.chain.BestSnapshot().Hash != *root {
+					return
+				}
+			default:
+				t.Fatal("missing fork switch step")
+			}
+			// Persist ffldb without asking the node to flush its UTXO cache.
+			require.NoError(t, s.db.Close())
+			os.Exit(restartChildExit)
+		})
+		require.NoError(t, s.chain.ReconsiderBlock(root))
+		t.Fatal("fork switch completed without the requested interruption")
+	})
+
+	args := restartNodeArgs(t)
+	var first, other, tip *btcutil.Block
+	withRestartNode(t, args, func(s *server) {
+		first = generateRestartBlocks(t, s, 145)
+		generateRestartBlocks(t, s, 1)
+	})
+	original := readRestartLedger(t)
+	withRestartNode(t, args, func(s *server) {
+		require.NoError(t, s.chain.InvalidateBlock(first.Hash()))
+		other = generateRestartBlocks(t, s, 1)
+		tip = generateRestartBlocks(t, s, 2)
+		require.NotEqual(t, first.Hash(), other.Hash())
+		require.Equal(t, first.Transactions()[1].Hash(), other.Transactions()[1].Hash())
+	})
+	replacement := readRestartLedger(t)
+	t.Setenv(rootEnv, other.Hash().String())
+
+	for _, step := range []string{"detach", "fork", "attach"} {
+		withRestartNode(t, args, func(s *server) {
+			require.NoError(t, s.chain.InvalidateBlock(other.Hash()))
+			require.NoError(t, s.chain.ReconsiderBlock(first.Hash()))
+			checkRestartIndexes(t, s, first, blockActive)
+		})
+		require.Equal(t, original, readRestartLedger(t))
+		t.Setenv(stepEnv, step)
+		runInterruptedNode(t, args)
+		withRestartNode(t, args, func(s *server) {
+			switch step {
+			case "detach":
+				checkReplacedIndexes(t, s, first, other)
+			case "fork":
+				checkRestartIndexes(t, s, first, blockDetached)
+				checkRestartIndexes(t, s, other, blockDetached)
+			case "attach":
+				checkReplacedIndexes(t, s, other, first)
+			}
+			// Normal delivery of the stored higher-work block must
+			// finish the switch without a second manual command.
+			need, err := s.chain.NeedsBlock(tip.Hash())
+			require.NoError(t, err)
+			require.True(t, need)
+			orphan, err := s.syncManager.ProcessBlock(tip, blockchain.BFNone)
+			require.NoError(t, err)
+			require.False(t, orphan)
+			require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+			checkReplacedIndexes(t, s, other, first)
+			checkRestartIndexes(t, s, tip, blockActive)
+		})
+		require.Equal(t, replacement, readRestartLedger(t))
 	}
 }
