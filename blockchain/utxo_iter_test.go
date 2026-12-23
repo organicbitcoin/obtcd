@@ -31,9 +31,10 @@ func TestDBSnapshotHelpers(t *testing.T) {
 		if _, err := meta.CreateBucket(heightIndexBucketName); err != nil {
 			return err
 		}
-		var heightKey [4]byte
-		byteOrder.PutUint32(heightKey[:], uint32(height))
-		if err := meta.Bucket(heightIndexBucketName).Put(heightKey[:], bestHash[:]); err != nil {
+		if _, err := meta.CreateBucket(hashIndexBucketName); err != nil {
+			return err
+		}
+		if err := dbPutBlockIndex(dbTx, &bestHash, height); err != nil {
 			return err
 		}
 		if err := meta.Put(chainStateKeyName, serializeBestChainState(bestChainState{

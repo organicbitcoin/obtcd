@@ -43,7 +43,7 @@ func shadowFixture(t *testing.T, mutate func(database.Tx) error) *config {
 }
 
 func TestShadowSourceCheckpoint(t *testing.T) {
-	for _, tc := range []string{"missing", "stale", "malformed", "migrating", "future", "no table"} {
+	for _, tc := range []string{"missing", "stale", "malformed", "migrating", "future", "no table", "no reverse mapping"} {
 		t.Run(tc, func(t *testing.T) {
 			cfg := shadowFixture(t, func(tx database.Tx) error {
 				key := []byte("utxostateconsistency")
@@ -54,6 +54,8 @@ func TestShadowSourceCheckpoint(t *testing.T) {
 					return tx.Metadata().Put([]byte("utxosetversion"), []byte{3, 0, 0, 0})
 				case "no table":
 					return tx.Metadata().DeleteBucket([]byte("utxosetv2"))
+				case "no reverse mapping":
+					return tx.Metadata().DeleteBucket([]byte("hashidx"))
 				case "missing":
 					return tx.Metadata().Delete(key)
 				case "stale":

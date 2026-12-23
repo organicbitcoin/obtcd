@@ -307,18 +307,24 @@ func TestDirectExportInterruptedMigration(t *testing.T) {
 	data := utxoPathFor(cfg.OutDir, 103, cfg.ForkHash)
 	report := manifestPathFor(cfg.OutDir, 103, cfg.ForkHash)
 	before, manifest := readExportFile(t, data), readExportFile(t, report)
-	setVersion := func(version byte) {
+	setSource := func(version, height byte) {
 		t.Helper()
 		db, err := database.Open(cfg.DBType, path, chaincfg.RegressionNetParams.Net)
 		require.NoError(t, err)
 		require.NoError(t, db.Update(func(tx database.Tx) error {
+			reverse := tx.Metadata().Bucket([]byte("hashidx"))
+			if err := reverse.Put(hashes[103][:], []byte{height, 0, 0, 0}); err != nil {
+				return err
+			}
 			return tx.Metadata().Put([]byte("utxosetversion"), []byte{version, 0, 0, 0})
 		}))
 		require.NoError(t, db.Close())
 	}
 	cfg.StartHeight = 146
-	for _, version := range []byte{1, 3} {
-		setVersion(version)
+	for _, state := range []struct{ version, height byte }{
+		{1, 103}, {3, 103}, {2, 102},
+	} {
+		setSource(state.version, state.height)
 		for _, allowStale := range []bool{false, true} {
 			cfg.AllowStaleUTXO = allowStale
 			require.Error(t, run(cfg))
@@ -329,7 +335,7 @@ func TestDirectExportInterruptedMigration(t *testing.T) {
 			require.Len(t, items, 2)
 		}
 	}
-	setVersion(2)
+	setSource(2, 103)
 	require.NoError(t, run(cfg))
 	require.NotEqual(t, before, readExportFile(t, data))
 }

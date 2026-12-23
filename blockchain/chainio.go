@@ -1044,6 +1044,26 @@ func dbFetchHashByHeight(dbTx database.Tx, height int32) (*chainhash.Hash, error
 	return &hash, nil
 }
 
+// dbFetchIndexedHash checks both directions before an offline reader
+// relies on a height. The forward row alone can survive a partial restore.
+func dbFetchIndexedHash(tx database.Tx, height int32) (*chainhash.Hash, error) {
+	hash, err := dbFetchHashByHeight(tx, height)
+	if err != nil {
+		return nil, err
+	}
+	back, err := dbFetchHeightByHash(tx, hash)
+	if IsNotInMainChainErr(err) {
+		return nil, corruptBlockIndex("missing height for active block %s at %d", hash, height)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if back != height {
+		return nil, corruptBlockIndex("active block %s at height %d maps back to %d", hash, height, back)
+	}
+	return hash, nil
+}
+
 // -----------------------------------------------------------------------------
 // The best chain state consists of the best block hash and height, the total
 // number of transactions up to and including those in the best block, and the
@@ -1284,21 +1304,14 @@ func (b *BlockChain) createChainState(interrupt <-chan struct{}) error {
 // checkBestMappings verifies the two directions of the main chain index
 // before startup publishes the tip or converts legacy block locations.
 func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
-	indexedHeight, err := dbFetchHeightByHash(dbTx, &hash)
-	if IsNotInMainChainErr(err) {
-		return corruptBlockIndex("missing height for best block %s", hash)
-	}
-	if err != nil {
-		return fmt.Errorf("read best block height: %w", err)
-	}
-	indexedHash, err := dbFetchHashByHeight(dbTx, height)
+	indexedHash, err := dbFetchIndexedHash(dbTx, height)
 	if IsNotInMainChainErr(err) {
 		return corruptBlockIndex("missing hash for best block at height %d", height)
 	}
 	if err != nil {
 		return fmt.Errorf("read best block hash: %w", err)
 	}
-	if indexedHeight != height || *indexedHash != hash {
+	if *indexedHash != hash {
 		return corruptBlockIndex("best block mappings disagree at height %d", height)
 	}
 	return nil
@@ -1576,7 +1589,7 @@ func dbFetchHeaderByHash(dbTx database.Tx, hash *chainhash.Hash) (*wire.BlockHea
 // dbFetchHeaderByHeight uses an existing database transaction to retrieve the
 // block header for the provided height.
 func dbFetchHeaderByHeight(dbTx database.Tx, height int32) (*wire.BlockHeader, error) {
-	hash, err := dbFetchHashByHeight(dbTx, height)
+	hash, err := dbFetchIndexedHash(dbTx, height)
 	if err != nil {
 		return nil, err
 	}

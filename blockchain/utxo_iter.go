@@ -169,7 +169,7 @@ func VerifyForkAnchor(db database.DB, height int32, expected chainhash.Hash, fir
 		if snapshot.Height < height {
 			return fmt.Errorf("database height %d is below fork anchor %d", snapshot.Height, height)
 		}
-		anchor, err := dbFetchHashByHeight(tx, height)
+		anchor, err := dbFetchIndexedHash(tx, height)
 		if err != nil {
 			return fmt.Errorf("read fork anchor: %w", err)
 		}
@@ -191,7 +191,7 @@ func VerifyForkAnchor(db database.DB, height int32, expected chainhash.Hash, fir
 			}
 			tip = first.BlockHash()
 			if snapshot.Height > height+1 {
-				indexed, err := dbFetchHashByHeight(tx, snapshot.Height)
+				indexed, err := dbFetchIndexedHash(tx, snapshot.Height)
 				if err != nil {
 					return fmt.Errorf("read tip at height %d: %w", snapshot.Height, err)
 				}
@@ -206,12 +206,12 @@ func VerifyForkAnchor(db database.DB, height int32, expected chainhash.Hash, fir
 }
 
 // HashByHeightFromDB returns the main-chain block hash at the provided height
-// directly from the database height index.
+// after checking both directions of the database index.
 func HashByHeightFromDB(db database.DB, height int32) (*chainhash.Hash, error) {
 	var hash *chainhash.Hash
 	err := db.View(func(dbTx database.Tx) error {
 		var err error
-		hash, err = dbFetchHashByHeight(dbTx, height)
+		hash, err = dbFetchIndexedHash(dbTx, height)
 		return err
 	})
 	if err != nil {
