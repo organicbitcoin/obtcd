@@ -1272,6 +1272,9 @@ func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan str
 	params := s.cfg.ChainParams
 	snapshot, err := s.cfg.Chain.ChainInfo()
 	if err != nil {
+		if database.IsStorageError(err) {
+			return nil, rpcDatabaseError(err, "Could not read chain information")
+		}
 		return nil, internalRPCError(err.Error(), "Failed to obtain deployment status")
 	}
 	chainSnapshot := snapshot.Best
@@ -1284,7 +1287,8 @@ func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan str
 		ChainWork:     fmt.Sprintf("%064x", snapshot.WorkSum),
 		Difficulty:    getDifficultyRatio(chainSnapshot.Bits, params),
 		MedianTime:    chainSnapshot.MedianTime.Unix(),
-		Pruned:        cfg.Prune != 0,
+		Pruned:        snapshot.Pruned,
+		PruneHeight:   snapshot.PruneHeight,
 		SoftForks: &btcjson.SoftForks{
 			Bip9SoftForks: make(map[string]*btcjson.Bip9SoftForkDescription),
 		},

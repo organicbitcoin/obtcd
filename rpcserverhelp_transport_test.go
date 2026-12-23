@@ -132,6 +132,11 @@ func TestHelpChainInfoMatchesReply(t *testing.T) {
 	server := newPreviewRPC(t, 2, 1)
 	reply, err := handleGetBlockChainInfo(server, nil, nil)
 	require.NoError(t, err)
+	checkChainInfoHelp(t, reply.(*btcjson.GetBlockChainInfoResult))
+}
+
+func checkChainInfoHelp(t *testing.T, reply *btcjson.GetBlockChainInfoResult) {
+	t.Helper()
 	raw, err := json.Marshal(reply)
 	require.NoError(t, err)
 	var fields map[string]json.RawMessage
@@ -142,6 +147,9 @@ func TestHelpChainInfoMatchesReply(t *testing.T) {
 	// Result keys at depth one have one leading space.
 	var documented []string
 	for _, match := range regexp.MustCompile(`(?m)^ "([^"]+)":`).FindAllStringSubmatch(help, -1) {
+		if !reply.Pruned && match[1] == "pruneheight" {
+			continue
+		}
 		documented = append(documented, match[1])
 	}
 	var returned []string

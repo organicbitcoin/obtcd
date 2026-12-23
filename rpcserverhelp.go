@@ -181,6 +181,7 @@ var helpDescsEnUS = map[string]string{
 	"getblockchaininforesult-difficulty":            "The current chain difficulty",
 	"getblockchaininforesult-mediantime":            "Median time at the best block",
 	"getblockchaininforesult-pruned":                "Whether block pruning is enabled",
+	"getblockchaininforesult-pruneheight":           "Lowest height with continuous block data through the tip, present only when pruning is enabled. Zero means all blocks are retained.",
 	"getblockchaininforesult-softforks":             "Activation status by deployment name",
 	"getblockchaininforesult-softforks--key":        "deployment",
 	"getblockchaininforesult-softforks--value":      `{"type":"buried","height":n,"active":true|false}`,
@@ -815,6 +816,7 @@ type getBlockChainInfoResult struct {
 	Difficulty    float64                                     `json:"difficulty"`
 	MedianTime    int64                                       `json:"mediantime"`
 	Pruned        bool                                        `json:"pruned"`
+	PruneHeight   int32                                       `json:"pruneheight,omitempty"`
 	SoftForks     map[string]*btcjson.UnifiedSoftFork         `json:"softforks"`
 	Bip9SoftForks map[string]*btcjson.Bip9SoftForkDescription `json:"bip9_softforks"`
 }

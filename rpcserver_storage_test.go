@@ -414,3 +414,19 @@ func TestRPCStorageFailureBeforeStop(t *testing.T) {
 	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
 	require.ErrorIs(t, s.waitForRequests(), syscall.ENOSPC)
 }
+
+func TestRPCPruneReadRetry(t *testing.T) {
+	db := &failNextViewDB{DB: startupDB(t), cause: database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary prune read failure"}}
+	cfg.Prune = 1536
+	s := startBranchServer(t, db)
+	db.fail.Store(true)
+	info, err := handleGetBlockChainInfo(s.rpcServer, nil, nil)
+	require.Nil(t, info)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.False(t, db.fail.Load())
+	info, err = handleGetBlockChainInfo(s.rpcServer, nil, nil)
+	require.NoError(t, err)
+	status := info.(*btcjson.GetBlockChainInfoResult)
+	require.True(t, status.Pruned)
+	require.Zero(t, status.PruneHeight)
+}

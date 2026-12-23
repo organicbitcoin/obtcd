@@ -570,6 +570,17 @@ func TestNodeCheckpointReindex(t *testing.T) {
 // An explicit rebuild has the UTXO checkpoint but no early block bodies.
 func TestNodePrunedExpiryRestart(t *testing.T) {
 	const fileSize = 8192
+	checkHistory := func(s *server, first int32) {
+		t.Helper()
+		rpc := &rpcServer{cfg: rpcserverConfig{Chain: s.chain, ChainParams: s.chainParams}}
+		got, err := handleGetBlockChainInfo(rpc, nil, nil)
+		require.NoError(t, err)
+		info := got.(*btcjson.GetBlockChainInfoResult)
+		require.True(t, info.Pruned)
+		require.Equal(t, first, info.PruneHeight)
+		require.Equal(t, s.chain.BestSnapshot().Hash.String(), info.BestBlockHash)
+		checkChainInfoHelp(t, info)
+	}
 	base := append(restartMiningArgs(t), "--expiryindex")
 	args := append(slices.Clone(base), "--prune=1536")
 	var old, tip *btcutil.Block
@@ -580,6 +591,7 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 			old = generateRestartBlocks(t, s, 145)
 			tip = generateRestartBlocks(t, s, 145)
 		})
+		checkHistory(s, 0)
 		want = restartExpiryState(t, s)
 	})
 	withRestartDB(t, func(db database.DB) {
@@ -602,6 +614,7 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 	require.ErrorContains(t, requireNodeStartupError(t, append(slices.Clone(args), "--nocfilters")), "--dropcfindex")
 	withRestartNode(t, append(slices.Clone(args), "--reindex-expiry"), func(s *server) {
 		require.Equal(t, want, restartExpiryState(t, s))
+		checkHistory(s, firstHeight)
 		rpc := &rpcServer{cfg: rpcserverConfig{DB: s.db, Chain: s.chain}}
 		raw := 0
 		_, err := handleGetBlock(rpc, btcjson.NewGetBlockCmd(old.Hash().String(), &raw), nil)
@@ -639,7 +652,9 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, s.chain.InvalidateBlock(next))
 		require.Equal(t, firstHeight, s.chain.BestSnapshot().Height)
+		checkHistory(s, firstHeight)
 		require.NoError(t, s.chain.ReconsiderBlock(next))
+		checkHistory(s, firstHeight)
 		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
 		require.Equal(t, want, restartExpiryState(t, s))
 	})
