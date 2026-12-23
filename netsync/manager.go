@@ -1779,8 +1779,16 @@ out:
 			// A queued request and a fatal storage notification can
 			// both be ready. Do not start new work in that case.
 			if err := sm.reacceptError(); err != nil {
-				cancelQueued(m)
 				sm.stopErr = err
+			} else {
+				select {
+				case <-orphanFailures:
+					sm.checkOrphanFailures()
+				default:
+				}
+			}
+			if sm.stopErr != nil {
+				cancelQueued(m)
 				break
 			}
 			switch msg := m.(type) {
@@ -1831,12 +1839,20 @@ out:
 				// The queue is buffered. Confirm exclusive access only
 				// after handling all messages ahead of this pause.
 				close(msg.paused)
-				select {
-				case <-msg.unpause:
-				case <-sm.reacceptFailed:
-					sm.stopErr = sm.reacceptErr
-				case <-sm.quit:
-					break out
+				// Local submissions can still promote orphans. Record
+				// transient failures without resuming queued work.
+			paused:
+				for sm.stopErr == nil {
+					select {
+					case <-msg.unpause:
+						break paused
+					case <-sm.reacceptFailed:
+						sm.stopErr = sm.reacceptErr
+					case <-orphanFailures:
+						sm.checkOrphanFailures()
+					case <-sm.quit:
+						break out
+					}
 				}
 
 			default:

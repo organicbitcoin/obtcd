@@ -151,6 +151,7 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 		"parent", "local", "confirmed", "already-arrived", "source-left",
 		"fatal", "combined", "combined fatal", "interrupted",
 		"stop", "fatal stop", "fatal flush", "fatal sample", "fatal block", "fatal idle",
+		"fatal pause", "fatal queue", "transient pause",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			sm, db := inventoryLookupManager(t)
@@ -210,23 +211,30 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 				require.NoError(t, msg.AddTransaction(sm.chainParams.GenesisBlock.Transactions[0]))
 				require.NoError(t, msg.AddTransaction(parent.MsgTx()))
 				sm.handleBlockchainNotification(&blockchain.Notification{Type: blockchain.NTBlockConnected, Data: btcutil.NewBlock(msg)})
-			case "stop", "fatal stop", "fatal flush", "fatal sample", "fatal block", "fatal idle":
+			case "stop", "fatal stop", "fatal flush", "fatal sample", "fatal block", "fatal idle",
+				"fatal pause", "fatal queue", "transient pause":
 				// Local acceptance can release a child while the sync
 				// handler is idle, or just as the node shuts down.
 				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable child UTXO"}
-				if mode != "stop" {
+				if mode != "stop" && mode != "transient pause" {
 					failure = cause
 				}
+				var resume chan<- struct{}
 				switch mode {
 				case "fatal idle":
 					sm.Start()
 					require.True(t, sm.IsCurrent())
-				case "stop", "fatal stop", "fatal flush":
+				case "stop", "fatal stop", "fatal flush", "fatal pause", "transient pause":
 					if mode == "fatal flush" {
 						db.failAfterStore = sm.chainParams.GenesisHash
 					}
 					sm.Start()
-					defer close(sm.Pause())
+					resume = sm.Pause()
+					defer func() {
+						if resume != nil {
+							close(resume)
+						}
+					}()
 				}
 				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
 				require.NoError(t, err)
@@ -243,15 +251,40 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 					require.False(t, orphan)
 					require.True(t, connected)
 					require.ErrorIs(t, sm.stopErr, cause)
-				case "fatal idle":
+				case "fatal queue", "transient pause":
+					reply := make(chan processBlockResponse, 1)
+					sm.enqueue(processBlockMsg{
+						block: btcutil.NewBlock(sm.chainParams.GenesisBlock.Copy()),
+						reply: reply,
+					})
+					if mode == "fatal queue" {
+						sm.Start()
+					} else {
+						require.Empty(t, reply)
+						close(resume)
+						resume = nil
+					}
+					select {
+					case result := <-reply:
+						if mode == "fatal queue" {
+							require.ErrorIs(t, result.err, ErrShutdown)
+						} else {
+							var rule blockchain.RuleError
+							require.ErrorAs(t, result.err, &rule)
+							require.Equal(t, blockchain.ErrDuplicateBlock, rule.ErrorCode)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("queued block was not acknowledged")
+					}
+				case "fatal idle", "fatal pause":
 					select {
 					case <-sm.StorageFailed():
 					case <-time.After(5 * time.Second):
-						t.Fatal("idle handler waiting for the next stall sample")
+						t.Fatal("handler did not report the orphan storage failure")
 					}
 				}
 				err = sm.Stop()
-				if mode == "stop" {
+				if mode == "stop" || mode == "transient pause" {
 					require.NoError(t, err)
 				} else {
 					require.ErrorIs(t, err, cause)
