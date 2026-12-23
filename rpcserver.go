@@ -3455,9 +3455,13 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 		}
 	}
 
+	if err := s.storageFailure(); err != nil {
+		return nil, rpcDatabaseError(err, "Could not process submitted transaction")
+	}
 	// Use 0 for the tag to represent local node.
 	acceptedTxs, err := s.cfg.TxMemPool.ProcessTransaction(tx, false, false, 0)
 	if err != nil {
+		s.recordStorageFailure(err)
 		var ruleErr mempool.RuleError
 		if failure := rpcSubmissionError(err, "Could not process submitted transaction", &ruleErr); failure != nil {
 			return nil, failure

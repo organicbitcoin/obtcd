@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -353,4 +354,63 @@ func TestRPCBranchStorageRetry(t *testing.T) {
 		require.Nil(t, got)
 		require.Equal(t, change.want, s.chain.BestSnapshot().Hash)
 	}
+}
+
+type failNextViewDB struct {
+	database.DB
+	fail  atomic.Bool
+	cause error
+}
+
+func (db *failNextViewDB) View(fn func(database.Tx) error) error {
+	if db.fail.CompareAndSwap(true, false) {
+		return db.cause
+	}
+	return db.DB.View(fn)
+}
+
+// A local submission loads transaction inputs without passing through
+// the sync manager. Distinguish temporary errors from storage loss.
+func TestRPCTransactionStorageShutdown(t *testing.T) {
+	db := &failNextViewDB{DB: startupDB(t), cause: database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable UTXO"}}
+	cfg.RelayNonStd = true
+	s, _, wait := runStorageTestNode(t, db)
+	block := generateRestartBlocks(t, s, 1)
+	tx := wire.NewMsgTx(1)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *block.Transactions()[0].Hash()}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_TRUE}))
+	tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
+	raw, err := messageToHex(tx)
+	require.NoError(t, err)
+	require.NoError(t, s.chain.FlushUtxoCache(blockchain.FlushRequired))
+	cmd := &btcjson.SendRawTransactionCmd{HexTx: raw}
+	db.fail.Store(true)
+	got, err := handleSendRawTransaction(s.rpcServer, cmd, nil)
+	require.Nil(t, got)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.False(t, db.fail.Load())
+	require.ErrorIs(t, wait(), db.cause)
+	require.True(t, s.txMemPool.IsEmpty())
+
+	// A second handler that was already queued must not submit once
+	// a terminal error has been reported.
+	db.fail.Store(true)
+	got, err = handleSendRawTransaction(s.rpcServer, cmd, nil)
+	require.Nil(t, got)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.True(t, db.fail.Load())
+}
+
+func TestRPCStorageFailureBeforeStop(t *testing.T) {
+	s := &rpcServer{storageFailed: make(chan struct{})}
+	s.recordStorageFailure(database.Error{ErrorCode: database.ErrDriverSpecific})
+	require.NoError(t, s.storageFailure())
+	s.recordStorageFailure(fmt.Errorf("disk full: %w", syscall.ENOSPC))
+	s.recordStorageFailure(syscall.EDQUOT)
+	err := s.changeBranch(nil, func(*chainhash.Hash) error {
+		t.Fatal("attempted another write after storage failure")
+		return nil
+	})
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.ErrorIs(t, s.waitForRequests(), syscall.ENOSPC)
 }
