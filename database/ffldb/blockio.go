@@ -679,9 +679,9 @@ func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32)
 
 // checkActiveFile verifies an already open writer. The first open checks
 // the committed length, but an open descriptor can outlive a file restore
-// or a mount change. A successful WriteAt or Sync on that descriptor would
-// then advance the index past the available bytes. Hold both cursor locks.
-func (s *blockStore) checkActiveFile() error {
+// or a mount change. The minimum is the length that must survive the
+// current operation, including a rollback. Hold both cursor locks.
+func (s *blockStore) checkActiveFile(minimum uint32) error {
 	wc := s.writeCursor
 	file, ok := wc.curFile.file.(*os.File)
 	if !ok {
@@ -696,8 +696,8 @@ func (s *blockStore) checkActiveFile() error {
 	if err != nil && !os.IsNotExist(err) {
 		return makeDbErr(database.ErrDriverSpecific, "stat active block path", err)
 	}
-	if err != nil || !os.SameFile(opened, current) || current.Size() < int64(wc.curOffset) {
-		desc := fmt.Sprintf("active block file %d changed at offset %d", wc.curFileNum, wc.curOffset)
+	if err != nil || !os.SameFile(opened, current) || current.Size() < int64(minimum) {
+		desc := fmt.Sprintf("active block file %d changed at offset %d", wc.curFileNum, minimum)
 		return makeDbErr(database.ErrCorruption, desc, err)
 	}
 	return nil
@@ -722,7 +722,7 @@ func (s *blockStore) syncBlocks() error {
 	if wc.curFile.file == nil {
 		return nil
 	}
-	if err := s.checkActiveFile(); err != nil {
+	if err := s.checkActiveFile(wc.curOffset); err != nil {
 		return err
 	}
 
@@ -793,6 +793,11 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) erro
 			return fmt.Errorf("open block file %d: %w", wc.curFileNum, err)
 		}
 		wc.curFile.file = file
+	}
+	// A partial write may have lost its tail. Check only the prefix
+	// that must survive before Truncate can extend it with zeroes.
+	if err := s.checkActiveFile(oldBlockOffset); err != nil {
+		return err
 	}
 	if err := wc.curFile.file.Truncate(int64(oldBlockOffset)); err != nil {
 		return fmt.Errorf("truncate block file %d: %w", wc.curFileNum, err)

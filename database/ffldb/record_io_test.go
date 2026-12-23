@@ -453,3 +453,43 @@ func TestFlatFileActiveWriter(t *testing.T) {
 		})
 	}
 }
+
+// A failed write may leave fewer bytes than the logical write cursor.
+// Losing uncommitted bytes is harmless. Truncate must never extend an
+// already short committed prefix and make later recovery appear safe.
+func TestFlatFileRollbackPrefix(t *testing.T) {
+	for _, delta := range []int64{-1, 0, 1} {
+		t.Run(fmt.Sprintf("offset%+d", delta), func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			store := f.db.store
+			store.maxBlockFileSize = maxBlockFileSize
+			wc := store.writeCursor
+			n, start := wc.curFileNum, wc.curOffset
+			path := blockFilePath(f.path, n)
+			saved, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Len(t, saved, int(start))
+			raw, err := f.blocks[0].Bytes()
+			require.NoError(t, err)
+			_, err = store.writeBlock(raw)
+			require.NoError(t, err)
+			require.Greater(t, wc.curOffset, start)
+			require.NoError(t, os.Truncate(path, int64(start)+delta))
+			rollbackErr := store.handleRollback(n, start)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			if delta < 0 {
+				require.NoError(t, os.WriteFile(path, saved, 0600))
+				require.True(t, database.IsCorruption(rollbackErr), "rollback returned %v", rollbackErr)
+				require.Equal(t, saved[:start-1], data)
+			} else {
+				require.NoError(t, rollbackErr)
+				require.Equal(t, saved, data)
+			}
+			require.Equal(t, start, wc.curOffset)
+			require.Equal(t, n, wc.curFileNum)
+			f.reopen(t)
+			f.checkCurrent(t, false)
+		})
+	}
+}

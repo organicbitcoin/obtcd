@@ -1835,7 +1835,7 @@ func (tx *transaction) writePendingAndCommit() error {
 	var checkErr error
 	if len(tx.pendingBlockData) != 0 {
 		wc.curFile.RLock()
-		checkErr = tx.db.store.checkActiveFile()
+		checkErr = tx.db.store.checkActiveFile(wc.curOffset)
 		wc.curFile.RUnlock()
 	}
 	wc.RUnlock()
