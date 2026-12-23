@@ -124,3 +124,76 @@ func TestAddressHistoryDuringConfirmation(t *testing.T) {
 	require.NoError(t, err)
 	check(false)
 }
+
+func TestTransactionQueriesDuringBranchChange(t *testing.T) {
+	s, block, addr := indexedConfirmation(t)
+	pending := btcutil.NewTx(block.Transactions[1])
+	processExpiryBlock(t, s, block, true)
+	s.cfg.TxMemPool.RemoveTransaction(pending, false)
+	hash := block.BlockHash()
+	db := &rescanViewDB{DB: s.cfg.DB}
+	s.cfg.DB, s.cfg.TxIndex = db, indexers.NewTxIndex(db)
+	for _, v := range []int{0, 1} {
+		get := btcjson.NewGetRawTransactionCmd(pending.Hash().String(), &v)
+		search := &btcjson.SearchRawTransactionsCmd{Address: addr.EncodeAddress(), Verbose: &v}
+		for _, q := range []struct {
+			name string
+			call func(<-chan struct{}) (interface{}, error)
+		}{
+			{"transaction", func(stop <-chan struct{}) (interface{}, error) { return handleGetRawTransaction(s, get, stop) }},
+			{"address", func(stop <-chan struct{}) (interface{}, error) { return handleSearchRawTransactions(s, search, stop) }},
+		} {
+			t.Run(q.name, func(t *testing.T) {
+				require.NoError(t, s.cfg.Chain.ReconsiderBlock(&hash))
+				want, err := q.call(nil)
+				require.NoError(t, err)
+				require.NotNil(t, want)
+				// The branch changes after loading the region, before reading
+				// confirmation counts or the next index snapshot.
+				db.after = func() { require.NoError(t, s.cfg.Chain.InvalidateBlock(&hash)) }
+				got, err := q.call(nil)
+				require.Nil(t, got)
+				requireQueryCode(t, err, btcjson.ErrRPCNoTxInfo)
+				db.after = func() { require.NoError(t, s.cfg.Chain.ReconsiderBlock(&hash)) }
+				got, err = q.call(nil)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+
+				// A tip change must not turn a failed read into a clean miss.
+				storage := db.DB
+				db.DB = failedFilterView{storage}
+				db.after = func() { require.NoError(t, s.cfg.Chain.InvalidateBlock(&hash)) }
+				got, err = q.call(nil)
+				db.DB = storage
+				require.Nil(t, got)
+				requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+				require.NoError(t, s.cfg.Chain.ReconsiderBlock(&hash))
+
+				// Keep alternating between the two views until the retry bound.
+				changes := 0
+				var flip func()
+				flip = func() {
+					changes++
+					if changes%2 == 1 {
+						require.NoError(t, s.cfg.Chain.InvalidateBlock(&hash))
+					} else {
+						require.NoError(t, s.cfg.Chain.ReconsiderBlock(&hash))
+					}
+					db.after = flip
+				}
+				db.after = flip
+				got, err = q.call(nil)
+				require.Nil(t, got)
+				requireQueryCode(t, err, btcjson.ErrRPCInternal.Code)
+				require.Equal(t, maxRPCTipAttempts, changes)
+				db.after = nil
+				require.NoError(t, s.cfg.Chain.ReconsiderBlock(&hash))
+				stop := make(chan struct{})
+				db.after = func() { close(stop) }
+				got, err = q.call(stop)
+				require.Nil(t, got)
+				require.ErrorIs(t, err, ErrClientQuit)
+			})
+		}
+	}
+}

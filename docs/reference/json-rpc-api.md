@@ -67,6 +67,18 @@ query after recovery. Avoid caching the response as a missing record.
 | `getrawtransaction`, `searchrawtransactions` | Transaction data or the usual no-match response | An unreadable index or a missing block referenced by an index returns `-20`. |
 | `rescanblocks` | Matches for the requested blocks | Retry the full request after a failed read. The filter keeps its state from before the request. |
 
+While a newly confirmed transaction is still leaving the mempool,
+`gettxout` uses its confirmed output and `getrawtransaction` uses its
+indexed block when the transaction index is enabled. A pending spend
+still hides an output from `gettxout` with `includemempool=true`.
+`searchrawtransactions` counts the transaction once when applying
+`skip` and `count` in either direction. Separate page requests can
+observe different blocks or new mempool transactions.
+
+These queries retry when the chain changes between reads. If all three
+attempts encounter a tip change, the response reports a retryable
+internal error. Repeat the query after the tip settles.
+
 For `submitblock`, `sendrawtransaction` and `testmempoolaccept`, code
 `-20` indicates a local storage failure. Other processing failures can
 return `-25`, including an interruption reported alongside a rule check.

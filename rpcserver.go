@@ -2726,6 +2726,38 @@ func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chai
 	return nil, nil, rpcNoTxInfoError(hash)
 }
 
+// transactionQuery retries across block changes. The index snapshot,
+// pool lookup and confirmation counts must describe the same chain.
+// A miss can become a hit on the new branch. Preserve database failures.
+func (s *rpcServer) transactionQuery(closeChan <-chan struct{},
+	read func() (interface{}, error)) (interface{}, error) {
+
+	chain := s.cfg.Chain
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		var best *blockchain.BestState
+		if chain != nil {
+			best = chain.BestSnapshot()
+		}
+		result, err := read()
+		if err != nil {
+			var rpcErr *btcjson.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != btcjson.ErrRPCNoTxInfo {
+				return nil, err
+			}
+		}
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		if chain == nil || chain.IsBestSnapshot(best) {
+			return result, err
+		}
+	}
+	return nil, internalRPCError("Chain tip changed while reading transactions, retry", "")
+}
+
 // handleGetRawTransaction implements the getrawtransaction command.
 func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.GetRawTransactionCmd)
@@ -2741,6 +2773,12 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 		verbose = *c.Verbose != 0
 	}
 
+	return s.transactionQuery(closeChan, func() (interface{}, error) {
+		return rawTransactionResult(s, txHash, verbose)
+	})
+}
+
+func rawTransactionResult(s *rpcServer, txHash *chainhash.Hash, verbose bool) (interface{}, error) {
 	tx, blkHash, err := fetchRPCTransaction(s, txHash)
 	if err != nil {
 		return nil, err
@@ -3173,6 +3211,14 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 
 // handleSearchRawTransactions implements the searchrawtransactions command.
 func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
+	return s.transactionQuery(closeChan, func() (interface{}, error) {
+		return searchRawTransactions(s, cmd.(*btcjson.SearchRawTransactionsCmd), closeChan)
+	})
+}
+
+func searchRawTransactions(s *rpcServer, c *btcjson.SearchRawTransactionsCmd,
+	closeChan <-chan struct{}) (interface{}, error) {
+
 	// Respond with an error if the address index is not enabled.
 	addrIndex := s.cfg.AddrIndex
 	if addrIndex == nil {
@@ -3184,7 +3230,6 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 
 	// Override the flag for including extra previous output information in
 	// each input if needed.
-	c := cmd.(*btcjson.SearchRawTransactionsCmd)
 	vinExtra := false
 	if c.VinExtra != nil {
 		vinExtra = *c.VinExtra != 0
@@ -3310,6 +3355,9 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 	// Serialize all of the transactions to hex.
 	hexTxns := make([]string, len(addressTxns))
 	for i := range addressTxns {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		// Simply encode the raw bytes to hex when the retrieved
 		// transaction is already in serialized form.
 		rtx := &addressTxns[i]
@@ -3333,6 +3381,9 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 	// The verbose flag is set, so generate the JSON object and return it.
 	srtList := make([]btcjson.SearchRawTransactionsResult, len(addressTxns))
 	for i := range addressTxns {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		// The deserialized transaction is needed, so deserialize the
 		// retrieved transaction if it's in serialized form (which will
 		// be the case when it was lookup up from the database).
