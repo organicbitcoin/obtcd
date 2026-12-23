@@ -321,6 +321,15 @@ func TestPruneRecordRollback(t *testing.T) {
 			}
 			check := func(pruned bool) {
 				t.Helper()
+				chain.pruneTarget = fileSize
+				info, err := chain.ChainInfo()
+				require.NoError(t, err)
+				require.True(t, info.Pruned)
+				if pruned {
+					require.Equal(t, child.Height(), info.PruneHeight)
+				} else {
+					require.Zero(t, info.PruneHeight)
+				}
 				checkSpendRecords(t, chain, parent, child, pruned)
 				checkpoint := parent.Hash()
 				if pruned {

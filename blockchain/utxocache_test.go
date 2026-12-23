@@ -758,11 +758,7 @@ func TestFlushNeededAfterPrune(t *testing.T) {
 
 	for _, test := range tests {
 		chain.utxoCache.lastFlushHash = test.lastFlushHash
-		got, err := chain.flushNeededAfterPrune(test.delHashes)
-		if err != nil {
-			t.Fatal(err)
-		}
-
+		got, _ := chain.pruneEffects(test.delHashes)
 		if got != test.expected {
 			t.Fatalf("for test %s, expected need flush to return %v but got %v",
 				test.name, test.expected, got)
@@ -861,6 +857,9 @@ func TestFlushOnPrune(t *testing.T) {
 
 	db := &pruneTestDB{DB: chain.db, deleted: make(map[chainhash.Hash]bool)}
 	chain.db = db
+	info, err := chain.ChainInfo()
+	require.NoError(t, err)
+	require.Zero(t, info.PruneHeight)
 	ffldb.TstRunWithMaxBlockFileSize(db.DB, maxBlockFileSize, syncBlocks)
 	require.Equal(t, *blocks[len(blocks)-1].Hash(), chain.BestSnapshot().Hash)
 	require.True(t, db.deleted[*staleBlock.Hash()])
@@ -930,6 +929,9 @@ func TestFlushOnPrune(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Positive(t, firstRetained)
+	info, err = chain.ChainInfo()
+	require.NoError(t, err)
+	require.EqualValues(t, firstRetained, info.PruneHeight)
 	require.Equal(t, firstRetained+1, len(db.deleted)) // Includes the stale block.
 	// Offline fork checks must still see the active headers on both
 	// sides of a prune boundary, even with a pruned sibling at height 1.

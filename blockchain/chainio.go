@@ -1689,3 +1689,56 @@ func (b *BlockChain) BlockByHash(hash *chainhash.Hash) (*btcutil.Block, error) {
 	})
 	return block, err
 }
+
+// loadPruneHeight walks retained ancestors once on the first status
+// query. Read the tip and block locations in the same DB snapshot, without
+// holding the chain lock over a potentially long scan. Parent links are
+// immutable. Later prunes update the height as part of block connection.
+func (b *BlockChain) loadPruneHeight() error {
+	b.pruneLookup.Lock()
+	defer b.pruneLookup.Unlock()
+	if b.pruneLoaded {
+		return nil
+	}
+
+	var first int32
+	err := b.db.View(func(tx database.Tx) error {
+		pruned, err := tx.BeenPruned()
+		if err != nil || !pruned {
+			return err
+		}
+		best, err := bestSnapshotInTx(tx)
+		if err != nil {
+			return err
+		}
+		tip := b.index.LookupNode(&best.Hash)
+		if tip == nil || tip.height != best.Height {
+			return database.Error{ErrorCode: database.ErrCorruption, Description: "missing prune tip in block index"}
+		}
+		for node := tip; node != nil; node = node.parent {
+			present, err := tx.HasBlock(&node.hash)
+			if err != nil {
+				return err
+			}
+			if !present {
+				if node == tip {
+					return database.Error{ErrorCode: database.ErrCorruption, Description: "missing best block in pruned database"}
+				}
+				first = node.height + 1
+				break
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// Disconnects require a retained parent. A concurrent prune can
+	// advance this boundary while the read transaction is open.
+	b.chainLock.Lock()
+	b.pruneHeight = max(b.pruneHeight, first)
+	b.chainLock.Unlock()
+	b.pruneLoaded = true
+	return nil
+}

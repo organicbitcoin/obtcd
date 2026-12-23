@@ -123,6 +123,9 @@ type BlockChain struct {
 	// pruneTarget is the size in bytes the database targets for when the node
 	// is pruned.
 	pruneTarget uint64
+	pruneHeight int32 // lowest block of the contiguous retained chain
+	pruneLookup sync.Mutex
+	pruneLoaded bool // guarded by pruneLookup
 
 	// These fields are related to the memory block index.  They both have
 	// their own locks, however they are often also protected by the chain
@@ -647,6 +650,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// A prune may need to persist both the previously committed cache
 	// and this block's private view before dropping recovery data.
 	var flushed bool
+	firstRetained := b.pruneHeight
 	commit := func(dbTx database.Tx) error {
 		if pruneTarget != 0 {
 			// When the total block size is under the prune target, prune blocks is
@@ -674,10 +678,8 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 				//
 				// NOTE: the database will never be inconsistent here as the
 				// actual blocks are not deleted until the db.Update returns.
-				needsFlush, err := b.flushNeededAfterPrune(deletedHashes)
-				if err != nil {
-					return err
-				}
+				var needsFlush bool
+				needsFlush, firstRetained = b.pruneEffects(deletedHashes)
 				if needsFlush {
 					// Since the deleted hashes are past our last
 					// flush block, flush the utxo cache now.
@@ -738,6 +740,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		return err
 	}
 
+	b.pruneHeight = firstRetained
 	if flushed {
 		b.utxoCache.finishFlush(state)
 	} else {
@@ -1388,16 +1391,26 @@ type ChainInfo struct {
 	Best        *BestState
 	WorkSum     *big.Int
 	Deployments [chaincfg.DefinedDeployments]ThresholdState
+	Pruned      bool
+	PruneHeight int32
 }
 
 // ChainInfo returns a consistent snapshot even when the best branch
 // changes at a deployment boundary.
 func (b *BlockChain) ChainInfo() (*ChainInfo, error) {
+	if b.pruneTarget != 0 {
+		if err := b.loadPruneHeight(); err != nil {
+			return nil, err
+		}
+	}
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
 
 	tip := b.bestChain.Tip()
-	info := &ChainInfo{Best: b.BestSnapshot(), WorkSum: new(big.Int).Set(tip.workSum)}
+	info := &ChainInfo{
+		Best: b.BestSnapshot(), WorkSum: new(big.Int).Set(tip.workSum),
+		Pruned: b.pruneTarget != 0, PruneHeight: b.pruneHeight,
+	}
 	for id := range info.Deployments {
 		state, err := b.deploymentState(tip, uint32(id))
 		if err != nil {

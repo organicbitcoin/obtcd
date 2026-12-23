@@ -1,0 +1,124 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package blockchain
+
+import (
+	"testing"
+
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/database/ffldb"
+	"github.com/stretchr/testify/require"
+)
+
+type pruneInfoDB struct {
+	database.DB
+	views int
+	fail  string
+	after func()
+}
+
+type pruneInfoTx struct {
+	database.Tx
+	fail string
+}
+
+func (db *pruneInfoDB) View(fn func(database.Tx) error) error {
+	db.views++
+	return db.DB.View(func(tx database.Tx) error {
+		err := fn(pruneInfoTx{tx, db.fail})
+		if after := db.after; after != nil {
+			db.after = nil
+			after()
+		}
+		return err
+	})
+}
+
+func (tx pruneInfoTx) BeenPruned() (bool, error) {
+	if tx.fail == "marker" {
+		return false, errTestIndexAbort
+	}
+	return tx.Tx.BeenPruned()
+}
+func (tx pruneInfoTx) HasBlock(hash *chainhash.Hash) (bool, error) {
+	switch tx.fail {
+	case "read":
+		return false, errTestIndexAbort
+	case "missing tip":
+		return false, nil
+	}
+	return tx.Tx.HasBlock(hash)
+}
+
+func TestPruneInfoReadRetry(t *testing.T) {
+	db, restart, chain, _, child := recordRollbackChain(t)
+	const size = 512
+	chain.pruneTarget = size
+	ffldb.TstRunWithMaxBlockFileSize(db.DB, size, func() {
+		_, _, err := chain.ProcessBlock(child, BFNone)
+		require.NoError(t, err)
+	})
+	chain = restart()
+	chain.pruneTarget = size
+	reader := &pruneInfoDB{DB: db}
+	chain.db = reader
+	for _, failure := range []string{"marker", "read", "missing tip"} {
+		reader.fail = failure
+		info, err := chain.ChainInfo()
+		require.Nil(t, info)
+		if failure == "missing tip" {
+			require.True(t, database.IsCorruption(err))
+		} else {
+			require.ErrorIs(t, err, errTestIndexAbort)
+		}
+	}
+	reader.fail = ""
+	for range 3 {
+		info, err := chain.ChainInfo()
+		require.NoError(t, err)
+		require.Equal(t, child.Height(), info.PruneHeight)
+	}
+	require.Equal(t, 4, reader.views)
+}
+
+func TestPruneInfoConcurrentCommit(t *testing.T) {
+	db, _, chain, _, child := recordRollbackChain(t)
+	const size = 512
+	chain.pruneTarget = size
+	reader := &pruneInfoDB{DB: db}
+	chain.db = reader
+	// Commit the first prune after the old snapshot has been read,
+	// while that snapshot still pins the old files.
+	reader.after = func() {
+		ffldb.TstRunWithMaxBlockFileSize(db.DB, size, func() {
+			_, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+		})
+	}
+	info, err := chain.ChainInfo()
+	require.NoError(t, err)
+	require.Equal(t, *child.Hash(), info.Best.Hash)
+	require.Equal(t, child.Height(), info.PruneHeight)
+}
+
+func TestPruneInfoSideBranch(t *testing.T) {
+	_, _, chain, parent, child := recordRollbackChain(t)
+	main, _, err := chain.ProcessBlock(child, BFNone)
+	require.NoError(t, err)
+	require.True(t, main)
+	side := branchBlocks(t, chain, parent, 1, 7)
+	first := parent.Height() + 1
+	for _, removed := range [][]chainhash.Hash{
+		{*parent.Hash(), *side[0].Hash()},
+		{*side[0].Hash(), *parent.Hash()},
+	} {
+		flush, height := chain.pruneEffects(removed)
+		require.True(t, flush)
+		require.Equal(t, first, height)
+	}
+	chain.pruneHeight = first
+	_, height := chain.pruneEffects([]chainhash.Hash{*side[0].Hash(), *chain.chainParams.GenesisHash})
+	require.Equal(t, first, height)
+}

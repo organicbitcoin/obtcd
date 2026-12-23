@@ -657,46 +657,24 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	return nil
 }
 
-// flushNeededAfterPrune returns true if the utxo cache needs to be flushed after a prune
-// of the block storage.  In the case of an unexpected shutdown, the utxo cache needs
-// to be reconstructed from where the utxo cache was last flushed.  In order for the
-// utxo cache to be reconstructed, we always need to have the blocks since the utxo cache
-// flush last happened.
-//
-// With a checkpoint at height 100, pruning through height 98 needs no
-// flush. Pruning height 100 or above requires a new checkpoint.
-func (b *BlockChain) flushNeededAfterPrune(deletedBlockHashes []chainhash.Hash) (bool, error) {
-	node := b.index.LookupNode(&b.utxoCache.lastFlushHash)
-	if node == nil {
-		// If we couldn't find the node where we last flushed at, have the utxo cache
-		// flush to be safe and that will set the last flush hash again.
-		//
-		// This realistically should never happen as nodes are never deleted from
-		// the block index.  This happening likely means that there's a hardware
-		// error which is something we can't recover from.  The best that we can
-		// do here is to just force a flush and hope that the newly set
-		// lastFlushHash doesn't error.
-		return true, nil
-	}
-
-	lastFlushHeight := node.Height()
-
-	// Loop through all the block hashes and find out what the highest block height
-	// among the deleted hashes is.
-	highestDeletedHeight := int32(-1)
-	for _, deletedBlockHash := range deletedBlockHashes {
-		node := b.index.LookupNode(&deletedBlockHash)
+// pruneEffects computes the checkpoint requirement and the new lower
+// bound for contiguous active-chain data. Only publish the height after
+// commit. A tall side branch must not raise the active prune height.
+func (b *BlockChain) pruneEffects(deleted []chainhash.Hash) (flush bool, first int32) {
+	last := b.index.LookupNode(&b.utxoCache.lastFlushHash)
+	flush = last == nil
+	first = b.pruneHeight
+	for i := range deleted {
+		node := b.index.LookupNode(&deleted[i])
 		if node == nil {
-			// If we couldn't find this node, just skip it and try the next
-			// deleted hash.  This might be a corruption in the database
-			// but there's nothing we can do here to address it except for
-			// moving onto the next block.
 			continue
 		}
-		if node.height > highestDeletedHeight {
-			highestDeletedHeight = node.height
+		if !flush && node.height >= last.height {
+			flush = true
+		}
+		if node.height >= first && b.bestChain.Contains(node) {
+			first = node.height + 1
 		}
 	}
-
-	return highestDeletedHeight >= lastFlushHeight, nil
+	return flush, first
 }
