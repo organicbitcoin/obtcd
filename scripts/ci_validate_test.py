@@ -139,6 +139,7 @@ class RunnerTests(unittest.TestCase):
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",
                      "TestNodeOfflineIndexCatchup", "TestNodeOptionalExpirySelection",
+                     "TestNodePrunedExpiryRestart", "TestNodeResumeFilterDrop",
                      "TestShutdownRPCBranchChange", "TestShutdownRPCDrainBranch",
                      "TestRPCBranchStorageRetry",
                      "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",

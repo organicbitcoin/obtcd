@@ -156,8 +156,11 @@ two blocks ahead of the UTXO set and repeat recovery with a 146-block
 gap and an explicit expiry index rebuild. Branch tests interrupt a
 two-block detach or reattach, restart the node and repeat the original
 operation. They check retained block data, UTXOs, the expiry index and
-the optional transaction, address and compact filter indexes. The RPC
-tests also check shutdown during a branch change. Run
+the optional transaction, address and compact filter indexes. A pruned
+fixture removes old block files before rebuilding the expiry index.
+The tests cover interrupted compact filter removal with and without
+the history needed for a rebuild. The RPC tests also check shutdown
+during a branch change. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.

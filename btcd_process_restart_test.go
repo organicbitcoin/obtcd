@@ -53,6 +53,24 @@ func withRestartNode(t *testing.T, args []string, check func(*server)) {
 	}
 }
 
+// Open the stopped node's store only for the duration of a check.
+func withRestartDB(t *testing.T, check func(database.DB)) {
+	t.Helper()
+	db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	check(db)
+}
+
+func interruptFilterDrop(t *testing.T) {
+	t.Helper()
+	withRestartDB(t, func(db database.DB) {
+		stop := make(chan struct{})
+		wrapped := interruptedStartupDB{db, stop, blockchain.ErrInterruptRequested}
+		require.ErrorIs(t, indexers.DropCfIndex(wrapped, stop), blockchain.ErrInterruptRequested)
+	})
+}
+
 func generateRestartBlocks(t *testing.T, s *server, count uint32) *btcutil.Block {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -512,10 +530,7 @@ func TestNodeCheckpointReindex(t *testing.T) {
 	})
 	runInterruptedNode(t, args)
 	var want expiryForkState
-	func() {
-		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
-		require.NoError(t, err)
-		defer func() { require.NoError(t, db.Close()) }()
+	withRestartDB(t, func(db database.DB) {
 		snapshot, err := blockchain.BestSnapshotFromDB(db)
 		require.NoError(t, err)
 		require.EqualValues(t, 290, snapshot.Height)
@@ -524,7 +539,7 @@ func TestNodeCheckpointReindex(t *testing.T) {
 		require.NoError(t, err)
 		want = readExpiryIndexState(t, idx)
 		require.Equal(t, snapshot.Hash, want.Snapshot.TipHash)
-	}()
+	})
 
 	for _, startup := range [][]string{append(slices.Clone(args), "--reindex-expiry"), args} {
 		withRestartNode(t, startup, func(s *server) {
@@ -566,10 +581,7 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 		})
 		want = restartExpiryState(t, s)
 	})
-	func() {
-		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
-		require.NoError(t, err)
-		defer func() { require.NoError(t, db.Close()) }()
+	withRestartDB(t, func(db database.DB) {
 		ffldb.TstRunWithMaxBlockFileSize(db, fileSize, func() {
 			var removed []chainhash.Hash
 			err := db.Update(func(tx database.Tx) error {
@@ -581,7 +593,7 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 			require.Contains(t, removed, *old.Hash())
 			require.NotContains(t, removed, *tip.Hash())
 		})
-	}()
+	})
 	require.NoFileExists(t, filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb"))
 	require.ErrorContains(t, requireNodeStartupError(t, base), "--prune")
 	require.ErrorContains(t, requireNodeStartupError(t, append(slices.Clone(args), "--nocfilters")), "--dropcfindex")
@@ -610,31 +622,21 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 	// A stopped drop leaves a durable marker even when all of the
 	// original filter buckets still exist. Rebuilding them would need
 	// the historical blocks that were just pruned.
-	func() {
-		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
-		require.NoError(t, err)
-		defer func() { require.NoError(t, db.Close()) }()
-		stop := make(chan struct{})
-		wrapped := interruptedStartupDB{db, stop, blockchain.ErrInterruptRequested}
-		require.ErrorIs(t, indexers.DropCfIndex(wrapped, stop), blockchain.ErrInterruptRequested)
-	}()
+	interruptFilterDrop(t)
 	bad := append(slices.Clone(args), "--reindex-expiry")
 	for _, options := range [][]string{bad, append(slices.Clone(args), "--nocfilters")} {
 		err := requireNodeStartupError(t, options)
 		require.ErrorContains(t, err, "--dropcfindex")
 		require.ErrorContains(t, err, "--nocfilters")
 	}
-	func() {
-		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
-		require.NoError(t, err)
-		defer func() { require.NoError(t, db.Close()) }()
+	withRestartDB(t, func(db database.DB) {
 		filter, err := indexers.NewCfIndex(db, activeNetParams.Params).FilterByBlockHash(old.Hash(), wire.GCSFilterRegular)
 		require.NoError(t, err)
 		require.NotEmpty(t, filter)
 		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
 		require.NoError(t, err)
 		require.Equal(t, want, readExpiryIndexState(t, idx))
-	}()
+	})
 	os.Args = append(slices.Clone(args), "--dropcfindex")
 	require.NoError(t, btcdMain(nil))
 	require.ErrorContains(t, requireNodeStartupError(t, args), "--nocfilters")
@@ -642,4 +644,40 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 		require.Nil(t, s.cfIndex)
 		require.Equal(t, want, restartExpiryState(t, s))
 	})
+}
+
+// A configured prune target alone does not mean history has been lost.
+// With complete history the manager can still finish and rebuild the index.
+func TestNodeResumeFilterDrop(t *testing.T) {
+	args := append(restartMiningArgs(t), "--expiryindex")
+	var block *btcutil.Block
+	var filter, header []byte
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		block = generateRestartBlocks(t, s, 145)
+		var err error
+		filter, err = s.cfIndex.FilterByBlockHash(block.Hash(), wire.GCSFilterRegular)
+		require.NoError(t, err)
+		require.NotEmpty(t, filter)
+		header, err = s.cfIndex.FilterHeaderByBlockHash(block.Hash(), wire.GCSFilterRegular)
+		require.NoError(t, err)
+		require.NotEmpty(t, header)
+		want = restartExpiryState(t, s)
+	})
+	for _, startup := range [][]string{args, append(slices.Clone(args), "--prune=1536")} {
+		interruptFilterDrop(t)
+		withRestartNode(t, startup, func(s *server) {
+			require.Equal(t, want, restartExpiryState(t, s))
+			got, err := s.cfIndex.FilterByBlockHash(block.Hash(), wire.GCSFilterRegular)
+			require.NoError(t, err)
+			require.Equal(t, filter, got)
+			got, err = s.cfIndex.FilterHeaderByBlockHash(block.Hash(), wire.GCSFilterRegular)
+			require.NoError(t, err)
+			require.Equal(t, header, got)
+			require.NoError(t, s.db.View(func(tx database.Tx) error {
+				require.False(t, indexers.CfIndexDropPending(tx))
+				return nil
+			}))
+		})
+	}
 }
