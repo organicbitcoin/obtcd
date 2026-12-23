@@ -590,7 +590,7 @@ var errPruneTip = errors.New("prune includes the new chain tip")
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
-	view *UtxoViewpoint, stxos []SpentTxOut) error {
+	view *UtxoViewpoint, stxos []SpentTxOut, pruneTarget uint64) error {
 
 	if view == nil {
 		return AssertError("connectBlock requires a staged UTXO view")
@@ -646,7 +646,6 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// A prune may need to persist both the previously committed cache
 	// and this block's private view before dropping recovery data.
 	var flushed bool
-	pruneTarget := b.pruneTarget
 	commit := func(dbTx database.Tx) error {
 		if pruneTarget != 0 {
 			// When the total block size is under the prune target, prune blocks is
@@ -1048,8 +1047,14 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 			return err
 		}
 
-		// Update the database and chain state.
-		if err := b.connectBlock(n, block, pending, stxos); err != nil {
+		// Defer pruning until the final attachment. Keep the fork
+		// point available if a later commit fails and avoid repeated
+		// block file scans while restoring stored candidates.
+		var pruneTarget uint64
+		if e.Next() == nil {
+			pruneTarget = b.pruneTarget
+		}
+		if err := b.connectBlock(n, block, pending, stxos, pruneTarget); err != nil {
 			return b.rejectReorg(e, err)
 		}
 
@@ -1281,7 +1286,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 			err = b.checkConnectBlock(node, block, view, &stxos)
 		}
 		if err == nil {
-			err = b.connectBlock(node, block, view, stxos)
+			err = b.connectBlock(node, block, view, stxos, b.pruneTarget)
 		}
 		if _, invalid := err.(RuleError); invalid {
 			b.index.UnsetStatusFlags(node, statusValid)

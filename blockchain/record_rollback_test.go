@@ -421,3 +421,47 @@ func TestPruneStoredTip(t *testing.T) {
 		})
 	}
 }
+
+func TestPruneInterruptedReattach(t *testing.T) {
+	db, restart, chain, parent, child := recordRollbackChain(t)
+	// Roll to a new file, then keep both descendants in it.
+	ffldb.TstRunWithMaxBlockFileSize(db.DB, 512, func() {
+		_, _, err := chain.ProcessBlock(child, BFNone)
+		require.NoError(t, err)
+	})
+	const fileSize = 2048
+	var tip *btcutil.Block
+	ffldb.TstRunWithMaxBlockFileSize(db.DB, fileSize, func() {
+		var err error
+		tip, _, err = newBlock(chain, child, nil)
+		require.NoError(t, err)
+		_, _, err = chain.ProcessBlock(tip, BFNone)
+		require.NoError(t, err)
+		require.NoError(t, chain.InvalidateBlock(child.Hash()))
+		chain.pruneTarget = fileSize
+		chain.Subscribe(func(n *Notification) {
+			if n.Type == NTBlockConnected && chain.BestSnapshot().Hash == *child.Hash() {
+				db.fail = "put " + string(chainStateKeyName)
+			}
+		})
+		require.ErrorIs(t, chain.ReconsiderBlock(child.Hash()), errTestIndexAbort)
+		db.fail = ""
+	})
+	// A failure at the second attachment must leave the fork point
+	// available for an operator who needs to undo the first one.
+	chain = restart()
+	checkSpendRecords(t, chain, parent, child, true)
+	require.NoError(t, chain.InvalidateBlock(child.Hash()))
+	checkSpendRecords(t, chain, parent, child, false)
+	ffldb.TstRunWithMaxBlockFileSize(db.DB, fileSize, func() {
+		chain.pruneTarget = fileSize
+		require.NoError(t, chain.ReconsiderBlock(child.Hash()))
+	})
+	chain = restart()
+	require.Equal(t, *tip.Hash(), chain.BestSnapshot().Hash)
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		have, err := tx.HasBlock(parent.Hash())
+		require.False(t, have)
+		return err
+	}))
+}
