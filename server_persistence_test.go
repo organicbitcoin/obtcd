@@ -355,11 +355,10 @@ func startBranchServer(t *testing.T, db database.DB) *server {
 	return s
 }
 
-// The chain releases its lock between notifications during a multi-block
-// reattach. Shutdown must wait for the entire operator command.
-func TestShutdownRPCDrainBranch(t *testing.T) {
-	db := startupDB(t)
-	s := startBranchServer(t, db)
+// Pause a manual reattach at a notification where the chain lock
+// has been released but the command has another block to connect.
+func pauseRPCReconsider(t *testing.T, s *server) (*btcutil.Block, func(), <-chan error) {
+	t.Helper()
 	tip := generateRestartBlocks(t, s, 2)
 	first, err := s.chain.BlockHashByHeight(1)
 	require.NoError(t, err)
@@ -367,7 +366,7 @@ func TestShutdownRPCDrainBranch(t *testing.T) {
 
 	reached, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
+	t.Cleanup(unblock)
 	s.chain.Subscribe(func(n *blockchain.Notification) {
 		if n.Type == blockchain.NTBlockConnected && s.chain.BestSnapshot().Height == 1 {
 			close(reached)
@@ -389,6 +388,14 @@ func TestShutdownRPCDrainBranch(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first block not reattached")
 	}
+	return tip, unblock, changed
+}
+
+func TestShutdownRPCDrainBranch(t *testing.T) {
+	db := startupDB(t)
+	s := startBranchServer(t, db)
+	tip, unblock, changed := pauseRPCReconsider(t, s)
+	rpc := s.rpcServer
 	drained := make(chan error, 1)
 	go func() { drained <- rpc.stopAccepting() }()
 	<-rpc.quit
@@ -487,4 +494,52 @@ func TestRPCBranchStorageShutdown(t *testing.T) {
 			require.Equal(t, &best.Hash, best.UTXOStateHash)
 		})
 	}
+}
+
+func TestStorageShutdownRPCDrainBranch(t *testing.T) {
+	db := &failNextUpdateDB{DB: startupDB(t), err: syscall.ENOSPC}
+	s, _, wait := runStorageTestNode(t, db)
+	tip, unblock, changed := pauseRPCReconsider(t, s)
+	// A storage error while processing a separate block causes the
+	// sync manager to start shutdown before the node calls Stop.
+	template, err := s.rpcServer.cfg.Generator.NewBlockTemplate(nil)
+	require.NoError(t, err)
+	db.fail.Store(true)
+	_, err = s.syncManager.ProcessBlock(btcutil.NewBlock(template.Block), blockchain.BFNoPoWCheck)
+	require.ErrorIs(t, err, db.err)
+	select {
+	case <-s.syncManager.StorageFailed():
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing storage failure")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.syncManager.Stop() }()
+	select {
+	case err := <-stopped:
+		t.Errorf("sync shutdown did not wait for final block: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unblock()
+	require.NoError(t, <-changed)
+	require.ErrorIs(t, wait(), db.err)
+	best, err := blockchain.BestSnapshotFromDB(db)
+	require.NoError(t, err)
+	require.Equal(t, *tip.Hash(), best.Hash)
+	require.Equal(t, tip.Hash(), best.UTXOStateHash)
+}
+
+func TestFinalCheckpointStopsBranchChanges(t *testing.T) {
+	db := startupDB(t)
+	s := startBranchServer(t, db)
+	tip := generateRestartBlocks(t, s, 1)
+	require.NoError(t, s.syncManager.Stop())
+	// The RPC server is still accepting work while the node reacts
+	// to sync shutdown. No new write may move the checkpoint.
+	_, err := handleInvalidateBlock(s.rpcServer, btcjson.NewInvalidateBlockCmd(tip.Hash().String()), nil)
+	requireQueryCode(t, err, btcjson.ErrRPCVerify)
+	require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+	require.NoError(t, s.Stop())
+	state, err := blockchain.BestSnapshotFromDB(db)
+	require.NoError(t, err)
+	require.Equal(t, tip.Hash(), state.UTXOStateHash)
 }

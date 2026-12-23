@@ -39,4 +39,9 @@ type Config struct {
 	MaxPeers           int // 0 (unbuffered) through MaxPeerCount.
 
 	FeeEstimator *mempool.FeeEstimator
+
+	// BeforeFinalFlush optionally stops external chain writers and
+	// waits for their pending updates. It runs on the block handler
+	// during shutdown and must not wait on the sync manager.
+	BeforeFinalFlush func()
 }

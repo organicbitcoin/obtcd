@@ -2897,12 +2897,20 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	return txOutReply, nil
 }
 
+// stopBranchChanges drains the current command and prevents another
+// branch change from racing the final UTXO checkpoint.
+func (s *rpcServer) stopBranchChanges() {
+	s.branchChange.Lock()
+	s.branchClosed = true
+	s.branchChange.Unlock()
+}
+
 // changeBranch serializes manual changes with mining tip reads. Unlike
 // submitblock, these commands update the chain outside the sync manager.
 func (s *rpcServer) changeBranch(hash *chainhash.Hash, apply func(*chainhash.Hash) error) error {
 	s.branchChange.Lock()
 	defer s.branchChange.Unlock()
-	if atomic.LoadInt32(&s.shutdown) != 0 {
+	if s.branchClosed || atomic.LoadInt32(&s.shutdown) != 0 {
 		return btcjson.NewRPCError(btcjson.ErrRPCVerify, "Cannot change branches during shutdown")
 	}
 	err := s.storageFailure()
@@ -4477,6 +4485,7 @@ type rpcServer struct {
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
 	branchChange           sync.Mutex
+	branchClosed           bool // guarded by branchChange
 	storageOnce            sync.Once
 	storageFailed          chan struct{}
 	storageErr             error // published by closing storageFailed
@@ -4620,11 +4629,7 @@ func (s *rpcServer) stopAccepting() error {
 	}
 	s.ntfnMgr.WaitForShutdown()
 	s.wg.Wait()
-	// Drain a branch change that began before shutdown. The sync
-	// manager can now write its final checkpoint without a later
-	// invalidateblock or reconsiderblock moving the chain underneath it.
-	s.branchChange.Lock()
-	s.branchChange.Unlock()
+	s.stopBranchChanges()
 	err = errors.Join(err, errors.Join(s.serveErrors...))
 	rpcsLog.Infof("RPC listeners stopped")
 	s.shutdownErr = err

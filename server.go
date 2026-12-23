@@ -3134,6 +3134,11 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		DisableCheckpoints: cfg.DisableCheckpoints,
 		MaxPeers:           cfg.MaxPeers,
 		FeeEstimator:       s.feeEstimator,
+		BeforeFinalFlush: func() {
+			if s.rpcServer != nil {
+				s.rpcServer.stopBranchChanges()
+			}
+		},
 	})
 	if err != nil {
 		return nil, err

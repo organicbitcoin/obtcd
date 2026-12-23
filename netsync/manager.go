@@ -259,22 +259,23 @@ func (o requestOwners) add(state *peerSyncState, local map[chainhash.Hash]struct
 // chain is in sync, the SyncManager handles incoming block and header
 // notifications and relays announcements of new blocks to peers.
 type SyncManager struct {
-	peerNotifier   PeerNotifier
-	started        int32
-	shutdown       int32
-	chain          *blockchain.BlockChain
-	subscription   *blockchain.NotificationSubscription
-	txMemPool      *mempool.TxPool
-	chainParams    *chaincfg.Params
-	progressLogger *blockProgressLogger
-	msgChan        chan interface{}
-	sendMu         sync.RWMutex // serializes queue closure with sends and Start
-	stopOnce       sync.Once
-	stopErr        error // written by the block handler before wg.Done
-	storageFailed  chan struct{}
-	reacceptFailed chan error // fatal input reads on external chain callbacks
-	wg             sync.WaitGroup
-	quit           chan struct{}
+	peerNotifier     PeerNotifier
+	started          int32
+	shutdown         int32
+	chain            *blockchain.BlockChain
+	subscription     *blockchain.NotificationSubscription
+	txMemPool        *mempool.TxPool
+	chainParams      *chaincfg.Params
+	progressLogger   *blockProgressLogger
+	msgChan          chan interface{}
+	sendMu           sync.RWMutex // serializes queue closure with sends and Start
+	stopOnce         sync.Once
+	stopErr          error // written by the block handler before wg.Done
+	storageFailed    chan struct{}
+	reacceptFailed   chan error // fatal input reads on external chain callbacks
+	beforeFinalFlush func()
+	wg               sync.WaitGroup
+	quit             chan struct{}
 
 	// The block handler selects the peer. Chain notifications may
 	// concurrently consult the selected peer to check sync progress.
@@ -1837,6 +1838,11 @@ out:
 		}
 	}
 
+	// A fatal error can initiate shutdown here before the server
+	// has had a chance to drain external chain updates.
+	if sm.beforeFinalFlush != nil {
+		sm.beforeFinalFlush()
+	}
 	log.Debug("Block handler shutting down: flushing blockchain caches...")
 	if err := sm.chain.FlushUtxoCache(blockchain.FlushRequired); err != nil {
 		sm.stopErr = errors.Join(sm.stopErr, fmt.Errorf("flush UTXO cache: %w", err))
@@ -2200,6 +2206,7 @@ func New(config *Config) (*SyncManager, error) {
 		quit:               make(chan struct{}),
 		storageFailed:      make(chan struct{}),
 		reacceptFailed:     make(chan error, 1),
+		beforeFinalFlush:   config.BeforeFinalFlush,
 		feeEstimator:       config.FeeEstimator,
 	}
 
