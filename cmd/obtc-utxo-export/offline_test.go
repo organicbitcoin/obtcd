@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -216,7 +217,7 @@ func TestPreviewUsesExportIdentity(t *testing.T) {
 				}
 			}
 			manifest := &exportManifest{SnapshotHeight: 7, SnapshotHash: "tag", FileSHA256: fmt.Sprintf("%x", sha256.Sum256(readExportFile(t, path)))}
-			if err := generatePreview(cfg, params, path, manifest); err != nil {
+			if err := generatePreview(cfg, params, path, manifest, io.Discard); err != nil {
 				t.Fatal(err)
 			}
 			_, report = paths(dir, 7, "tag")
@@ -230,7 +231,7 @@ func TestPreviewUsesExportIdentity(t *testing.T) {
 			writeTestRows(t, path, row)
 			manifest.RowCount, manifest.SumAmountSat = 1, 2
 			manifest.FileSHA256 = fmt.Sprintf("%x", sha256.Sum256(readExportFile(t, path)))
-			if err := generatePreview(cfg, params, path, manifest); err != nil {
+			if err := generatePreview(cfg, params, path, manifest, io.Discard); err != nil {
 				t.Fatal(err)
 			}
 			before := readExportFile(t, report)
@@ -243,13 +244,13 @@ func TestPreviewUsesExportIdentity(t *testing.T) {
 			} {
 				altered := *manifest
 				change(&altered)
-				if err := generatePreview(cfg, params, path, &altered); err == nil {
+				if err := generatePreview(cfg, params, path, &altered, io.Discard); err == nil {
 					t.Error("accepted mismatched manifest")
 				}
 			}
 			row.TxID = "02"
 			writeTestRows(t, path, row)
-			if err := generatePreview(cfg, params, path, manifest); err == nil {
+			if err := generatePreview(cfg, params, path, manifest, io.Discard); err == nil {
 				t.Error("accepted replacement with same row and amount totals")
 			}
 			if !bytes.Equal(before, readExportFile(t, report)) {

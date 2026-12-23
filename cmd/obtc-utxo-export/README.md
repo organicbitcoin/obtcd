@@ -50,6 +50,10 @@ for the starting tip. In a fresh directory it writes a diagnostic sample with
 `snapshot_stable` set to `false`. Use `--allow-moving-tip` only when deliberately
 collecting a moving-tip sample, including when replacing a previous export.
 
+The command prints the paths of completed files to standard output. If
+writing those paths fails, it exits with an error and leaves the files in
+place. Check the manifest or preview summary before reusing them.
+
 ## BTC ffldb Direct Export
 
 Use this mode for the private historical fork rehearsal when the data source is

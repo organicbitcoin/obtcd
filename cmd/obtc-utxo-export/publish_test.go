@@ -155,3 +155,65 @@ func TestPreviewSummaryFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestExportOutputFailure(t *testing.T) {
+	closed, err := os.CreateTemp(t.TempDir(), "stdout")
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+	for _, mode := range []string{"stable", "moving", "with preview", "detail", "aggregate"} {
+		t.Run(mode, func(t *testing.T) {
+			tip := testExportTip(7)
+			if mode == "stable" || mode == "moving" || mode == "with preview" {
+				end := tip
+				if mode == "moving" {
+					end = testExportTip(8)
+				}
+				script := []exportReply{
+					{"getblockchaininfo", "", tip},
+					{"getexpiryindexstats", "", exportStats(1)},
+					{"listexpiring", "[0,151,2]", exportPage(0, 151, false, testExportRow(144, 1, 3))},
+					{"getblockchaininfo", "", end},
+				}
+				cfg := exportConfig(t, false, script)
+				cfg.NoPreview = mode == "stable"
+				err := runWithOutput(cfg, closed)
+				require.ErrorIs(t, err, os.ErrClosed)
+				require.ErrorContains(t, err, "report snapshot paths")
+				if mode == "moving" {
+					require.ErrorContains(t, err, "chain tip changed")
+				}
+				var m exportManifest
+				readReport(t, manifestPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash), &m)
+				require.Equal(t, mode != "moving", m.SnapshotStable)
+				checkGzipHashes(t, utxoPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash), m.SHA256, m.FileSHA256)
+				data, meta := previewPaths(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+				if mode == "with preview" {
+					require.ErrorContains(t, err, "report preview paths")
+					var summary reapPreviewSummary
+					readReport(t, meta, &summary)
+					checkGzipHashes(t, data, summary.DetailSHA256, summary.DetailFileSHA256)
+				} else {
+					require.NoFileExists(t, data)
+					require.NoFileExists(t, meta)
+				}
+				return
+			}
+			path := filepath.Join(t.TempDir(), "snapshot.gz")
+			writeTestRows(t, path, utxoRow{SnapshotHeight: 7, SnapshotHash: tip.BestBlockHash, TxID: "01", ExpiryHeight: 144, AmountSat: 1500})
+			cfg := offlineConfig(t, path)
+			cfg.AggregatePreview = mode == "aggregate"
+			require.ErrorIs(t, runWithOutput(cfg, closed), os.ErrClosed)
+			if cfg.AggregatePreview {
+				data, meta := aggregatePreviewPaths(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+				var summary reapAggregateSummary
+				readReport(t, meta, &summary)
+				checkGzipHashes(t, data, summary.BlocksSHA256, summary.BlocksFileSHA256)
+			} else {
+				data, meta := previewPaths(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+				var summary reapPreviewSummary
+				readReport(t, meta, &summary)
+				checkGzipHashes(t, data, summary.DetailSHA256, summary.DetailFileSHA256)
+			}
+		})
+	}
+}

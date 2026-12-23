@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -158,6 +159,10 @@ func parseConfig(args []string) (*config, error) {
 }
 
 func run(cfg *config) error {
+	return runWithOutput(cfg, os.Stdout)
+}
+
+func runWithOutput(cfg *config, out io.Writer) error {
 	params, err := resolveParams(cfg.Network)
 	if err != nil {
 		return err
@@ -167,7 +172,7 @@ func run(cfg *config) error {
 	}
 
 	if cfg.InputPath != "" {
-		return generatePreview(cfg, params, cfg.InputPath, nil)
+		return generatePreview(cfg, params, cfg.InputPath, nil, out)
 	}
 
 	var utxoPath string
@@ -184,15 +189,19 @@ func run(cfg *config) error {
 		return err
 	}
 	manifestPath := manifestPathFor(cfg.OutDir, manifest.SnapshotHeight, manifest.SnapshotHash)
-	fmt.Printf("utxo_snapshot=%s\nmanifest=%s\n", utxoPath, manifestPath)
-
+	_, reportErr := fmt.Fprintf(out, "utxo_snapshot=%s\nmanifest=%s\n", utxoPath, manifestPath)
+	if reportErr != nil {
+		reportErr = fmt.Errorf("report snapshot paths: %w", reportErr)
+	}
 	if !manifest.SnapshotStable && !cfg.AllowMovingTip {
-		return movedTipError(manifest)
+		return errors.Join(movedTipError(manifest), reportErr)
 	}
 	if cfg.NoPreview {
-		return nil
+		return reportErr
 	}
-	return generatePreview(cfg, params, utxoPath, manifest)
+	// A reporting failure must not discard a completed snapshot or
+	// silently skip the requested preview.
+	return errors.Join(reportErr, generatePreview(cfg, params, utxoPath, manifest, out))
 }
 
 func movedTipError(m *exportManifest) error {
