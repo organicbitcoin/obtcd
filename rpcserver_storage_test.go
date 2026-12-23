@@ -420,6 +420,12 @@ func TestRPCPruneReadRetry(t *testing.T) {
 	cfg.Prune = 1536
 	s := startBranchServer(t, db)
 	db.fail.Store(true)
+	client := make(chan struct{})
+	close(client)
+	cancelled, err := handleGetBlockChainInfo(s.rpcServer, nil, client)
+	require.ErrorIs(t, err, ErrClientQuit)
+	require.Nil(t, cancelled)
+	require.True(t, db.fail.Load(), "cancelled status query opened a read transaction")
 	info, err := handleGetBlockChainInfo(s.rpcServer, nil, nil)
 	require.Nil(t, info)
 	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
@@ -429,4 +435,39 @@ func TestRPCPruneReadRetry(t *testing.T) {
 	status := info.(*btcjson.GetBlockChainInfoResult)
 	require.True(t, status.Pruned)
 	require.Zero(t, status.PruneHeight)
+}
+
+func TestGetBlockInterruptedRead(t *testing.T) {
+	s, db := newRescanViewRPC(t, 2)
+	tip := s.cfg.Chain.BestSnapshot().Hash
+	for _, v := range []int{0, 1, 2} {
+		t.Run(fmt.Sprint(v), func(t *testing.T) {
+			cmd := btcjson.NewGetBlockCmd(tip.String(), &v)
+			s.quit = make(chan int)
+			// Stop inside FetchBlock, before any response encoding.
+			stop := make(chan struct{}, 1)
+			s.cfg.DB = &verifyReadDB{DB: db, onRead: func() { stop <- struct{}{} }}
+			got, err := handleGetBlock(s, cmd, stop)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			s.cfg.DB = db
+			client := make(chan struct{})
+			db.after = func() { close(client) }
+			got, err = handleGetBlock(s, cmd, client)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			db.after = func() { t.Fatal("opened another block read after client disconnect") }
+			got, err = handleGetBlock(s, cmd, client)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			db.after = func() { close(s.quit) }
+			got, err = handleGetBlock(s, cmd, nil)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			s.quit = make(chan int)
+			got, err = handleGetBlock(s, cmd, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+		})
+	}
 }

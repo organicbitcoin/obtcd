@@ -1393,8 +1393,18 @@ type ChainInfo struct {
 // ChainInfo returns a consistent snapshot even when the best branch
 // changes at a deployment boundary.
 func (b *BlockChain) ChainInfo() (*ChainInfo, error) {
+	return b.ChainInfoWithCancel(nil)
+}
+
+// ChainInfoWithCancel lets a caller stop the initial scan of retained
+// block data. The optional cancelled callback must be nonblocking and
+// must not call back into the chain or database.
+func (b *BlockChain) ChainInfoWithCancel(cancelled func() bool) (*ChainInfo, error) {
+	if cancelled != nil && cancelled() {
+		return nil, ErrInterruptRequested
+	}
 	if b.pruneTarget != 0 {
-		if err := b.loadPruneHeight(); err != nil {
+		if err := b.loadPruneHeight(cancelled); err != nil {
 			return nil, err
 		}
 	}

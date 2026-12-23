@@ -1157,6 +1157,9 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	if err != nil {
 		return nil, rpcDecodeHexError(c.Hash)
 	}
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	// FetchBlock returns borrowed bytes. Finish encoding or decoding while
 	// the view is open and keep only data owned by this request.
 	raw := verbosity == 0
@@ -1169,6 +1172,9 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		if err != nil {
 			return err
 		}
+		if s.requestInterrupted(closeChan) {
+			return ErrClientQuit
+		}
 		if raw {
 			serialized = hex.EncodeToString(data)
 			return nil
@@ -1177,11 +1183,17 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		blk, decodeErr = btcutil.NewBlockFromReader(bytes.NewReader(data))
 		return nil
 	})
+	if err == ErrClientQuit {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		if rpcBlockMissing(err) {
 			return nil, btcjson.NewRPCError(btcjson.ErrRPCBlockNotFound, "Block not found")
 		}
 		return nil, rpcDatabaseError(err, "Could not read block")
+	}
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
 	}
 	if raw {
 		return serialized, nil
@@ -1226,6 +1238,9 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		transactions := blk.Transactions()
 		txNames := make([]string, len(transactions))
 		for i, tx := range transactions {
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
 			txNames[i] = tx.Hash().String()
 		}
 
@@ -1234,6 +1249,9 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		txns := blk.Transactions()
 		rawTxns := make([]btcjson.TxRawResult, len(txns))
 		for i, tx := range txns {
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
 			rawTxn, err := createTxRawResult(params, tx.MsgTx(),
 				tx.Hash().String(), blockHeader, hash.String(),
 				info.Confirmations)
@@ -1270,12 +1288,20 @@ func softForkStatus(state blockchain.ThresholdState) (string, error) {
 // handleGetBlockChainInfo implements the getblockchaininfo command.
 func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	params := s.cfg.ChainParams
-	snapshot, err := s.cfg.Chain.ChainInfo()
+	snapshot, err := s.cfg.Chain.ChainInfoWithCancel(func() bool {
+		return s.requestInterrupted(closeChan)
+	})
+	if err == blockchain.ErrInterruptRequested {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		if database.IsStorageError(err) {
 			return nil, rpcDatabaseError(err, "Could not read chain information")
 		}
 		return nil, internalRPCError(err.Error(), "Failed to obtain deployment status")
+	}
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
 	}
 	chainSnapshot := snapshot.Best
 

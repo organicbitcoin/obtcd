@@ -14,20 +14,22 @@ import (
 
 type pruneInfoDB struct {
 	database.DB
-	views int
-	fail  string
-	after func()
+	views   int
+	lookups int
+	fail    string
+	after   func()
 }
 
 type pruneInfoTx struct {
 	database.Tx
-	fail string
+	fail   string
+	reader *pruneInfoDB
 }
 
 func (db *pruneInfoDB) View(fn func(database.Tx) error) error {
 	db.views++
 	return db.DB.View(func(tx database.Tx) error {
-		err := fn(pruneInfoTx{tx, db.fail})
+		err := fn(pruneInfoTx{tx, db.fail, db})
 		if after := db.after; after != nil {
 			db.after = nil
 			after()
@@ -43,6 +45,7 @@ func (tx pruneInfoTx) BeenPruned() (bool, error) {
 	return tx.Tx.BeenPruned()
 }
 func (tx pruneInfoTx) HasBlock(hash *chainhash.Hash) (bool, error) {
+	tx.reader.lookups++
 	switch tx.fail {
 	case "read":
 		return false, errTestIndexAbort
@@ -75,12 +78,20 @@ func TestPruneInfoReadRetry(t *testing.T) {
 		}
 	}
 	reader.fail = ""
+	reader.lookups = 0
+	cancelled, err := chain.ChainInfoWithCancel(func() bool {
+		return reader.lookups > 0
+	})
+	require.ErrorIs(t, err, ErrInterruptRequested)
+	require.Nil(t, cancelled)
+	require.Equal(t, 1, reader.lookups)
+	require.False(t, chain.pruneLoaded)
 	for range 3 {
 		info, err := chain.ChainInfo()
 		require.NoError(t, err)
 		require.Equal(t, child.Height(), info.PruneHeight)
 	}
-	require.Equal(t, 4, reader.views)
+	require.Equal(t, 5, reader.views)
 }
 
 func TestPruneInfoConcurrentCommit(t *testing.T) {

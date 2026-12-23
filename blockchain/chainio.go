@@ -1736,9 +1736,12 @@ func (b *BlockChain) BlockByHash(hash *chainhash.Hash) (*btcutil.Block, error) {
 // query. Read the tip and block locations in the same DB snapshot, without
 // holding the chain lock over a potentially long scan. Parent links are
 // immutable. Later prunes update the height as part of block connection.
-func (b *BlockChain) loadPruneHeight() error {
+func (b *BlockChain) loadPruneHeight(cancelled func() bool) error {
 	b.pruneLookup.Lock()
 	defer b.pruneLookup.Unlock()
+	if cancelled != nil && cancelled() {
+		return ErrInterruptRequested
+	}
 	if b.pruneLoaded {
 		return nil
 	}
@@ -1758,6 +1761,9 @@ func (b *BlockChain) loadPruneHeight() error {
 			return database.Error{ErrorCode: database.ErrCorruption, Description: "missing prune tip in block index"}
 		}
 		for node := tip; node != nil; node = node.parent {
+			if cancelled != nil && cancelled() {
+				return ErrInterruptRequested
+			}
 			present, err := tx.HasBlock(&node.hash)
 			if err != nil {
 				return err
