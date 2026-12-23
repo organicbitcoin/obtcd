@@ -120,7 +120,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
-        packages = "./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex ."
+        packages = ("./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex . "
+                    "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
+                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow")
         self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
         self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
         for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
@@ -129,7 +131,11 @@ class RunnerTests(unittest.TestCase):
                      "TestFlatFileActiveWriter", "TestReconcileCursorBehindIndex",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
-                     "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry"):
+                     "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",
+                     "TestFinishOutputFile", "TestPublishPairRollback",
+                     "TestDirectExportCloseFailure", "TestExportManifestFailure",
+                     "TestPreviewSummaryFailure", "TestRPCExportIntermediateTip",
+                     "TestRehearsalCLI", "TestShadowCommand"):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
 

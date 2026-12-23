@@ -267,7 +267,7 @@ job_build_matrix() {
     build_dir="${tmp_root}/build-matrix"
     mkdir -p "${build_dir}" || return 1
 
-    print_status "Checking storage, mempool and sync recovery on this host"
+    print_status "Checking storage, node recovery and offline tools on this host"
     bash scripts/check_native_storage.sh || return 1
 
     for target in linux/amd64 windows/amd64 darwin/amd64 darwin/arm64; do

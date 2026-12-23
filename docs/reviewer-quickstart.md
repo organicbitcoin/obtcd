@@ -133,9 +133,11 @@ in the plain run.
 
 The **Build Matrix** runs the default tests in the root node package,
 `./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and
-`./blockchain/expiryindex` on Linux, Windows and macOS. Each runner
-checks the results against its own Go test list. This covers native
-disk errors, prune recovery, index rebuilds, RPC retries and shutdown. Run
+`./blockchain/expiryindex` on Linux, Windows and macOS. It also runs
+`./cmd/internal/...` and the UTXO export, parameter scan, fork rehearsal
+and shadow index command tests. Each runner checks the results against
+its own Go test list. This covers native disk errors, prune recovery,
+index rebuilds, RPC retries, shutdown and report publication. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.

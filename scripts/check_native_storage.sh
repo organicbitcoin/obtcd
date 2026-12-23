@@ -8,7 +8,11 @@ python=python3
 if [[ "${RUNNER_OS:-}" == Windows ]]; then python=python; fi
 export PYTHONUTF8=1
 
-packages=(./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex .)
+packages=(
+    ./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex .
+    ./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
+    ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
+)
 go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
     "$python" -u scripts/ci_go_test.py --check-packages "${packages[@]}" \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
@@ -17,4 +21,8 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestFlatFileActiveWriter --require TestReconcileCursorBehindIndex \
         --require TestRebuildStorageCapacity --require TestManagerInitResume \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
-        --require TestSubmitBlockStorageRetry --require TestSendRawTransactionStorageRetry
+        --require TestSubmitBlockStorageRetry --require TestSendRawTransactionStorageRetry \
+        --require TestFinishOutputFile --require TestPublishPairRollback \
+        --require TestDirectExportCloseFailure --require TestExportManifestFailure \
+        --require TestPreviewSummaryFailure --require TestRPCExportIntermediateTip \
+        --require TestRehearsalCLI --require TestShadowCommand
