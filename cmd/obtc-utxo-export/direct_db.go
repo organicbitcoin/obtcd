@@ -38,7 +38,25 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 	if err != nil {
 		return "", nil, fmt.Errorf("open %s database %s: %w", cfg.DBType, dbPath, err)
 	}
-	defer db.Close()
+	return exportOpenedDB(cfg, params, expiryParams.WindowBlocks, db)
+}
+
+// exportOpenedDB owns the source. Finish closing it before replacing
+// a previous snapshot, and retain close errors even when scanning failed.
+func exportOpenedDB(cfg *config, params *chaincfg.Params, window uint64, db database.DB) (path string, report *exportManifest, result error) {
+	closeSource := func() error {
+		err := db.Close()
+		db = nil
+		if err != nil {
+			return fmt.Errorf("close export database: %w", err)
+		}
+		return nil
+	}
+	defer func() {
+		if db != nil {
+			result = errors.Join(result, closeSource())
+		}
+	}()
 
 	expectedAnchor, err := chainhash.NewHashFromStr(strings.TrimSpace(cfg.ForkHash))
 	if err != nil {
@@ -73,7 +91,7 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 			snapshot.Hash, utxoStateHash)
 	}
 
-	endHeight, err := cfg.scanEnd(snapshot.Height, expiryParams.WindowBlocks)
+	endHeight, err := cfg.scanEnd(snapshot.Height, window)
 	if err != nil {
 		return "", nil, err
 	}
@@ -89,7 +107,7 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 	defer writer.Abort()
 
 	manifest := &exportManifest{
-		PartialRange:        cfg.partialRange(snapshot.Height, endHeight, expiryParams.WindowBlocks),
+		PartialRange:        cfg.partialRange(snapshot.Height, endHeight, window),
 		Network:             cfg.Network,
 		Source:              "btcd-db",
 		SnapshotHeight:      snapshot.Height,
@@ -99,7 +117,7 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 		FinalHash:           snapshotHash,
 		ForkHeight:          forkHeight,
 		ForkHash:            expectedAnchor.String(),
-		DBPath:              dbPath,
+		DBPath:              filepath.Clean(cfg.DBPath),
 		UTXOStateHash:       utxoStateHash,
 		UTXOStateConsistent: utxoStateConsistent,
 		StatsTotalUTXOs:     -1,
@@ -112,7 +130,7 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 
 	err = blockchain.ForEachUTXOInDB(db, func(entry blockchain.UTXOSnapshotEntry) error {
 		row, include, immatureCoinbase, err := rowFromDirectUTXO(entry, snapshot.Height, snapshotHash,
-			expiryParams.WindowBlocks, int32(params.CoinbaseMaturity), cfg.StartHeight, endHeight)
+			window, int32(params.CoinbaseMaturity), cfg.StartHeight, endHeight)
 		if err != nil || !include {
 			if immatureCoinbase {
 				manifest.SkippedImmatureCoinbaseCount++
@@ -128,6 +146,9 @@ func exportBTCDDB(cfg *config, params *chaincfg.Params) (string, *exportManifest
 		return nil
 	})
 	if err != nil {
+		return "", nil, err
+	}
+	if err := closeSource(); err != nil {
 		return "", nil, err
 	}
 	if closeErr := writer.Close(); closeErr != nil {
