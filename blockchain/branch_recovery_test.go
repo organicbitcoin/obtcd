@@ -465,3 +465,56 @@ func TestInvalidateBlockReselectsAlternative(t *testing.T) {
 	require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
 	require.Equal(t, *other[3].Hash(), chain.BestSnapshot().Hash)
 }
+
+// A read failure at the common ancestor must not publish a partial detach.
+// Repeating the same operation once the parent is available must work.
+func TestForkPointReadRetry(t *testing.T) {
+	for _, mode := range []string{"invalidate", "longer branch"} {
+		t.Run(mode, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 5, 1)
+			fork := active[0]
+			change := func() error { return chain.InvalidateBlock(active[1].Hash()) }
+			want := fork.Hash()
+			if mode == "longer branch" {
+				side := branchBlocks(t, chain, fork, 4, 2)
+				candidate, _, err := newBlock(chain, side[3], nil)
+				require.NoError(t, err)
+				want = candidate.Hash()
+				change = func() error {
+					_, _, err := chain.ProcessBlock(candidate, BFNone)
+					return err
+				}
+			}
+
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			db := &replayBlockDB{DB: chain.db, at: *fork.Hash()}
+			chain.db = db
+			err := change()
+			var dbErr database.Error
+			require.ErrorAs(t, err, &dbErr)
+			require.Equal(t, database.ErrBlockNotFound, dbErr.ErrorCode)
+			require.Empty(t, events)
+			require.Equal(t, *active[4].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			for _, block := range active {
+				assertBranchStatus(t, chain, block, false)
+			}
+
+			db = &replayBlockDB{DB: db.DB}
+			chain.db = db
+			require.NoError(t, change())
+			require.Equal(t, *want, chain.BestSnapshot().Hash)
+			require.NotEmpty(t, events)
+			require.Equal(t, NTBlockDisconnected, events[0])
+			assertBestRecord(t, chain)
+			if mode == "invalidate" {
+				// Four detached blocks and one fork point, each read once.
+				require.Equal(t, len(active), db.reads)
+				require.Len(t, events, len(active)-1)
+			}
+		})
+	}
+}
