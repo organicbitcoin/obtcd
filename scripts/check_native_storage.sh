@@ -27,6 +27,7 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \
         --require TestNodeOfflineIndexCatchup --require TestNodeOptionalExpirySelection \
         --require TestNodePrunedExpiryRestart --require TestNodeResumeFilterDrop \
+        --require TestNodeRefundHistoryRestart --require TestWebsocketStopReply \
         --require TestShutdownRPCBranchChange --require TestShutdownRPCDrainBranch \
         --require TestRPCBranchStorageRetry \
         --require TestSubmitBlockStorageRetry --require TestSendRawTransactionStorageRetry \

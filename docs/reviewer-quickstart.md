@@ -139,7 +139,9 @@ The RPC job repeats the tagged suite with `make unit-rpctest-race`.
 This enables Go's race detector in the tests and the node executables
 they build. The harness verifies the node's build information. An
 unexpected node exit or a forced stop after the shutdown timeout fails
-the test.
+the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
+separate regtest nodes. It checks each reply, exit status, UTXO
+checkpoint and expiry index tip before any restart.
 
 The **Build Matrix** runs the default tests in the root node package,
 `./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and

@@ -68,6 +68,9 @@ class CoverageProfiles(unittest.TestCase):
 
 
 class ModuleCommands(unittest.TestCase):
+    tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
+                    "TestHarness", "TestRPCNodeStop")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="module checks ")
         self.addCleanup(temp.cleanup)
@@ -90,15 +93,15 @@ if [[ $1 == list ]]; then
     exit 0
 fi
 if [[ " $* " == *" -list "* ]]; then
-    echo '{"Action":"output","Output":"TestOBTCChainSnapshotRPC","Package":"sample"}'
-    echo '{"Action":"output","Output":"TestOBTCExpiryBranchSync","Package":"sample"}'
-    echo '{"Action":"output","Output":"TestHarness","Package":"sample"}'
+    for name in $TEST_TAGGED_NAMES; do
+        printf '{"Action":"output","Output":"%s","Package":"sample"}\\n' "$name"
+    done
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
-    echo '{"Action":"pass","Test":"TestOBTCChainSnapshotRPC","Package":"sample"}'
-    echo '{"Action":"pass","Test":"TestOBTCExpiryBranchSync","Package":"sample"}'
-    echo '{"Action":"pass","Test":"TestHarness","Package":"sample"}'
+    for name in $TEST_TAGGED_NAMES; do
+        printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$name"
+    done
     echo "$CGO_ENABLED $OBTC_RPCTEST_RACE $GOFLAGS $GORACE" >> "$TEST_ROOT/tag-env"
     echo "$*" >> "$TEST_ROOT/tagged"
     exit 0
@@ -116,6 +119,7 @@ fi
         self.log.write_text("", encoding="utf-8")
         env = dict(
             os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+            TEST_TAGGED_NAMES=" ".join(self.tagged_tests),
             TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
         )
         result = subprocess.run(
@@ -147,7 +151,7 @@ fi
         tagged = (self.root / "tagged").read_text().splitlines()
         self.assertEqual(len(tagged), 1)
         self.assertIn("-p 1 -tags=rpctest", tagged[0])
-        self.assertIn("Verified 3 top-level tests", result.stdout)
+        self.assertIn(f"Verified {len(self.tagged_tests)} top-level tests", result.stdout)
         (self.root / "tagged").unlink()
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
@@ -160,7 +164,7 @@ fi
         self.assertEqual(flags[:2], ["1", "1"])
         self.assertIn("-race", flags)
         self.assertIn("halt_on_error=1", flags)
-        self.assertIn("Verified 3 top-level tests", result.stdout)
+        self.assertIn(f"Verified {len(self.tagged_tests)} top-level tests", result.stdout)
 
     def test_coverage_paths_and_cleanup(self):
         result, _ = self.invoke(["make", "unit-cover"])

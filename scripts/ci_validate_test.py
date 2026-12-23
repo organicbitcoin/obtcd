@@ -104,7 +104,7 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
-        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness"
+        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness --require TestRPCNodeStop"
         self.assertIn(required_rpc, calls)
         self.assertIn("make unit-rpctest-race", calls)
         self.assertIn("make check-operator-tests", calls)
@@ -141,6 +141,7 @@ class RunnerTests(unittest.TestCase):
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",
                      "TestNodeOfflineIndexCatchup", "TestNodeOptionalExpirySelection",
                      "TestNodePrunedExpiryRestart", "TestNodeResumeFilterDrop",
+                     "TestWebsocketStopReply",
                      "TestShutdownRPCBranchChange", "TestShutdownRPCDrainBranch",
                      "TestRPCBranchStorageRetry",
                      "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",
