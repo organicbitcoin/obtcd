@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -431,5 +432,65 @@ func TestNodeOptionalExpirySelection(t *testing.T) {
 		block := generateRestartBlocks(t, s, 1)
 		require.Len(t, block.Transactions(), 1)
 		checkCommitment(block, after)
+	})
+}
+
+// Persist only the first step of a two-block detach or reattach. A new
+// process must be able to repeat the original command from that point.
+func TestNodeInterruptedBranchRestart(t *testing.T) {
+	const target = "OBTCD_TEST_BRANCH_ROOT"
+	exitDuringRestart(t, func(s *server) {
+		root, err := chainhash.NewHashFromStr(os.Getenv(target))
+		require.NoError(t, err)
+		s.chain.Subscribe(func(n *blockchain.Notification) {
+			if n.Type != blockchain.NTBlockConnected && n.Type != blockchain.NTBlockDisconnected {
+				return
+			}
+			require.Equal(t, *root, s.chain.BestSnapshot().Hash)
+			require.NoError(t, s.db.Close())
+			os.Exit(restartChildExit)
+		})
+		switch s.chain.BestSnapshot().Height {
+		case 146:
+			require.NoError(t, s.chain.InvalidateBlock(root))
+		case 144:
+			require.NoError(t, s.chain.ReconsiderBlock(root))
+		}
+		t.Fatal("no intermediate branch notification")
+	})
+
+	args := restartNodeArgs(t)
+	var first, last *btcutil.Block
+	var base, middle, final expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 144)
+		base = restartExpiryState(t, s)
+		first = generateRestartBlocks(t, s, 1)
+		middle = restartExpiryState(t, s)
+		last = generateRestartBlocks(t, s, 1)
+		final = restartExpiryState(t, s)
+	})
+	t.Setenv(target, first.Hash().String())
+	for _, detach := range []bool{true, false} {
+		runInterruptedNode(t, args)
+		withRestartNode(t, args, func(s *server) {
+			require.Equal(t, middle, restartExpiryState(t, s))
+			checkRestartIndexes(t, s, first, blockActive)
+			checkRestartIndexes(t, s, last, blockDetached)
+			if detach {
+				require.NoError(t, s.chain.InvalidateBlock(first.Hash()))
+				require.Equal(t, base, restartExpiryState(t, s))
+				checkRestartIndexes(t, s, first, blockDetached)
+			} else {
+				require.NoError(t, s.chain.ReconsiderBlock(first.Hash()))
+				require.Equal(t, final, restartExpiryState(t, s))
+				checkRestartIndexes(t, s, last, blockActive)
+			}
+		})
+	}
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, final, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, first, blockActive)
+		checkRestartIndexes(t, s, last, blockActive)
 	})
 }
