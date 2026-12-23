@@ -193,6 +193,11 @@ func TestTransactionQueriesDuringBranchChange(t *testing.T) {
 				got, err = q.call(stop)
 				require.Nil(t, got)
 				require.ErrorIs(t, err, ErrClientQuit)
+				db.after = func() { t.Fatal("started an index read after cancellation") }
+				got, err = q.call(stop)
+				require.Nil(t, got)
+				require.ErrorIs(t, err, ErrClientQuit)
+				db.after = nil
 			})
 		}
 	}

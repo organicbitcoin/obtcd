@@ -2835,10 +2835,16 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		if err != nil {
 			return nil, rpcDatabaseError(err, "Could not read transaction output")
 		}
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		var tx *btcutil.Tx
 		if includePool {
 			var spent bool
 			tx, spent = s.cfg.TxMemPool.LookupOutpoint(out)
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
 			if !s.cfg.Chain.IsBestSnapshot(best) {
 				continue
 			}

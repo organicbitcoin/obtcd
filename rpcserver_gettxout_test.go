@@ -283,3 +283,36 @@ func TestGetTxOutSameBlockSpend(t *testing.T) {
 	require.Equal(t, 2, notified)
 	require.Nil(t, output(0))
 }
+
+func TestGetTxOutInterruptedRead(t *testing.T) {
+	for _, step := range []string{"database only", "before pool", "after pool"} {
+		t.Run(step, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 2)
+			first, err := s.cfg.Chain.BlockByHeight(1)
+			require.NoError(t, err)
+			require.NoError(t, s.cfg.Chain.FlushUtxoCache(blockchain.FlushRequired))
+			client := make(chan struct{})
+			s.quit = make(chan int)
+			calls := 0
+			s.cfg.TxMemPool = &outputReadPool{attachRPCPool(s), func() {
+				calls++
+				if step == "after pool" {
+					close(s.quit)
+				}
+			}}
+			if step != "after pool" {
+				db.after = func() { close(client) }
+			}
+			include := step != "database only"
+			cmd := btcjson.NewGetTxOutCmd(first.Transactions()[0].Hash().String(), 0, &include)
+			got, err := handleGetTxOut(s, cmd, client)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			if step == "after pool" {
+				require.Equal(t, 1, calls)
+			} else {
+				require.Zero(t, calls)
+			}
+		})
+	}
+}
