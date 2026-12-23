@@ -12,6 +12,7 @@ packages=(
     ./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex .
     ./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
     ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
+    ./integration/rpctest ./internal/...
 )
 go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
     "$python" -u scripts/ci_go_test.py --check-packages "${packages[@]}" \
@@ -27,4 +28,6 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestFinishOutputFile --require TestPublishPairRollback \
         --require TestDirectExportCloseFailure --require TestExportManifestFailure \
         --require TestPreviewSummaryFailure --require TestExportOutputFailure --require TestRPCExportIntermediateTip \
-        --require TestRehearsalCLI --require TestShadowCommand
+        --require TestRehearsalCLI --require TestShadowCommand --require TestSingleCause \
+        --require TestHarnessNodeFailure --require TestHarnessChildIgnoresInterrupt \
+        --require TestHarnessTearDownAllFailures --require TestOperatorBranchTransactionRetry

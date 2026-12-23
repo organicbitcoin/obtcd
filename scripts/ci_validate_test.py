@@ -125,7 +125,8 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
         packages = ("./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex . "
                     "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
-                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow")
+                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
+                    "./integration/rpctest ./internal/...")
         self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
         self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
         for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
@@ -140,7 +141,9 @@ class RunnerTests(unittest.TestCase):
                      "TestFinishOutputFile", "TestPublishPairRollback",
                      "TestDirectExportCloseFailure", "TestExportManifestFailure",
                      "TestPreviewSummaryFailure", "TestExportOutputFailure", "TestRPCExportIntermediateTip",
-                     "TestRehearsalCLI", "TestShadowCommand"):
+                     "TestRehearsalCLI", "TestShadowCommand", "TestSingleCause",
+                     "TestHarnessNodeFailure", "TestHarnessChildIgnoresInterrupt",
+                     "TestHarnessTearDownAllFailures", "TestOperatorBranchTransactionRetry"):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
 

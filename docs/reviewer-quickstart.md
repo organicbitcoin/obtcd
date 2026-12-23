@@ -143,9 +143,10 @@ the test.
 
 The **Build Matrix** runs the default tests in the root node package,
 `./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and
-`./blockchain/expiryindex` on Linux, Windows and macOS. It also runs
-`./cmd/internal/...` and the UTXO export, parameter scan, fork rehearsal
-and shadow index command tests. Each runner checks the results against
+`./blockchain/expiryindex` on Linux, Windows and macOS. It also exercises
+RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`
+and the UTXO export, parameter scan, fork rehearsal and shadow index
+command tests. Each runner checks the results against
 its own Go test list. This covers native disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
 subprocess also exits with an unflushed block at height 145. Its parent
