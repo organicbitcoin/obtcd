@@ -313,6 +313,50 @@ func TestInventoryLookupFatal(t *testing.T) {
 	}
 }
 
+// A backup source is useful only after checking whether we already have
+// the block. A terminal local error at this point must reach the owner
+// even if no more blocks or announcements arrive.
+func TestInventoryHandoffStorageFailure(t *testing.T) {
+	for _, event := range []string{"notfound", "disconnect"} {
+		t.Run(event, func(t *testing.T) {
+			sm, db := inventoryLookupManager(t)
+			first, a := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			backup, b := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(first)
+			sm.handleNewPeerMsg(backup)
+			block := syncBlocks(t, sm.chainParams, 1)[0]
+			item := wire.InvVect{Type: wire.InvTypeBlock, Hash: *block.Hash()}
+			announceInventory(t, sm, first, item)
+			requireBlockRequests(t, a, block)
+			announceInventory(t, sm, backup, item)
+			require.Equal(t, backup.ID(), sm.requestedBlocks[item.Hash].alternate)
+
+			cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable block location"}
+			db.hash, db.remaining, db.failure = item.Hash, 1, cause
+			sm.Start()
+			if event == "notfound" {
+				missing := wire.NewMsgNotFound()
+				require.NoError(t, missing.AddInvVect(&item))
+				sm.QueueNotFound(missing, first)
+			} else {
+				first.Disconnect()
+				sm.DonePeer(first)
+			}
+			select {
+			case <-sm.StorageFailed():
+			case <-time.After(5 * time.Second):
+				t.Fatal("storage failure during handoff did not reach the owner")
+			}
+			require.ErrorIs(t, sm.Stop(), cause)
+			require.Zero(t, db.remaining)
+			require.Empty(t, sm.deferred)
+			require.Empty(t, b.data)
+			require.Empty(t, b.rejects)
+			require.Empty(t, a.rejects)
+		})
+	}
+}
+
 func TestInventoryTxLookupRecovery(t *testing.T) {
 	for _, event := range []string{"needed", "rejected", "withdrawn", "announced"} {
 		t.Run(event, func(t *testing.T) {

@@ -133,6 +133,7 @@ class RunnerTests(unittest.TestCase):
         for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
                      "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
+                     "TestInventoryHandoffStorageFailure", "TestOrphanTransactionStorageFailure",
                      "TestFlatFileActiveWriter", "TestFlatFileRollbackPrefix",
                      "TestReconcileCursorBehindIndex", "TestReconcileLocationKey",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
