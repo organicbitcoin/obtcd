@@ -673,3 +673,48 @@ func TestRecoveryTipCoins(t *testing.T) {
 		})
 	}
 }
+
+// A failed point lookup must agree with the cursor path. In particular,
+// an existing row with no value is not a cacheable miss.
+func TestUTXOReadCompletion(t *testing.T) {
+	db, restart, chain, parent, child := recordRollbackChain(t)
+	op := wire.OutPoint{Hash: *parent.Transactions()[0].Hash()}
+	key := outpointKey(op)
+	defer recycleOutpointKey(key)
+	var original []byte
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		bucket := tx.Metadata().Bucket(utxoSetBucketName)
+		original = append([]byte(nil), bucket.Get(*key)...)
+		require.NotEmpty(t, original)
+		return bucket.Put(*key, []byte{})
+	}))
+
+	chain.utxoCache = newUtxoCache(db, 1<<20)
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		entry, err := dbFetchUtxoEntryByHash(tx, &op.Hash)
+		require.Nil(t, entry)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		return nil
+	}))
+	entry, tip, err := chain.FetchUtxoEntryAtTip(op)
+	require.Nil(t, entry)
+	require.Nil(t, tip)
+	require.True(t, database.IsStorageUnavailable(err), "%v", err)
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, op.String())
+	_, found := chain.utxoCache.cachedEntries.get(op)
+	require.False(t, found)
+	_, err = New(&Config{DB: db, ChainParams: chain.chainParams, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Bucket(utxoSetBucketName).Put(*key, original)
+	}))
+	checkSpendRecords(t, chain, parent, child, false)
+	chain = restart()
+	main, _, err := chain.ProcessBlock(child, BFNone)
+	require.NoError(t, err)
+	require.True(t, main)
+	checkSpendRecords(t, restart(), parent, child, true)
+}

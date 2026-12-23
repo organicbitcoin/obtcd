@@ -787,15 +787,25 @@ func decodeUTXORow(key, value []byte) (wire.OutPoint, *UtxoEntry, error) {
 	}
 	op := wire.OutPoint{Index: uint32(index)}
 	copy(op.Hash[:], key[:chainhash.HashSize])
+	entry, err := decodeUTXOValue(op, value)
+	if err != nil {
+		return wire.OutPoint{}, nil, err
+	}
+	return op, entry, nil
+}
+
+// decodeUTXOValue classifies an unreadable stored output consistently for
+// point lookups, cursor reads and recovery. This includes empty records.
+func decodeUTXOValue(op wire.OutPoint, value []byte) (*UtxoEntry, error) {
 	entry, err := deserializeUtxoEntry(value)
 	if err != nil {
-		return wire.OutPoint{}, nil, database.Error{
+		return nil, database.Error{
 			ErrorCode:   database.ErrCorruption,
-			Description: fmt.Sprintf("invalid UTXO %s: %v", op, err),
+			Description: fmt.Sprintf("invalid UTXO %s", op),
 			Err:         err,
 		}
 	}
-	return op, entry, nil
+	return entry, nil
 }
 
 // dbUtxoBucket distinguishes an unavailable table from an absent output.
@@ -858,30 +868,7 @@ func dbFetchUtxoEntry(dbTx database.Tx, utxoBucket database.Bucket,
 		return nil, nil
 	}
 
-	// A non-nil zero-length entry means there is an entry in the database
-	// for a spent transaction output which should never be the case.
-	if len(serializedUtxo) == 0 {
-		return nil, AssertError(fmt.Sprintf("database contains entry "+
-			"for spent tx output %v", outpoint))
-	}
-
-	// Deserialize the utxo entry and return it.
-	entry, err := deserializeUtxoEntry(serializedUtxo)
-	if err != nil {
-		// Ensure any deserialization errors are returned as database
-		// corruption errors.
-		if isDeserializeErr(err) {
-			return nil, database.Error{
-				ErrorCode: database.ErrCorruption,
-				Description: fmt.Sprintf("corrupt utxo entry "+
-					"for %v: %v", outpoint, err),
-			}
-		}
-
-		return nil, err
-	}
-
-	return entry, nil
+	return decodeUTXOValue(outpoint, serializedUtxo)
 }
 
 // dbPutUtxoView uses an existing database transaction to update the utxo set
