@@ -511,3 +511,34 @@ func TestUTXOSnapshotRequiresCompletedMigration(t *testing.T) {
 	require.NoError(t, ForEachUTXOInDB(chain.db, func(UTXOSnapshotEntry) error { count++; return nil }))
 	require.Equal(t, len(current.current), count)
 }
+
+func TestUTXOUpgradeWaitingForWriter(t *testing.T) {
+	for _, stage := range []string{"initial row", "empty source", "publish version"} {
+		t.Run(stage, func(t *testing.T) {
+			chain, _ := newSnapshotChain(t)
+			hash := chainhash.Hash{0x41}
+			state := upgradeState{legacy: map[string][]byte{}}
+			switch stage {
+			case "initial row":
+				state.legacy[string(hash[:])] = legacyCoinRow()
+			case "publish version":
+				state.version = []byte{1, 0, 0, 0}
+				state.current = map[string][]byte{string(hash[:]) + "\x00": {3, 1, 7, 0x51}}
+			}
+			installUpgradeState(t, chain.db, state)
+			stop := make(chan struct{})
+			aborted := stopRecoveryDB{DB: chain.db, stop: stop, onWrite: true}
+			require.ErrorIs(t, upgradeUtxoSetToV2(aborted, stop), ErrInterruptRequested)
+			require.Equal(t, state, readUpgradeState(t, chain.db))
+			require.NoError(t, chain.maybeUpgradeDbBuckets(nil))
+			after := readUpgradeState(t, chain.db)
+			require.Nil(t, after.legacy)
+			require.Equal(t, []byte{2, 0, 0, 0}, after.version)
+			if stage == "empty source" {
+				require.Empty(t, after.current)
+			} else {
+				require.Equal(t, map[string][]byte{string(hash[:]) + "\x00": {3, 1, 7, 0x51}}, after.current)
+			}
+		})
+	}
+}

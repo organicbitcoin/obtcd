@@ -544,8 +544,12 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 		}
 
 		var count int
-		var interrupted bool
 		err := db.Update(func(tx database.Tx) error {
+			// A stop can arrive while waiting for the writer. Do not
+			// start a batch or retire an empty source after shutdown.
+			if interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
 			meta := tx.Metadata()
 			old := meta.Bucket(v1BucketName)
 			if old == nil {
@@ -558,7 +562,11 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 			}
 
 			cursor := old.Cursor()
-			if !cursor.First() {
+			haveRows := cursor.First()
+			if interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
+			if !haveRows {
 				// Certify completion and retire the source in the same
 				// transaction that observes it is empty.
 				if err := meta.DeleteBucket(v1BucketName); err != nil {
@@ -571,14 +579,13 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 					return err
 				}
 			}
-			for {
+			for !interruptRequested(interrupt) {
 				n, err := migrateLegacyUTXO(cursor, dest)
 				if err != nil {
 					return err
 				}
 				count += n
-				interrupted = interruptRequested(interrupt)
-				if interrupted || count >= maxUtxos || !cursor.Next() {
+				if count >= maxUtxos || interruptRequested(interrupt) || !cursor.Next() {
 					break
 				}
 			}
@@ -587,7 +594,7 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 		if err != nil {
 			return err
 		}
-		if interrupted {
+		if interruptRequested(interrupt) {
 			return ErrInterruptRequested
 		}
 		if count == 0 {
