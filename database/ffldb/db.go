@@ -1437,6 +1437,17 @@ func (tx *transaction) fetchBlockLocation(hash *chainhash.Hash) (blockLocation, 
 	return deserializeBlockLoc(row)
 }
 
+// A location can refer to an intact record for a different block after
+// an incomplete restore. Verify the header against the requested key
+// whenever the read already includes it. No extra file read is needed.
+func checkBlockIdentity(hash *chainhash.Hash, data []byte) error {
+	if len(data) < blockHdrSize || chainhash.DoubleHashH(data[:blockHdrSize]) != *hash {
+		return makeDbErr(database.ErrCorruption,
+			fmt.Sprintf("stored block header does not match block %s", hash), nil)
+	}
+	return nil
+}
+
 // FetchBlockHeader returns the raw serialized bytes for the block header
 // identified by the given hash.  The raw bytes are in the format returned by
 // Serialize on a wire.BlockHeader.
@@ -1454,11 +1465,18 @@ func (tx *transaction) fetchBlockLocation(hash *chainhash.Hash) (blockLocation, 
 //
 // This function is part of the database.Tx interface implementation.
 func (tx *transaction) FetchBlockHeader(hash *chainhash.Hash) ([]byte, error) {
-	return tx.FetchBlockRegion(&database.BlockRegion{
+	header, err := tx.FetchBlockRegion(&database.BlockRegion{
 		Hash:   hash,
 		Offset: 0,
 		Len:    blockHdrSize,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := checkBlockIdentity(hash, header); err != nil {
+		return nil, err
+	}
+	return header, nil
 }
 
 // FetchBlockHeaders returns the raw serialized bytes for the block headers
@@ -1483,7 +1501,16 @@ func (tx *transaction) FetchBlockHeaders(hashes []chainhash.Hash) ([][]byte, err
 		regions[i].Offset = 0
 		regions[i].Len = blockHdrSize
 	}
-	return tx.FetchBlockRegions(regions)
+	headers, err := tx.FetchBlockRegions(regions)
+	if err != nil {
+		return nil, err
+	}
+	for i := range headers {
+		if err := checkBlockIdentity(&hashes[i], headers[i]); err != nil {
+			return nil, err
+		}
+	}
+	return headers, nil
 }
 
 // FetchBlock returns the raw serialized bytes for the block identified by the
@@ -1526,6 +1553,9 @@ func (tx *transaction) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
 	// performs a checksum over the data to detect data corruption.
 	blockBytes, err := tx.db.store.readBlock(hash, location)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkBlockIdentity(hash, blockBytes); err != nil {
 		return nil, err
 	}
 

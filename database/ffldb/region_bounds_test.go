@@ -204,3 +204,42 @@ func TestBlockRecordLength(t *testing.T) {
 	requireRegionError(t, err, database.ErrCorruption)
 	require.Nil(t, got)
 }
+
+// A restored location can point to another complete record in the same
+// network. Its length and file checksum are both valid. Reads still have
+// to return the block named by the index, including in a batch.
+func TestBlockLocationIdentity(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	first := f.blocks[0].Hash()
+	next := f.blocks[1].Hash()
+	for _, read := range []string{"block", "blocks", "header", "headers"} {
+		t.Run(read, func(t *testing.T) {
+			tx, err := f.db.Begin(true)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			index := tx.Metadata().Bucket(blockIdxBucketName)
+			other := index.Get(next[:])
+			require.NotEmpty(t, other)
+			require.NoError(t, index.Put(first[:], other))
+			hashes := []chainhash.Hash{*next, *first, *next}
+			var row []byte
+			var rows [][]byte
+			switch read {
+			case "block":
+				row, err = tx.FetchBlock(first)
+			case "blocks":
+				rows, err = tx.FetchBlocks(hashes)
+			case "header":
+				row, err = tx.FetchBlockHeader(first)
+			case "headers":
+				rows, err = tx.FetchBlockHeaders(hashes)
+			}
+			requireRegionError(t, err, database.ErrCorruption)
+			require.Nil(t, row)
+			require.Nil(t, rows)
+		})
+	}
+	f.checkCurrent(t, false)
+	f.reopen(t)
+	f.checkCurrent(t, false)
+}
