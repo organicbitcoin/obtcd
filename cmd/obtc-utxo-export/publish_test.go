@@ -1,0 +1,115 @@
+// Copyright (c) 2026 The OBTC developers
+// Use of this source code is governed by an ISC license.
+
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestExportManifestFailure(t *testing.T) {
+	check := func(t *testing.T, cfg *config, height int32, hash string) {
+		t.Helper()
+		data := utxoPathFor(cfg.OutDir, height, hash)
+		report := manifestPathFor(cfg.OutDir, height, hash)
+		require.NoError(t, os.WriteFile(data, []byte("previous"), 0600))
+		require.NoError(t, os.Mkdir(report, 0700))
+		require.Error(t, run(cfg))
+		require.Equal(t, []byte("previous"), readExportFile(t, data))
+		entries, err := os.ReadDir(cfg.OutDir)
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+
+		require.NoError(t, os.Remove(report))
+		require.NoError(t, run(cfg))
+		var m exportManifest
+		readReport(t, report, &m)
+		require.True(t, m.SnapshotStable)
+		require.Equal(t, hash, m.SnapshotHash)
+		checkGzipHashes(t, data, m.SHA256, m.FileSHA256)
+	}
+	t.Run("rpc", func(t *testing.T) {
+		tip := testExportTip(7)
+		steps := []exportReply{
+			{"getblockchaininfo", "", tip},
+			{"getexpiryindexstats", "", exportStats(1)},
+			{"listexpiring", "[0,151,2]", exportPage(0, 151, false, testExportRow(144, 1, 3))},
+			{"getblockchaininfo", "", tip},
+		}
+		cfg := exportConfig(t, false, append(steps, steps...), "--no-preview")
+		check(t, cfg, tip.Blocks, tip.BestBlockHash)
+	})
+	t.Run("direct", func(t *testing.T) {
+		path, hashes := exportDatabase(t, 103, true)
+		cfg := dbConfig(t, path, hashes, "--no-preview")
+		check(t, cfg, 103, cfg.ForkHash)
+	})
+}
+
+func TestPublishPairRollback(t *testing.T) {
+	for _, step := range []string{"stage", "backup", "data", "report", "restore", "new data", "new report"} {
+		t.Run(step, func(t *testing.T) {
+			dir := t.TempDir()
+			temp := filepath.Join(dir, "pending.gz")
+			data := filepath.Join(dir, "stream.gz")
+			report := filepath.Join(dir, "summary.json")
+			havePrevious := step != "new data" && step != "new report"
+			if havePrevious {
+				require.NoError(t, os.WriteFile(data, []byte("old stream"), 0600))
+				require.NoError(t, os.WriteFile(report, []byte("old report"), 0600))
+			}
+			require.NoError(t, os.WriteFile(temp, []byte("new stream"), 0600))
+			var value any = "new report"
+			if step == "stage" {
+				value = func() {}
+			}
+			install, restore := errors.New("install"), errors.New("restore")
+			var backup string
+			rename := func(src, dst string) error {
+				switch {
+				case src == data:
+					backup = dst
+					if step == "backup" {
+						return install
+					}
+				case src == temp && (step == "data" || step == "new data"):
+					return install
+				case dst == report:
+					return install
+				case src == backup && step == "restore":
+					return restore
+				}
+				return os.Rename(src, dst)
+			}
+			err := publishPair(temp, data, report, value, rename)
+			if step == "stage" {
+				require.ErrorContains(t, err, "stage report")
+				require.Empty(t, backup)
+			} else {
+				require.ErrorIs(t, err, install)
+			}
+			if !havePrevious {
+				require.NoFileExists(t, data)
+				require.NoFileExists(t, report)
+			} else {
+				require.Equal(t, "old report", string(readExportFile(t, report)))
+				if step == "restore" {
+					require.ErrorIs(t, err, restore)
+					require.ErrorContains(t, err, backup)
+					require.Equal(t, "old stream", string(readExportFile(t, backup)))
+					require.Equal(t, "new stream", string(readExportFile(t, data)))
+					return
+				}
+				require.Equal(t, "old stream", string(readExportFile(t, data)))
+			}
+			files, err := filepath.Glob(filepath.Join(dir, ".obtc-publish-*"))
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
+	}
+}

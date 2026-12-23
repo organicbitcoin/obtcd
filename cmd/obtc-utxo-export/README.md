@@ -164,5 +164,10 @@ same snapshot can be compared across repeated exports. `file_sha256` covers
 the gzip bytes. Gzip output omits the local path and timestamp. Each file
 is first written privately in its destination directory and renamed after
 a successful close. Check both the exit status and the manifest before
-using an export. Multiple output files are published individually. Review
-local paths in reports before sharing aggregate results.
+using an export. Run only one writer at a time in each output directory.
+The exporter stages the snapshot and manifest together and attempts to
+restore the prior snapshot if publishing the manifest fails. If restoration
+also fails, the error gives the location of the previous data. A crash can
+still interrupt the two renames. Verify the hashes before using either
+file after an interruption. Review local paths in reports before sharing
+aggregate results.

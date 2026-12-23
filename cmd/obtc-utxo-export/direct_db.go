@@ -151,15 +151,9 @@ func exportOpenedDB(cfg *config, params *chaincfg.Params, window uint64, db data
 	if err := closeSource(); err != nil {
 		return "", nil, err
 	}
-	if closeErr := writer.Close(); closeErr != nil {
-		return "", nil, closeErr
+	if err := writer.publishSnapshot(cfg, manifest); err != nil {
+		return "", nil, err
 	}
-
-	finishedAt := time.Now().UTC()
-	manifest.ExportFinishedAt = finishedAt
-	manifest.DurationSeconds = finishedAt.Sub(startedAt).Seconds()
-	manifest.SHA256 = writer.SHA256()
-	manifest.FileSHA256 = writer.FileSHA256()
 	return utxoPath, manifest, nil
 }
 

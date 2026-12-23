@@ -16,7 +16,6 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/cmd/internal/reapscan"
 	"github.com/btcsuite/btcd/rpcclient"
 )
 
@@ -185,9 +184,6 @@ func run(cfg *config) error {
 		return err
 	}
 	manifestPath := manifestPathFor(cfg.OutDir, manifest.SnapshotHeight, manifest.SnapshotHash)
-	if err := writeManifest(manifestPath, manifest); err != nil {
-		return fmt.Errorf("write manifest: %w", err)
-	}
 	fmt.Printf("utxo_snapshot=%s\nmanifest=%s\n", utxoPath, manifestPath)
 
 	if !manifest.SnapshotStable && !cfg.AllowMovingTip {
@@ -302,14 +298,9 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 			}
 		}
 	}
-	if err := writer.Close(); err != nil {
+	if err := writer.publishSnapshot(cfg, manifest); err != nil {
 		return "", nil, err
 	}
-	finishedAt := time.Now().UTC()
-	manifest.ExportFinishedAt = finishedAt
-	manifest.DurationSeconds = finishedAt.Sub(startedAt).Seconds()
-	manifest.SHA256 = writer.SHA256()
-	manifest.FileSHA256 = writer.FileSHA256()
 
 	return utxoPath, manifest, nil
 }
@@ -405,10 +396,6 @@ func rpcClient(cfg *config) (*rpcclient.Client, error) {
 		connCfg.Certificates = cert
 	}
 	return rpcclient.New(connCfg, nil)
-}
-
-func writeManifest(path string, manifest *exportManifest) error {
-	return reapscan.WriteJSON(path, manifest)
 }
 
 func (cfg *config) partialRange(tip int32, end int, window uint64) bool {
