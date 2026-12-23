@@ -614,12 +614,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return AssertError("missing active chain block during UTXO recovery")
 		}
 
-		var block *btcutil.Block
-		err := s.db.View(func(dbTx database.Tx) error {
-			var err error
-			block, err = dbFetchBlockByNode(dbTx, node)
-			return err
-		})
+		block, err := fetchBlockByNode(s.db, node)
 		if err != nil {
 			return err
 		}

@@ -1646,6 +1646,21 @@ func blockIndexKey(blockHash *chainhash.Hash, blockHeight uint32) []byte {
 	return indexKey
 }
 
+// fetchBlockByNode returns an owned block only after the entire read
+// succeeds, including any error reported while closing the snapshot.
+func fetchBlockByNode(db database.DB, node *blockNode) (*btcutil.Block, error) {
+	var block *btcutil.Block
+	err := db.View(func(tx database.Tx) error {
+		var err error
+		block, err = dbFetchBlockByNode(tx, node)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return block, nil
+}
+
 // BlockByHeight returns the block at the given height in the main chain.
 //
 // This function is safe for concurrent access.
@@ -1657,14 +1672,7 @@ func (b *BlockChain) BlockByHeight(blockHeight int32) (*btcutil.Block, error) {
 		return nil, errNotInMainChain(str)
 	}
 
-	// Load the block from the database and return it.
-	var block *btcutil.Block
-	err := b.db.View(func(dbTx database.Tx) error {
-		var err error
-		block, err = dbFetchBlockByNode(dbTx, node)
-		return err
-	})
-	return block, err
+	return fetchBlockByNode(b.db, node)
 }
 
 // BlockByHash returns the block from the main chain with the given hash with
@@ -1680,14 +1688,7 @@ func (b *BlockChain) BlockByHash(hash *chainhash.Hash) (*btcutil.Block, error) {
 		return nil, errNotInMainChain(str)
 	}
 
-	// Load the block from the database and return it.
-	var block *btcutil.Block
-	err := b.db.View(func(dbTx database.Tx) error {
-		var err error
-		block, err = dbFetchBlockByNode(dbTx, node)
-		return err
-	})
-	return block, err
+	return fetchBlockByNode(b.db, node)
 }
 
 // loadPruneHeight walks retained ancestors once on the first status

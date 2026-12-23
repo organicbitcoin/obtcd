@@ -202,12 +202,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 			str := fmt.Sprintf("already have block %v", blockHash)
 			return false, false, ruleError(ErrDuplicateBlock, str)
 		}
-		var stored *btcutil.Block
-		err = b.db.View(func(tx database.Tx) error {
-			var err error
-			stored, err = dbFetchBlockByNode(tx, pending)
-			return err
-		})
+		stored, err := fetchBlockByNode(b.db, pending)
 		if err != nil {
 			return false, false, err
 		}

@@ -952,11 +952,8 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 	var forkBlock *btcutil.Block
 	if last := detachNodes.Back(); last != nil {
 		fork := last.Value.(*blockNode).parent
-		err := b.db.View(func(tx database.Tx) error {
-			var err error
-			forkBlock, err = dbFetchBlockByNode(tx, fork)
-			return err
-		})
+		var err error
+		forkBlock, err = fetchBlockByNode(b.db, fork)
 		if err != nil {
 			return err
 		}
@@ -1136,12 +1133,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	view.SetBestHash(&tip.hash)
 	for e := detachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
-		var block *btcutil.Block
-		err := b.db.View(func(dbTx database.Tx) error {
-			var err error
-			block, err = dbFetchBlockByNode(dbTx, n)
-			return err
-		})
+		block, err := fetchBlockByNode(b.db, n)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1189,12 +1181,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	for e := attachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
 
-		var block *btcutil.Block
-		err := b.db.View(func(dbTx database.Tx) error {
-			var err error
-			block, err = dbFetchBlockByNode(dbTx, n)
-			return err
-		})
+		block, err := fetchBlockByNode(b.db, n)
 		if err != nil {
 			return nil, nil, nil, err
 		}
