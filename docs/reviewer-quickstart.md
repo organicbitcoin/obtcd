@@ -137,7 +137,10 @@ The **Build Matrix** runs the default tests in the root node package,
 `./cmd/internal/...` and the UTXO export, parameter scan, fork rehearsal
 and shadow index command tests. Each runner checks the results against
 its own Go test list. This covers native disk errors, prune recovery,
-index rebuilds, RPC retries, shutdown and report publication. Run
+index rebuilds, RPC retries, shutdown and report publication. A regtest
+subprocess also exits with an unflushed block at height 145. Its parent
+reopens the database, replays that block and verifies the recovered state
+after a clean restart. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.
