@@ -147,9 +147,13 @@ func TestTransactionStorageFailure(t *testing.T) {
 }
 
 func TestOrphanTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"parent", "local", "confirmed", "already-arrived", "source-left", "fatal", "combined", "combined fatal", "interrupted"} {
+	for _, mode := range []string{
+		"parent", "local", "confirmed", "already-arrived", "source-left",
+		"fatal", "combined", "combined fatal", "interrupted",
+		"stop", "fatal stop", "fatal flush", "fatal sample", "fatal block",
+	} {
 		t.Run(mode, func(t *testing.T) {
-			sm, _ := inventoryLookupManager(t)
+			sm, db := inventoryLookupManager(t)
 			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
 			sm.handleNewPeerMsg(p)
 			spend := func(tx *btcutil.Tx, amount int64) *btcutil.Tx {
@@ -206,6 +210,53 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 				require.NoError(t, msg.AddTransaction(sm.chainParams.GenesisBlock.Transactions[0]))
 				require.NoError(t, msg.AddTransaction(parent.MsgTx()))
 				sm.handleBlockchainNotification(&blockchain.Notification{Type: blockchain.NTBlockConnected, Data: btcutil.NewBlock(msg)})
+			case "stop", "fatal stop", "fatal flush", "fatal sample", "fatal block":
+				// Local acceptance can release a child while the sync
+				// handler is idle, or just as the node shuts down.
+				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable child UTXO"}
+				if mode != "stop" {
+					failure = cause
+				}
+				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
+				require.NoError(t, err)
+				require.Len(t, accepted, 1)
+				require.NoError(t, failure)
+				switch mode {
+				case "fatal sample":
+					sm.handleStallSample()
+					require.ErrorIs(t, sm.stopErr, cause)
+				case "fatal block":
+					block := syncBlocks(t, sm.chainParams, 1)[0]
+					sm.Start()
+					orphan, err := sm.ProcessBlock(block, blockchain.BFNone)
+					require.NoError(t, err)
+					require.False(t, orphan)
+					select {
+					case <-sm.StorageFailed():
+					case <-time.After(5 * time.Second):
+						t.Fatal("local child failure not reported after block")
+					}
+				default:
+					if mode == "fatal flush" {
+						db.failAfterStore = sm.chainParams.GenesisHash
+					}
+					sm.Start()
+					defer close(sm.Pause())
+				}
+				err = sm.Stop()
+				if mode == "stop" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, cause)
+					require.ErrorIs(t, sm.Stop(), cause)
+					if mode == "fatal flush" {
+						require.ErrorContains(t, err, "flush UTXO cache")
+					}
+				}
+				require.Empty(t, pool.TakeOrphanFailures())
+				require.Empty(t, sm.deferred)
+				require.Empty(t, received.rejects)
+				return
 			case "local":
 				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
 				require.NoError(t, err)

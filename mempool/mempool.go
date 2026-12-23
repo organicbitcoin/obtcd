@@ -1012,7 +1012,8 @@ func (mp *TxPool) MaybeAcceptTransaction(tx *btcutil.Tx, isNew, rateLimit bool) 
 
 // TakeOrphanFailures drains local failures encountered during orphan
 // promotion. This includes promotions triggered by local submissions or
-// block notifications. Only the sync handler should consume this list.
+// block notifications. The sync manager consumes this list during
+// processing and drains any remaining reports after its handler stops.
 func (mp *TxPool) TakeOrphanFailures() []OrphanFailure {
 	mp.mtx.Lock()
 	defer mp.mtx.Unlock()

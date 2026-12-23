@@ -2079,6 +2079,18 @@ func (sm *SyncManager) Stop() error {
 		for _, state := range sm.peerStates {
 			sm.removePeerOrphans(state)
 		}
+		// A local submission can promote a peer's orphan between the
+		// last sync event and shutdown. Drain after removing the peer
+		// orphans so no remaining one can be promoted concurrently.
+		// Preserve fatal storage errors alongside any checkpoint error.
+		if sm.txMemPool != nil {
+			for _, failure := range sm.txMemPool.TakeOrphanFailures() {
+				if database.IsStorageUnavailable(failure.Err) {
+					sm.stopErr = errors.Join(sm.stopErr,
+						fmt.Errorf("orphan transaction %s: %w", failure.Hash, failure.Err))
+				}
+			}
+		}
 		sm.syncPeer.Store(nil)
 		sm.peerStates = nil
 		sm.requestedTxns = nil
