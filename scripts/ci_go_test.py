@@ -137,7 +137,14 @@ def main():
         # The Go tool also reports a skip for packages with no test files.
         if not name:
             continue
-        if action == "skip":
+        if action in ("pass", "fail", "skip") and "/" not in name:
+            # A failed or skipped test produced a result. Report its actual
+            # outcome separately from a test omitted by the runner.
+            observed[(module or ".", package, name.split("#", 1)[0])] += 1
+            missing.discard(name)
+        if action == "fail":
+            print(f"Failed {package}.{name}", file=sys.stderr)
+        elif action == "skip":
             skipped += 1
             print(f"Skipped {event['Package']}.{name}", file=sys.stderr)
         elif action == "pass":
@@ -145,9 +152,6 @@ def main():
                 subtests += 1
             else:
                 passed += 1
-                # Count internal and external tests even when names coincide.
-                observed[(module or ".", package, name.split("#", 1)[0])] += 1
-                missing.discard(name)
                 if module:
                     modules[module] += 1
 
@@ -188,7 +192,10 @@ def main():
     unexpected = observed - expected if verifying else Counter()
     for directory, package, name in sorted(unexpected):
         print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
-    if expected and not omitted and not unexpected:
+    incomplete = failed or skipped or missing or omitted or unexpected or empty or running or not passed
+    if incomplete:
+        report += " Go test run failed. See the job log for details."
+    elif expected:
         report += f" Verified {sum(expected.values())} top-level tests against go test -list."
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -204,8 +211,7 @@ def main():
         print("Missing required tests", *sorted(missing), file=sys.stderr)
     if not passed:
         print("No top-level Go tests passed", file=sys.stderr)
-    incomplete = failed or skipped or missing or omitted or unexpected or empty or running
-    return 1 if incomplete or not passed else 0
+    return 1 if incomplete else 0
 
 
 if __name__ == "__main__":

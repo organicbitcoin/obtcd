@@ -427,6 +427,32 @@ func TestB(t *testing.T) {}
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 2 top-level tests", summary)
 
+    def test_terminal_results_and_failed_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "sample_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestA(t *testing.T) {}\n'
+            )
+            options = ("--check-packages", ".", "--require", "TestA")
+            passed = self.event("pass", "TestA", "sample")
+            for name, events in (
+                ("failed", [self.event("fail", "TestA", "sample")]),
+                ("skipped", [self.event("skip", "TestA", "sample")]),
+                ("subtest", [self.event("skip", "TestA/part", "sample"), passed]),
+                ("package", [passed, self.event("fail", package="sample")]),
+                ("unfinished", [self.event("start", package="sample"), passed]),
+            ):
+                with self.subTest(name=name):
+                    run, summary = self.invoke(events, *options, cwd=temp)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertNotIn("Missing test result", run.stdout)
+                    self.assertNotIn("Missing required tests", run.stdout)
+                    self.assertNotIn("Verified", summary)
+                    self.assertIn("Go test run failed", summary)
+                    if name == "failed":
+                        self.assertIn("Failed sample.TestA", run.stdout)
+
     def test_tagged_nested_module(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
