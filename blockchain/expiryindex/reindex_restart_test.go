@@ -185,3 +185,65 @@ func TestInterruptedClearReadFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
 }
+
+func TestExpirySchemaUpgradeRecovery(t *testing.T) {
+	for _, mode := range []string{"missing buckets", "stopped", "marker commit", "first batch"} {
+		t.Run(mode, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if mode == "missing buckets" {
+					for _, name := range [][]byte{bktOutpoint2ReapStrict, bktReapStrictCandidates} {
+						if err := tx.Metadata().DeleteBucket(name); err != nil {
+							return err
+						}
+					}
+				}
+				return dbPutIndexVersion(tx, CurrentIndexVersion-1)
+			}))
+			if mode != "missing buckets" {
+				before := readExpiryRecords(t, db)
+				failure := errors.New("interrupted upgrade write")
+				if mode == "stopped" {
+					stop := make(chan struct{})
+					close(stop)
+					idx.SetInterrupt(stop)
+					failure = ErrRebuildInterrupted
+				} else {
+					at := 1
+					if mode == "first batch" {
+						at = 2
+					}
+					idx.db = &rebuildCommitFaults{DB: db, fail: map[int]error{at: failure}}
+				}
+				require.ErrorIs(t, idx.Init(), failure)
+				require.False(t, idx.initialized)
+				if mode == "first batch" {
+					_, err := idx.GetStats()
+					require.ErrorIs(t, err, errIndexClearing)
+					require.NoError(t, db.View(func(tx database.Tx) error {
+						version, err := dbGetIndexVersion(tx)
+						require.EqualValues(t, CurrentIndexVersion, version)
+						return err
+					}))
+				} else {
+					require.Equal(t, before, readExpiryRecords(t, db))
+				}
+			}
+			// A manager can already have an index tip and skip Create.
+			reopened, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+			require.NoError(t, err)
+			require.NoError(t, reopened.Init())
+			stats, err := reopened.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				version, err := dbGetIndexVersion(tx)
+				require.EqualValues(t, CurrentIndexVersion, version)
+				for _, name := range expiryDataBuckets {
+					require.NotNil(t, tx.Metadata().Bucket(name))
+				}
+				return err
+			}))
+		})
+	}
+}

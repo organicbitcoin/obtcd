@@ -231,11 +231,17 @@ func ReindexExpiryIndexWithInterrupt(db database.DB, interrupt <-chan struct{}) 
 	if db == nil {
 		return fmt.Errorf("db is nil")
 	}
+	log.Warnf("ExpiryIndex: explicit reindex requested, clearing persisted state")
+	return resetExpiryIndexForRebuild(db, interrupt)
+}
+
+// An older schema may lack entire buckets even if the manager already
+// has a tip. Create the current layout and mark it unavailable in one
+// transaction for both explicit resets and schema upgrades.
+func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}) error {
 	if isInterruptRequested(interrupt) {
 		return ErrRebuildInterrupted
 	}
-
-	log.Warnf("ExpiryIndex: explicit reindex requested, clearing persisted state")
 	// A crash can happen before the very first deletion batch. Never
 	// commit a new version above a live tip or expose old rows as current.
 	if err := db.Update(func(dbTx database.Tx) error {

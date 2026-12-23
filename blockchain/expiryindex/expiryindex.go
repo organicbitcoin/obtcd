@@ -301,15 +301,9 @@ func (idx *ExpiryIndex) Init() error {
 		}
 		log.Infof("ExpiryIndex: resetting index for version upgrade %d -> %d",
 			storedVersion, CurrentIndexVersion)
-		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+		err = resetExpiryIndexForRebuild(idx.db, idx.interrupt)
 		if err != nil {
 			return fmt.Errorf("failed to reset index for version upgrade: %w", err)
-		}
-		err = idx.db.Update(func(dbTx database.Tx) error {
-			return dbPutIndexVersion(dbTx, CurrentIndexVersion)
-		})
-		if err != nil {
-			return fmt.Errorf("failed to store upgraded index version: %w", err)
 		}
 		indexTipHeight = -1
 	}
