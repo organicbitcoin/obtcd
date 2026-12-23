@@ -747,6 +747,7 @@ var helpDescsEnUS = map[string]string{
 	"listexpiring-minamountsat": "Only return UTXOs with value >= min_amount_sat (optional)",
 
 	// ListExpiringCmd result help.
+	"listexpiringresult-tip_hash":         "Block hash checked in the index read for this page. Restart pagination if it changes.",
 	"listexpiringresult-expiring_utxos":   "Array of expiring UTXOs",
 	"listexpiringresult-start_height":     "Height at which the scan started",
 	"listexpiringresult-end_height":       "Height at which the scan ended",
