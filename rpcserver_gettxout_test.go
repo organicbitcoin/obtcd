@@ -212,3 +212,74 @@ func TestGetTxOutTipChange(t *testing.T) {
 	require.Equal(t, chain.BestSnapshot().Hash.String(), got.(*btcjson.GetTxOutResult).BestBlock)
 	require.Equal(t, maxRPCTipAttempts, calls)
 }
+
+// A miner can include both a pending transaction and a child the local
+// pool has never seen. A UTXO created and spent in the block is absent
+// from the cache even before the pool has removed the parent.
+func TestGetTxOutSameBlockSpend(t *testing.T) {
+	s, pool := newMempoolRPC(t, 2)
+	chain := s.cfg.Chain
+	first, err := chain.BlockByHeight(1)
+	require.NoError(t, err)
+	source := wire.OutPoint{Hash: *first.Transactions()[0].Hash()}
+	parent := wire.NewMsgTx(1)
+	parent.AddTxIn(wire.NewTxIn(&source, nil, nil))
+	parent.AddTxOut(wire.NewTxOut(800, []byte{txscript.OP_TRUE}))
+	parent.AddTxOut(wire.NewTxOut(200, []byte{txscript.OP_TRUE}))
+	tx := btcutil.NewTx(parent)
+	spent := wire.OutPoint{Hash: *tx.Hash()}
+	child := wire.NewMsgTx(1)
+	child.AddTxIn(wire.NewTxIn(&spent, nil, nil))
+	child.AddTxOut(wire.NewTxOut(600, []byte{txscript.OP_TRUE}))
+
+	addParent := func() {
+		t.Helper()
+		_, err := pool.ProcessTransaction(tx, false, false, 0)
+		require.NoError(t, err)
+	}
+	output := func(index uint32) interface{} {
+		t.Helper()
+		cmd := btcjson.NewGetTxOutCmd(tx.Hash().String(), index, nil)
+		got, err := handleGetTxOut(s, cmd, nil)
+		require.NoError(t, err)
+		return got
+	}
+	addParent()
+	require.Zero(t, output(0).(*btcjson.GetTxOutResult).Confirmations)
+	template, err := s.cfg.Generator.NewBlockTemplate(nil)
+	require.NoError(t, err)
+	block := template.Block
+	require.NoError(t, block.AddTransaction(parent))
+	require.NoError(t, block.AddTransaction(child))
+	block.Header.MerkleRoot = blockchain.CalcMerkleRoot(btcutil.NewBlock(block).Transactions(), false)
+	notified := 0
+	chain.Subscribe(func(n *blockchain.Notification) {
+		if n.Type != blockchain.NTBlockConnected {
+			return
+		}
+		notified++
+		require.True(t, pool.HaveTransaction(tx.Hash()))
+		require.Nil(t, output(0))
+		require.EqualValues(t, 1, output(1).(*btcjson.GetTxOutResult).Confirmations)
+		require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+		require.Nil(t, output(0))
+		if notified == 2 {
+			// A nested detach makes the pending output live again
+			// before the connection notification returns.
+			tip := chain.BestSnapshot().Hash
+			require.NoError(t, chain.InvalidateBlock(&tip))
+			require.Zero(t, output(0).(*btcjson.GetTxOutResult).Confirmations)
+		}
+		pool.RemoveTransaction(tx, false)
+	})
+	processExpiryBlock(t, s, block, true)
+	require.Equal(t, 1, notified)
+	require.Nil(t, output(0))
+	hash := block.BlockHash()
+	require.NoError(t, chain.InvalidateBlock(&hash))
+	addParent()
+	require.Zero(t, output(0).(*btcjson.GetTxOutResult).Confirmations)
+	require.NoError(t, chain.ReconsiderBlock(&hash))
+	require.Equal(t, 2, notified)
+	require.Nil(t, output(0))
+}

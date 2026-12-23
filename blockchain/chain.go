@@ -120,6 +120,11 @@ type BlockChain struct {
 	// fields in this struct below this point.
 	chainLock sync.RWMutex
 
+	// Committed views are retained only while connection notifications
+	// are in progress. Readers can distinguish a just-spent output from
+	// an unknown one until the mempool has processed the block.
+	notifyingViews map[*UtxoViewpoint]*blockNode
+
 	// pruneTarget is the size in bytes the database targets for when the node
 	// is pruned.
 	pruneTarget uint64
@@ -768,6 +773,13 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// The caller would typically want to react with actions such as
 	// updating wallets.
 	func() {
+		if len(stxos) != 0 {
+			if b.notifyingViews == nil {
+				b.notifyingViews = make(map[*UtxoViewpoint]*blockNode)
+			}
+			b.notifyingViews[view] = node
+			defer delete(b.notifyingViews, view)
+		}
 		b.chainLock.Unlock()
 		defer b.chainLock.Lock()
 		b.sendNotification(NTBlockConnected, block)

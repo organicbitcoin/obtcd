@@ -2862,7 +2862,10 @@ func txOutResult(s *rpcServer, out wire.OutPoint, best *blockchain.BestState,
 	var pkScript []byte
 	var isCoinbase bool
 	var address string
-	if entry != nil && !entry.IsSpent() {
+	if entry != nil {
+		if entry.IsSpent() {
+			return nil, nil
+		}
 		confirmations = int64(best.Height) - int64(entry.BlockHeight()) + 1
 		value = entry.Amount()
 		pkScript = entry.PkScript()

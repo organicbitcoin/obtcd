@@ -707,6 +707,7 @@ func (b *BlockChain) FetchUtxoEntry(outpoint wire.OutPoint) (*UtxoEntry, error) 
 
 // FetchUtxoEntryAtTip returns an owned entry and the best chain state from
 // the same read. A missing output still returns its associated chain tip.
+// Check IsSpent on a non-nil entry, including during block notifications.
 // As with BestSnapshot, the returned BestState must be treated as immutable.
 func (b *BlockChain) FetchUtxoEntryAtTip(outpoint wire.OutPoint) (*UtxoEntry, *BestState, error) {
 	b.chainLock.RLock()
@@ -717,5 +718,18 @@ func (b *BlockChain) FetchUtxoEntryAtTip(outpoint wire.OutPoint) (*UtxoEntry, *B
 		return nil, nil, err
 	}
 
-	return entries[0].snapshot(), b.BestSnapshot(), nil
+	entry := entries[0]
+	if entry == nil {
+		// A fresh output spent in its own block never reaches disk
+		// or the cache. Don't let a pending pool entry resurrect it.
+		// A callback may already have detached the notifying block.
+		for view, node := range b.notifyingViews {
+			spent := view.LookupEntry(outpoint)
+			if spent != nil && spent.IsSpent() && spent.BlockHeight() == node.height && b.bestChain.Contains(node) {
+				entry = spent
+				break
+			}
+		}
+	}
+	return entry.snapshot(), b.BestSnapshot(), nil
 }
