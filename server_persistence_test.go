@@ -406,3 +406,85 @@ func TestShutdownRPCDrainBranch(t *testing.T) {
 	require.Equal(t, *tip.Hash(), best.Hash)
 	require.Equal(t, tip.Hash(), best.UTXOStateHash)
 }
+
+func runStorageTestNode(t *testing.T, db database.DB) (*server, func(), func() error) {
+	t.Helper()
+	cfg.DisableListen = true
+	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), activeNetParams.Params)
+	require.NoError(t, err)
+	cfg.miningAddrs = []btcutil.Address{addr}
+	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	stop, ready, done := make(chan struct{}), make(chan *server), make(chan struct{})
+	interrupt := sync.OnceFunc(func() { close(stop) })
+	var result error
+	go func() {
+		result = runNodeServer(s, ready, stop)
+		close(done)
+	}()
+	t.Cleanup(func() { interrupt(); <-done })
+	select {
+	case <-ready:
+	case <-done:
+		t.Fatalf("node stopped during startup: %v", result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting for service handoff")
+	}
+	require.Zero(t, s.ConnectedCount())
+	return s, interrupt, func() error {
+		t.Helper()
+		select {
+		case <-done:
+			return result
+		case <-time.After(5 * time.Second):
+			t.Fatal("fatal storage error left node running")
+			return nil
+		}
+	}
+}
+
+// Manual branch changes run outside the sync manager. They must trigger
+// the same shutdown and preserve the cause even during a normal stop.
+func TestRPCBranchStorageShutdown(t *testing.T) {
+	for _, test := range []struct {
+		name                 string
+		reconsider, stopping bool
+		failure              error
+	}{
+		{"invalidateblock", false, false, syscall.ENOSPC},
+		{"reconsiderblock", true, false, database.Error{ErrorCode: database.ErrCorruption, Description: "block status unavailable"}},
+		{"concurrent shutdown", true, true, syscall.EDQUOT},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db := &failNextUpdateDB{DB: startupDB(t), err: test.failure}
+			s, interrupt, wait := runStorageTestNode(t, db)
+			generateRestartBlocks(t, s, 2)
+			first, err := s.chain.BlockHashByHeight(1)
+			require.NoError(t, err)
+			if test.reconsider {
+				require.NoError(t, s.chain.InvalidateBlock(first))
+			}
+			before := s.chain.BestSnapshot().Hash
+			if test.stopping {
+				db.beforeFail = func() { interrupt(); <-s.quit }
+			}
+			db.fail.Store(true)
+			var got any
+			if test.reconsider {
+				got, err = handleReconsiderBlock(s.rpcServer, btcjson.NewReconsiderBlockCmd(first.String()), nil)
+			} else {
+				got, err = handleInvalidateBlock(s.rpcServer, btcjson.NewInvalidateBlockCmd(first.String()), nil)
+			}
+			require.Nil(t, got)
+			requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+			require.False(t, db.fail.Load())
+			require.ErrorIs(t, wait(), test.failure)
+			require.ErrorIs(t, s.Stop(), test.failure)
+			require.ErrorIs(t, s.rpcServer.Stop(), test.failure)
+			best, err := blockchain.BestSnapshotFromDB(db)
+			require.NoError(t, err)
+			require.Equal(t, before, best.Hash)
+			require.Equal(t, &best.Hash, best.UTXOStateHash)
+		})
+	}
+}

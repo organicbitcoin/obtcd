@@ -2611,7 +2611,7 @@ func (s *server) Stop() error {
 		stopErr = errors.Join(stopErr, fmt.Errorf("stop sync manager: %w", err))
 	}
 	if s.rpcServer != nil {
-		s.rpcServer.requests.Wait()
+		stopErr = errors.Join(stopErr, s.rpcServer.waitForRequests())
 	}
 	s.cpuMiner.Stop()
 	if atomic.LoadInt32(&s.started) == 0 {

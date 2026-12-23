@@ -2905,7 +2905,11 @@ func (s *rpcServer) changeBranch(hash *chainhash.Hash, apply func(*chainhash.Has
 	if atomic.LoadInt32(&s.shutdown) != 0 {
 		return btcjson.NewRPCError(btcjson.ErrRPCVerify, "Cannot change branches during shutdown")
 	}
-	err := apply(hash)
+	err := s.storageFailure()
+	if err == nil {
+		err = apply(hash)
+		s.recordStorageFailure(err)
+	}
 	if database.IsStorageError(err) {
 		return rpcDatabaseError(err, "Database failure during branch change")
 	}
@@ -4469,6 +4473,9 @@ type rpcServer struct {
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
 	branchChange           sync.Mutex
+	storageOnce            sync.Once
+	storageFailed          chan struct{}
+	storageErr             error // published by closing storageFailed
 	wg                     sync.WaitGroup
 	gbtValueState          *gbtWorkState
 	gbtTxnState            *gbtWorkState
@@ -4549,8 +4556,34 @@ func (s *rpcServer) beginRequest() bool {
 // Stop closes the listeners and waits for every admitted request.
 func (s *rpcServer) Stop() error {
 	err := s.stopAccepting()
+	return errors.Join(err, s.waitForRequests())
+}
+
+// Mutations outside the sync manager can encounter the same fatal
+// database errors. Notify the node without waiting inside a handler.
+func (s *rpcServer) recordStorageFailure(err error) {
+	if s.storageFailed == nil || !database.IsStorageUnavailable(err) {
+		return
+	}
+	s.storageOnce.Do(func() {
+		s.storageErr = fmt.Errorf("RPC storage failure: %w", err)
+		close(s.storageFailed)
+	})
+}
+
+func (s *rpcServer) storageFailure() error {
+	select {
+	case <-s.storageFailed:
+		return s.storageErr
+	default:
+		return nil
+	}
+}
+
+// A handler may still report a storage failure after shutdown starts.
+func (s *rpcServer) waitForRequests() error {
 	s.requests.Wait()
-	return err
+	return s.storageFailure()
 }
 
 // stopAccepting cancels RPC work but leaves the final wait to the caller.
@@ -5352,6 +5385,7 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 		gbtTxnState:            newGbtWorkState(config.TimeSource),
 		helpCacher:             newHelpCacher(),
 		requestProcessShutdown: make(chan struct{}, 1),
+		storageFailed:          make(chan struct{}),
 		quit:                   make(chan int),
 	}
 	if cfg.RPCUser != "" && cfg.RPCPass != "" {

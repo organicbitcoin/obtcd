@@ -250,6 +250,10 @@ func runNodeServer(s *server, ready chan<- *server, interrupt <-chan struct{}) (
 		srvrLog.Infof("Server shutdown complete")
 	}()
 	s.Start()
+	var rpcStorageFailed <-chan struct{}
+	if s.rpcServer != nil {
+		rpcStorageFailed = s.rpcServer.storageFailed
+	}
 	for {
 		select {
 		case ready <- s:
@@ -260,6 +264,8 @@ func runNodeServer(s *server, ready chan<- *server, interrupt <-chan struct{}) (
 			// Scheduled and direct shutdown both close quit.
 			return nil
 		case <-s.syncManager.StorageFailed():
+			return nil
+		case <-rpcStorageFailed:
 			return nil
 		}
 	}
