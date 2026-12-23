@@ -101,7 +101,7 @@ func TestTransactionResumeLocations(t *testing.T) {
 	block := makeTestBlock(chainhash.Hash{}, 21, 0, cb, spend)
 	storeBlock(t, db, block)
 	require.NoError(t, db.Update(func(tx database.Tx) error { return idx.ConnectBlock(tx, block, nil) }))
-	check := func(tx database.Tx) error { return idx.checkResumePoint(tx, block.Hash()) }
+	check := func(tx database.Tx) error { return idx.checkResumePoint(&resumeView{Tx: tx}, block.Hash()) }
 	require.NoError(t, db.View(check))
 	raw, err := block.Bytes()
 	require.NoError(t, err)

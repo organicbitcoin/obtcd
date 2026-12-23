@@ -329,7 +329,7 @@ func (idx *TxIndex) Init() error {
 // The manager resumes after this block. A missing transaction row would
 // otherwise remain missing even though both block ID mappings exist.
 // Check just this block, including exact witness-aware record boundaries.
-func (idx *TxIndex) checkResumePoint(tx database.Tx, hash *chainhash.Hash) error {
+func (idx *TxIndex) checkResumePoint(tx *resumeView, hash *chainhash.Hash) error {
 	id, err := dbVerifiedBlockID(tx, hash)
 	if err == errNoBlockIDEntry {
 		return database.Error{ErrorCode: database.ErrCorruption,
@@ -338,25 +338,22 @@ func (idx *TxIndex) checkResumePoint(tx database.Tx, hash *chainhash.Hash) error
 	if err != nil {
 		return err
 	}
-	raw, err := tx.FetchBlock(hash)
+	block, locs, err := tx.blockAt(hash)
 	if err != nil {
 		return err
-	}
-	var block wire.MsgBlock
-	reader := bytes.NewBuffer(raw)
-	locs, err := block.DeserializeTxLoc(reader)
-	if err != nil || len(locs) == 0 || reader.Len() != 0 || block.BlockHash() != *hash {
-		return database.Error{ErrorCode: database.ErrCorruption,
-			Description: fmt.Sprintf("invalid transaction index tip block %s", hash), Err: err}
 	}
 
 	bucket := tx.Metadata().Bucket(txIndexKey)
 	if bucket == nil {
 		return database.Error{ErrorCode: database.ErrCorruption, Description: "missing transaction index bucket"}
 	}
+	txs := block.Transactions()
 	for i, loc := range locs {
-		txid := block.Transactions[i].TxHash()
-		if err := checkTxLocation(bucket, &txid, id, loc); err != nil {
+		if interruptRequested(tx.interrupt) {
+			return errInterruptRequested
+		}
+		txid := txs[i].Hash()
+		if err := checkTxLocation(bucket, txid, id, loc); err != nil {
 			return err
 		}
 	}

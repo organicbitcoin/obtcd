@@ -5,6 +5,7 @@
 package indexers
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 )
 
 var (
@@ -101,11 +103,43 @@ type indexTipChecker interface {
 	CheckIndexTip(database.Tx, chainhash.Hash, int32) error
 }
 
+// Share one decoded block across indexes resuming at the same tip. A
+// previously disabled index may still be catching up at another height.
+// The cache lives only for the duration of a single read transaction.
+type resumeView struct {
+	database.Tx
+	interrupt <-chan struct{}
+	block     *btcutil.Block
+	locs      []wire.TxLoc
+}
+
+func (v *resumeView) blockAt(hash *chainhash.Hash) (*btcutil.Block, []wire.TxLoc, error) {
+	if v.block != nil && *v.block.Hash() == *hash {
+		return v.block, v.locs, nil
+	}
+	raw, err := v.FetchBlock(hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	if interruptRequested(v.interrupt) {
+		return nil, nil, errInterruptRequested
+	}
+	var block wire.MsgBlock
+	reader := bytes.NewBuffer(raw)
+	locs, err := block.DeserializeTxLoc(reader)
+	if err != nil || len(locs) == 0 || reader.Len() != 0 || block.BlockHash() != *hash {
+		return nil, nil, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid index tip block %s", hash), Err: err}
+	}
+	v.block, v.locs = btcutil.NewBlock(&block), locs
+	return v.block, locs, nil
+}
+
 // Indexes without a private tip can still verify the records needed to
 // resume at the manager's tip. Do this once after offline rollbacks,
 // including when no further blocks need indexing.
 type resumePointChecker interface {
-	checkResumePoint(database.Tx, *chainhash.Hash) error
+	checkResumePoint(*resumeView, *chainhash.Hash) error
 }
 
 func dbCheckIndexerTip(tx database.Tx, indexer Indexer, hash *chainhash.Hash, height int32) error {
@@ -532,14 +566,18 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	lowestHeight := bestHeight
 	indexerHeights := make([]int32, len(m.enabledIndexes))
 	err = m.db.View(func(dbTx database.Tx) error {
+		view := &resumeView{Tx: dbTx, interrupt: interrupt}
 		for i, indexer := range m.enabledIndexes {
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			idxKey := indexer.Key()
 			hash, height, err := dbFetchIndexerTip(dbTx, idxKey)
 			if err != nil {
 				return err
 			}
 			if checker, ok := indexer.(resumePointChecker); ok && height >= 0 {
-				if err := checker.checkResumePoint(dbTx, hash); err != nil {
+				if err := checker.checkResumePoint(view, hash); err != nil {
 					return err
 				}
 			}

@@ -867,6 +867,36 @@ func checkAddressTail(bucket internalBucket, entries writeIndexData, locs []wire
 	return nil
 }
 
+// checkResumePoint also checks addresses reached only through inputs.
+// Their scripts are in the active block's spend journal.
+func (idx *AddrIndex) checkResumePoint(tx *resumeView, hash *chainhash.Hash) error {
+	id, err := dbVerifiedBlockID(tx, hash)
+	if err == errNoBlockIDEntry {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("missing transaction index block ID for address tip %s", hash)}
+	}
+	if err != nil {
+		return err
+	}
+	block, locs, err := tx.blockAt(hash)
+	if err != nil {
+		return err
+	}
+	spent, err := blockchain.FetchSpendJournalInTx(tx, block)
+	if err != nil {
+		return err
+	}
+	entries := make(writeIndexData)
+	if err := idx.indexBlock(entries, block, spent); err != nil {
+		return err
+	}
+	bucket, err := requiredIndexBucket(tx.Metadata(), addrIndexKey)
+	if err != nil {
+		return err
+	}
+	return checkAddressTail(bucket, entries, locs, id)
+}
+
 // DisconnectBlock is invoked by the index manager when a block has been
 // disconnected from the main chain.  This indexer removes the address mappings
 // each transaction in the block involve.

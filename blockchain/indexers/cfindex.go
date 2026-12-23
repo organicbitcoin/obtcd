@@ -130,7 +130,7 @@ func (idx *CfIndex) Init() error {
 
 // checkResumePoint checks only the last indexed block. Its filter must be
 // available for queries and the next block needs its complete header.
-func (idx *CfIndex) checkResumePoint(tx database.Tx, hash *chainhash.Hash) error {
+func (idx *CfIndex) checkResumePoint(tx *resumeView, hash *chainhash.Hash) error {
 	for i, key := range cfIndexKeys {
 		filter, err := dbFetchFilterIdxEntry(tx, key, hash)
 		if err != nil {

@@ -261,7 +261,7 @@ func (b *BlockChain) FetchSpendJournal(targetBlock *btcutil.Block) ([]SpentTxOut
 	err := b.db.View(func(dbTx database.Tx) error {
 		var err error
 
-		spendEntries, err = dbFetchSpendJournalEntry(dbTx, targetBlock)
+		spendEntries, err = FetchSpendJournalInTx(dbTx, targetBlock)
 		return err
 	})
 	if err != nil {
@@ -454,13 +454,14 @@ func dbSpendJournalBucket(dbTx database.Tx) (database.Bucket, error) {
 	return bucket, nil
 }
 
-// dbFetchSpendJournalEntry fetches the spend journal entry for the passed block
-// and deserializes it into a slice of spent txout entries.
+// FetchSpendJournalInTx returns the outputs spent by a stored block in
+// input order. Index checks can read the block, journal and index rows
+// from the same database snapshot. The caller owns the transaction.
 //
 // NOTE: Legacy entries will not have the coinbase flag or height set unless it
 // was the final output spend in the containing transaction.  It is up to the
 // caller to handle this properly by looking the information up in the utxo set.
-func dbFetchSpendJournalEntry(dbTx database.Tx, block *btcutil.Block) ([]SpentTxOut, error) {
+func FetchSpendJournalInTx(dbTx database.Tx, block *btcutil.Block) ([]SpentTxOut, error) {
 	if block == nil || block.MsgBlock() == nil || len(block.MsgBlock().Transactions) == 0 {
 		return nil, fmt.Errorf("spend journal lookup requires a block with transactions")
 	}

@@ -935,6 +935,9 @@ func TestNodeOptionalIndexRepair(t *testing.T) {
 	}{
 		{"--droptxindex", []string{"idbyhashidx"}, block.Hash()[:], "transaction index block ID"},
 		{"--droptxindex", []string{"txbyhashidx"}, block.Transactions()[0].Hash()[:], "transaction index location"},
+		// The regtest mining address is P2PKH with an all-zero payload.
+		// Its level zero key includes one type byte and one level byte.
+		{"--dropaddrindex", []string{"txbyaddridx"}, make([]byte, 22), "address index location"},
 		{"--dropcfindex", []string{"cfindexparentbucket", "cf0headerbyhashidx"}, block.Hash()[:], "committed filter entry"},
 	} {
 		withRestartDB(t, func(db database.DB) {

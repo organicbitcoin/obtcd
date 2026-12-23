@@ -176,3 +176,66 @@ func TestFilterIndexResumePoint(t *testing.T) {
 		})
 	}
 }
+
+type resumeReadTx struct {
+	database.Tx
+	loads int
+	fail  error
+	stop  chan struct{}
+}
+
+func (tx *resumeReadTx) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
+	tx.loads++
+	if tx.fail != nil {
+		return nil, tx.fail
+	}
+	data, err := tx.Tx.FetchBlock(hash)
+	if tx.stop != nil {
+		close(tx.stop)
+		tx.stop = nil
+	}
+	return data, err
+}
+
+func TestAddressIndexResumePoint(t *testing.T) {
+	db, chain := indexResumeChain(t, 3)
+	txi := NewTxIndex(db)
+	addr := NewAddrIndex(db, &chaincfg.RegressionNetParams)
+	require.NoError(t, NewManager(db, []Indexer{txi, addr}).Init(chain, nil))
+	tip := chain.BestSnapshot()
+	parent, err := chain.BlockHashByHeight(tip.Height - 1)
+	require.NoError(t, err)
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		counter := &resumeReadTx{Tx: tx}
+		view := &resumeView{Tx: counter}
+		require.NoError(t, txi.checkResumePoint(view, &tip.Hash))
+		require.NoError(t, addr.checkResumePoint(view, &tip.Hash))
+		require.Equal(t, 1, counter.loads)
+
+		// Different resume heights must not share the decoded block.
+		block, _, err := view.blockAt(parent)
+		require.NoError(t, err)
+		require.Equal(t, parent, block.Hash())
+		require.Equal(t, 2, counter.loads)
+		counter.fail = database.Error{ErrorCode: database.ErrDriverSpecific, Description: "resume read unavailable"}
+		require.ErrorIs(t, addr.checkResumePoint(view, &tip.Hash), counter.fail)
+		counter.fail = nil
+		counter.stop = make(chan struct{})
+		view.interrupt = counter.stop
+		require.ErrorIs(t, addr.checkResumePoint(view, &tip.Hash), errInterruptRequested)
+		view.interrupt = nil
+		require.NoError(t, addr.checkResumePoint(view, &tip.Hash))
+		require.Equal(t, 5, counter.loads)
+		return nil
+	}))
+	for _, bucket := range [][]byte{addrIndexKey, idByHashIndexBucketName, hashByIDIndexBucketName, []byte("spendjournal")} {
+		t.Run(string(bucket), func(t *testing.T) {
+			tx, err := db.Begin(true)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			require.NoError(t, tx.Metadata().DeleteBucket(bucket))
+			err = addr.checkResumePoint(&resumeView{Tx: tx}, &tip.Hash)
+			require.True(t, database.IsCorruption(err), "got %v", err)
+		})
+	}
+}
