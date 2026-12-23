@@ -339,3 +339,53 @@ func TestDirectExportInterruptedMigration(t *testing.T) {
 	require.NoError(t, run(cfg))
 	require.NotEqual(t, before, readExportFile(t, data))
 }
+
+func TestDirectExportTipCoins(t *testing.T) {
+	path, hashes := exportDatabase(t, 103, true)
+	cfg := dbConfig(t, path, hashes, "--no-preview")
+	require.NoError(t, run(cfg))
+	data := utxoPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	report := manifestPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	before, manifest := readExportFile(t, data), readExportFile(t, report)
+	var key, saved []byte
+	change := func(restore bool) {
+		t.Helper()
+		db, err := database.Open(cfg.DBType, path, chaincfg.RegressionNetParams.Net)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		if !restore {
+			require.NoError(t, blockchain.ForEachUTXOInDB(db, func(row blockchain.UTXOSnapshotEntry) error {
+				if row.BlockHeight == 103 {
+					require.Zero(t, row.OutPoint.Index)
+					key = append(row.OutPoint.Hash[:], 0)
+				}
+				return nil
+			}))
+			require.NotEmpty(t, key)
+		}
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("utxosetv2"))
+			if restore {
+				return bucket.Put(key, saved)
+			}
+			saved = bytes.Clone(bucket.Get(key))
+			require.NotEmpty(t, saved)
+			return bucket.Delete(key)
+		}))
+	}
+	// The missing tip output is immature and would not appear in
+	// the export. Still refuse to label this snapshot consistent.
+	change(false)
+	cfg.StartHeight = 146
+	for _, allow := range []bool{false, true} {
+		cfg.AllowStaleUTXO = allow
+		err := run(cfg)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, cfg.ForkHash)
+		require.Equal(t, before, readExportFile(t, data))
+		require.Equal(t, manifest, readExportFile(t, report))
+	}
+	change(true)
+	require.NoError(t, run(cfg))
+	require.NotEqual(t, before, readExportFile(t, data))
+}

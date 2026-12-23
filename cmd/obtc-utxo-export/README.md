@@ -83,6 +83,10 @@ Safety checks:
 - The DB best height/hash must equal the fork anchor.
 - The flushed UTXO state hash must match the best hash unless
   `--allow-stale-utxo` is explicitly set.
+- When these hashes match, the exporter checks the outpoints touched by
+  the best block before opening any output file. This includes immature
+  coinbase outputs that the export itself skips. A mismatch stops the
+  export even with `--allow-stale-utxo`.
 
 For a deterministic full snapshot, stop the node cleanly at the rehearsal
 anchor height before running direct export.

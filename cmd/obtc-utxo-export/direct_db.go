@@ -90,6 +90,17 @@ func exportOpenedDB(cfg *config, params *chaincfg.Params, window uint64, db data
 		return "", nil, fmt.Errorf("on-disk UTXO state is not confirmed at best hash %s (utxo_state_hash=%q); stop the node cleanly or rerun with --allow-stale-utxo",
 			snapshot.Hash, utxoStateHash)
 	}
+	// A restored marker alone cannot establish that the UTXO table
+	// contains the effects of the tip. Verify before opening any output,
+	// even when the caller also permits explicitly stale snapshots.
+	if utxoStateConsistent {
+		err := db.View(func(tx database.Tx) error {
+			return blockchain.VerifyUTXOCheckpoint(tx, snapshot.Height, snapshot.Hash)
+		})
+		if err != nil {
+			return "", nil, fmt.Errorf("verify direct export checkpoint: %w", err)
+		}
+	}
 
 	endHeight, err := cfg.scanEnd(snapshot.Height, window)
 	if err != nil {
