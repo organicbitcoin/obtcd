@@ -322,6 +322,19 @@ class GoTestReport(unittest.TestCase):
         self.assertIn("1 subtest", summary)
         self.assertIn("Skipped 0", summary)
 
+    def test_required_subtest(self):
+        parent = self.event("pass", "TestRecovery")
+        requirement = ("--require", "TestRecovery", "--require", "TestRecovery/long")
+        run, summary = self.invoke([self.event("pass", "TestRecovery/long"), parent], *requirement)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertIn("1 top-level", summary)
+        self.assertIn("1 subtest", summary)
+        for action, name in (("pass", "short"), ("skip", "long"), ("run", "long"), ("fail", "long")):
+            with self.subTest(action=action, name=name):
+                run, _ = self.invoke([self.event(action, "TestRecovery/" + name), parent], *requirement)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("TestRecovery/long", run.stdout)
+
     def test_incomplete_or_failed_runs(self):
         passed = self.event("pass", "TestA")
         for reason, lines in (

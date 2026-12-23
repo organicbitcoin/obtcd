@@ -88,7 +88,8 @@ def listed_tests(module, packages, *flags):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--require", action="append", default=[], metavar="TEST")
+    parser.add_argument("--require", action="append", default=[], metavar="TEST",
+                        help="require the exact name of a test or subtest, e.g. TestRecovery/long")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--check-modules", choices=("cover", "race"),
                        help="verify every selected top-level test in every Go module")
@@ -137,11 +138,12 @@ def main():
         # The Go tool also reports a skip for packages with no test files.
         if not name:
             continue
-        if action in ("pass", "fail", "skip") and "/" not in name:
+        if action in ("pass", "fail", "skip"):
             # A failed or skipped test produced a result. Report its actual
             # outcome separately from a test omitted by the runner.
-            observed[(module or ".", package, name.split("#", 1)[0])] += 1
             missing.discard(name)
+            if "/" not in name:
+                observed[(module or ".", package, name.split("#", 1)[0])] += 1
         if action == "fail":
             print(f"Failed {package}.{name}", file=sys.stderr)
         elif action == "skip":
