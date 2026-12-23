@@ -52,13 +52,10 @@ func deserializeWriteRow(writeRow []byte) (uint32, uint32, error) {
 	return fileNum, fileOffset, nil
 }
 
-// A valid prune removes index rows before their files. An incomplete
-// restore can also leave a contiguous suffix, but the missing files
-// will still have live rows. Only scan the index if a prefix is absent.
-func checkPrunedPrefix(snapshot *dbCacheSnapshot, first uint32) error {
-	if first == 0 {
-		return nil
-	}
+// A valid prune removes index rows before their files. A valid rollback
+// also removes only unindexed bytes. A mixed restore can leave either
+// boundary wrong even when the write cursor has a valid checksum.
+func checkBlockLocations(snapshot *dbCacheSnapshot, first, last, end uint32) error {
 	// No pending writes at startup. Consume each row before advancing
 	// the iterator to avoid a per-block allocation.
 	rows := snapshot.NewIterator(util.BytesPrefix(blockIdxBucketID[:]))
@@ -72,9 +69,15 @@ func checkPrunedPrefix(snapshot *dbCacheSnapshot, first uint32) error {
 			desc := fmt.Sprintf("index references missing block file %d before file %d", loc.blockFileNum, first)
 			return makeDbErr(database.ErrCorruption, desc, nil)
 		}
+		// deserializeBlockLoc already checked the sum for overflow.
+		if loc.blockFileNum > last || (loc.blockFileNum == last && loc.fileOffset+loc.blockLen > end) {
+			desc := fmt.Sprintf("block in file %d ends at %d beyond write cursor %d:%d",
+				loc.blockFileNum, loc.fileOffset+loc.blockLen, last, end)
+			return makeDbErr(database.ErrCorruption, desc, nil)
+		}
 	}
 	if err := rows.Error(); err != nil {
-		return convertErr("check pruned block locations", err)
+		return convertErr("check retained block locations", err)
 	}
 	return nil
 }
@@ -91,6 +94,7 @@ func reconcileDB(pdb *db, create bool) (database.DB, error) {
 	}
 
 	// Load the current write cursor position from the metadata.
+	wc := pdb.store.writeCursor
 	var curFileNum, curOffset uint32
 	err := pdb.View(func(tx database.Tx) error {
 		writeRow := tx.Metadata().Get(writeLocKeyName)
@@ -104,7 +108,10 @@ func reconcileDB(pdb *db, create bool) (database.DB, error) {
 		if err != nil {
 			return err
 		}
-		return checkPrunedPrefix(tx.(*transaction).snapshot, pdb.prune.nextFile)
+		if pdb.prune.nextFile == 0 && wc.curFileNum == curFileNum && wc.curOffset == curOffset {
+			return nil
+		}
+		return checkBlockLocations(tx.(*transaction).snapshot, pdb.prune.nextFile, curFileNum, curOffset)
 	})
 	if err != nil {
 		return nil, err
@@ -117,7 +124,6 @@ func reconcileDB(pdb *db, create bool) (database.DB, error) {
 	// the middle of being written.  Since the metadata isn't updated until
 	// after the block data is written, this is effectively just a rollback
 	// to the known good point before the unclean shutdown.
-	wc := pdb.store.writeCursor
 	if wc.curFileNum > curFileNum || (wc.curFileNum == curFileNum &&
 		wc.curOffset > curOffset) {
 

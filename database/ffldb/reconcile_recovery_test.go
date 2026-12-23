@@ -261,3 +261,54 @@ func TestReconcileCommitErrors(t *testing.T) {
 		return nil
 	}))
 }
+
+// A cursor from an older backup can be well formed but disagree with
+// current block locations. None of the live files is a disposable tail.
+func TestReconcileCursorBehindIndex(t *testing.T) {
+	for _, mode := range []string{"offset", "file", "origin", "pruned"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			if mode == "pruned" {
+				require.NoError(t, f.prune(nil))
+			}
+			wc := f.db.store.writeCursor
+			last, end := wc.curFileNum, wc.curOffset
+			require.NoError(t, f.db.Close())
+			f.db = nil
+			file := blockFilePath(f.path, last)
+			original, err := os.ReadFile(file)
+			require.NoError(t, err)
+			set := func(n, pos uint32) {
+				t.Helper()
+				ldb, err := leveldb.OpenFile(filepath.Join(f.path, metadataDbName), nil)
+				require.NoError(t, err)
+				key := bucketizedKey(metadataBucketID, writeLocKeyName)
+				require.NoError(t, ldb.Put(key, serializeWriteRow(n, pos), nil))
+				require.NoError(t, ldb.Close())
+			}
+			switch mode {
+			case "offset":
+				set(last, end-1)
+			case "origin":
+				set(0, 0)
+			default:
+				size, err := blockFileSize(f.path, last-1)
+				require.NoError(t, err)
+				set(last-1, size)
+			}
+			opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			if opened != nil {
+				require.NoError(t, opened.Close())
+			}
+			require.True(t, database.IsCorruption(err), "accepted stale write cursor: %v", err)
+			data, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, original, data)
+			set(last, end)
+			opened, err = database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			require.NoError(t, err)
+			f.db = opened.(*db)
+			f.checkCurrent(t, mode == "pruned")
+		})
+	}
+}
