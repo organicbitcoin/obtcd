@@ -2471,23 +2471,11 @@ func handleGetMempoolInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct
 // handleGetMiningInfo implements the getmininginfo command. We only return the
 // fields that are not related to wallet functionality.
 func handleGetMiningInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	// Create a default getnetworkhashps command to use defaults and make
-	// use of the existing getnetworkhashps handler.
-	gnhpsCmd := btcjson.NewGetNetworkHashPSCmd(nil, nil)
-	networkHashesPerSecIface, err := handleGetNetworkHashPS(s, gnhpsCmd,
-		closeChan)
+	best := s.cfg.Chain.BestSnapshot()
+	networkHashesPerSec, err := s.networkHashPS(best, btcjson.NewGetNetworkHashPSCmd(nil, nil), closeChan)
 	if err != nil {
 		return nil, err
 	}
-	networkHashesPerSec, ok := networkHashesPerSecIface.(float64)
-	if !ok {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: "networkHashesPerSec is not a float64",
-		}
-	}
-
-	best := s.cfg.Chain.BestSnapshot()
 	result := btcjson.GetMiningInfoResult{
 		Blocks:             int64(best.Height),
 		CurrentBlockSize:   best.BlockSize,
@@ -2517,23 +2505,28 @@ func handleGetNetTotals(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 
 // handleGetNetworkHashPS implements the getnetworkhashps command.
 func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	// Note: All valid error return paths should return a float64.
-	// Literal zeros are inferred as int, and won't coerce to float64
-	// because the return value is an interface{}.
+	rate, err := s.networkHashPS(s.cfg.Chain.BestSnapshot(), cmd.(*btcjson.GetNetworkHashPSCmd), closeChan)
+	if err != nil {
+		return nil, err
+	}
+	return rate, nil
+}
 
-	c := cmd.(*btcjson.GetNetworkHashPSCmd)
+// networkHashPS uses the caller's tip for the default window so that
+// mining information cannot mix a rate and block size from different tips.
+func (s *rpcServer) networkHashPS(best *blockchain.BestState, c *btcjson.GetNetworkHashPSCmd,
+	closeChan <-chan struct{}) (float64, error) {
 
 	// When the passed height is too high or zero, just return 0 now
 	// since we can't reasonably calculate the number of network hashes
 	// per second from invalid values.  When it's negative, use the current
 	// best block height.
-	best := s.cfg.Chain.BestSnapshot()
 	endHeight := int64(best.Height)
 	if c.Height != nil && *c.Height >= 0 {
 		endHeight = int64(*c.Height)
 	}
 	if endHeight > int64(best.Height) || endHeight == 0 {
-		return float64(0), nil
+		return 0, nil
 	}
 
 	// Keep the full input width until the window has been bounded.
@@ -2557,7 +2550,7 @@ func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan stru
 		endHash, err := s.cfg.Chain.BlockHashByHeight(int32(endHeight))
 		if err != nil {
 			context := "Failed to fetch block hash"
-			return nil, internalRPCError(err.Error(), context)
+			return 0, internalRPCError(err.Error(), context)
 		}
 		hash = *endHash
 	}
@@ -2567,13 +2560,15 @@ func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	for height := endHeight; height >= startHeight; height-- {
 		select {
 		case <-closeChan:
-			return nil, ErrClientQuit
+			return 0, ErrClientQuit
+		case <-s.quit:
+			return 0, ErrClientQuit
 		default:
 		}
 		header, err := s.cfg.Chain.HeaderByHash(&hash)
 		if err != nil {
 			context := "Failed to fetch block header"
-			return nil, internalRPCError(err.Error(), context)
+			return 0, internalRPCError(err.Error(), context)
 		}
 
 		if height == endHeight || header.Timestamp.Before(minTimestamp) {

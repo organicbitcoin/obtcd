@@ -148,3 +148,47 @@ func TestNetworkHashPSClockSkew(t *testing.T) {
 	require.Equal(t, 2*work/50, rate(2, -1))
 	require.Equal(t, 5*work/200, rate(0, -1))
 }
+
+func TestNetworkHashPSShutdown(t *testing.T) {
+	s := newGenerationRPC(t, nil)
+	_, err := handleGenerate(s, btcjson.NewGenerateCmd(3), nil)
+	require.NoError(t, err)
+	stop := make(chan int)
+	s.quit = stop
+	close(stop)
+	got, err := handleGetNetworkHashPS(s, btcjson.NewGetNetworkHashPSCmd(nil, nil), nil)
+	require.ErrorIs(t, err, ErrClientQuit)
+	require.Nil(t, got)
+	got, err = handleGetMiningInfo(s, nil, nil)
+	require.ErrorIs(t, err, ErrClientQuit)
+	require.Nil(t, got)
+}
+
+func TestMiningInfoRateAcrossReorg(t *testing.T) {
+	s := newGenerationRPC(t, nil)
+	_, err := handleGenerate(s, btcjson.NewGenerateCmd(3), nil)
+	require.NoError(t, err)
+	chain := s.cfg.Chain
+	before := chain.BestSnapshot()
+	check := func(best *blockchain.BestState) float64 {
+		t.Helper()
+		got, err := handleGetMiningInfo(s, nil, nil)
+		require.NoError(t, err)
+		info := got.(*btcjson.GetMiningInfoResult)
+		require.EqualValues(t, best.Height, info.Blocks)
+		require.Equal(t, best.BlockSize, info.CurrentBlockSize)
+		require.Equal(t, best.BlockWeight, info.CurrentBlockWeight)
+		rate, err := handleGetNetworkHashPS(s, btcjson.NewGetNetworkHashPSCmd(nil, nil), nil)
+		require.NoError(t, err)
+		require.Equal(t, rate, info.NetworkHashPS)
+		return info.NetworkHashPS
+	}
+	oldRate := check(before)
+	require.NoError(t, chain.InvalidateBlock(&before.Hash))
+	require.NotEqual(t, oldRate, check(chain.BestSnapshot()))
+	pinned, err := s.networkHashPS(before, btcjson.NewGetNetworkHashPSCmd(nil, nil), nil)
+	require.NoError(t, err)
+	require.Equal(t, oldRate, pinned)
+	require.NoError(t, chain.ReconsiderBlock(&before.Hash))
+	require.Equal(t, oldRate, check(chain.BestSnapshot()))
+}
