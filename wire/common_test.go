@@ -6,7 +6,6 @@ package wire
 
 import (
 	"bytes"
-	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -709,36 +708,27 @@ func TestVarBytesOverflowErrors(t *testing.T) {
 
 }
 
-// TestRandomUint64 exercises the randomness of the random number generator on
-// the system by ensuring the probability of the generated numbers.  If the RNG
-// is evenly distributed as a proper cryptographic RNG should be, there really
-// should only be 1 number < 2^56 in 2^8 tries for a 64-bit number.  However,
-// use a higher number of 5 to really ensure the test doesn't fail unless the
-// RNG is just horrendous.
+// Check the public call and the exact conversion performed by the wire
+// package. A valid sample can exceed any fixed count of small values.
 func TestRandomUint64(t *testing.T) {
-	tries := 1 << 8              // 2^8
-	watermark := uint64(1 << 56) // 2^56
-	maxHits := 5
-	badRNG := "The random number generator on this system is clearly " +
-		"terrible since we got %d values less than %d in %d runs " +
-		"when only %d was expected"
-
-	numHits := 0
-	for i := 0; i < tries; i++ {
-		nonce, err := RandomUint64()
-		if err != nil {
-			t.Errorf("RandomUint64 iteration %d failed - err %v",
-				i, err)
-			return
-		}
-		if nonce < watermark {
-			numHits++
-		}
-		if numHits > maxHits {
-			str := fmt.Sprintf(badRNG, numHits, watermark, tries, maxHits)
-			t.Errorf("Random Uint64 iteration %d failed - %v %v", i,
-				str, numHits)
-			return
+	if _, err := RandomUint64(); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		input [8]byte
+		want  uint64
+	}{
+		{[8]byte{}, 0},
+		{[8]byte{0, 0, 0, 0, 0, 0, 0, 1}, 1},
+		{[8]byte{1, 2, 3, 4, 5, 6, 7, 8}, 0x0102030405060708},
+		{[8]byte{0x80}, 1 << 63},
+		{[8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, ^uint64(0)},
+	} {
+		reader := bytes.NewReader(append(test.input[:], 0x42))
+		got, err := randomUint64(reader)
+		if err != nil || got != test.want || reader.Len() != 1 {
+			t.Errorf("input %x: got %#x, %v, %d bytes left, want %#x and one byte left",
+				test.input, got, err, reader.Len(), test.want)
 		}
 	}
 }

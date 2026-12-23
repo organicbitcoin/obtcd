@@ -132,7 +132,7 @@ func TestChainSnapshotBlocks(t *testing.T) {
 	got, err := decode(block, hash.String())
 	require.NoError(t, err)
 	require.Equal(t, hash, got.BlockHash())
-	for _, data := range []string{block + "00", block[:len(block)-2], "xx"} {
+	for _, data := range []string{block + "00", block[:len(block)-2], header + "00", "xx"} {
 		_, err := decode(data, hash.String())
 		require.Error(t, err)
 	}
@@ -185,6 +185,15 @@ func TestBlockVerbosityAndTxIDs(t *testing.T) {
 
 func TestBlockTransactionEntries(t *testing.T) {
 	hash := chainhash.Hash{1}.String()
+	for _, missing := range []string{"", `,"tx":null`, `,"tx":[]`, `,"rawtx":[]`, `,"tx":[],"rawtx":null`} {
+		raw := fmt.Sprintf(`{"hash":%q%s}`, hash, missing)
+		block, err := (FutureGetBlockVerboseResult{hash: hash, Response: snapshotResult(raw)}).Receive()
+		require.Error(t, err, raw)
+		require.Nil(t, block)
+		detail, err := (FutureGetBlockVerboseTxResult{hash: hash, Response: snapshotResult(raw)}).Receive()
+		require.Error(t, err, raw)
+		require.Nil(t, detail)
+	}
 	for _, bad := range []string{`null`, `"01"`, replyJSON(t, strings.Repeat("x", 64))} {
 		raw := fmt.Sprintf(`{"hash":%q,"tx":[%q,%s]}`, hash, hash, bad)
 		block, err := (FutureGetBlockVerboseResult{hash: hash, Response: snapshotResult(raw)}).Receive()

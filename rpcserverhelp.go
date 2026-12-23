@@ -177,9 +177,11 @@ var helpDescsEnUS = map[string]string{
 	"getblockchaininforesult-blocks":                "The number of blocks in the best known chain",
 	"getblockchaininforesult-headers":               "The number of headers in the best known chain",
 	"getblockchaininforesult-bestblockhash":         "The hash of the latest block in the best known chain",
+	"getblockchaininforesult-chainwork":             "Total accumulated work through the best block in hexadecimal",
 	"getblockchaininforesult-difficulty":            "The current chain difficulty",
 	"getblockchaininforesult-mediantime":            "Median time at the best block",
 	"getblockchaininforesult-pruned":                "Whether block pruning is enabled",
+	"getblockchaininforesult-pruneheight":           "Lowest height with continuous block data through the tip, present only when pruning is enabled. Zero means all blocks are retained.",
 	"getblockchaininforesult-softforks":             "Activation status by deployment name",
 	"getblockchaininforesult-softforks--key":        "deployment",
 	"getblockchaininforesult-softforks--value":      `{"type":"buried","height":n,"active":true|false}`,
@@ -608,6 +610,7 @@ var helpDescsEnUS = map[string]string{
 
 	// VerifyChainCmd help.
 	"verifychain--synopsis": "Verifies the block chain database.\n" +
+		"Verification restarts if the starting tip detaches. Repeated changes return a retryable RPC error.\n" +
 		"The actual checks performed by the checklevel parameter are implementation specific.\n" +
 		"For btcd this is:\n" +
 		"checklevel=0 - Look up each block and ensure it can be loaded from the database.\n" +
@@ -810,9 +813,11 @@ type getBlockChainInfoResult struct {
 	Blocks        int32                                       `json:"blocks"`
 	Headers       int32                                       `json:"headers"`
 	BestBlockHash string                                      `json:"bestblockhash"`
+	ChainWork     string                                      `json:"chainwork"`
 	Difficulty    float64                                     `json:"difficulty"`
 	MedianTime    int64                                       `json:"mediantime"`
 	Pruned        bool                                        `json:"pruned"`
+	PruneHeight   int32                                       `json:"pruneheight,omitempty"`
 	SoftForks     map[string]*btcjson.UnifiedSoftFork         `json:"softforks"`
 	Bip9SoftForks map[string]*btcjson.Bip9SoftForkDescription `json:"bip9_softforks"`
 }

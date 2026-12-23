@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 )
@@ -131,6 +132,11 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 	for {
 		deleted := 0
 		err := db.Update(func(dbTx database.Tx) error {
+			// Acquiring the single writer may have blocked on a
+			// previous transaction after the outer interrupt check.
+			if isInterruptRequested(interrupt) {
+				return ErrRebuildInterrupted
+			}
 			meta := dbTx.Metadata()
 			for _, bucketName := range expiryDataBuckets {
 				bucket := meta.Bucket(bucketName)
@@ -231,24 +237,53 @@ func ReindexExpiryIndexWithInterrupt(db database.DB, interrupt <-chan struct{}) 
 	if db == nil {
 		return fmt.Errorf("db is nil")
 	}
+	log.Warnf("ExpiryIndex: explicit reindex requested, clearing persisted state")
+	return resetExpiryIndexForRebuild(db, interrupt, nil)
+}
+
+// A node rebuild relies on a recovered snapshot in the same database.
+// Check it in the writer that marks the old index unavailable, including
+// after waiting for another writer. Standalone indexes can use replay.
+func (idx *ExpiryIndex) resetFromChain() error {
+	if idx.interruptRequested() {
+		return ErrRebuildInterrupted
+	}
+	var check func(database.Tx) error
+	if _, pinned := idx.chain.(snapshotChainAccessor); pinned {
+		height := idx.chain.BestHeight()
+		hash, err := idx.rebuildTip(height)
+		if err != nil {
+			return err
+		}
+		check = func(tx database.Tx) error {
+			if err := blockchain.VerifyUTXOCheckpoint(tx, height, hash); err != nil {
+				return fmt.Errorf("verify expiry rebuild source: %w", err)
+			}
+			return nil
+		}
+	}
+	return resetExpiryIndexForRebuild(idx.db, idx.interrupt, check)
+}
+
+// An older schema may lack entire buckets even if the manager already
+// has a tip. Create the current layout and mark it unavailable in one
+// transaction for both explicit resets and schema upgrades.
+func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}, check func(database.Tx) error) error {
 	if isInterruptRequested(interrupt) {
 		return ErrRebuildInterrupted
 	}
-
-	log.Warnf("ExpiryIndex: explicit reindex requested, clearing persisted state")
 	// A crash can happen before the very first deletion batch. Never
 	// commit a new version above a live tip or expose old rows as current.
-	if err := db.Update(func(dbTx database.Tx) error {
-		if err := createExpiryIndexBuckets(dbTx); err != nil {
-			return fmt.Errorf("failed to ensure expiry buckets: %w", err)
+	if err := db.Update(func(tx database.Tx) error {
+		if isInterruptRequested(interrupt) {
+			return ErrRebuildInterrupted
 		}
-		if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
-			return fmt.Errorf("failed to reset expiry index version: %w", err)
+		if check != nil {
+			if err := check(tx); err != nil {
+				return err
+			}
 		}
-		if err := resetExpiryIndexMetadata(dbTx); err != nil {
-			return fmt.Errorf("failed to clear expiry index buckets: %w", err)
-		}
-		return beginClearingStats(dbTx)
+		return prepareExpiryReset(tx)
 	}); err != nil {
 		return err
 	}
@@ -256,4 +291,24 @@ func ReindexExpiryIndexWithInterrupt(db database.DB, interrupt <-chan struct{}) 
 		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
 	}
 	return nil
+}
+
+func prepareExpiryReset(dbTx database.Tx) error {
+	// All reset paths, including explicit reindex and shadow builds,
+	// must understand the layout they are about to replace.
+	if dbTx.Metadata().Bucket(bktExpiryMeta) != nil {
+		if _, err := checkedIndexVersion(dbTx); err != nil {
+			return err
+		}
+	}
+	if err := createExpiryIndexBuckets(dbTx); err != nil {
+		return fmt.Errorf("failed to ensure expiry buckets: %w", err)
+	}
+	if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
+		return fmt.Errorf("failed to reset expiry index version: %w", err)
+	}
+	if err := resetExpiryIndexMetadata(dbTx); err != nil {
+		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
+	}
+	return beginClearingStats(dbTx)
 }

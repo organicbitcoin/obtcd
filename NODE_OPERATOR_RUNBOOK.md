@@ -220,8 +220,11 @@ addresses and personal identifiers from reports.
    disabled scan RPC, an unfinished startup scan or an inconsistent chain
    database. Preserve the original. With sufficient space, test
    `--reindex-expiry` once on a stopped copy using the original network
-   and `--expiryindex`. It **resets persisted
-   index state** and rebuilds on startup. Remove the flag before the next start.
+   and `--expiryindex`. Startup checks the active chain, checkpoints and
+   UTXO recovery before it **resets persisted index state** and rebuilds.
+   If the expiry index format is newer than the running build supports,
+   use a compatible build. The flag cannot downgrade the index. Remove
+   the flag before the next start.
    Do not pair it with index-drop switches. Compare the restored root, tip
    hash and sampled pages against a healthy observer.
 5. For unexplained storage corruption or a persistent root mismatch, keep
@@ -235,8 +238,23 @@ start as a stalled process.
 ### Block index consistency after a restart
 
 The node checks header keys, the stored best block and both directions of
-the tip's height mapping on startup. Older builds could store a detached
-child's cumulative work alongside the parent's hash and height. When those
+the tip's height mapping on startup. It also reads the spend journal for
+the current tip, even with optional indexes disabled. If the tip spent
+outputs and its journal is missing or incomplete, preserve the database
+and recover a consistent copy. Rebuilding an optional index cannot
+recover spent outputs that are absent from the current UTXO set. During
+recovery from an older UTXO checkpoint the node also compares each
+replayed block's inputs with its journal before advancing the checkpoint.
+
+Startup checks the inputs and outputs of the UTXO checkpoint block
+against the stored UTXO set before replay. The same check runs at the tip
+before creating a checkpoint for a legacy database without one. A mismatch can
+mean that the marker and the table came from different backups. Keep them
+together when restoring a database. This check covers only the block at
+the checkpoint. Earlier history needs separate verification.
+
+Older builds could store a detached child's cumulative work alongside
+the parent's hash and height. When those
 checks agree and a known direct child accounts for the stored work, the node
 recomputes the parent's work from the header chain and logs
 `Repaired legacy disconnect work`. The chosen tip stays the same.
@@ -250,6 +268,19 @@ Earlier disconnects can already have committed.
 
 ### Interrupted index rebuild or delayed pruning
 
+Startup checks the block ID mappings and every transaction location in
+the last indexed block. It verifies the newest rows for addresses in
+the last block processed by the address index, including addresses
+from spent outputs. At the compact filter index tip it reconstructs the
+filter, hash and header from the block, spent scripts and previous filter
+header and compares them with the stored records.
+These checks cover the resume point only. For missing records, preserve
+the original database and check the restored copy's block history first.
+If the problem is confined to an optional index and the full history is
+available, test rebuilding that index on the copy. Remove the corresponding
+enable flags during the drop, then restore them on the next start. Compare
+the results of indexed queries at the same tip after another restart.
+
 On a stopped database, review both the config file and the command line
 before using index removal options. The node processes **all** selected
 options and exits. Earlier versions could exit after the first drop.
@@ -262,7 +293,10 @@ Each index can commit changes separately. After an interruption, repeat
 the same request to finish the remaining work. Remove these options before
 restarting the node. Recreating historical indexes requires the corresponding
 blocks, so check the available history before dropping indexes on a pruned
-node. Use `--reindex-expiry` in a separate startup.
+node. Use `--reindex-expiry` in a separate startup. Missing tables in an
+enabled transaction, address or compact filter index stop initialization
+before the expiry reset. The node rechecks the recovered UTXO checkpoint
+in the same transaction that marks the old expiry index for rebuilding.
 
 If startup reports `failed to clear expiry index for rebuild`, preserve
 the error and the stopped database. The node refuses to replay blocks

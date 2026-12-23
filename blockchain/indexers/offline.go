@@ -32,7 +32,10 @@ func (m *Manager) offlineBlock(hash *chainhash.Hash, height int32) (*btcutil.Blo
 		block.SetHeight(height)
 		return nil
 	})
-	return block, err
+	if err != nil {
+		return nil, err
+	}
+	return block, nil
 }
 
 // The chain deletes the spend journal when it detaches a block. Indexes

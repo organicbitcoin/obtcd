@@ -7,6 +7,7 @@
 package integration
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg"
@@ -33,12 +34,34 @@ func TestOBTCChainSnapshotRPC(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, hash)
 		require.Equal(t, height, gotHeight)
+		info, err := h.Client.GetBlockChainInfo()
+		require.NoError(t, err)
+		require.Equal(t, height, info.Blocks)
+		require.Equal(t, want.String(), info.BestBlockHash)
+		// At the fixed regtest target each block, including genesis,
+		// contributes two units. Detached work must disappear.
+		require.Equal(t, fmt.Sprintf("%064x", 2*(height+1)), info.ChainWork)
+		require.False(t, info.Pruned)
+		require.Zero(t, info.PruneHeight)
 		best, err := h.Client.GetBestBlockHash()
 		require.NoError(t, err)
 		require.Equal(t, want, best)
 		count, err := h.Client.GetBlockCount()
 		require.NoError(t, err)
 		require.EqualValues(t, height, count)
+		// Verify the same active branch at genesis and on both sides
+		// of each tip change. Zero depth means the full branch.
+		verified, err := h.Client.VerifyChain()
+		require.NoError(t, err)
+		require.True(t, verified)
+		verified, err = h.Client.VerifyChainLevel(0)
+		require.NoError(t, err)
+		require.True(t, verified)
+		for _, depth := range []int32{0, 1, height + 2} {
+			verified, err := h.Client.VerifyChainBlocks(1, depth)
+			require.NoError(t, err)
+			require.True(t, verified)
+		}
 		atHeight, err := h.Client.GetBlockHash(count)
 		require.NoError(t, err)
 		require.Equal(t, want, atHeight)
@@ -105,4 +128,13 @@ func TestOBTCChainSnapshotRPC(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, output)
 	require.EqualValues(t, 1, output.Confirmations)
+
+	extension, err := h.Client.Generate(3)
+	require.NoError(t, err)
+	require.Len(t, extension, 3)
+	check(extension[2], 4)
+	require.NoError(t, h.Client.InvalidateBlock(extension[0]))
+	check(generated[0], 1)
+	require.NoError(t, h.Client.ReconsiderBlock(extension[0]))
+	check(extension[2], 4)
 }

@@ -20,6 +20,8 @@ type verifyReadDB struct {
 	read     []chainhash.Hash
 	fail     *chainhash.Hash
 	redirect map[chainhash.Hash]chainhash.Hash
+	record   []byte
+	onRead   func()
 }
 
 type verifyReadTx struct {
@@ -33,11 +35,17 @@ func (db *verifyReadDB) View(fn func(database.Tx) error) error {
 
 func (tx verifyReadTx) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
 	tx.db.read = append(tx.db.read, *hash)
+	if tx.db.onRead != nil {
+		tx.db.onRead()
+	}
 	if tx.db.fail != nil && *hash == *tx.db.fail {
 		return nil, errors.New("test block read error")
 	}
 	if wrong, ok := tx.db.redirect[*hash]; ok {
 		return tx.Tx.FetchBlock(&wrong)
+	}
+	if tx.db.record != nil {
+		return tx.db.record, nil
 	}
 	return tx.Tx.FetchBlock(hash)
 }
@@ -104,4 +112,73 @@ func TestVerifyChainDepth(t *testing.T) {
 		require.ErrorIs(t, err, ErrClientQuit)
 		require.Empty(t, tracked.read)
 	})
+}
+
+func TestVerifyChainTipChange(t *testing.T) {
+	zero, one := int32(0), int32(1)
+	for _, step := range []string{"detach", "last read", "extension", "storage", "cancel", "shutdown", "retry limit"} {
+		t.Run(step, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 5)
+			chain := s.cfg.Chain
+			client := make(chan struct{})
+			s.quit = make(chan int)
+			depth := &zero
+			base := db.DB
+			if step == "storage" {
+				db.DB = failedFilterView{base}
+			}
+			if step == "last read" || step == "cancel" || step == "shutdown" {
+				depth = &one
+			}
+			first, err := chain.BlockHashByHeight(2)
+			require.NoError(t, err)
+			events := 0
+			remaining := &verifyReadDB{DB: base}
+			var change func()
+			change = func() {
+				events++
+				switch step {
+				case "detach", "storage":
+					db.DB = base
+					require.NoError(t, chain.InvalidateBlock(first))
+				case "last read", "retry limit":
+					require.NoError(t, chain.InvalidateBlock(&chain.BestSnapshot().Hash))
+					if step == "retry limit" {
+						db.after = change
+					} else {
+						db.DB = remaining
+					}
+				case "extension":
+					extendExpiryBranch(t, s, 7)
+					db.DB = remaining
+				case "cancel":
+					close(client)
+				case "shutdown":
+					close(s.quit)
+				}
+			}
+			db.after = change
+			got, err := handleVerifyChain(s, btcjson.NewVerifyChainCmd(&zero, depth), client)
+			db.after = nil
+			switch step {
+			case "cancel", "shutdown":
+				require.ErrorIs(t, err, ErrClientQuit)
+				require.Nil(t, got)
+			case "retry limit":
+				requireQueryCode(t, err, btcjson.ErrRPCInternal.Code)
+				require.Nil(t, got)
+				require.Equal(t, maxRPCTipAttempts, events)
+			default:
+				require.NoError(t, err)
+				require.Equal(t, step != "storage", got)
+				require.Equal(t, 1, events)
+				switch step {
+				case "last read":
+					require.Equal(t, []chainhash.Hash{chain.BestSnapshot().Hash}, remaining.read)
+				case "extension":
+					require.Len(t, remaining.read, 4)
+				}
+			}
+		})
+	}
 }

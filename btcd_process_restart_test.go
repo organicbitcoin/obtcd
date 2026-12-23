@@ -5,10 +5,12 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/database/ffldb"
+	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -336,6 +339,39 @@ func TestNodeCheckpointRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 146, stale.Height)
 	require.Equal(t, base.Hash(), stale.UTXOStateHash)
+
+	// A readable tip is insufficient when the first block after the
+	// checkpoint is missing rollback data. Preserve both the checkpoint
+	// and the working index until this intermediate record is restored.
+	var first *chainhash.Hash
+	var saved []byte
+	var indexed expiryForkState
+	withRestartDB(t, func(db database.DB) {
+		first, err = blockchain.HashByHeightFromDB(db, 145)
+		require.NoError(t, err)
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		indexed = readExpiryIndexState(t, idx)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("spendjournal"))
+			saved = slices.Clone(bucket.Get(first[:]))
+			require.NotEmpty(t, saved)
+			return bucket.Delete(first[:])
+		}))
+	})
+	bad := append(slices.Clone(args), "--reindex-expiry")
+	require.ErrorContains(t, requireNodeStartupError(t, bad), first.String())
+	withRestartDB(t, func(db database.DB) {
+		after, err := blockchain.BestSnapshotFromDB(db)
+		require.NoError(t, err)
+		require.Equal(t, stale, after)
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		require.Equal(t, indexed, readExpiryIndexState(t, idx))
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Bucket([]byte("spendjournal")).Put(first[:], saved)
+		}))
+	})
 	var recovered expiryForkState
 	for i := 0; i < 2; i++ {
 		withRestartNode(t, args, func(s *server) {
@@ -387,19 +423,7 @@ func TestNodeOfflineIndexCatchup(t *testing.T) {
 	check := func(s *server, want expiryForkState, active, detached *btcutil.Block) {
 		t.Helper()
 		require.Equal(t, want, restartExpiryState(t, s))
-		checkRestartIndexes(t, s, active, blockActive)
-		oldReward := detached.Transactions()[0].Hash()
-		region, err := s.txIndex.TxBlockRegion(oldReward)
-		require.NoError(t, err)
-		require.Nil(t, region)
-		filter, err := s.cfIndex.FilterByBlockHash(detached.Hash(), wire.GCSFilterRegular)
-		require.NoError(t, err)
-		require.Empty(t, filter)
-		entries, _, err := s.addrIndex.TxRegionsForAddress(nil, cfg.miningAddrs[0], 0, 1000, false)
-		require.NoError(t, err)
-		for _, entry := range entries {
-			require.NotEqual(t, detached.Hash(), entry.Hash)
-		}
+		checkReplacedIndexes(t, s, active, detached)
 	}
 	withRestartNode(t, indexed, func(s *server) {
 		check(s, longer, replacement, old)
@@ -412,6 +436,40 @@ func TestNodeOfflineIndexCatchup(t *testing.T) {
 	withRestartNode(t, indexed, func(s *server) {
 		check(s, longer, replacement, old)
 	})
+
+	// Keep only the transaction index online across another switch.
+	// Its block IDs can now refer to a different branch by the time
+	// the address index is asked to undo its old rows.
+	txOnly := append(slices.Clone(args), "--txindex", "--nocfilters", "--expiryindex")
+	for _, step := range []struct {
+		want             expiryForkState
+		active, detached *btcutil.Block
+	}{
+		{shorter, old, replacement},
+		{longer, replacement, old},
+	} {
+		withRestartNode(t, txOnly, func(s *server) {
+			require.NotNil(t, s.txIndex)
+			require.Nil(t, s.addrIndex)
+			require.Nil(t, s.cfIndex)
+			if step.active == old {
+				require.NoError(t, s.chain.InvalidateBlock(replacement.Hash()))
+			} else {
+				require.NoError(t, s.chain.ReconsiderBlock(replacement.Hash()))
+			}
+			require.Equal(t, step.want, restartExpiryState(t, s))
+			_, hash, err := s.txIndex.FetchTransaction(step.active.Transactions()[1].Hash())
+			require.NoError(t, err)
+			require.Equal(t, step.active.Hash(), hash)
+		})
+		before := readRestartLedger(t)
+		for range 2 {
+			withRestartNode(t, indexed, func(s *server) {
+				check(s, step.want, step.active, step.detached)
+			})
+			require.Equal(t, before, readRestartLedger(t))
+		}
+	}
 }
 
 // The selection flag can change across restarts without a rebuild.
@@ -530,18 +588,54 @@ func TestNodeCheckpointReindex(t *testing.T) {
 	})
 	runInterruptedNode(t, args)
 	var want expiryForkState
+	var intermediate *chainhash.Hash
 	withRestartDB(t, func(db database.DB) {
 		snapshot, err := blockchain.BestSnapshotFromDB(db)
 		require.NoError(t, err)
 		require.EqualValues(t, 290, snapshot.Height)
 		require.Equal(t, base.Hash(), snapshot.UTXOStateHash)
+		intermediate, err = blockchain.HashByHeightFromDB(db, 145)
+		require.NoError(t, err)
 		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
 		require.NoError(t, err)
 		want = readExpiryIndexState(t, idx)
 		require.Equal(t, snapshot.Hash, want.Snapshot.TipHash)
 	})
 
-	for _, startup := range [][]string{append(slices.Clone(args), "--reindex-expiry"), args} {
+	// Losing the marker or restoring a newer marker must not
+	// relabel the height 144 table or rebuild the index from it.
+	rebuild := append(slices.Clone(args), "--reindex-expiry")
+	marker := []byte("utxostateconsistency")
+	for _, restored := range []*chainhash.Hash{nil, &want.Snapshot.TipHash, intermediate} {
+		withRestartDB(t, func(db database.DB) {
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if restored == nil {
+					return tx.Metadata().Delete(marker)
+				}
+				return tx.Metadata().Put(marker, restored[:])
+			}))
+		})
+		err := requireNodeStartupError(t, rebuild)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		if restored == nil {
+			require.ErrorContains(t, err, want.Snapshot.TipHash.String())
+		} else {
+			require.ErrorContains(t, err, restored.String())
+		}
+		withRestartDB(t, func(db database.DB) {
+			snapshot, err := blockchain.BestSnapshotFromDB(db)
+			require.NoError(t, err)
+			require.Equal(t, restored, snapshot.UTXOStateHash)
+			idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+			require.NoError(t, err)
+			require.Equal(t, want, readExpiryIndexState(t, idx))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().Put(marker, base.Hash()[:])
+			}))
+		})
+	}
+
+	for _, startup := range [][]string{rebuild, args} {
 		withRestartNode(t, startup, func(s *server) {
 			require.Equal(t, want, restartExpiryState(t, s))
 			tip, err := blockchain.BestSnapshotFromDB(s.db)
@@ -570,15 +664,44 @@ func TestNodeCheckpointReindex(t *testing.T) {
 // An explicit rebuild has the UTXO checkpoint but no early block bodies.
 func TestNodePrunedExpiryRestart(t *testing.T) {
 	const fileSize = 8192
+	checkHistory := func(s *server, first int32) {
+		t.Helper()
+		rpc := &rpcServer{cfg: rpcserverConfig{Chain: s.chain, ChainParams: s.chainParams}}
+		got, err := handleGetBlockChainInfo(rpc, nil, nil)
+		require.NoError(t, err)
+		info := got.(*btcjson.GetBlockChainInfoResult)
+		require.True(t, info.Pruned)
+		require.Equal(t, first, info.PruneHeight)
+		require.Equal(t, s.chain.BestSnapshot().Hash.String(), info.BestBlockHash)
+		checkChainInfoHelp(t, info)
+
+		// verifychain reads the retained block bodies. Include the
+		// first retained block, then cross that boundary by one.
+		level := int32(0)
+		verify := func(depth int32, expected bool) {
+			t.Helper()
+			got, err := handleVerifyChain(rpc, btcjson.NewVerifyChainCmd(&level, &depth), nil)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		}
+		verify(0, first <= 1)
+		if first > 1 {
+			retained := info.Blocks - first + 1
+			verify(retained, true)
+			verify(retained+1, false)
+		}
+	}
 	base := append(restartMiningArgs(t), "--expiryindex")
 	args := append(slices.Clone(base), "--prune=1536")
 	var old, tip *btcutil.Block
+	var firstHeight int32
 	var want expiryForkState
 	withRestartNode(t, args, func(s *server) {
 		ffldb.TstRunWithMaxBlockFileSize(s.db, fileSize, func() {
 			old = generateRestartBlocks(t, s, 145)
 			tip = generateRestartBlocks(t, s, 145)
 		})
+		checkHistory(s, 0)
 		want = restartExpiryState(t, s)
 	})
 	withRestartDB(t, func(db database.DB) {
@@ -592,6 +715,8 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 			require.NoError(t, err)
 			require.Contains(t, removed, *old.Hash())
 			require.NotContains(t, removed, *tip.Hash())
+			// This fixture has a single branch starting at genesis.
+			firstHeight = int32(len(removed))
 		})
 	})
 	require.NoFileExists(t, filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb"))
@@ -599,6 +724,7 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 	require.ErrorContains(t, requireNodeStartupError(t, append(slices.Clone(args), "--nocfilters")), "--dropcfindex")
 	withRestartNode(t, append(slices.Clone(args), "--reindex-expiry"), func(s *server) {
 		require.Equal(t, want, restartExpiryState(t, s))
+		checkHistory(s, firstHeight)
 		rpc := &rpcServer{cfg: rpcserverConfig{DB: s.db, Chain: s.chain}}
 		raw := 0
 		_, err := handleGetBlock(rpc, btcjson.NewGetBlockCmd(old.Hash().String(), &raw), nil)
@@ -617,6 +743,30 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 	withRestartNode(t, args, func(s *server) {
 		require.Equal(t, want, restartExpiryState(t, s))
 		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+		first, err := s.chain.BlockByHeight(firstHeight)
+		require.NoError(t, err)
+		_, err = s.chain.BlockByHeight(firstHeight - 1)
+		require.True(t, rpcBlockMissing(err))
+		// The parent needed for the final disconnect is gone. Check
+		// that a failed rollback leaves even the newest block active.
+		err = s.chain.InvalidateBlock(first.Hash())
+		require.True(t, rpcBlockMissing(err), "rollback error: %v", err)
+		require.Equal(t, tip.Height(), s.chain.BestSnapshot().Height)
+		require.Equal(t, want, restartExpiryState(t, s))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+		require.Equal(t, want, restartExpiryState(t, s))
+		// Rolling back one block less and restoring the branch works.
+		next, err := s.chain.BlockHashByHeight(firstHeight + 1)
+		require.NoError(t, err)
+		require.NoError(t, s.chain.InvalidateBlock(next))
+		require.Equal(t, firstHeight, s.chain.BestSnapshot().Height)
+		checkHistory(s, firstHeight)
+		require.NoError(t, s.chain.ReconsiderBlock(next))
+		checkHistory(s, firstHeight)
+		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+		require.Equal(t, want, restartExpiryState(t, s))
 	})
 
 	// A stopped drop leaves a durable marker even when all of the
@@ -734,15 +884,23 @@ func readRestartLedger(t *testing.T) restartLedger {
 // The refund created at 145 is spent at 289 and its successor at 433.
 // Detach the entire interval, restart, then replay it from retained data.
 func TestNodeRefundHistoryRestart(t *testing.T) {
-	const lifetime = 144
 	rounds := 3
 	if os.Getenv("OBTC_TEST_LARGE_REORG") == "1" {
+		rounds = 70
+	}
+	t.Run("rounds-"+strconv.Itoa(rounds), func(t *testing.T) {
+		testNodeRefundHistory(t, rounds)
+	})
+}
+
+func testNodeRefundHistory(t *testing.T, rounds int) {
+	const lifetime = 144
+	lastHeight := int32(rounds*lifetime + 1)
+	if rounds == 70 {
 		// Exercise refund chains long after the block subsidy reaches
 		// zero, including the 64th regtest halving interval.
-		rounds = 70
-		require.Zero(t, blockchain.CalcBlockSubsidy(int32(rounds*lifetime+1), &chaincfg.ObtcRegTestParams))
+		require.Zero(t, blockchain.CalcBlockSubsidy(lastHeight, &chaincfg.ObtcRegTestParams))
 	}
-	lastHeight := int32(rounds*lifetime + 1)
 	t.Logf("replaying %d blocks across %d refund rounds through height %d", lastHeight-lifetime, rounds, lastHeight)
 	args := restartNodeArgs(t)
 	withRestartNode(t, args, func(s *server) {
@@ -781,4 +939,390 @@ func TestNodeRefundHistoryRestart(t *testing.T) {
 		require.Equal(t, full.Expiry, restartExpiryState(t, s))
 	})
 	require.Equal(t, full, readRestartLedger(t))
+}
+
+func TestNodeExpirySchemaRestart(t *testing.T) {
+	args := append(restartMiningArgs(t), "--expiryindex")
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 146)
+		want = restartExpiryState(t, s)
+	})
+	writeVersion := func(tx database.Tx, version uint16) error {
+		return tx.Metadata().Bucket([]byte("expiry-meta")).Put([]byte("version"), binary.LittleEndian.AppendUint16(nil, version))
+	}
+	const future = expiryindex.CurrentIndexVersion + 1
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error { return writeVersion(tx, future) }))
+	})
+	require.ErrorContains(t, requireNodeStartupError(t, args), "newer")
+	require.ErrorContains(t, requireNodeStartupError(t, append(slices.Clone(args), "--reindex-expiry")), "newer")
+	withRestartDB(t, func(db database.DB) {
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		require.Equal(t, want, readExpiryIndexState(t, idx))
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			v := tx.Metadata().Bucket([]byte("expiry-meta")).Get([]byte("version"))
+			require.Equal(t, binary.LittleEndian.AppendUint16(nil, future), v)
+			// Model an older layout which predates the reverse index.
+			// The generic index manager still has a tip at height 146.
+			if err := tx.Metadata().DeleteBucket([]byte("outpoint-to-reap-strict")); err != nil {
+				return err
+			}
+			return writeVersion(tx, expiryindex.CurrentIndexVersion-1)
+		}))
+	})
+	for range 2 {
+		withRestartNode(t, args, func(s *server) {
+			require.Equal(t, want, restartExpiryState(t, s))
+			require.Equal(t, want.Snapshot.TipHash, s.chain.BestSnapshot().Hash)
+		})
+	}
+}
+
+// A rebuild cannot use the UTXO set until the source chain can open,
+// verify the operator's checkpoints and finish any outstanding replay.
+func TestNodeReindexSourceRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		key    string
+		value  []byte
+		reason string
+	}{
+		{"spendjournalversion", binary.LittleEndian.AppendUint32(nil, 2), "unsupported spend journal version"},
+		{"utxosetversion", binary.LittleEndian.AppendUint32(nil, 3), "unsupported UTXO set version"},
+		{"utxostateconsistency", make([]byte, chainhash.HashSize), "unknown UTXO recovery point"},
+		{"checkpoint", nil, "does not match checkpoint"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			args := append(restartMiningArgs(t), "--expiryindex")
+			var want expiryForkState
+			withRestartNode(t, args, func(s *server) {
+				generateRestartBlocks(t, s, 146)
+				want = restartExpiryState(t, s)
+			})
+
+			rebuild := append(slices.Clone(args), "--reindex-expiry")
+			bad := slices.Clone(rebuild)
+			var original []byte
+			if tc.key == "checkpoint" {
+				bad = append(bad, "--addcheckpoint=145:"+want.Snapshot.TipHash.String())
+			} else {
+				withRestartDB(t, func(db database.DB) {
+					require.NoError(t, db.Update(func(tx database.Tx) error {
+						original = slices.Clone(tx.Metadata().Get([]byte(tc.key)))
+						require.NotEmpty(t, original)
+						return tx.Metadata().Put([]byte(tc.key), tc.value)
+					}))
+				})
+			}
+			require.ErrorContains(t, requireNodeStartupError(t, bad), tc.reason)
+			withRestartDB(t, func(db database.DB) {
+				idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+				require.NoError(t, err)
+				require.Equal(t, want, readExpiryIndexState(t, idx))
+				if original != nil {
+					require.NoError(t, db.Update(func(tx database.Tx) error {
+						return tx.Metadata().Put([]byte(tc.key), original)
+					}))
+				}
+			})
+			for _, startup := range [][]string{rebuild, args} {
+				withRestartNode(t, startup, func(s *server) {
+					require.Equal(t, want, restartExpiryState(t, s))
+				})
+			}
+		})
+	}
+}
+
+// A restore can retain both the manager tip and every bucket while
+// missing records at that tip. Recover using the normal offline commands.
+func TestNodeOptionalIndexRepair(t *testing.T) {
+	args := restartMiningArgs(t)
+	startup := append(slices.Clone(args), "--txindex", "--addrindex", "--expiryindex")
+	var block *btcutil.Block
+	withRestartNode(t, startup, func(s *server) {
+		block = generateRestartBlocks(t, s, 145)
+		checkRestartIndexes(t, s, block, blockActive)
+	})
+	before := readRestartLedger(t)
+	for _, tc := range []struct {
+		drop    string
+		buckets []string
+		key     []byte
+		reason  string
+	}{
+		{"--droptxindex", []string{"idbyhashidx"}, block.Hash()[:], "transaction index block ID"},
+		{"--droptxindex", []string{"txbyhashidx"}, block.Transactions()[0].Hash()[:], "transaction index location"},
+		// The regtest mining address is P2PKH with an all-zero payload.
+		// Its level zero key includes one type byte and one level byte.
+		{"--dropaddrindex", []string{"txbyaddridx"}, make([]byte, 22), "address index location"},
+		{"--dropcfindex", []string{"cfindexparentbucket", "cf0headerbyhashidx"}, block.Hash()[:], "committed filter entry"},
+		{"--dropcfindex", []string{"cfindexparentbucket", "cf0byhashidx"}, block.Hash()[:], "committed filter entry"},
+	} {
+		withRestartDB(t, func(db database.DB) {
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				b := tx.Metadata()
+				for _, name := range tc.buckets {
+					b = b.Bucket([]byte(name))
+					require.NotNil(t, b)
+				}
+				require.NotEmpty(t, b.Get(tc.key))
+				if tc.buckets[len(tc.buckets)-1] == "cf0byhashidx" {
+					// A complete filter restored from the preceding
+					// height is readable but belongs to another block.
+					prev := block.MsgBlock().Header.PrevBlock
+					row := b.Get(prev[:])
+					require.NotEmpty(t, row)
+					require.NotEqual(t, b.Get(tc.key), row)
+					return b.Put(tc.key, row)
+				}
+				return b.Delete(tc.key)
+			}))
+		})
+		require.ErrorContains(t, requireNodeStartupError(t, startup), tc.reason)
+		require.Equal(t, before, readRestartLedger(t))
+
+		os.Args = append(slices.Clone(args), tc.drop)
+		require.NoError(t, btcdMain(nil))
+		for range 2 {
+			withRestartNode(t, startup, func(s *server) {
+				checkRestartIndexes(t, s, block, blockActive)
+			})
+			require.Equal(t, before, readRestartLedger(t))
+		}
+	}
+}
+
+// Both branches carry the same refund. Verify its current location and
+// check that the old block and its distinct mining reward are unindexed.
+func checkReplacedIndexes(t *testing.T, s *server, active, detached *btcutil.Block) {
+	t.Helper()
+	require.False(t, s.chain.MainChainHasBlock(detached.Hash()))
+	require.Equal(t, active.Transactions()[1].Hash(), detached.Transactions()[1].Hash())
+	checkRestartIndexes(t, s, active, blockActive)
+	oldReward := detached.Transactions()[0].Hash()
+	region, err := s.txIndex.TxBlockRegion(oldReward)
+	require.NoError(t, err)
+	require.Nil(t, region)
+	filter, err := s.cfIndex.FilterByBlockHash(detached.Hash(), wire.GCSFilterRegular)
+	require.NoError(t, err)
+	require.Empty(t, filter)
+	entries, _, err := s.addrIndex.TxRegionsForAddress(nil, cfg.miningAddrs[0], 0, 1000, false)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		require.NotEqual(t, detached.Hash(), entry.Hash)
+	}
+}
+
+// Interrupt a switch between two mined branches at each side of the
+// fork point. The first refund has the same transaction ID on both
+// branches, but the transaction and address indexes must move its location.
+func TestNodeForkSwitchRestart(t *testing.T) {
+	const rootEnv = "OBTCD_TEST_FORK_ROOT"
+	const stepEnv = "OBTCD_TEST_FORK_STEP"
+	exitDuringRestart(t, func(s *server) {
+		root, err := chainhash.NewHashFromStr(os.Getenv(rootEnv))
+		require.NoError(t, err)
+		s.chain.Subscribe(func(n *blockchain.Notification) {
+			switch os.Getenv(stepEnv) {
+			case "detach":
+				if n.Type != blockchain.NTBlockDisconnected || s.chain.BestSnapshot().Height != 145 {
+					return
+				}
+			case "fork":
+				if n.Type != blockchain.NTBlockDisconnected || s.chain.BestSnapshot().Height != 144 {
+					return
+				}
+			case "attach":
+				if n.Type != blockchain.NTBlockConnected || s.chain.BestSnapshot().Hash != *root {
+					return
+				}
+			default:
+				t.Fatal("missing fork switch step")
+			}
+			// Persist ffldb without asking the node to flush its UTXO cache.
+			require.NoError(t, s.db.Close())
+			os.Exit(restartChildExit)
+		})
+		require.NoError(t, s.chain.ReconsiderBlock(root))
+		t.Fatal("fork switch completed without the requested interruption")
+	})
+
+	args := restartNodeArgs(t)
+	var first, other, tip *btcutil.Block
+	withRestartNode(t, args, func(s *server) {
+		first = generateRestartBlocks(t, s, 145)
+		generateRestartBlocks(t, s, 1)
+	})
+	original := readRestartLedger(t)
+	withRestartNode(t, args, func(s *server) {
+		require.NoError(t, s.chain.InvalidateBlock(first.Hash()))
+		other = generateRestartBlocks(t, s, 1)
+		tip = generateRestartBlocks(t, s, 2)
+		require.NotEqual(t, first.Hash(), other.Hash())
+		require.Equal(t, first.Transactions()[1].Hash(), other.Transactions()[1].Hash())
+	})
+	replacement := readRestartLedger(t)
+	t.Setenv(rootEnv, other.Hash().String())
+
+	for _, step := range []string{"detach", "fork", "attach"} {
+		withRestartNode(t, args, func(s *server) {
+			require.NoError(t, s.chain.InvalidateBlock(other.Hash()))
+			require.NoError(t, s.chain.ReconsiderBlock(first.Hash()))
+			checkRestartIndexes(t, s, first, blockActive)
+		})
+		require.Equal(t, original, readRestartLedger(t))
+		t.Setenv(stepEnv, step)
+		runInterruptedNode(t, args)
+		withRestartNode(t, args, func(s *server) {
+			switch step {
+			case "detach":
+				checkReplacedIndexes(t, s, first, other)
+			case "fork":
+				checkRestartIndexes(t, s, first, blockDetached)
+				checkRestartIndexes(t, s, other, blockDetached)
+			case "attach":
+				checkReplacedIndexes(t, s, other, first)
+			}
+			// Normal delivery of the stored higher-work block must
+			// finish the switch without a second manual command.
+			need, err := s.chain.NeedsBlock(tip.Hash())
+			require.NoError(t, err)
+			require.True(t, need)
+			orphan, err := s.syncManager.ProcessBlock(tip, blockchain.BFNone)
+			require.NoError(t, err)
+			require.False(t, orphan)
+			require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+			checkReplacedIndexes(t, s, other, first)
+			checkRestartIndexes(t, s, tip, blockActive)
+		})
+		require.Equal(t, replacement, readRestartLedger(t))
+	}
+}
+
+func TestNodeFeeWindowRestart(t *testing.T) {
+	args := restartMiningArgs(t)
+	var previous, replacement *btcutil.Block
+	var saved []byte
+	withRestartNode(t, args, func(s *server) {
+		previous = generateRestartBlocks(t, s, 4)
+		require.Equal(t, previous.Height(), s.feeEstimator.LastKnownHeight())
+	})
+	withRestartDB(t, func(db database.DB) {
+		saved = storedEstimate(t, db)
+		require.NotEmpty(t, saved)
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, previous.Height(), s.feeEstimator.LastKnownHeight())
+		require.NoError(t, s.chain.InvalidateBlock(previous.Hash()))
+		replacement = generateRestartBlocks(t, s, 1)
+		require.Equal(t, previous.Height(), replacement.Height())
+		require.NotEqual(t, *previous.Hash(), *replacement.Hash())
+	})
+	// Restore only the fee cache from the earlier stop. Each database
+	// component is readable and the heights match, but the tips differ.
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Put(mempool.EstimateFeeDatabaseKey, saved)
+		}))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, *replacement.Hash(), s.chain.BestSnapshot().Hash)
+		fresh := mempool.NewFeeEstimator(2, 1)
+		require.Equal(t, fresh.LastKnownHeight(), s.feeEstimator.LastKnownHeight())
+		require.Empty(t, storedEstimate(t, s.db))
+		tip := generateRestartBlocks(t, s, 1)
+		require.Equal(t, tip.Height(), s.feeEstimator.LastKnownHeight())
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, replacement.Height()+1, s.feeEstimator.LastKnownHeight())
+	})
+}
+
+func TestNodeReindexOptionalStartupFailure(t *testing.T) {
+	for bucket, drop := range map[string]string{
+		"txbyhashidx":         "--droptxindex",
+		"txbyaddridx":         "--dropaddrindex",
+		"cfindexparentbucket": "--dropcfindex",
+	} {
+		t.Run(bucket, func(t *testing.T) {
+			base := restartMiningArgs(t)
+			args := append(slices.Clone(base), "--txindex", "--addrindex", "--expiryindex")
+			var want expiryForkState
+			withRestartNode(t, args, func(s *server) {
+				generateRestartBlocks(t, s, 145)
+				want = restartExpiryState(t, s)
+			})
+			withRestartDB(t, func(db database.DB) {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return tx.Metadata().DeleteBucket([]byte(bucket))
+				}))
+			})
+			// A restored manager tip can outlive an optional bucket.
+			// Refuse startup before clearing an unrelated working index.
+			reindex := append(slices.Clone(args), "--reindex-expiry")
+			require.ErrorContains(t, requireNodeStartupError(t, reindex), bucket)
+			withRestartDB(t, func(db database.DB) {
+				idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+				require.NoError(t, err)
+				require.Equal(t, want, readExpiryIndexState(t, idx))
+			})
+			os.Args = append(slices.Clone(base), drop)
+			require.NoError(t, btcdMain(nil))
+			for _, startup := range [][]string{reindex, args} {
+				withRestartNode(t, startup, func(s *server) {
+					require.Equal(t, want, restartExpiryState(t, s))
+					tip, err := s.chain.BlockByHeight(145)
+					require.NoError(t, err)
+					checkRestartIndexes(t, s, tip, blockActive)
+				})
+			}
+		})
+	}
+}
+
+func TestNodeTipJournalRestart(t *testing.T) {
+	args := append(restartMiningArgs(t), "--expiryindex")
+	var block *btcutil.Block
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		block = generateRestartBlocks(t, s, 145)
+		require.Len(t, block.Transactions(), 2)
+		want = restartExpiryState(t, s)
+	})
+	var saved []byte
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("spendjournal"))
+			saved = slices.Clone(bucket.Get(block.Hash()[:]))
+			require.NotEmpty(t, saved)
+			return bucket.Delete(block.Hash()[:])
+		}))
+	})
+	// Neither ordinary startup nor a requested expiry rebuild can
+	// restore the missing rollback data from the current UTXO set.
+	reindex := append(slices.Clone(args), "--reindex-expiry")
+	for _, startup := range [][]string{args, reindex} {
+		err := requireNodeStartupError(t, startup)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, block.Hash().String())
+	}
+	withRestartDB(t, func(db database.DB) {
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		require.Equal(t, want, readExpiryIndexState(t, idx))
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Bucket([]byte("spendjournal")).Put(block.Hash()[:], saved)
+		}))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, want, restartExpiryState(t, s))
+		require.NoError(t, s.chain.InvalidateBlock(block.Hash()))
+		require.Equal(t, block.Height()-1, s.chain.BestSnapshot().Height)
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.NoError(t, s.chain.ReconsiderBlock(block.Hash()))
+		require.Equal(t, want, restartExpiryState(t, s))
+	})
 }

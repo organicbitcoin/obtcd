@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"path/filepath"
 	"testing"
@@ -203,4 +204,120 @@ func TestBlockRecordLength(t *testing.T) {
 	got, err = store.readBlock(params.GenesisHash, loc)
 	requireRegionError(t, err, database.ErrCorruption)
 	require.Nil(t, got)
+	got, err = store.readCheckedRegion(loc, &database.BlockRegion{Hash: params.GenesisHash, Offset: 150, Len: 2})
+	requireRegionError(t, err, database.ErrCorruption)
+	require.Nil(t, got)
+}
+
+// A restored location can point to another complete record in the same
+// network. Its length and file checksum are both valid. Reads still have
+// to return the block named by the index, including in a batch.
+func TestBlockLocationIdentity(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	first := f.blocks[0].Hash()
+	next := f.blocks[1].Hash()
+	for _, read := range []string{"block", "blocks", "header", "headers", "first tx", "later region", "batch"} {
+		t.Run(read, func(t *testing.T) {
+			tx, err := f.db.Begin(true)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			index := tx.Metadata().Bucket(blockIdxBucketName)
+			other := index.Get(next[:])
+			require.NotEmpty(t, other)
+			require.NoError(t, index.Put(first[:], other))
+			hashes := []chainhash.Hash{*next, *first, *next}
+			var row []byte
+			var rows [][]byte
+			switch read {
+			case "block":
+				row, err = tx.FetchBlock(first)
+			case "blocks":
+				rows, err = tx.FetchBlocks(hashes)
+			case "header":
+				row, err = tx.FetchBlockHeader(first)
+			case "headers":
+				rows, err = tx.FetchBlockHeaders(hashes)
+			case "first tx":
+				row, err = tx.FetchBlockRegion(&database.BlockRegion{Hash: first, Offset: blockHdrSize + 1, Len: 4})
+			case "later region":
+				row, err = tx.FetchBlockRegion(&database.BlockRegion{Hash: first, Offset: 150, Len: 5})
+			case "batch":
+				rows, err = tx.FetchBlockRegions([]database.BlockRegion{
+					{Hash: next, Offset: 110, Len: 5},
+					{Hash: first, Offset: 150, Len: 5},
+					{Hash: next, Offset: 20, Len: 15},
+				})
+			}
+			requireRegionError(t, err, database.ErrCorruption)
+			require.Nil(t, row)
+			require.Nil(t, rows)
+		})
+	}
+	f.checkCurrent(t, false)
+	f.reopen(t)
+	f.checkCurrent(t, false)
+}
+
+type regionReadMeter struct {
+	filer
+	reads, bytes, failAt int
+}
+
+func (f *regionReadMeter) ReadAt(buf []byte, off int64) (int, error) {
+	f.reads++
+	f.bytes += len(buf)
+	if f.reads == f.failAt {
+		return 0, io.ErrClosedPipe
+	}
+	return f.filer.ReadAt(buf, off)
+}
+
+func TestBlockRegionReadPlan(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	block := f.blocks[len(f.blocks)-1]
+	raw, err := block.Bytes()
+	require.NoError(t, err)
+	wc := f.db.store.writeCursor
+	file, err := f.db.store.openWriteFileFunc(wc.curFileNum, wc.curOffset)
+	require.NoError(t, err)
+	meter := &regionReadMeter{filer: file}
+	wc.curFile.file = meter
+	defer func() { wc.curFile.file = file }()
+	makeRegion := func(offset, size uint32) database.BlockRegion {
+		return database.BlockRegion{Hash: block.Hash(), Offset: offset, Len: size}
+	}
+	const prefix = blockRecordHeaderSize + blockHdrSize
+	for _, tc := range []struct {
+		name         string
+		regions      []database.BlockRegion
+		reads, bytes int
+	}{
+		{"header", []database.BlockRegion{makeRegion(0, blockHdrSize)}, 1, prefix},
+		{"first transaction", []database.BlockRegion{makeRegion(blockHdrSize+1, 20)}, 1, prefix + 21},
+		{"sparse batch", []database.BlockRegion{makeRegion(212, 4), makeRegion(127, 8), makeRegion(186, 3)}, 4, prefix + 15},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				for fail := tc.reads; fail >= 0; fail-- {
+					meter.reads, meter.bytes, meter.failAt = 0, 0, fail
+					rows, err := tx.FetchBlockRegions(tc.regions)
+					if fail != 0 {
+						require.ErrorIs(t, err, io.ErrClosedPipe)
+						require.Nil(t, rows)
+						require.Equal(t, fail, meter.reads)
+						continue
+					}
+					require.NoError(t, err)
+					require.Equal(t, tc.reads, meter.reads)
+					require.Equal(t, tc.bytes, meter.bytes)
+					require.Len(t, rows, len(tc.regions))
+					for i, r := range tc.regions {
+						require.Equal(t, raw[r.Offset:r.Offset+r.Len], rows[i])
+						require.Equal(t, len(rows[i]), cap(rows[i]))
+					}
+				}
+				return nil
+			}))
+		})
+	}
 }

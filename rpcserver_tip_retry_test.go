@@ -65,7 +65,7 @@ func TestTemplateBoundsTipRetries(t *testing.T) {
 	}))
 	state := newGbtWorkState(s.cfg.TimeSource)
 	require.ErrorContains(t, state.updateBlockTemplate(s, true), "Chain tip changed")
-	require.Equal(t, maxMiningTipAttempts, calls)
+	require.Equal(t, maxRPCTipAttempts, calls)
 	require.Nil(t, state.prevHash)
 }
 
@@ -134,7 +134,7 @@ func TestREAPPreviewDuringTipChange(t *testing.T) {
 // replacement changes underneath the generator. Exercise both payout modes.
 func TestGBTLongPollTipRetryBudget(t *testing.T) {
 	for _, value := range []bool{true, false} {
-		for _, changes := range []int{maxMiningTipAttempts - 1, maxMiningTipAttempts} {
+		for _, changes := range []int{maxRPCTipAttempts - 1, maxRPCTipAttempts} {
 			name := fmt.Sprintf("value_%t_changes_%d", value, changes)
 			t.Run(name, func(t *testing.T) {
 				s, _ := newLimitedGBTServer(t)
@@ -164,8 +164,8 @@ func TestGBTLongPollTipRetryBudget(t *testing.T) {
 				}))
 
 				result, err := request(old.LongPollID)
-				require.Equal(t, maxMiningTipAttempts, calls)
-				if changes == maxMiningTipAttempts {
+				require.Equal(t, maxRPCTipAttempts, calls)
+				if changes == maxRPCTipAttempts {
 					require.Nil(t, result)
 					var rpcErr *btcjson.RPCError
 					require.ErrorAs(t, err, &rpcErr)
@@ -174,7 +174,7 @@ func TestGBTLongPollTipRetryBudget(t *testing.T) {
 					require.Nil(t, state.prevHash)
 					// Once the tip settles the same ID can recover.
 					result, err = request(old.LongPollID)
-					require.Equal(t, maxMiningTipAttempts+1, calls)
+					require.Equal(t, maxRPCTipAttempts+1, calls)
 				}
 				require.NoError(t, err)
 				reply := result.(*btcjson.GetBlockTemplateResult)
@@ -206,8 +206,8 @@ func TestREAPPreviewRetryBudget(t *testing.T) {
 	}{
 		{"stable index error", 0, false, false},
 		{"same hash republished", 1, true, false},
-		{"last attempt", maxMiningTipAttempts - 1, false, false},
-		{"exhausted", maxMiningTipAttempts, false, false},
+		{"last attempt", maxRPCTipAttempts - 1, false, false},
+		{"exhausted", maxRPCTipAttempts, false, false},
 		{"cancel between attempts", 1, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -253,7 +253,7 @@ func TestREAPPreviewRetryBudget(t *testing.T) {
 				require.ErrorContains(t, err, fail.Error())
 				require.Nil(t, result)
 				return
-			case test.changes == maxMiningTipAttempts:
+			case test.changes == maxRPCTipAttempts:
 				var rpcErr *btcjson.RPCError
 				require.ErrorAs(t, err, &rpcErr)
 				require.Equal(t, btcjson.ErrRPCInternal.Code, rpcErr.Code)

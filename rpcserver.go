@@ -1157,38 +1157,60 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	if err != nil {
 		return nil, rpcDecodeHexError(c.Hash)
 	}
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	// FetchBlock returns borrowed bytes. Finish encoding or decoding while
 	// the view is open and keep only data owned by this request.
 	raw := verbosity == 0
 	var serialized string
 	var blk *btcutil.Block
 	var blockSize int
-	var decodeErr error
 	err = s.cfg.DB.View(func(dbTx database.Tx) error {
 		data, err := dbTx.FetchBlock(hash)
 		if err != nil {
 			return err
 		}
-		if raw {
-			serialized = hex.EncodeToString(data)
-			return nil
+		if s.requestInterrupted(closeChan) {
+			return ErrClientQuit
 		}
+		// A short read can still contain the correct header. Require
+		// one complete block at every verbosity before returning data.
+		reader := bytes.NewReader(data)
 		blockSize = len(data)
-		blk, decodeErr = btcutil.NewBlockFromReader(bytes.NewReader(data))
+		blk, err = btcutil.NewBlockFromReader(reader)
+		if err != nil {
+			return fmt.Errorf("decode stored block %s: %w", hash, err)
+		}
+		if *blk.Hash() != *hash || reader.Len() != 0 || len(blk.MsgBlock().Transactions) == 0 {
+			return fmt.Errorf("unexpected record for block %s", hash)
+		}
+		if raw {
+			// Preserve witness data and avoid copying a block-sized
+			// hex buffer when converting the result to a string.
+			var encoded strings.Builder
+			encoded.Grow(hex.EncodedLen(len(data)))
+			if _, err := hex.NewEncoder(&encoded).Write(data); err != nil {
+				return err
+			}
+			serialized = encoded.String()
+		}
 		return nil
 	})
+	if err == ErrClientQuit {
+		return nil, ErrClientQuit
+	}
 	if err != nil {
 		if rpcBlockMissing(err) {
 			return nil, btcjson.NewRPCError(btcjson.ErrRPCBlockNotFound, "Block not found")
 		}
 		return nil, rpcDatabaseError(err, "Could not read block")
 	}
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
 	if raw {
 		return serialized, nil
-	}
-	if decodeErr != nil {
-		context := "Failed to deserialize block"
-		return nil, internalRPCError(decodeErr.Error(), context)
 	}
 
 	info, err := s.cfg.Chain.BlockInfoByHash(hash)
@@ -1205,7 +1227,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	params := s.cfg.ChainParams
 	blockHeader := &blk.MsgBlock().Header
 	blockReply := btcjson.GetBlockVerboseResult{
-		Hash:          c.Hash,
+		Hash:          hash.String(),
 		Version:       blockHeader.Version,
 		VersionHex:    fmt.Sprintf("%08x", blockHeader.Version),
 		MerkleRoot:    blockHeader.MerkleRoot.String(),
@@ -1226,6 +1248,9 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		transactions := blk.Transactions()
 		txNames := make([]string, len(transactions))
 		for i, tx := range transactions {
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
 			txNames[i] = tx.Hash().String()
 		}
 
@@ -1234,6 +1259,9 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		txns := blk.Transactions()
 		rawTxns := make([]btcjson.TxRawResult, len(txns))
 		for i, tx := range txns {
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
 			rawTxn, err := createTxRawResult(params, tx.MsgTx(),
 				tx.Hash().String(), blockHeader, hash.String(),
 				info.Confirmations)
@@ -1269,20 +1297,34 @@ func softForkStatus(state blockchain.ThresholdState) (string, error) {
 
 // handleGetBlockChainInfo implements the getblockchaininfo command.
 func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	// Obtain a snapshot of the current best known blockchain state. We'll
-	// populate the response to this call primarily from this snapshot.
 	params := s.cfg.ChainParams
-	chain := s.cfg.Chain
-	chainSnapshot := chain.BestSnapshot()
+	snapshot, err := s.cfg.Chain.ChainInfoWithCancel(func() bool {
+		return s.requestInterrupted(closeChan)
+	})
+	if err == blockchain.ErrInterruptRequested {
+		return nil, ErrClientQuit
+	}
+	if err != nil {
+		if database.IsStorageError(err) {
+			return nil, rpcDatabaseError(err, "Could not read chain information")
+		}
+		return nil, internalRPCError(err.Error(), "Failed to obtain deployment status")
+	}
+	if s.requestInterrupted(closeChan) {
+		return nil, ErrClientQuit
+	}
+	chainSnapshot := snapshot.Best
 
 	chainInfo := &btcjson.GetBlockChainInfoResult{
 		Chain:         params.Name,
 		Blocks:        chainSnapshot.Height,
 		Headers:       chainSnapshot.Height,
 		BestBlockHash: chainSnapshot.Hash.String(),
+		ChainWork:     fmt.Sprintf("%064x", snapshot.WorkSum),
 		Difficulty:    getDifficultyRatio(chainSnapshot.Bits, params),
 		MedianTime:    chainSnapshot.MedianTime.Unix(),
-		Pruned:        cfg.Prune != 0,
+		Pruned:        snapshot.Pruned,
+		PruneHeight:   snapshot.PruneHeight,
 		SoftForks: &btcjson.SoftForks{
 			Bip9SoftForks: make(map[string]*btcjson.Bip9SoftForkDescription),
 		},
@@ -1338,13 +1380,7 @@ func handleGetBlockChainInfo(s *rpcServer, cmd interface{}, closeChan <-chan str
 			}
 		}
 
-		// Query the chain for the current status of the deployment as
-		// identified by its deployment ID.
-		deploymentStatus, err := chain.ThresholdState(uint32(deployment))
-		if err != nil {
-			context := "Failed to obtain deployment status"
-			return nil, internalRPCError(err.Error(), context)
-		}
+		deploymentStatus := snapshot.Deployments[deployment]
 
 		// Attempt to convert the current deployment status into a
 		// human readable string. If the status is unrecognized, then a
@@ -1441,7 +1477,7 @@ func handleGetBlockHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct
 
 	params := s.cfg.ChainParams
 	blockHeaderReply := btcjson.GetBlockHeaderVerboseResult{
-		Hash:          c.Hash,
+		Hash:          hash.String(),
 		Confirmations: info.Confirmations,
 		Height:        info.Height,
 		Version:       blockHeader.Version,
@@ -1589,8 +1625,8 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 	return c
 }
 
-// Bound retries if a busy chain keeps invalidating mining work.
-const maxMiningTipAttempts = 3
+// Bound retries for RPC results assembled across chain and index reads.
+const maxRPCTipAttempts = 3
 
 // miningTip waits out any manual branch change before starting a read.
 // The chain releases its lock between blocks to deliver notifications.
@@ -1608,7 +1644,7 @@ func (s *rpcServer) miningTip() *blockchain.BestState {
 //
 // This function MUST be called with the state locked.
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
-	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
 		best := s.miningTip()
 		err := state.tryBlockTemplate(s, useCoinbaseValue)
 		if s.cfg.Chain.IsBestSnapshot(best) {
@@ -2471,23 +2507,11 @@ func handleGetMempoolInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct
 // handleGetMiningInfo implements the getmininginfo command. We only return the
 // fields that are not related to wallet functionality.
 func handleGetMiningInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	// Create a default getnetworkhashps command to use defaults and make
-	// use of the existing getnetworkhashps handler.
-	gnhpsCmd := btcjson.NewGetNetworkHashPSCmd(nil, nil)
-	networkHashesPerSecIface, err := handleGetNetworkHashPS(s, gnhpsCmd,
-		closeChan)
+	best := s.cfg.Chain.BestSnapshot()
+	networkHashesPerSec, err := s.networkHashPS(best, btcjson.NewGetNetworkHashPSCmd(nil, nil), closeChan)
 	if err != nil {
 		return nil, err
 	}
-	networkHashesPerSec, ok := networkHashesPerSecIface.(float64)
-	if !ok {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: "networkHashesPerSec is not a float64",
-		}
-	}
-
-	best := s.cfg.Chain.BestSnapshot()
 	result := btcjson.GetMiningInfoResult{
 		Blocks:             int64(best.Height),
 		CurrentBlockSize:   best.BlockSize,
@@ -2517,23 +2541,28 @@ func handleGetNetTotals(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 
 // handleGetNetworkHashPS implements the getnetworkhashps command.
 func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	// Note: All valid error return paths should return a float64.
-	// Literal zeros are inferred as int, and won't coerce to float64
-	// because the return value is an interface{}.
+	rate, err := s.networkHashPS(s.cfg.Chain.BestSnapshot(), cmd.(*btcjson.GetNetworkHashPSCmd), closeChan)
+	if err != nil {
+		return nil, err
+	}
+	return rate, nil
+}
 
-	c := cmd.(*btcjson.GetNetworkHashPSCmd)
+// networkHashPS uses the caller's tip for the default window so that
+// mining information cannot mix a rate and block size from different tips.
+func (s *rpcServer) networkHashPS(best *blockchain.BestState, c *btcjson.GetNetworkHashPSCmd,
+	closeChan <-chan struct{}) (float64, error) {
 
 	// When the passed height is too high or zero, just return 0 now
 	// since we can't reasonably calculate the number of network hashes
 	// per second from invalid values.  When it's negative, use the current
 	// best block height.
-	best := s.cfg.Chain.BestSnapshot()
 	endHeight := int64(best.Height)
 	if c.Height != nil && *c.Height >= 0 {
 		endHeight = int64(*c.Height)
 	}
 	if endHeight > int64(best.Height) || endHeight == 0 {
-		return float64(0), nil
+		return 0, nil
 	}
 
 	// Keep the full input width until the window has been bounded.
@@ -2557,7 +2586,7 @@ func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan stru
 		endHash, err := s.cfg.Chain.BlockHashByHeight(int32(endHeight))
 		if err != nil {
 			context := "Failed to fetch block hash"
-			return nil, internalRPCError(err.Error(), context)
+			return 0, internalRPCError(err.Error(), context)
 		}
 		hash = *endHash
 	}
@@ -2567,13 +2596,15 @@ func handleGetNetworkHashPS(s *rpcServer, cmd interface{}, closeChan <-chan stru
 	for height := endHeight; height >= startHeight; height-- {
 		select {
 		case <-closeChan:
-			return nil, ErrClientQuit
+			return 0, ErrClientQuit
+		case <-s.quit:
+			return 0, ErrClientQuit
 		default:
 		}
 		header, err := s.cfg.Chain.HeaderByHash(&hash)
 		if err != nil {
 			context := "Failed to fetch block header"
-			return nil, internalRPCError(err.Error(), context)
+			return 0, internalRPCError(err.Error(), context)
 		}
 
 		if height == endHeight || header.Timestamp.Before(minTimestamp) {
@@ -2704,10 +2735,21 @@ func handleGetRawMempool(s *rpcServer, cmd interface{}, closeChan <-chan struct{
 	return hashStrings, nil
 }
 
-// fetchRPCTransaction returns an owned transaction. An unconfirmed entry
-// has no associated block. Resolve the location and bytes together when
-// consulting the disk index.
+// fetchRPCTransaction prefers the indexed transaction once its block commits.
+// It can still be in the mempool until notifications have been delivered.
+// An unconfirmed entry has no associated block.
 func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chainhash.Hash, error) {
+	if s.cfg.TxIndex != nil {
+		tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
+		if err != nil {
+			// A missing block here means we could not read an indexed
+			// region. Only a genuine index miss can use the pool.
+			return nil, nil, rpcDatabaseError(err, "Could not read indexed transaction")
+		}
+		if tx != nil {
+			return tx, block, nil
+		}
+	}
 	if tx, err := s.cfg.TxMemPool.FetchTransaction(hash); err == nil {
 		return tx, nil, nil
 	}
@@ -2717,16 +2759,39 @@ func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chai
 			Message: "The transaction index must be enabled to query the blockchain (specify --txindex)",
 		}
 	}
-	tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
-	if err != nil {
-		// A missing index entry returns a nil transaction below. A
-		// missing block here means we could not read an indexed region.
-		return nil, nil, rpcDatabaseError(err, "Could not read indexed transaction")
+	return nil, nil, rpcNoTxInfoError(hash)
+}
+
+// transactionQuery retries across block changes. The index snapshot,
+// pool lookup and confirmation counts must describe the same chain.
+// A miss can become a hit on the new branch. Preserve database failures.
+func (s *rpcServer) transactionQuery(closeChan <-chan struct{},
+	read func() (interface{}, error)) (interface{}, error) {
+
+	chain := s.cfg.Chain
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		var best *blockchain.BestState
+		if chain != nil {
+			best = chain.BestSnapshot()
+		}
+		result, err := read()
+		if err != nil {
+			var rpcErr *btcjson.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != btcjson.ErrRPCNoTxInfo {
+				return nil, err
+			}
+		}
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		if chain == nil || chain.IsBestSnapshot(best) {
+			return result, err
+		}
 	}
-	if tx == nil {
-		return nil, nil, rpcNoTxInfoError(hash)
-	}
-	return tx, block, nil
+	return nil, internalRPCError("Chain tip changed while reading transactions, retry", "")
 }
 
 // handleGetRawTransaction implements the getrawtransaction command.
@@ -2744,6 +2809,12 @@ func handleGetRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan str
 		verbose = *c.Verbose != 0
 	}
 
+	return s.transactionQuery(closeChan, func() (interface{}, error) {
+		return rawTransactionResult(s, txHash, verbose)
+	})
+}
+
+func rawTransactionResult(s *rpcServer, txHash *chainhash.Hash, verbose bool) (interface{}, error) {
 	tx, blkHash, err := fetchRPCTransaction(s, txHash)
 	if err != nil {
 		return nil, err
@@ -2790,31 +2861,60 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		return nil, rpcDecodeHexError(c.Txid)
 	}
 
-	// If requested and the tx is available in the mempool try to fetch it
-	// from there, otherwise attempt to fetch from the block database.
-	var bestBlockHash string
+	out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
+	includePool := c.IncludeMempool == nil || *c.IncludeMempool
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		entry, best, err := s.cfg.Chain.FetchUtxoEntryAtTip(out)
+		if err != nil {
+			return nil, rpcDatabaseError(err, "Could not read transaction output")
+		}
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		var tx *btcutil.Tx
+		if includePool {
+			var spent bool
+			tx, spent = s.cfg.TxMemPool.LookupOutpoint(out)
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
+			if !s.cfg.Chain.IsBestSnapshot(best) {
+				continue
+			}
+			if spent {
+				return nil, nil
+			}
+		}
+
+		return txOutResult(s, out, best, entry, tx)
+	}
+	return nil, internalRPCError("Chain tip changed while reading transaction output, retry", "")
+}
+
+// A connected output may still be in the pool while block notifications
+// are delivered. The chain entry already has its confirmation height.
+func txOutResult(s *rpcServer, out wire.OutPoint, best *blockchain.BestState,
+	entry *blockchain.UtxoEntry, tx *btcutil.Tx) (interface{}, error) {
+
 	var confirmations int64
 	var value int64
 	var pkScript []byte
 	var isCoinbase bool
 	var address string
-	includeMempool := true
-	if c.IncludeMempool != nil {
-		includeMempool = *c.IncludeMempool
-	}
-	var tx *btcutil.Tx
-	if includeMempool {
-		// A pending spend hides both confirmed and unconfirmed outputs.
-		// Only the main pool contributes new outputs. A miss (including
-		// an orphan) falls through to the chain UTXO set.
-		if s.cfg.TxMemPool.CheckSpend(wire.OutPoint{Hash: *txHash, Index: c.Vout}) != nil {
+	if entry != nil {
+		if entry.IsSpent() {
 			return nil, nil
 		}
-		tx, _ = s.cfg.TxMemPool.FetchTransaction(txHash)
-	}
-	if tx != nil {
+		confirmations = int64(best.Height) - int64(entry.BlockHeight()) + 1
+		value = entry.Amount()
+		pkScript = entry.PkScript()
+		isCoinbase = entry.IsCoinBase()
+	} else if tx != nil {
 		mtx := tx.MsgTx()
-		if uint64(c.Vout) >= uint64(len(mtx.TxOut)) {
+		if uint64(out.Index) >= uint64(len(mtx.TxOut)) {
 			return nil, &btcjson.RPCError{
 				Code: btcjson.ErrRPCInvalidTxVout,
 				Message: "Output index number (vout) does not " +
@@ -2822,39 +2922,22 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			}
 		}
 
-		txOut := mtx.TxOut[c.Vout]
+		txOut := mtx.TxOut[out.Index]
 		if txOut == nil {
 			errStr := fmt.Sprintf("Output index: %d for txid: %s "+
-				"does not exist", c.Vout, txHash)
+				"does not exist", out.Index, out.Hash)
 			return nil, internalRPCError(errStr, "")
 		}
 		if txscript.IsUnspendable(txOut.PkScript) {
 			return nil, nil
 		}
 
-		best := s.cfg.Chain.BestSnapshot()
-		bestBlockHash = best.Hash.String()
-		confirmations = 0
 		value = txOut.Value
 		pkScript = txOut.PkScript
 		isCoinbase = blockchain.IsCoinBaseTx(mtx)
 	} else {
-		out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
-		entry, best, err := s.cfg.Chain.FetchUtxoEntryAtTip(out)
-		if err != nil {
-			return nil, rpcDatabaseError(err, "Could not read transaction output")
-		}
-
 		// Spent or unknown outputs are represented as JSON null.
-		if entry == nil || entry.IsSpent() {
-			return nil, nil
-		}
-
-		bestBlockHash = best.Hash.String()
-		confirmations = int64(best.Height) - int64(entry.BlockHeight()) + 1
-		value = entry.Amount()
-		pkScript = entry.PkScript()
-		isCoinbase = entry.IsCoinBase()
+		return nil, nil
 	}
 
 	// Disassemble script into single line printable format.
@@ -2880,7 +2963,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	}
 
 	txOutReply := &btcjson.GetTxOutResult{
-		BestBlock:     bestBlockHash,
+		BestBlock:     best.Hash.String(),
 		Confirmations: confirmations,
 		Value:         btcutil.Amount(value).ToBTC(),
 		ScriptPubKey: btcjson.ScriptPubKeyResult{
@@ -2897,15 +2980,27 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	return txOutReply, nil
 }
 
+// stopBranchChanges drains the current command and prevents another
+// branch change from racing the final UTXO checkpoint.
+func (s *rpcServer) stopBranchChanges() {
+	s.branchChange.Lock()
+	s.branchClosed = true
+	s.branchChange.Unlock()
+}
+
 // changeBranch serializes manual changes with mining tip reads. Unlike
 // submitblock, these commands update the chain outside the sync manager.
 func (s *rpcServer) changeBranch(hash *chainhash.Hash, apply func(*chainhash.Hash) error) error {
 	s.branchChange.Lock()
 	defer s.branchChange.Unlock()
-	if atomic.LoadInt32(&s.shutdown) != 0 {
+	if s.branchClosed || atomic.LoadInt32(&s.shutdown) != 0 {
 		return btcjson.NewRPCError(btcjson.ErrRPCVerify, "Cannot change branches during shutdown")
 	}
-	err := apply(hash)
+	err := s.storageFailure()
+	if err == nil {
+		err = apply(hash)
+		s.recordStorageFailure(err)
+	}
 	if database.IsStorageError(err) {
 		return rpcDatabaseError(err, "Database failure during branch change")
 	}
@@ -2994,9 +3089,8 @@ type retrievedTx struct {
 }
 
 // fetchInputTxos fetches the outpoints from all transactions referenced by the
-// inputs to the passed transaction by checking the transaction mempool first
-// then the transaction index for those already mined into blocks.
-func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut, error) {
+// inputs to the passed transaction using the transaction index and the mempool.
+func fetchInputTxos(s *rpcServer, tx *wire.MsgTx, closeChan <-chan struct{}) (map[wire.OutPoint]wire.TxOut, error) {
 	originOutputs := make(map[wire.OutPoint]wire.TxOut, len(tx.TxIn))
 	// Consecutive inputs often spend different outputs of one parent.
 	// Keep only the most recent parent so memory use stays bounded.
@@ -3005,6 +3099,10 @@ func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut,
 	for i, in := range tx.TxIn {
 		origin := in.PreviousOutPoint
 		if parent == nil || lastHash != origin.Hash {
+			// A single history row can require many separate reads.
+			if s.requestInterrupted(closeChan) {
+				return nil, ErrClientQuit
+			}
 			var err error
 			parent, _, err = fetchRPCTransaction(s, &origin.Hash)
 			if err != nil {
@@ -3024,7 +3122,8 @@ func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut,
 
 // createVinListPrevOut returns a slice of JSON objects for the inputs of the
 // passed transaction.
-func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.Params, vinExtra bool, filterAddrMap map[string]struct{}) ([]btcjson.VinPrevOut, error) {
+func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.Params,
+	vinExtra bool, filterAddrMap map[string]struct{}, closeChan <-chan struct{}) ([]btcjson.VinPrevOut, error) {
 	// Coinbase transactions only have a single txin by definition.
 	if blockchain.IsCoinBaseTx(mtx) {
 		// Only include the transaction if the filter map is empty
@@ -3050,13 +3149,16 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 	var originOutputs map[wire.OutPoint]wire.TxOut
 	if vinExtra || len(filterAddrMap) > 0 {
 		var err error
-		originOutputs, err = fetchInputTxos(s, mtx)
+		originOutputs, err = fetchInputTxos(s, mtx, closeChan)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	for _, txIn := range mtx.TxIn {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		// The disassembled string will contain [error] inline
 		// if the script doesn't fully parse, so ignore the
 		// error here.
@@ -3144,27 +3246,6 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 	return vinList, nil
 }
 
-// fetchMempoolTxnsForAddress queries the address index for all unconfirmed
-// transactions that involve the provided address.  The results will be limited
-// by the number to skip and the number requested.
-func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, numRequested uint32, reverse bool) ([]*btcutil.Tx, uint32) {
-	// There are no entries to return when there are less available than the
-	// number being skipped.
-	mpTxns := s.cfg.AddrIndex.UnconfirmedTxnsForAddress(addr)
-	numAvailable := uint32(len(mpTxns))
-	if numToSkip > numAvailable {
-		return nil, numAvailable
-	}
-
-	// Filter the available entries based on the number to skip and number
-	// requested.
-	if reverse {
-		slices.Reverse(mpTxns)
-	}
-	rangeEnd := numToSkip + min(numRequested, numAvailable-numToSkip)
-	return mpTxns[numToSkip:rangeEnd], numToSkip
-}
-
 // handleReconsiderBlock implements the reconsiderblock command.
 func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.ReconsiderBlockCmd)
@@ -3183,6 +3264,14 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 
 // handleSearchRawTransactions implements the searchrawtransactions command.
 func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
+	return s.transactionQuery(closeChan, func() (interface{}, error) {
+		return searchRawTransactions(s, cmd.(*btcjson.SearchRawTransactionsCmd), closeChan)
+	})
+}
+
+func searchRawTransactions(s *rpcServer, c *btcjson.SearchRawTransactionsCmd,
+	closeChan <-chan struct{}) (interface{}, error) {
+
 	// Respond with an error if the address index is not enabled.
 	addrIndex := s.cfg.AddrIndex
 	if addrIndex == nil {
@@ -3194,7 +3283,6 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 
 	// Override the flag for including extra previous output information in
 	// each input if needed.
-	c := cmd.(*btcjson.SearchRawTransactionsCmd)
 	vinExtra := false
 	if c.VinExtra != nil {
 		vinExtra = *c.VinExtra != 0
@@ -3270,79 +3358,43 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		reverse = *c.Reverse
 	}
 
-	// Add transactions from mempool first if client asked for reverse
-	// order.  Otherwise, they will be added last (as needed depending on
-	// the requested counts).
-	//
-	// NOTE: This code doesn't sort by dependency.  This might be something
-	// to do in the future for the client's convenience, or leave it to the
-	// client.
-	numSkipped := uint32(0)
+	// Select the complete page in one index snapshot. The serialized
+	// transaction bytes must outlive the read transaction.
 	addressTxns := make([]retrievedTx, 0, min(numRequested, 100))
-	if reverse {
-		// Transactions in the mempool are not in a block header yet,
-		// so the block header field in the retrieved transaction struct
-		// is left nil.
-		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
-			uint32(numToSkip), uint32(numRequested), true)
-		numSkipped += mpSkipped
-		for _, tx := range mpTxns {
-			addressTxns = append(addressTxns, retrievedTx{tx: tx})
+	err = s.cfg.DB.View(func(dbTx database.Tx) error {
+		regions, pending, err := addrIndex.TxPageForAddress(
+			dbTx, addr, uint32(numToSkip), uint32(numRequested), reverse,
+		)
+		if err != nil {
+			return err
 		}
-	}
-
-	// Fetch transactions from the database in the desired order if more are
-	// needed.
-	if len(addressTxns) < numRequested {
-		err = s.cfg.DB.View(func(dbTx database.Tx) error {
-			regions, dbSkipped, err := addrIndex.TxRegionsForAddress(
-				dbTx, addr, uint32(numToSkip)-numSkipped,
-				uint32(numRequested-len(addressTxns)), reverse)
+		addPending := func() {
+			for _, tx := range pending {
+				addressTxns = append(addressTxns, retrievedTx{tx: tx})
+			}
+		}
+		if reverse {
+			addPending()
+		}
+		if len(regions) != 0 {
+			serialized, err := dbTx.FetchBlockRegions(regions)
 			if err != nil {
 				return err
 			}
-
-			// Load the raw transaction bytes from the database.
-			serializedTxns, err := dbTx.FetchBlockRegions(regions)
-			if err != nil {
-				return err
-			}
-
-			// Add the transaction and the hash of the block it is
-			// contained in to the list.  Note that the transaction
-			// is left serialized here since the caller might have
-			// requested non-verbose output and hence there would be
-			// no point in deserializing it just to reserialize it
-			// later.
-			for i, serializedTx := range serializedTxns {
+			for i, data := range serialized {
 				addressTxns = append(addressTxns, retrievedTx{
-					txBytes: bytes.Clone(serializedTx),
+					txBytes: bytes.Clone(data),
 					blkHash: regions[i].Hash,
 				})
 			}
-			numSkipped += dbSkipped
-
-			return nil
-		})
-		if err != nil {
-			return nil, rpcDatabaseError(err, "Could not read address index entries")
 		}
-
-	}
-
-	// Add transactions from mempool last if client did not request reverse
-	// order and the number of results is still under the number requested.
-	if !reverse && len(addressTxns) < numRequested {
-		// Transactions in the mempool are not in a block header yet,
-		// so the block header field in the retrieved transaction struct
-		// is left nil.
-		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
-			uint32(numToSkip)-numSkipped, uint32(numRequested-
-				len(addressTxns)), false)
-		numSkipped += mpSkipped
-		for _, tx := range mpTxns {
-			addressTxns = append(addressTxns, retrievedTx{tx: tx})
+		if !reverse {
+			addPending()
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, rpcDatabaseError(err, "Could not read address index entries")
 	}
 
 	// Address has never been used if neither source yielded any results.
@@ -3356,6 +3408,9 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 	// Serialize all of the transactions to hex.
 	hexTxns := make([]string, len(addressTxns))
 	for i := range addressTxns {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		// Simply encode the raw bytes to hex when the retrieved
 		// transaction is already in serialized form.
 		rtx := &addressTxns[i]
@@ -3379,6 +3434,9 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 	// The verbose flag is set, so generate the JSON object and return it.
 	srtList := make([]btcjson.SearchRawTransactionsResult, len(addressTxns))
 	for i := range addressTxns {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
 		// The deserialized transaction is needed, so deserialize the
 		// retrieved transaction if it's in serialized form (which will
 		// be the case when it was lookup up from the database).
@@ -3401,7 +3459,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		result.Vsize = strconv.FormatInt(mempool.GetTxVirtualSize(tx), 10)
 		result.Weight = strconv.FormatInt(blockchain.GetTransactionWeight(tx), 10)
 		result.Vin, err = createVinListPrevOut(s, mtx, params, vinExtra,
-			filterAddrMap)
+			filterAddrMap, closeChan)
 		if err != nil {
 			return nil, err
 		}
@@ -3451,9 +3509,13 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 		}
 	}
 
+	if err := s.storageFailure(); err != nil {
+		return nil, rpcDatabaseError(err, "Could not process submitted transaction")
+	}
 	// Use 0 for the tag to represent local node.
 	acceptedTxs, err := s.cfg.TxMemPool.ProcessTransaction(tx, false, false, 0)
 	if err != nil {
+		s.recordStorageFailure(err)
 		var ruleErr mempool.RuleError
 		if failure := rpcSubmissionError(err, "Could not process submitted transaction", &ruleErr); failure != nil {
 			return nil, failure
@@ -3725,8 +3787,11 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 	return result, nil
 }
 
+var errVerifyTipChanged = errors.New("starting tip detached during verification")
+
 func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) error {
-	best := s.cfg.Chain.BestSnapshot()
+	chain := s.cfg.Chain
+	best := chain.BestSnapshot()
 	// Zero requests the entire chain back to the genesis anchor. Bound
 	// positive depths to the same range before subtracting.
 	if depth == 0 || depth > best.Height {
@@ -3738,26 +3803,28 @@ func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) er
 
 	expected := best.Hash
 	for height := best.Height; height > finishHeight; height-- {
-		select {
-		case <-closeChan:
+		if s.requestInterrupted(closeChan) {
 			return ErrClientQuit
-		case <-s.quit:
-			return ErrClientQuit
-		default:
 		}
 
-		// Follow the original tip's ancestry. A different readable
-		// block at the requested height does not verify this chain.
-		block, err := s.cfg.Chain.BlockByHeight(height)
+		// Follow the original ancestry even if a different branch takes
+		// over this height between reads. Never retry a storage failure.
+		block, err := chain.BlockByHash(&expected)
+		if blockchain.IsNotInMainChainErr(err) && chain.BestSnapshot() != best {
+			return errVerifyTipChanged
+		}
 		if err != nil {
 			rpcsLog.Errorf("Verify is unable to fetch block at "+
 				"height %d: %v", height, err)
 			return err
 		}
 
-		if *block.Hash() != expected {
-			return fmt.Errorf("unexpected block at height %d: got %s, expected %s",
-				height, block.Hash(), expected)
+		if block.Height() != height {
+			return fmt.Errorf("unexpected height for %s: got %d, expected %d",
+				expected, block.Height(), height)
+		}
+		if chain.BestSnapshot() != best && !chain.MainChainHasBlock(&best.Hash) {
+			return errVerifyTipChanged
 		}
 		expected = block.MsgBlock().Header.PrevBlock
 
@@ -3772,6 +3839,9 @@ func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) er
 				return err
 			}
 		}
+	}
+	if s.requestInterrupted(closeChan) {
+		return ErrClientQuit
 	}
 	rpcsLog.Infof("Chain verify completed successfully")
 
@@ -3794,11 +3864,17 @@ func handleVerifyChain(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
 			"Check level and depth must be non-negative")
 	}
-	err := verifyChain(s, checkLevel, checkDepth, closeChan)
-	if errors.Is(err, ErrClientQuit) {
-		return nil, err
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		err := verifyChain(s, checkLevel, checkDepth, closeChan)
+		if err == errVerifyTipChanged {
+			continue
+		}
+		if errors.Is(err, ErrClientQuit) {
+			return nil, err
+		}
+		return err == nil, nil
 	}
-	return err == nil, nil
+	return nil, internalRPCError("Active branch changed while verifying the chain, retry", "")
 }
 
 // handleVerifyMessage implements the verifymessage command.
@@ -4305,7 +4381,7 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	if s.cfg.Chain == nil {
 		return reapPlanAtTip(s, nil, closeChan)
 	}
-	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
 		if s.requestInterrupted(closeChan) {
 			return nil, ErrClientQuit
 		}
@@ -4469,6 +4545,10 @@ type rpcServer struct {
 	statusLines            map[int]string
 	statusLock             sync.RWMutex
 	branchChange           sync.Mutex
+	branchClosed           bool // guarded by branchChange
+	storageOnce            sync.Once
+	storageFailed          chan struct{}
+	storageErr             error // published by closing storageFailed
 	wg                     sync.WaitGroup
 	gbtValueState          *gbtWorkState
 	gbtTxnState            *gbtWorkState
@@ -4549,8 +4629,34 @@ func (s *rpcServer) beginRequest() bool {
 // Stop closes the listeners and waits for every admitted request.
 func (s *rpcServer) Stop() error {
 	err := s.stopAccepting()
+	return errors.Join(err, s.waitForRequests())
+}
+
+// Mutations outside the sync manager can encounter the same fatal
+// database errors. Notify the node without waiting inside a handler.
+func (s *rpcServer) recordStorageFailure(err error) {
+	if s.storageFailed == nil || !database.IsStorageUnavailable(err) {
+		return
+	}
+	s.storageOnce.Do(func() {
+		s.storageErr = fmt.Errorf("RPC storage failure: %w", err)
+		close(s.storageFailed)
+	})
+}
+
+func (s *rpcServer) storageFailure() error {
+	select {
+	case <-s.storageFailed:
+		return s.storageErr
+	default:
+		return nil
+	}
+}
+
+// A handler may still report a storage failure after shutdown starts.
+func (s *rpcServer) waitForRequests() error {
 	s.requests.Wait()
-	return err
+	return s.storageFailure()
 }
 
 // stopAccepting cancels RPC work but leaves the final wait to the caller.
@@ -4583,11 +4689,7 @@ func (s *rpcServer) stopAccepting() error {
 	}
 	s.ntfnMgr.WaitForShutdown()
 	s.wg.Wait()
-	// Drain a branch change that began before shutdown. The sync
-	// manager can now write its final checkpoint without a later
-	// invalidateblock or reconsiderblock moving the chain underneath it.
-	s.branchChange.Lock()
-	s.branchChange.Unlock()
+	s.stopBranchChanges()
 	err = errors.Join(err, errors.Join(s.serveErrors...))
 	rpcsLog.Infof("RPC listeners stopped")
 	s.shutdownErr = err
@@ -5321,7 +5423,10 @@ type rpcserverConfig struct {
 	DB          database.DB
 
 	// TxMemPool defines the transaction memory pool to interact with.
-	TxMemPool mempool.TxMempool
+	TxMemPool interface {
+		mempool.TxMempool
+		LookupOutpoint(wire.OutPoint) (*btcutil.Tx, bool)
+	}
 
 	// These fields allow the RPC server to interface with mining.
 	//
@@ -5352,6 +5457,7 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 		gbtTxnState:            newGbtWorkState(config.TimeSource),
 		helpCacher:             newHelpCacher(),
 		requestProcessShutdown: make(chan struct{}, 1),
+		storageFailed:          make(chan struct{}),
 		quit:                   make(chan int),
 	}
 	if cfg.RPCUser != "" && cfg.RPCPass != "" {

@@ -121,7 +121,8 @@ make unit-rpctest
 
 The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,
-skips (including subtests) and unfinished runs fail the job. The normal Go
+skips (including subtests) and unfinished runs fail the job. A repeated
+start before the matching result also fails, even for a subtest. The normal Go
 run includes fuzz seeds and examples with expected output. Run benchmarks
 and sustained fuzzing separately.
 
@@ -129,8 +130,12 @@ For a plain run, `make unit` runs each module's default tests and then
 `make unit-rpctest`. The latter discovers packages with additional test
 files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
-in the plain run. The RPC job requires a chain snapshot test and
-`TestOBTCExpiryBranchSync`. The latter compares a newly synchronized
+in the plain run. The RPC job checks chain work and pruning over live RPC, including
+the zero prune height on a new node. It follows an indexed transaction
+from the mempool through confirmation, rollback and reactivation. The
+simulator fixture extends its chain with a coinbase-only block and checks
+that a missing transaction list leaves the previous snapshot unchanged. The
+`TestOBTCExpiryBranchSync` test compares a newly synchronized
 node with the two nodes that mined competing branches across the first
 REAP transaction. It checks every indexed output and the next REAP plan
 before and after the next block.
@@ -143,26 +148,62 @@ the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
 separate regtest nodes. It checks each reply, exit status, UTXO
 checkpoint and expiry index tip before any restart.
 
-The **Build Matrix** runs the default tests in the root node package,
-`./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and
-`./blockchain/expiryindex` on Linux, Windows and macOS. It also exercises
-RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`
-and the UTXO export, parameter scan, fork rehearsal and shadow index
-command tests. Each runner checks the results against
-its own Go test list. This covers native disk errors, prune recovery,
+The **Build Matrix** runs the default Go tests in every module on Linux
+and macOS without coverage or race instrumentation. Each host checks the
+results against its own Go test list. Windows runs the native node suites,
+including `./database/...`, `./mempool`, `./netsync`, `./blockchain/...`,
+`./mining/...`, `./chaincfg`, `./wire`, `./btcjson` and `./rpcclient`.
+All three hosts exercise RPC harness startup and shutdown, internal
+helpers, `btcctl`, `addblock`, `findcheckpoint` and the UTXO export,
+parameter scan, fork rehearsal and shadow index commands. Unix-specific
+operator fixtures run on Linux and macOS.
+
+The native suites cover disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
 subprocess also exits with an unflushed block at height 145. Its parent
 reopens the database, replays that block and verifies the recovered state
 after a clean restart. The checkpoint tests start with a committed tip
 two blocks ahead of the UTXO set and repeat recovery with a 146-block
-gap and an explicit expiry index rebuild. Branch tests interrupt a
-two-block detach or reattach, restart the node and repeat the original
-operation. They check retained block data, UTXOs, the expiry index and
-the optional transaction, address and compact filter indexes. A pruned
+gap and an explicit expiry index rebuild. Removing a spend journal or
+substituting a checkpoint from a later height must stop recovery before
+the node advances the affected checkpoint or resets a working index.
+The tests restore the missing data and repeat normal startup.
+The startup tests also interrupt a replay flush while waiting for the
+writer, while staging UTXO rows and while writing the checkpoint. Each
+retry starts at the last committed checkpoint. Normal shutdown still
+requires the final flush. The sync tests cover fatal storage errors
+while processing is paused or a block is already waiting in the queue.
+
+Branch tests interrupt a two-block detach or reattach, restart the node
+and repeat the original operation. They check retained block data, UTXOs,
+the expiry index and the optional transaction, address and compact filter
+indexes. They also
+switch branches with just the transaction index enabled, then bring the
+address and filter indexes back online. Resume checks cover the position
+of each indexed transaction, the newest address rows and the reconstructed
+compact filter at the respective resume points. A pruned
 fixture removes old block files before rebuilding the expiry index.
 The tests cover interrupted compact filter removal with and without
-the history needed for a rebuild. The RPC tests also check shutdown
-during a branch change. Run
+the history needed for a rebuild. They also verify that a missing fork
+point leaves the tip unchanged. The RPC tests check both operator and
+storage-triggered shutdown during a branch change. The final UTXO
+checkpoint must match the last committed block. An expiry index upgrade
+test reopens a database missing an older layout's reverse mapping and
+verifies that two restarts preserve the rebuilt index. It also checks
+that a node encountering a newer layout leaves it intact even with
+`--reindex-expiry`. The migration tests stop after one of five UTXOs
+has moved. Offline export and shadow builds must preserve their previous
+results until migration finishes, even if the UTXO checkpoint still
+matches the tip. Startup tests also interrupt genesis creation, legacy
+record repair and index resets while waiting for a database writer.
+
+The import tests reuse a single buffer across a batch and verify the
+stored records after reopening. The snapshot tests check both directions
+of the block index before export and again when a rebuild commits.
+Restart tests also distinguish fee samples from different branches at
+the same height. Transaction queries cover branch changes and the short
+interval when a committed transaction is still present in the mempool.
+The Unix socket client test runs on Linux and macOS. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.
@@ -192,6 +233,10 @@ mines to height 10,081 on OBTC regtest, detaches 9,937 blocks and restores
 them after a restart. This crosses the point where the regtest subsidy
 reaches zero. The test compares every stored UTXO and expiry entry at both
 tips and checks the total value against cumulative block subsidies.
+The recovery job requires the corresponding named subtests in the Go
+results. The large fork case counts the actual disconnect and connect
+notifications in both directions. A run with the normal short fixtures
+fails the recovery job even if all three parent tests pass.
 Allow several GiB of temporary disk space.
 The build matrix also checks the node and
 command-line client for Linux, Windows and both macOS architectures.

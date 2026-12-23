@@ -2611,7 +2611,7 @@ func (s *server) Stop() error {
 		stopErr = errors.Join(stopErr, fmt.Errorf("stop sync manager: %w", err))
 	}
 	if s.rpcServer != nil {
-		s.rpcServer.requests.Wait()
+		stopErr = errors.Join(stopErr, s.rpcServer.waitForRequests())
 	}
 	s.cpuMiner.Stop()
 	if atomic.LoadInt32(&s.started) == 0 {
@@ -3059,6 +3059,13 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 			if s.expiryIndex != nil {
 				accessor := blockchain.NewExpiryChainAccessor(chain)
 				s.expiryIndex.SetChainAccessor(accessor)
+
+				// Defer the reset to expiry index initialization so
+				// earlier optional indexes can report startup errors
+				// before the current expiry data is discarded.
+				if cfg.ReindexExpiry {
+					s.expiryIndex.RequestReindex()
+				}
 			}
 			return nil
 		},
@@ -3091,9 +3098,10 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		return nil, fmt.Errorf("read fee estimator: %w", err)
 	}
 
-	// If no feeEstimator has been found, or if the one that has been found
-	// is behind somehow, create a new one and start over.
-	if s.feeEstimator == nil || s.feeEstimator.LastKnownHeight() != s.chain.BestSnapshot().Height {
+	// A restored chain can have a different tip at the same height.
+	// Reuse samples only when their last block is still the active tip.
+	tip := s.chain.BestSnapshot()
+	if s.feeEstimator == nil || !s.feeEstimator.TracksTip(tip.Height, tip.Hash) {
 		s.feeEstimator = mempool.NewFeeEstimator(
 			mempool.DefaultEstimateFeeMaxRollback,
 			mempool.DefaultEstimateFeeMinRegisteredBlocks)
@@ -3134,6 +3142,11 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 		DisableCheckpoints: cfg.DisableCheckpoints,
 		MaxPeers:           cfg.MaxPeers,
 		FeeEstimator:       s.feeEstimator,
+		BeforeFinalFlush: func() {
+			if s.rpcServer != nil {
+				s.rpcServer.stopBranchChanges()
+			}
+		},
 	})
 	if err != nil {
 		return nil, err

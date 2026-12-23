@@ -34,6 +34,7 @@ func attachRPCPool(s *rpcServer) *mempool.TxPool {
 			MaxSigOpCostPerTx: blockchain.MaxBlockSigOpsCost / 4,
 		},
 		ChainParams:    s.cfg.ChainParams,
+		AddrIndex:      s.cfg.AddrIndex,
 		FetchUtxoView:  chain.FetchUtxoView,
 		BestHeight:     func() int32 { return chain.BestSnapshot().Height },
 		MedianTimePast: func() time.Time { return chain.BestSnapshot().MedianTime },
@@ -114,4 +115,204 @@ func TestGetTxOutMempool(t *testing.T) {
 		require.True(t, pool.IsOrphanInPool(orphan.Hash()))
 		require.Nil(t, query(t, wire.OutPoint{Hash: *orphan.Hash()}, nil))
 	})
+}
+
+func TestGetTxOutDuringConfirmation(t *testing.T) {
+	s, pool := newMempoolRPC(t, 2)
+	first, err := s.cfg.Chain.BlockByHeight(1)
+	require.NoError(t, err)
+	op := wire.OutPoint{Hash: *first.Transactions()[0].Hash()}
+	msg := wire.NewMsgTx(1)
+	msg.AddTxIn(wire.NewTxIn(&op, nil, nil))
+	msg.AddTxOut(wire.NewTxOut(800, []byte{txscript.OP_TRUE}))
+	msg.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
+	pending := btcutil.NewTx(msg)
+	_, err = pool.ProcessTransaction(pending, false, false, 0)
+	require.NoError(t, err)
+	cmd := btcjson.NewGetTxOutCmd(pending.Hash().String(), 0, nil)
+	query := func(want int64) {
+		t.Helper()
+		got, err := handleGetTxOut(s, cmd, nil)
+		require.NoError(t, err)
+		result := got.(*btcjson.GetTxOutResult)
+		require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), result.BestBlock)
+		require.Equal(t, want, result.Confirmations)
+		require.Equal(t, btcutil.Amount(800).ToBTC(), result.Value)
+	}
+	query(0)
+	template, err := s.cfg.Generator.NewBlockTemplate(nil)
+	require.NoError(t, err)
+	block := template.Block
+	require.NoError(t, block.AddTransaction(msg))
+	block.Header.MerkleRoot = blockchain.CalcMerkleRoot(btcutil.NewBlock(block).Transactions(), false)
+	// A connected block is visible before the notification listener has
+	// finished removing its transactions from the pool.
+	s.cfg.Chain.Subscribe(func(n *blockchain.Notification) {
+		if n.Type == blockchain.NTBlockConnected {
+			require.True(t, pool.HaveTransaction(pending.Hash()))
+			query(1)
+		}
+	})
+	processExpiryBlock(t, s, block, true)
+	pool.RemoveTransaction(pending, false)
+	query(1)
+	tip := s.cfg.Chain.BestSnapshot().Hash
+	require.NoError(t, s.cfg.Chain.InvalidateBlock(&tip))
+	_, err = pool.ProcessTransaction(pending, false, false, 0)
+	require.NoError(t, err)
+	query(0)
+}
+
+type outputReadPool struct {
+	*mempool.TxPool
+	onLookup func()
+}
+
+func (pool *outputReadPool) LookupOutpoint(op wire.OutPoint) (*btcutil.Tx, bool) {
+	tx, spent := pool.TxPool.LookupOutpoint(op)
+	pool.onLookup()
+	return tx, spent
+}
+
+func TestGetTxOutTipChange(t *testing.T) {
+	s, pool := newMempoolRPC(t, 2)
+	chain := s.cfg.Chain
+	first, err := chain.BlockByHeight(1)
+	require.NoError(t, err)
+	cmd := btcjson.NewGetTxOutCmd(first.Transactions()[0].Hash().String(), 0, nil)
+	calls := 0
+	changes := maxRPCTipAttempts - 1
+	s.cfg.TxMemPool = &outputReadPool{pool, func() {
+		calls++
+		if calls <= changes {
+			require.NoError(t, chain.InvalidateBlock(&chain.BestSnapshot().Hash))
+		}
+	}}
+	got, err := handleGetTxOut(s, cmd, nil)
+	require.NoError(t, err)
+	require.Equal(t, maxRPCTipAttempts, calls)
+	best := chain.BestSnapshot()
+	require.Equal(t, best.Hash.String(), got.(*btcjson.GetTxOutResult).BestBlock)
+	require.EqualValues(t, best.Height, got.(*btcjson.GetTxOutResult).Confirmations)
+
+	calls, changes = 0, maxRPCTipAttempts
+	got, err = handleGetTxOut(s, cmd, nil)
+	require.Nil(t, got)
+	requireQueryCode(t, err, btcjson.ErrRPCInternal.Code)
+	require.Equal(t, maxRPCTipAttempts, calls)
+	cancelled := make(chan struct{})
+	close(cancelled)
+	got, err = handleGetTxOut(s, cmd, cancelled)
+	require.Nil(t, got)
+	require.ErrorIs(t, err, ErrClientQuit)
+	require.Equal(t, maxRPCTipAttempts, calls)
+	cmd.IncludeMempool = btcjson.Bool(false)
+	got, err = handleGetTxOut(s, cmd, nil)
+	require.NoError(t, err)
+	require.Equal(t, chain.BestSnapshot().Hash.String(), got.(*btcjson.GetTxOutResult).BestBlock)
+	require.Equal(t, maxRPCTipAttempts, calls)
+}
+
+// A miner can include both a pending transaction and a child the local
+// pool has never seen. A UTXO created and spent in the block is absent
+// from the cache even before the pool has removed the parent.
+func TestGetTxOutSameBlockSpend(t *testing.T) {
+	s, pool := newMempoolRPC(t, 2)
+	chain := s.cfg.Chain
+	first, err := chain.BlockByHeight(1)
+	require.NoError(t, err)
+	source := wire.OutPoint{Hash: *first.Transactions()[0].Hash()}
+	parent := wire.NewMsgTx(1)
+	parent.AddTxIn(wire.NewTxIn(&source, nil, nil))
+	parent.AddTxOut(wire.NewTxOut(800, []byte{txscript.OP_TRUE}))
+	parent.AddTxOut(wire.NewTxOut(200, []byte{txscript.OP_TRUE}))
+	tx := btcutil.NewTx(parent)
+	spent := wire.OutPoint{Hash: *tx.Hash()}
+	child := wire.NewMsgTx(1)
+	child.AddTxIn(wire.NewTxIn(&spent, nil, nil))
+	child.AddTxOut(wire.NewTxOut(600, []byte{txscript.OP_TRUE}))
+
+	addParent := func() {
+		t.Helper()
+		_, err := pool.ProcessTransaction(tx, false, false, 0)
+		require.NoError(t, err)
+	}
+	output := func(index uint32) interface{} {
+		t.Helper()
+		cmd := btcjson.NewGetTxOutCmd(tx.Hash().String(), index, nil)
+		got, err := handleGetTxOut(s, cmd, nil)
+		require.NoError(t, err)
+		return got
+	}
+	addParent()
+	require.Zero(t, output(0).(*btcjson.GetTxOutResult).Confirmations)
+	template, err := s.cfg.Generator.NewBlockTemplate(nil)
+	require.NoError(t, err)
+	block := template.Block
+	require.NoError(t, block.AddTransaction(parent))
+	require.NoError(t, block.AddTransaction(child))
+	block.Header.MerkleRoot = blockchain.CalcMerkleRoot(btcutil.NewBlock(block).Transactions(), false)
+	notified := 0
+	chain.Subscribe(func(n *blockchain.Notification) {
+		if n.Type != blockchain.NTBlockConnected {
+			return
+		}
+		notified++
+		require.True(t, pool.HaveTransaction(tx.Hash()))
+		require.Nil(t, output(0))
+		require.EqualValues(t, 1, output(1).(*btcjson.GetTxOutResult).Confirmations)
+		require.NoError(t, chain.FlushUtxoCache(blockchain.FlushRequired))
+		require.Nil(t, output(0))
+		if notified == 2 {
+			// A nested detach makes the pending output live again
+			// before the connection notification returns.
+			tip := chain.BestSnapshot().Hash
+			require.NoError(t, chain.InvalidateBlock(&tip))
+			require.Zero(t, output(0).(*btcjson.GetTxOutResult).Confirmations)
+		}
+		pool.RemoveTransaction(tx, false)
+	})
+	processExpiryBlock(t, s, block, true)
+	require.Equal(t, 1, notified)
+	require.Nil(t, output(0))
+	hash := block.BlockHash()
+	require.NoError(t, chain.InvalidateBlock(&hash))
+	addParent()
+	require.Zero(t, output(0).(*btcjson.GetTxOutResult).Confirmations)
+	require.NoError(t, chain.ReconsiderBlock(&hash))
+	require.Equal(t, 2, notified)
+	require.Nil(t, output(0))
+}
+
+func TestGetTxOutInterruptedRead(t *testing.T) {
+	for _, step := range []string{"database only", "before pool", "after pool"} {
+		t.Run(step, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 2)
+			first, err := s.cfg.Chain.BlockByHeight(1)
+			require.NoError(t, err)
+			require.NoError(t, s.cfg.Chain.FlushUtxoCache(blockchain.FlushRequired))
+			client := make(chan struct{})
+			s.quit = make(chan int)
+			calls := 0
+			s.cfg.TxMemPool = &outputReadPool{attachRPCPool(s), func() {
+				calls++
+				if step == "after pool" {
+					close(s.quit)
+				}
+			}}
+			if step != "after pool" {
+				db.after = func() { close(client) }
+			}
+			include := step != "database only"
+			cmd := btcjson.NewGetTxOutCmd(first.Transactions()[0].Hash().String(), 0, &include)
+			got, err := handleGetTxOut(s, cmd, client)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			if step == "after pool" {
+				require.Equal(t, 1, calls)
+			} else {
+				require.Zero(t, calls)
+			}
+		})
+	}
 }

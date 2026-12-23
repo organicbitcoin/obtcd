@@ -197,3 +197,29 @@ func TestFeeWindowConcurrentReaders(t *testing.T) {
 		cycle(false)
 	}
 }
+
+func TestFeeWindowTip(t *testing.T) {
+	a, b := feeWindowBlock(31, 1), feeWindowBlock(32, 2)
+	other := feeWindowBlock(32, 3)
+	ef := NewFeeEstimator(2, 1)
+	require.False(t, ef.TracksTip(a.Height(), *a.Hash()))
+	ef.Reset(a)
+	require.True(t, ef.TracksTip(a.Height(), *a.Hash()))
+	require.NoError(t, ef.RegisterBlock(b))
+	restored, err := RestoreFeeEstimator(ef.Save())
+	require.NoError(t, err)
+	for _, window := range []*FeeEstimator{ef, restored} {
+		require.True(t, window.TracksTip(b.Height(), *b.Hash()))
+		require.False(t, window.TracksTip(a.Height(), *b.Hash()))
+		require.False(t, window.TracksTip(other.Height(), *other.Hash()))
+		require.False(t, window.TracksTip(a.Height(), *a.Hash()))
+		require.NoError(t, window.Rollback(b.Hash()))
+		require.True(t, window.TracksTip(a.Height(), *a.Hash()))
+		require.NoError(t, window.RegisterBlock(other))
+		require.True(t, window.TracksTip(other.Height(), *other.Hash()))
+		require.False(t, window.TracksTip(b.Height(), *b.Hash()))
+	}
+	noHistory := NewFeeEstimator(0, 1)
+	noHistory.Reset(b)
+	require.False(t, noHistory.TracksTip(b.Height(), *b.Hash()))
+}

@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/errutil"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -105,8 +106,18 @@ type ExpiryIndex struct {
 	// from rebuilding before Init has loaded the persisted index state.
 	initialized bool
 
+	// A requested reset must wait until the preceding optional indexes
+	// have initialized and the node's source snapshot is available.
+	reindexOnInit bool
+
 	// interrupt is closed when node shutdown is requested.
 	interrupt <-chan struct{}
+}
+
+// RequestReindex schedules one explicit reset during node initialization.
+// Call before Init with the recovered chain accessor configured.
+func (idx *ExpiryIndex) RequestReindex() {
+	idx.reindexOnInit = true
 }
 
 // SetInterrupt provides the node shutdown signal used by long-running rebuild
@@ -222,7 +233,7 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 
 	// The manager's tip can be absent while the expiry database already
 	// exists. Preserve its schema version for Init to inspect before reset.
-	version, err := dbGetIndexVersion(dbTx)
+	version, err := checkedIndexVersion(dbTx)
 	if err != nil {
 		return fmt.Errorf("failed to read index version: %w", err)
 	}
@@ -264,12 +275,23 @@ func (idx *ExpiryIndex) Init() error {
 		return fmt.Errorf("expiry parameters not available for network")
 	}
 
+	if idx.reindexOnInit {
+		if err := idx.requireChain(); err != nil {
+			return err
+		}
+		log.Warnf("ExpiryIndex: explicit reindex requested")
+		if err := idx.resetFromChain(); err != nil {
+			return err
+		}
+		idx.reindexOnInit = false
+	}
+
 	// Open a read transaction to get the current tip height
 	var indexTipHeight int32 = -1
 	var storedVersion uint16
 	err := idx.db.View(func(dbTx database.Tx) error {
 		// Check index version compatibility
-		version, err := dbGetIndexVersion(dbTx)
+		version, err := checkedIndexVersion(dbTx)
 		if err != nil {
 			return fmt.Errorf("failed to get index version: %w", err)
 		}
@@ -300,15 +322,9 @@ func (idx *ExpiryIndex) Init() error {
 		}
 		log.Infof("ExpiryIndex: resetting index for version upgrade %d -> %d",
 			storedVersion, CurrentIndexVersion)
-		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+		err = idx.resetFromChain()
 		if err != nil {
 			return fmt.Errorf("failed to reset index for version upgrade: %w", err)
-		}
-		err = idx.db.Update(func(dbTx database.Tx) error {
-			return dbPutIndexVersion(dbTx, CurrentIndexVersion)
-		})
-		if err != nil {
-			return fmt.Errorf("failed to store upgraded index version: %w", err)
 		}
 		indexTipHeight = -1
 	}
@@ -1411,7 +1427,9 @@ func (idx *ExpiryIndex) ensurePersistedStats() error {
 		initialized = found
 		return err
 	}); err != nil {
-		if errors.Is(err, errIndexClearing) {
+		// A managed view can report the marker alongside a failed
+		// metadata read. Only a clean marker permits further deletes.
+		if errors.Is(err, errIndexClearing) && errutil.SingleCause(err) && !database.IsStorageError(err) {
 			return clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
 		}
 		return err

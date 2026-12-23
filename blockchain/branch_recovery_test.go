@@ -465,3 +465,128 @@ func TestInvalidateBlockReselectsAlternative(t *testing.T) {
 	require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
 	require.Equal(t, *other[3].Hash(), chain.BestSnapshot().Hash)
 }
+
+// A read failure at the common ancestor must not publish a partial detach.
+// Repeating the same operation once the parent is available must work.
+func TestForkPointReadRetry(t *testing.T) {
+	for _, mode := range []string{"invalidate", "longer branch"} {
+		t.Run(mode, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 5, 1)
+			fork := active[0]
+			change := func() error { return chain.InvalidateBlock(active[1].Hash()) }
+			want := fork.Hash()
+			if mode == "longer branch" {
+				side := branchBlocks(t, chain, fork, 4, 2)
+				candidate, _, err := newBlock(chain, side[3], nil)
+				require.NoError(t, err)
+				want = candidate.Hash()
+				change = func() error {
+					_, _, err := chain.ProcessBlock(candidate, BFNone)
+					return err
+				}
+			}
+
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			db := &replayBlockDB{DB: chain.db, at: *fork.Hash()}
+			chain.db = db
+			err := change()
+			var dbErr database.Error
+			require.ErrorAs(t, err, &dbErr)
+			require.Equal(t, database.ErrBlockNotFound, dbErr.ErrorCode)
+			require.Empty(t, events)
+			require.Equal(t, *active[4].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			for _, block := range active {
+				assertBranchStatus(t, chain, block, false)
+			}
+
+			db = &replayBlockDB{DB: db.DB}
+			chain.db = db
+			require.NoError(t, change())
+			require.Equal(t, *want, chain.BestSnapshot().Hash)
+			require.NotEmpty(t, events)
+			require.Equal(t, NTBlockDisconnected, events[0])
+			assertBestRecord(t, chain)
+			if mode == "invalidate" {
+				// Four detached blocks and one fork point, each read once.
+				require.Equal(t, len(active), db.reads)
+				require.Len(t, events, len(active)-1)
+			}
+		})
+	}
+}
+
+// Fail only the block status batch. The candidate itself and the active
+// chain use the normal ffldb transactions.
+type statusWriteFailure struct {
+	database.DB
+	cause error
+}
+
+func (db statusWriteFailure) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return db.cause
+	})
+}
+
+type indexDecision struct {
+	IndexManager
+	err error
+}
+
+func (m indexDecision) ConnectBlock(database.Tx, *btcutil.Block, []SpentTxOut) error {
+	return m.err
+}
+
+func TestBranchStatusWriteFailure(t *testing.T) {
+	for _, mode := range []string{"extend", "fork", "reconsider"} {
+		t.Run(mode, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+			parent := active[3]
+			if mode != "extend" {
+				parent = branchBlocks(t, chain, active[0], 3, 2)[2]
+			}
+			next, _, err := newBlock(chain, parent, nil)
+			require.NoError(t, err)
+			decision := RuleError{ErrorCode: ErrMissingTxOut, Description: "test index decision"}
+			if mode == "extend" {
+				chain.indexManager = indexDecision{err: decision}
+			} else {
+				probe := &reorgProbe{DB: chain.db, stop: "+5", err: errTestIndexAbort}
+				chain.db, chain.reapPrefixSource = probe, probe
+				if mode == "reconsider" {
+					_, _, err = chain.ProcessBlock(next, BFNone)
+					require.ErrorIs(t, err, errTestIndexAbort)
+				}
+				probe.err = decision
+			}
+
+			cause := database.Error{ErrorCode: database.ErrCorruption, Description: "status update failed"}
+			db := chain.index.db
+			chain.index.db = statusWriteFailure{db, cause}
+			if mode == "reconsider" {
+				err = chain.ReconsiderBlock(next.Hash())
+			} else {
+				_, _, err = chain.ProcessBlock(next, BFNone)
+			}
+			require.ErrorIs(t, err, decision)
+			require.ErrorIs(t, err, cause)
+			require.True(t, database.IsStorageUnavailable(err))
+			require.Equal(t, *active[3].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			require.Equal(t, statusDataStored, diskBranchStatus(t, chain, next))
+
+			chain.index.db = db
+			require.NoError(t, chain.index.flushToDB())
+			assertBranchStatus(t, chain, next, true)
+		})
+	}
+}

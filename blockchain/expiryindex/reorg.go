@@ -53,7 +53,10 @@ func (idx *ExpiryIndex) ReapPrefixForBlock(parent chainhash.Hash, height int32,
 		rows, err = idx.reapPrefixForBlock(tx, parent, height, inputs)
 		return err
 	})
-	return rows, err
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 func (idx *ExpiryIndex) reapPrefixForBlock(tx database.Tx, parent chainhash.Hash,

@@ -21,7 +21,19 @@ It does not switch off the consensus commitment requirements when omitted.
 | `getblocktemplate` | Optional request object with `mode` and `capabilities` | Use the [custom coinbase instructions](../../MINER_OPERATOR_REAP_NOTES.md#building-a-custom-coinbase). When active, `default_expiry_commitment` contains the complete hex script for the template parent. A returned `coinbasetxn` already contains that script. |
 | `getreapplan` | None | A read-only next-block projection. Inspect `enabled`, `active`, `reason`, `height`, `picked`, `tax_total`, `refund_total`, `est_weight` and optional `marker_hash`. Totals are in satoshis. |
 
-In `getblockchaininfo`, each `softforks` entry has a `type` and an `active`
+`getblockchaininfo` reports `chainwork` as the cumulative work through
+`bestblockhash` in hexadecimal. The block, work and deployment states
+refer to the same tip. When `pruned` is true, `pruneheight` gives the
+lowest height with uninterrupted block data through that tip. Zero means
+all blocks are still available. Earlier versions can omit this field.
+Headers and compact filters may remain available below that height.
+Rewinding through the first retained block requires its parent's body.
+For `verifychain`, a depth of `blocks - pruneheight + 1` checks the
+retained range when `pruneheight` is positive. Requesting a pruned
+block after genesis returns `false` even if all retained blocks are
+readable. A depth of zero always requests the full range after genesis.
+
+Each `softforks` entry has a `type` and an `active`
 flag. A `buried` entry includes its activation `height`, which can be zero.
 A `bip9` entry includes the deployment status in `bip9`. The node also returns
 these same deployment details in `bip9_softforks` for older clients. Treat
@@ -58,6 +70,18 @@ query after recovery. Avoid caching the response as a missing record.
 | `gettxout` | Output details, or `null` for a spent or unknown output | A failed UTXO read returns `-20`. |
 | `getrawtransaction`, `searchrawtransactions` | Transaction data or the usual no-match response | An unreadable index or a missing block referenced by an index returns `-20`. |
 | `rescanblocks` | Matches for the requested blocks | Retry the full request after a failed read. The filter keeps its state from before the request. |
+
+While a newly confirmed transaction is still leaving the mempool,
+`gettxout` uses its confirmed output and `getrawtransaction` uses its
+indexed block when the transaction index is enabled. A pending spend
+still hides an output from `gettxout` with `includemempool=true`.
+`searchrawtransactions` counts the transaction once when applying
+`skip` and `count` in either direction. Separate page requests can
+observe different blocks or new mempool transactions.
+
+These queries retry when the chain changes between reads. If all three
+attempts encounter a tip change, the response reports a retryable
+internal error. Repeat the query after the tip settles.
 
 For `submitblock`, `sendrawtransaction` and `testmempoolaccept`, code
 `-20` indicates a local storage failure. Other processing failures can
@@ -647,8 +671,8 @@ disconnects or the write times out.
 |   |   |
 |---|---|
 |Method|verifychain|
-|Parameters|1. checklevel (numeric, optional, default=3) - how in-depth the verification is (0=least amount of checks, higher levels are clamped to the highest supported level)<br />2. numblocks (numeric, optional, default=288) - the number of blocks starting from the end of the chain to verify|
-|Description|Verifies the block chain database.<br />The actual checks performed by the `checklevel` parameter is implementation specific.  For btcd this is:<br />`checklevel=0` - Look up each block and ensure it can be loaded from the database.<br />`checklevel=1` - Perform basic context-free sanity checks on each block.|
+|Parameters|1. checklevel (numeric, optional, default=3) - how in-depth the verification is (0=least amount of checks, higher levels are clamped to the highest supported level)<br />2. checkdepth (numeric, optional, default=288) - the number of blocks to verify starting at the tip. Use 0 for all blocks after genesis.|
+|Description|Verifies the block chain database. If a reorganization replaces the starting tip, verification restarts on the active chain. Repeated changes return an RPC error so the caller can retry. A normal extension does not restart the check.<br />The actual checks performed by the `checklevel` parameter is implementation specific.  For btcd this is:<br />`checklevel=0` - Look up each block and ensure it can be loaded from the database.<br />`checklevel=1` - Perform basic context-free sanity checks on each block.|
 |Notes|<font color="orange">Btcd currently only supports `checklevel` 0 and 1, but the default is still 3 for compatibility.  Per the information in the Parameters section above, higher levels are automatically clamped to the highest supported level, so this means the default is effectively 1 for btcd.</font>|
 |Returns|`true` or `false` (boolean)|
 |Example Return|`true`|

@@ -63,13 +63,22 @@ func (b *BlockChain) blockExists(hash *chainhash.Hash) (bool, error) {
 		// instead of only the current main chain so it can be consulted
 		// directly.
 		_, err = dbFetchHeightByHash(dbTx, hash)
-		if isNotInMainChainErr(err) {
+		if IsNotInMainChainErr(err) {
 			exists = false
 			return nil
 		}
 		return err
 	})
 	return exists, err
+}
+
+// releaseOrphanChildren makes immediate children eligible for redelivery
+// if their accepted parent will not be processed again. The chain lock
+// must be held for writes.
+func (b *BlockChain) releaseOrphanChildren(parent chainhash.Hash) {
+	for len(b.prevOrphans[parent]) > 0 {
+		b.removeOrphanBlock(b.prevOrphans[parent][0])
+	}
 }
 
 // processOrphans determines if there are any orphans which depend on the passed
@@ -125,6 +134,15 @@ func (b *BlockChain) processOrphans(hash *chainhash.Hash, flags BehaviorFlags) e
 					processErr = err
 				} else {
 					processErr = errors.Join(processErr, err)
+				}
+				if database.IsStorageUnavailable(err) {
+					// Stop writing immediately. Siblings and children
+					// of already accepted blocks need fresh delivery.
+					b.releaseOrphanChildren(*processHash)
+					for _, ready := range processHashes {
+						b.releaseOrphanChildren(*ready)
+					}
+					return processErr
 				}
 				continue
 			}
@@ -184,12 +202,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 			str := fmt.Sprintf("already have block %v", blockHash)
 			return false, false, ruleError(ErrDuplicateBlock, str)
 		}
-		var stored *btcutil.Block
-		err = b.db.View(func(tx database.Tx) error {
-			var err error
-			stored, err = dbFetchBlockByNode(tx, pending)
-			return err
-		})
+		stored, err := fetchBlockByNode(b.db, pending)
 		if err != nil {
 			return false, false, err
 		}
@@ -265,7 +278,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 
 	// The block has passed all context independent checks and appears sane
 	// enough to potentially accept it into the block chain.
-	isMainChain, err := b.maybeAcceptBlock(block, flags, pending)
+	accepted, err := b.maybeAcceptBlock(block, flags, pending)
 	if err != nil {
 		return false, false, err
 	}
@@ -280,5 +293,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 
 	log.Debugf("Accepted block %v", blockHash)
 
-	return isMainChain, false, nil
+	// Both the accepted notification and processing waiting descendants
+	// can change the best chain before this call returns.
+	return b.bestChain.Contains(accepted), false, nil
 }

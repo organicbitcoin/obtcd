@@ -108,6 +108,16 @@ func TestAddressRPCPagesCrossMempoolBoundary(t *testing.T) {
 	}
 	check()
 	idx := s.cfg.AddrIndex
+	// All of these transactions are confirmed but the pool has yet
+	// to process the block notification. Skip counts still apply to
+	// distinct transactions, even on a one-row reverse page.
+	for _, tx := range all[:3] {
+		idx.AddUnconfirmedTx(tx, blockchain.NewUtxoViewpoint())
+	}
+	check()
+	for _, tx := range all[:3] {
+		idx.RemoveUnconfirmedTx(tx.Hash())
+	}
 	idx.AddUnconfirmedTx(all[3], blockchain.NewUtxoViewpoint())
 	check()
 	idx.RemoveUnconfirmedTx(all[3].Hash())
@@ -135,9 +145,13 @@ func TestAddressRPCPagesCrossMempoolBoundary(t *testing.T) {
 
 func TestAddressRPCMempoolPageBounds(t *testing.T) {
 	s, addr, all := addressRPCFixture(t)
-	got, skipped := fetchMempoolTxnsForAddress(s, addr, 1, math.MaxUint32, false)
-	require.EqualValues(t, 1, skipped)
-	require.Len(t, got, len(all)-4)
+	require.NoError(t, s.cfg.DB.View(func(tx database.Tx) error {
+		regions, pending, err := s.cfg.AddrIndex.TxPageForAddress(tx, addr, 4, math.MaxUint32, false)
+		require.NoError(t, err)
+		require.Empty(t, regions)
+		require.Equal(t, all[4:], pending)
+		return nil
+	}))
 }
 
 func TestAddressRPCMempoolParallelReads(t *testing.T) {
@@ -236,7 +250,7 @@ func TestAddressRPCBorrowsOnlyDuringRead(t *testing.T) {
 		for i := uint32(0); i < 2; i++ {
 			msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *id, Index: i}, nil, nil))
 		}
-		rows, err := fetchInputTxos(s, msg)
+		rows, err := fetchInputTxos(s, msg, nil)
 		require.NoError(t, err)
 		for i, in := range msg.TxIn {
 			require.Equal(t, *all[1].MsgTx().TxOut[i], rows[in.PreviousOutPoint])
@@ -257,6 +271,82 @@ func TestAddressRPCRejectsMisdirectedLocation(t *testing.T) {
 	require.Nil(t, got)
 	msg := wire.NewMsgTx(1)
 	msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *id}, nil, nil))
-	_, err = fetchInputTxos(s, msg)
+	_, err = fetchInputTxos(s, msg, nil)
 	require.Error(t, err)
+}
+
+func TestAddressPageIndexFailure(t *testing.T) {
+	s, addr, all := addressRPCFixture(t)
+	idx := s.cfg.AddrIndex
+	regions, pending, err := idx.TxPageForAddress(nil, addr, 0, 3, false)
+	require.Error(t, err)
+	require.Nil(t, regions)
+	require.Nil(t, pending)
+	for _, reverse := range []bool{false, true} {
+		// Break the location of one pending candidate only within this
+		// transaction. Discard confirmed and pending rows on either path.
+		err := s.cfg.DB.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("txbyhashidx"))
+			id := all[8].Hash()
+			require.NoError(t, bucket.Put(id[:], []byte{1}))
+			confirmed, pending, err := idx.TxPageForAddress(tx, addr, 0, 100, reverse)
+			require.Nil(t, confirmed)
+			require.Nil(t, pending)
+			return err
+		})
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		require.NoError(t, s.cfg.DB.View(func(tx database.Tx) error {
+			confirmed, pending, err := idx.TxPageForAddress(tx, addr, 0, 100, reverse)
+			require.Len(t, confirmed, 3)
+			require.Len(t, pending, len(all)-3)
+			return err
+		}))
+	}
+}
+
+func TestAddressQueryStopsBetweenParents(t *testing.T) {
+	s, addr, all := addressRPCFixture(t)
+	s.cfg.TxMemPool = &mempool.TxPool{}
+	msg := wire.NewMsgTx(1)
+	view := blockchain.NewUtxoViewpoint()
+	for _, parent := range all[:3] {
+		op := wire.OutPoint{Hash: *parent.Hash()}
+		msg.AddTxIn(wire.NewTxIn(&op, nil, nil))
+		view.Entries()[op] = blockchain.NewUtxoEntry(parent.MsgTx().TxOut[0], 1, true)
+	}
+	msg.AddTxOut(wire.NewTxOut(250, all[0].MsgTx().TxOut[0].PkScript))
+	s.cfg.AddrIndex.AddUnconfirmedTx(btcutil.NewTx(msg), view)
+	db := &rescanViewDB{DB: s.cfg.DB}
+	s.cfg.TxIndex = indexers.NewTxIndex(db)
+	cmd := &btcjson.SearchRawTransactionsCmd{
+		Address: addr.EncodeAddress(), VinExtra: btcjson.Int(1),
+		Reverse: btcjson.Bool(true), Count: btcjson.Int(1),
+	}
+	want, err := handleSearchRawTransactions(s, cmd, nil)
+	require.NoError(t, err)
+	require.Len(t, want.([]btcjson.SearchRawTransactionsResult)[0].Vin, 3)
+	for _, shutdown := range []bool{false, true} {
+		stop := make(chan struct{})
+		s.quit = make(chan int)
+		readSecond := false
+		db.after = func() {
+			if shutdown {
+				close(s.quit)
+			} else {
+				close(stop)
+			}
+			db.after = func() { readSecond = true }
+		}
+		got, err := handleSearchRawTransactions(s, cmd, stop)
+		require.ErrorIs(t, err, ErrClientQuit)
+		require.Nil(t, got)
+		require.False(t, readSecond, "continued resolving parents after cancellation")
+		db.after = nil
+		s.quit = make(chan int)
+		got, err = handleSearchRawTransactions(s, cmd, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 }

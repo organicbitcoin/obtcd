@@ -56,9 +56,13 @@ func TestNodeDatabaseReuseFork(t *testing.T) {
 				require.NoError(t, db.Update(func(tx database.Tx) error {
 					meta := tx.Metadata()
 					heights := meta.Bucket([]byte("heightidx"))
+					hashes := meta.Bucket([]byte("hashidx"))
 					put := func(h int32, hash chainhash.Hash) error {
 						var key [4]byte
 						binary.LittleEndian.PutUint32(key[:], uint32(h))
+						if err := hashes.Put(hash[:], key[:]); err != nil {
+							return err
+						}
 						return heights.Put(key[:], hash[:])
 					}
 					tip := *anchor

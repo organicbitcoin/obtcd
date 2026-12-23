@@ -5,6 +5,7 @@
 package indexers
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -784,7 +785,7 @@ func (idx *AddrIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	}
 
 	// Get the internal block ID associated with the block.
-	blockID, err := dbFetchBlockIDByHash(dbTx, block.Hash())
+	blockID, err := dbVerifiedBlockID(dbTx, block.Hash())
 	if err != nil {
 		return err
 	}
@@ -813,6 +814,89 @@ func (idx *AddrIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	return nil
 }
 
+// checkAddressTail matches the newest rows for each address to the
+// transactions in the block. Merely removing the expected count could
+// delete older history if the most recent row was lost in a restore.
+func checkAddressTail(bucket internalBucket, entries writeIndexData, locs []wire.TxLoc, id uint32) error {
+	var expected [txEntrySize]byte
+	for key, indexes := range entries {
+		var data []byte
+		var level uint8
+		for _, i := range slices.Backward(indexes) {
+			if len(data) == 0 {
+				var err error
+				data, err = readAddressLevel(bucket, key, level)
+				if err != nil {
+					return err
+				}
+				if len(data) == 0 {
+					return database.Error{ErrorCode: database.ErrCorruption,
+						Description: fmt.Sprintf("missing address index location for %x", key)}
+				}
+				level++
+			}
+			start := len(data) - txEntrySize
+			row := data[start:]
+			data = data[:start]
+			// When the transaction index alone followed a different
+			// fork, its old ID may be gone. All rows for this detached
+			// block must still agree on the same nonzero ID.
+			if id == 0 {
+				id = byteOrder.Uint32(row)
+			}
+			putTxIndexEntry(expected[:], id, locs[i])
+			if id == 0 || !bytes.Equal(row, expected[:]) {
+				return database.Error{ErrorCode: database.ErrCorruption,
+					Description: fmt.Sprintf("inconsistent address index location for %x at block ID %d", key, id)}
+			}
+		}
+		// An extra copy would leave a dangling row once the block ID
+		// is removed. The previous transaction may be one level up.
+		if len(data) == 0 {
+			var err error
+			data, err = readAddressLevel(bucket, key, level)
+			if err != nil {
+				return err
+			}
+		}
+		if len(data) > 0 && byteOrder.Uint32(data[len(data)-txEntrySize:]) == id {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("extra address index location for %x at block ID %d", key, id)}
+		}
+	}
+	return nil
+}
+
+// checkResumePoint also checks addresses reached only through inputs.
+// Their scripts are in the active block's spend journal.
+func (idx *AddrIndex) checkResumePoint(tx *resumeView, hash *chainhash.Hash) error {
+	id, err := dbVerifiedBlockID(tx, hash)
+	if err == errNoBlockIDEntry {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("missing transaction index block ID for address tip %s", hash)}
+	}
+	if err != nil {
+		return err
+	}
+	block, locs, err := tx.blockAt(hash)
+	if err != nil {
+		return err
+	}
+	spent, err := tx.blockInputs()
+	if err != nil {
+		return err
+	}
+	entries := make(writeIndexData)
+	if err := idx.indexBlock(entries, block, spent); err != nil {
+		return err
+	}
+	bucket, err := requiredIndexBucket(tx.Metadata(), addrIndexKey)
+	if err != nil {
+		return err
+	}
+	return checkAddressTail(bucket, entries, locs, id)
+}
+
 // DisconnectBlock is invoked by the index manager when a block has been
 // disconnected from the main chain.  This indexer removes the address mappings
 // each transaction in the block involve.
@@ -830,6 +914,26 @@ func (idx *AddrIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	// Remove all of the index entries for each address.
 	bucket, err := requiredIndexBucket(dbTx.Metadata(), addrIndexKey)
 	if err != nil {
+		return err
+	}
+	id, err := dbVerifiedBlockID(dbTx, block.Hash())
+	if err == errNoBlockIDEntry {
+		tip, _, err := dbFetchIndexerTip(dbTx, txIndexKey)
+		if err != nil {
+			return err
+		}
+		if *tip == *block.Hash() {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("missing transaction index block ID for address tip %s", tip)}
+		}
+	} else if err != nil {
+		return err
+	}
+	locs, err := block.TxLoc()
+	if err != nil {
+		return err
+	}
+	if err := checkAddressTail(bucket, addrsToTxns, locs, id); err != nil {
 		return err
 	}
 	for addrKey, txIdxs := range addrsToTxns {
@@ -885,7 +989,10 @@ func (idx *AddrIndex) TxRegionsForAddress(dbTx database.Tx, addr btcutil.Address
 	} else {
 		err = idx.db.View(read)
 	}
-	return regions, skipped, err
+	if err != nil {
+		return nil, 0, err
+	}
+	return regions, skipped, nil
 }
 
 type unconfirmedAddressTx struct {
@@ -992,6 +1099,68 @@ func (idx *AddrIndex) UnconfirmedTxnsForAddress(addr btcutil.Address) []*btcutil
 		result[i] = entry.tx
 	}
 	return result
+}
+
+// TxPageForAddress returns confirmed regions and pending transactions for
+// one page. Pending rows follow the regions in forward order and precede
+// them in reverse order. The caller must read the regions in the same tx.
+func (idx *AddrIndex) TxPageForAddress(tx database.Tx, addr btcutil.Address,
+	skip, count uint32, reverse bool) ([]database.BlockRegion, []*btcutil.Tx, error) {
+
+	if tx == nil {
+		return nil, nil, AssertError("address page requires a read transaction")
+	}
+
+	// A block can commit before the corresponding pool notifications.
+	// Exclude mined transactions before applying skip or count, even
+	// when their confirmed positions are outside the requested page.
+	var pending []*btcutil.Tx
+	readPending := func() error {
+		candidates := idx.UnconfirmedTxnsForAddress(addr)
+		if reverse {
+			slices.Reverse(candidates)
+		}
+		for _, candidate := range candidates {
+			if count == 0 {
+				break
+			}
+			region, err := dbFetchTxIndexEntry(tx, candidate.Hash())
+			if err != nil {
+				return err
+			}
+			if region != nil {
+				continue
+			}
+			if skip > 0 {
+				skip--
+				continue
+			}
+			pending = append(pending, candidate)
+			count--
+		}
+		return nil
+	}
+
+	if reverse && count > 0 {
+		if err := readPending(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if count == 0 {
+		return nil, pending, nil
+	}
+	regions, skipped, err := idx.TxRegionsForAddress(tx, addr, skip, count, reverse)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !reverse && uint32(len(regions)) < count {
+		skip -= skipped
+		count -= uint32(len(regions))
+		if err := readPending(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return regions, pending, nil
 }
 
 // NewAddrIndex returns a new instance of an indexer that is used to create a

@@ -173,6 +173,7 @@ func TestBatchShutdown(t *testing.T) {
 func TestBatchLegacyGetBlock(t *testing.T) {
 	genesis := chaincfg.SimNetParams.GenesisBlock
 	hash := genesis.BlockHash()
+	txid := genesis.Transactions[0].TxHash().String()
 	var raw bytes.Buffer
 	require.NoError(t, genesis.Serialize(&raw))
 	legacy := make(chan string, 4)
@@ -209,8 +210,12 @@ func TestBatchLegacyGetBlock(t *testing.T) {
 			return postResponse(fmt.Sprintf(`{"id":%v,"result":%q}`, retry.ID,
 				hex.EncodeToString(raw.Bytes()))), err
 		}
-		return postResponse(fmt.Sprintf(`{"id":%v,"result":{"hash":%q}}`,
-			retry.ID, hash.String())), err
+		if len(retry.Params) == 3 && string(retry.Params[2]) == "true" {
+			return postResponse(fmt.Sprintf(`{"id":%v,"result":{"hash":%q,"rawtx":[{"txid":%q}]}}`,
+				retry.ID, hash.String(), txid)), err
+		}
+		return postResponse(fmt.Sprintf(`{"id":%v,"result":{"hash":%q,"tx":[%q]}}`,
+			retry.ID, hash.String(), txid)), err
 	})
 	block := client.GetBlockAsync(&hash)
 	verbose := client.GetBlockVerboseAsync(&hash)
@@ -231,9 +236,12 @@ func TestBatchLegacyGetBlock(t *testing.T) {
 	v, err := verbose.Receive()
 	require.NoError(t, err)
 	require.Equal(t, hash.String(), v.Hash)
+	require.Equal(t, []string{txid}, v.Tx)
 	d, err := detail.Receive()
 	require.NoError(t, err)
 	require.Equal(t, hash.String(), d.Hash)
+	require.Len(t, d.RawTx, 1)
+	require.Equal(t, txid, d.RawTx[0].Txid)
 	_, err = unknown.Receive()
 	require.ErrorContains(t, err, "unknown block")
 	for _, flags := range []string{"false,false", "true,false", "true,true"} {

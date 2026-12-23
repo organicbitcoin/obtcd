@@ -8,6 +8,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -149,9 +150,10 @@ func TestOBTCStartupIndexRecovery(t *testing.T) {
 
 type startupStopDB struct {
 	database.DB
-	stop   chan struct{}
-	count  int
-	stopAt int
+	stop      chan struct{}
+	count     int
+	stopAt    int
+	stopOnPut int
 }
 type startupStopTx struct {
 	database.Tx
@@ -201,7 +203,22 @@ func (b startupStopBucket) ForEach(fn func([]byte, []byte) error) error {
 func (b startupStopBucket) Cursor() database.Cursor {
 	return startupStopCursor{b.startupBucket.Cursor(), b.db}
 }
+func (b startupStopBucket) Put(key, value []byte) error {
+	if err := b.startupBucket.Put(key, value); err != nil {
+		return err
+	}
+	if b.db.stopOnPut > 0 && len(key) == 4+chainhash.HashSize {
+		b.db.count++
+		if b.db.count == b.db.stopOnPut {
+			close(b.db.stop)
+		}
+	}
+	return nil
+}
 func (c startupStopCursor) Value() []byte {
+	if c.db.stopOnPut > 0 {
+		return c.Cursor.Value()
+	}
 	c.db.count++
 	if c.db.count == 3 {
 		close(c.db.stop)
@@ -222,4 +239,32 @@ func TestStartupInterruptDuringHeaderScan(t *testing.T) {
 	fresh, err := reloadChainIndex(chain, chain.db)
 	require.NoError(t, err)
 	require.Equal(t, *chain.BestSnapshot(), *fresh.BestSnapshot())
+}
+
+func TestGenesisStartupInterrupt(t *testing.T) {
+	for _, stage := range []string{"waiting for writer", "header stored"} {
+		t.Run(stage, func(t *testing.T) {
+			params := chaincfg.ObtcRegTestParams
+			db := deploymentTestDB(t, &params)
+			stop := make(chan struct{})
+			cfg := &Config{DB: stopRecoveryDB{db, stop, true}, ChainParams: &params, TimeSource: NewMedianTime(), Interrupt: stop, UtxoCacheMaxSize: 1 << 20}
+			if stage == "header stored" {
+				cfg.DB = &startupStopDB{DB: db, stop: stop, stopOnPut: 1}
+			}
+			chain, err := New(cfg)
+			require.ErrorIs(t, err, ErrInterruptRequested)
+			require.Nil(t, chain)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.False(t, HasChainState(tx))
+				exists, err := tx.HasBlock(params.GenesisHash)
+				require.False(t, exists)
+				return err
+			}))
+			cfg.DB, cfg.Interrupt = db, nil
+			chain, err = New(cfg)
+			require.NoError(t, err)
+			assertBestRecord(t, chain)
+			require.NoError(t, assertConsistencyState(chain, params.GenesisHash))
+		})
+	}
 }

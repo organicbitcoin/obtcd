@@ -82,16 +82,17 @@ func TestUtxoCacheBIP30Overwrite(t *testing.T) {
 
 				// Supply the unrelated transaction's input in block 91880.
 				// This exercises cache and undo processing, not validation.
+				var undo []SpentTxOut
 				for _, tx := range repeat.Transactions()[1:] {
 					for _, in := range tx.MsgTx().TxIn {
 						out := wire.NewTxOut(1, []byte{0x51})
 						if err := cache.addTxOut(in.PreviousOutPoint, out, false, 1); err != nil {
 							t.Fatal(err)
 						}
+						undo = append(undo, SpentTxOut{Amount: out.Value, PkScript: out.PkScript, Height: 1})
 					}
 				}
-				var undo []SpentTxOut
-				if err := cache.connectTransactions(repeat, &undo); err != nil {
+				if err := cache.replayBlock(repeat, undo); err != nil {
 					t.Fatal(err)
 				}
 				entry, _ := cache.cachedEntries.get(op)
@@ -144,7 +145,7 @@ func TestUtxoCacheBIP30DifferentBlock(t *testing.T) {
 	block := btcutil.NewBlock(msg)
 	block.SetHeight(91842)
 	cache := newUtxoCache(nil, 1<<20)
-	if err := cache.connectTransactions(block, nil); err != nil {
+	if err := cache.replayBlock(block, nil); err != nil {
 		t.Fatal(err)
 	}
 	op := wire.OutPoint{Hash: *block.Transactions()[0].Hash()}

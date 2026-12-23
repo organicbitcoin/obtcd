@@ -1084,7 +1084,7 @@ func (b *bucket) Delete(key []byte) error {
 // pendingBlock houses a block that will be written to disk when the database
 // transaction is committed.
 type pendingBlock struct {
-	hash  *chainhash.Hash
+	hash  chainhash.Hash
 	bytes []byte
 }
 
@@ -1366,6 +1366,14 @@ func (tx *transaction) StoreBlock(block *btcutil.Block) error {
 		return makeDbErr(database.ErrDriverSpecific, str, err)
 	}
 
+	// A caller may have already reused the original read buffer before
+	// submitting this block. Reject the input before staging either key
+	// or bytes, so a corrected submission can use the same transaction.
+	if !matchesBlockHeader(blockHash, blockBytes) {
+		str := fmt.Sprintf("serialized header does not match block %s", blockHash)
+		return makeDbErr(database.ErrDriverSpecific, str, nil)
+	}
+
 	// Add the block to be stored to the list of pending blocks to store
 	// when the transaction is committed.  Also, add it to pending blocks
 	// map so it is easy to determine the block is pending based on the
@@ -1374,9 +1382,11 @@ func (tx *transaction) StoreBlock(block *btcutil.Block) error {
 		tx.pendingBlocks = make(map[chainhash.Hash]int)
 	}
 	tx.pendingBlocks[*blockHash] = len(tx.pendingBlockData)
+	// NewBlockFromBytes can borrow a reusable input buffer. Own both
+	// the index key and the serialized record until commit or rollback.
 	tx.pendingBlockData = append(tx.pendingBlockData, pendingBlock{
-		hash:  blockHash,
-		bytes: blockBytes,
+		hash:  *blockHash,
+		bytes: bytes.Clone(blockBytes),
 	})
 	log.Tracef("Added block %s to pending blocks", blockHash)
 
@@ -1435,6 +1445,20 @@ func (tx *transaction) fetchBlockLocation(hash *chainhash.Hash) (blockLocation, 
 		return blockLocation{}, makeDbErr(database.ErrBlockNotFound, str, nil)
 	}
 	return deserializeBlockLoc(row)
+}
+
+func matchesBlockHeader(hash *chainhash.Hash, data []byte) bool {
+	return len(data) >= blockHdrSize && chainhash.DoubleHashH(data[:blockHdrSize]) == *hash
+}
+
+// A location can refer to an intact record for a different block after
+// an incomplete restore. Check the header against the requested key.
+func checkBlockIdentity(hash *chainhash.Hash, data []byte) error {
+	if !matchesBlockHeader(hash, data) {
+		return makeDbErr(database.ErrCorruption,
+			fmt.Sprintf("stored block header does not match block %s", hash), nil)
+	}
+	return nil
 }
 
 // FetchBlockHeader returns the raw serialized bytes for the block header
@@ -1526,6 +1550,9 @@ func (tx *transaction) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
 	// performs a checksum over the data to detect data corruption.
 	blockBytes, err := tx.db.store.readBlock(hash, location)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkBlockIdentity(hash, blockBytes); err != nil {
 		return nil, err
 	}
 
@@ -1668,14 +1695,7 @@ func (tx *transaction) FetchBlockRegion(region *database.BlockRegion) ([]byte, e
 		return nil, err
 	}
 
-	// Read the region from the appropriate disk block file.
-	regionBytes, err := tx.db.store.readBlockRegion(location, region.Offset,
-		region.Len)
-	if err != nil {
-		return nil, err
-	}
-
-	return regionBytes, nil
+	return tx.db.store.readCheckedRegion(location, region)
 }
 
 // FetchBlockRegions returns the raw serialized bytes for the given block
@@ -1759,18 +1779,25 @@ func (tx *transaction) FetchBlockRegions(regions []database.BlockRegion) ([][]by
 	}
 	sort.Sort(bulkFetchDataSorter(fetchList))
 
-	// Read all of the regions in the fetch list and set the results.
+	// The sorted batch can reuse the previous identity check for other
+	// regions of that block. Different hashes can share a location after
+	// a partial restore, so the file offset alone is insufficient.
 	for i := range fetchList {
 		fetchData := &fetchList[i]
 		ri := fetchData.replyIndex
 		region := &regions[ri]
 		location := fetchData.blockLocation
-		regionBytes, err := tx.db.store.readBlockRegion(*location,
-			region.Offset, region.Len)
+		var err error
+		if i > 0 && *fetchList[i-1].blockLocation == *location &&
+			*regions[fetchList[i-1].replyIndex].Hash == *region.Hash {
+			blockRegions[ri], err = tx.db.store.readBlockRegion(*location,
+				region.Offset, region.Len)
+		} else {
+			blockRegions[ri], err = tx.db.store.readCheckedRegion(*location, region)
+		}
 		if err != nil {
 			return nil, err
 		}
-		blockRegions[ri] = regionBytes
 	}
 
 	return blockRegions, nil
@@ -1861,10 +1888,7 @@ func (tx *transaction) writePendingAndCommit() error {
 			return rollback(err)
 		}
 
-		// Add a record in the block index for the block.  The record
-		// includes the location information needed to locate the block
-		// on the filesystem as well as the block header since they are
-		// so commonly needed.
+		// Record the file location under the hash captured by StoreBlock.
 		blockRow := serializeBlockLoc(location)
 		err = tx.blockIdxBucket.Put(blockData.hash[:], blockRow)
 		if err != nil {

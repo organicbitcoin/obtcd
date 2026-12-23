@@ -58,7 +58,7 @@ func TestManagerSyncIndexerTip(t *testing.T) {
 		t.Fatalf("create index: %v", err)
 	}
 
-	if err := manager.syncIndexerTip(chain, idx); err != nil {
+	if err := manager.syncIndexerTip(chain, idx, nil); err != nil {
 		t.Fatalf("sync index tip: %v", err)
 	}
 	assertIndexerTip(t, db, idx, &wantHash, 956542)
@@ -87,7 +87,7 @@ func TestManagerSyncIndexerTipRejectsInvalidSource(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := manager.syncIndexerTip(chain, test.idx)
+			err := manager.syncIndexerTip(chain, test.idx, nil)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("got error %v, want containing %q", err, test.want)
 			}

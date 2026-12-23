@@ -81,3 +81,47 @@ func TestOfflineForkHeaders(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, VerifyForkAnchor(db, 5, chainhash.Hash{}, p.PowLimitBits), "below fork anchor")
 }
+
+func TestOfflineForkMappings(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+	db := chain.db
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+	}
+	for _, tc := range []struct {
+		name   string
+		height int32
+	}{
+		{"anchor", 1}, {"first", 2}, {"tip", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.height
+			hash := blocks[h-1].Hash()
+			for _, row := range [][]byte{nil, binary.LittleEndian.AppendUint32(nil, uint32(h+1)), {0}} {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					idx := tx.Metadata().Bucket(hashIndexBucketName)
+					if row == nil {
+						return idx.Delete(hash[:])
+					}
+					return idx.Put(hash[:], row)
+				}))
+				got, err := HashByHeightFromDB(db, h)
+				check(t, err)
+				require.Nil(t, got)
+				header, err := HeaderByHeightFromDB(db, h)
+				check(t, err)
+				require.Nil(t, header)
+				check(t, VerifyForkAnchor(db, 1, *blocks[0].Hash(), p.PowLimitBits))
+			}
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutBlockIndex(tx, hash, h)
+			}))
+			require.NoError(t, VerifyForkAnchor(db, 1, *blocks[0].Hash(), p.PowLimitBits))
+		})
+	}
+}

@@ -256,11 +256,12 @@ func TestIncrementalCatchUpInterruptAtJournal(t *testing.T) {
 	require.EqualValues(t, 2, height)
 }
 
-// Change the checkpoint inside the first write after scanning genesis.
+// Change a checkpoint record inside the first write after scanning genesis.
 // The change must roll back together with the rejected finalization.
 type checkpointChange struct {
 	database.DB
 	change bool
+	remove string
 }
 
 func (db *checkpointChange) Update(fn func(database.Tx) error) error {
@@ -269,7 +270,18 @@ func (db *checkpointChange) Update(fn func(database.Tx) error) error {
 	}
 	db.change = false
 	return db.DB.Update(func(tx database.Tx) error {
-		if err := tx.Metadata().Put([]byte("utxostateconsistency"), make([]byte, chainhash.HashSize)); err != nil {
+		if db.remove == "output" {
+			// A later snapshot's first output cannot coexist with
+			// an otherwise valid checkpoint at genesis.
+			bucket := tx.Metadata().Bucket([]byte("utxosetv2"))
+			if err := bucket.Put(make([]byte, 33), []byte{2, 1, 7, 0x51}); err != nil {
+				return err
+			}
+		} else if db.remove != "" {
+			if err := tx.Metadata().DeleteBucket([]byte(db.remove)); err != nil {
+				return err
+			}
+		} else if err := tx.Metadata().Put([]byte("utxostateconsistency"), make([]byte, chainhash.HashSize)); err != nil {
 			return err
 		}
 		return fn(tx)
@@ -288,6 +300,18 @@ func (s shiftAfterScan) ForEachUTXOAtTip(h int32, fn func(wire.OutPoint, int32, 
 }
 
 func TestRebuildRechecksNodeSnapshotOnPublish(t *testing.T) {
+	for _, tc := range []struct{ name, bucket string }{
+		{"checkpoint", ""}, {"reverse", "hashidx"}, {"forward", "heightidx"},
+		{"UTXO table", "output"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRebuildRechecksSnapshot(t, tc.bucket)
+		})
+	}
+}
+
+func testRebuildRechecksSnapshot(t *testing.T, bucket string) {
+	t.Helper()
 	db, idx := snapshotIndex(t)
 	chain, err := blockchain.New(&blockchain.Config{
 		DB: db, ChainParams: idx.params,
@@ -295,7 +319,7 @@ func TestRebuildRechecksNodeSnapshotOnPublish(t *testing.T) {
 	})
 	require.NoError(t, err)
 	source := blockchain.NewExpiryChainAccessor(chain)
-	store := &checkpointChange{DB: db}
+	store := &checkpointChange{DB: db, remove: bucket}
 	idx.db = store
 	idx.chain = shiftAfterScan{source, store}
 	require.ErrorIs(t, idx.Init(), errRebuildSnapshot)
@@ -403,6 +427,129 @@ func TestIncrementalCatchUpRechecksIndex(t *testing.T) {
 			require.NoError(t, idx.CheckReapParent(*child.Hash(), 2))
 			_, err = idx.AuditStats()
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestShadowResetRecovery(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		version uint16
+		fail    int
+	}{
+		{"newer index", CurrentIndexVersion + 1, 0},
+		{"reset marker", CurrentIndexVersion - 1, 1},
+		{"first deletion", CurrentIndexVersion - 1, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error { return dbPutIndexVersion(tx, test.version) }))
+			before := readExpiryRecords(t, db)
+			failure := errors.New("stopped shadow reset")
+			wrapped := &rebuildCommitFaults{DB: db, fail: map[int]error{test.fail: failure}}
+			visited := false
+			opts := ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: &chainhash.Hash{33}, BatchSize: 1}
+			source := func(visit func(ShadowUTXO) error) error {
+				visited = true
+				return visit(ShadowUTXO{OutPoint: makeOutPoint(91, 0), CreateHeight: 2, Amount: 400})
+			}
+			stats, err := BuildShadowIndexFromUTXO(wrapped, idx.params, source, opts)
+			require.False(t, visited)
+			require.Nil(t, stats)
+			if test.fail == 0 {
+				require.ErrorContains(t, err, "newer")
+				require.Equal(t, before, readExpiryRecords(t, db))
+				return
+			}
+			require.ErrorIs(t, err, failure)
+			if test.fail == 1 {
+				require.Equal(t, before, readExpiryRecords(t, db))
+			} else {
+				_, err = idx.GetStats()
+				require.ErrorIs(t, err, errIndexClearing)
+				_, tip, err := idx.IndexTip()
+				require.NoError(t, err)
+				require.EqualValues(t, -1, tip)
+			}
+			stats, err = BuildShadowIndexFromUTXO(db, idx.params, source, opts)
+			require.NoError(t, err)
+			require.True(t, visited)
+			require.EqualValues(t, 1, stats.IndexedUTXOs)
+			audit, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 1, audit.TotalUTXOs)
+			require.Equal(t, opts.ChainTipHeight, audit.TipHeight)
+		})
+	}
+}
+
+func TestShadowResetPreservesPartialNodeState(t *testing.T) {
+	for _, name := range []string{"utxoset", "hashidx", "heightidx", "spendjournal", "utxosetversion", "spendjournalversion", "utxostateconsistency"} {
+		t.Run(name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				switch name {
+				case "utxosetversion", "spendjournalversion", "utxostateconsistency":
+					return tx.Metadata().Put([]byte(name), []byte{1, 0, 0, 0})
+				default:
+					_, err := tx.Metadata().CreateBucket([]byte(name))
+					return err
+				}
+			}))
+			before := readExpiryRecords(t, db)
+			source := func(visit func(ShadowUTXO) error) error {
+				return errors.New("source opened before checking destination")
+			}
+			opts := ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: &chainhash.Hash{33}, BatchSize: 1}
+			stats, err := BuildShadowIndexFromUTXO(db, idx.params, source, opts)
+			require.Nil(t, stats)
+			require.ErrorContains(t, err, "node database")
+			require.Equal(t, before, readExpiryRecords(t, db))
+		})
+	}
+}
+
+func TestReindexSourceAtCommit(t *testing.T) {
+	for _, mode := range []string{"explicit", "upgrade"} {
+		t.Run(mode, func(t *testing.T) {
+			db, idx := snapshotIndex(t)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB: db, ChainParams: idx.params, TimeSource: blockchain.NewMedianTime(), UtxoCacheMaxSize: 8 << 20,
+			})
+			require.NoError(t, err)
+			source := blockchain.NewExpiryChainAccessor(chain)
+			idx.SetChainAccessor(source)
+			require.NoError(t, idx.Init())
+			if mode == "upgrade" {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return dbPutIndexVersion(tx, CurrentIndexVersion-1)
+				}))
+			}
+			before := readExpiryRecords(t, db)
+			store := &checkpointChange{DB: db, change: true}
+			idx, err = NewExpiryIndex(store, idx.params)
+			require.NoError(t, err)
+			if mode == "explicit" {
+				idx.RequestReindex()
+				require.ErrorContains(t, idx.Init(), "chain accessor")
+			}
+			idx.SetChainAccessor(source)
+			stop := make(chan struct{})
+			close(stop)
+			idx.SetInterrupt(stop)
+			require.ErrorIs(t, idx.Init(), ErrRebuildInterrupted)
+			require.True(t, store.change)
+			idx.SetInterrupt(nil)
+			require.ErrorContains(t, idx.Init(), "verify expiry rebuild source")
+			require.False(t, store.change)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, idx.Init())
+			require.False(t, idx.reindexOnInit)
+			hash, height, err := idx.IndexTip()
+			require.NoError(t, err)
+			require.Zero(t, height)
+			require.Equal(t, idx.params.GenesisHash, hash)
+			require.NoError(t, idx.Init())
 		})
 	}
 }

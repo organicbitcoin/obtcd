@@ -7,10 +7,10 @@ package indexers
 import (
 	"bytes"
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/gcs"
 	"github.com/btcsuite/btcd/btcutil/gcs/builder"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -127,6 +127,35 @@ func (idx *CfIndex) Init() error {
 	})
 }
 
+// Verify the records against this block, including its inputs and its
+// link to the previous filter header. An otherwise complete row can
+// belong to a different block after an incomplete restore.
+func (idx *CfIndex) checkResumePoint(tx *resumeView, hash *chainhash.Hash) error {
+	block, _, err := tx.blockAt(hash)
+	if err != nil {
+		return err
+	}
+	spent, err := tx.blockInputs()
+	if err != nil {
+		return err
+	}
+	rows, err := basicFilterEntries(tx, block, spent)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		data, err := dbFetchFilterIdxEntry(tx, row.key, hash)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(data, row.data) {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("invalid committed filter entry %q at tip %s", row.key, hash)}
+		}
+	}
+	return nil
+}
+
 // Key returns the database key to use for the index as a byte slice. This is
 // part of the Indexer interface.
 func (idx *CfIndex) Key() []byte {
@@ -174,82 +203,72 @@ func (idx *CfIndex) Create(dbTx database.Tx) error {
 	return nil
 }
 
-// storeFilter stores a given filter, and performs the steps needed to
-// generate the filter's header.
-func storeFilter(dbTx database.Tx, block *btcutil.Block, f *gcs.Filter,
-	filterType wire.FilterType) error {
-	if uint8(filterType) > maxFilterType {
-		return errors.New("unsupported filter type")
-	}
-
-	// Figure out which buckets to use.
-	fkey := cfIndexKeys[filterType]
-	hkey := cfHeaderKeys[filterType]
-	hashkey := cfHashKeys[filterType]
-
-	// Start by storing the filter.
-	h := block.Hash()
-	filterBytes, err := f.NBytes()
-	if err != nil {
-		return err
-	}
-	err = dbStoreFilterIdxEntry(dbTx, fkey, h, filterBytes)
-	if err != nil {
-		return err
-	}
-
-	// Next store the filter hash.
-	filterHash, err := builder.GetFilterHash(f)
-	if err != nil {
-		return err
-	}
-	err = dbStoreFilterIdxEntry(dbTx, hashkey, h, filterHash[:])
-	if err != nil {
-		return err
-	}
-
-	// Then fetch the previous block's filter header.
-	var prevHeader *chainhash.Hash
-	ph := &block.MsgBlock().Header.PrevBlock
-	if ph.IsEqual(&zeroHash) {
-		prevHeader = &zeroHash
-	} else {
-		pfh, err := dbFetchFilterIdxEntry(dbTx, hkey, ph)
-		if err != nil {
-			return err
-		}
-
-		// Construct the new block's filter header, and store it.
-		prevHeader, err = chainhash.NewHash(pfh)
-		if err != nil {
-			return err
-		}
-	}
-
-	fh, err := builder.MakeHeaderForFilter(f, *prevHeader)
-	if err != nil {
-		return err
-	}
-	return dbStoreFilterIdxEntry(dbTx, hkey, h, fh[:])
+type filterEntry struct {
+	key, data []byte
 }
 
-// ConnectBlock is invoked by the index manager when a new block has been
-// connected to the main chain. This indexer adds a hash-to-cf mapping for
-// every passed block. This is part of the Indexer interface.
+// Construct exactly the same records for a live connect and a read-only
+// comparison at startup. The previous header remains in the index even
+// when the corresponding block body has been pruned.
+func basicFilterEntries(tx database.Tx, block *btcutil.Block, spent []blockchain.SpentTxOut) ([]filterEntry, error) {
+	const kind = wire.GCSFilterRegular
+	prevScripts := make([][]byte, len(spent))
+	for i := range spent {
+		prevScripts[i] = spent[i].PkScript
+	}
+	f, err := builder.BuildBasicFilter(block.MsgBlock(), prevScripts)
+	if err != nil {
+		return nil, err
+	}
+	data, err := f.NBytes()
+	if err != nil {
+		return nil, err
+	}
+	hash, err := builder.GetFilterHash(f)
+	if err != nil {
+		return nil, err
+	}
+
+	var prevHeader chainhash.Hash
+	parent := &block.MsgBlock().Header.PrevBlock
+	if !parent.IsEqual(&zeroHash) {
+		raw, err := dbFetchFilterIdxEntry(tx, cfHeaderKeys[kind], parent)
+		if err != nil {
+			return nil, err
+		}
+		if err := prevHeader.SetBytes(raw); err != nil {
+			return nil, database.Error{
+				ErrorCode:   database.ErrCorruption,
+				Description: fmt.Sprintf("invalid committed filter header for parent %s", parent),
+				Err:         err,
+			}
+		}
+	}
+	header, err := builder.MakeHeaderForFilter(f, prevHeader)
+	if err != nil {
+		return nil, err
+	}
+	return []filterEntry{
+		{cfIndexKeys[kind], data},
+		{cfHashKeys[kind], hash[:]},
+		{cfHeaderKeys[kind], header[:]},
+	}, nil
+}
+
+// ConnectBlock adds the committed filter records for an active block.
 func (idx *CfIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
 
-	prevScripts := make([][]byte, len(stxos))
-	for i, stxo := range stxos {
-		prevScripts[i] = stxo.PkScript
-	}
-
-	f, err := builder.BuildBasicFilter(block.MsgBlock(), prevScripts)
+	rows, err := basicFilterEntries(dbTx, block, stxos)
 	if err != nil {
 		return err
 	}
-
-	return storeFilter(dbTx, block, f, wire.GCSFilterRegular)
+	for _, row := range rows {
+		if err := dbStoreFilterIdxEntry(dbTx, row.key, block.Hash(), row.data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DisconnectBlock is invoked by the index manager when a block has been
@@ -301,7 +320,10 @@ func (idx *CfIndex) entryByBlockHash(filterTypeKeys [][]byte,
 		entry = bytes.Clone(data)
 		return nil
 	})
-	return entry, err
+	if err != nil {
+		return nil, err
+	}
+	return entry, nil
 }
 
 // entriesByBlockHashes batch fetches a filter index entry of a particular type
@@ -325,7 +347,10 @@ func (idx *CfIndex) entriesByBlockHashes(filterTypeKeys [][]byte,
 		}
 		return nil
 	})
-	return entries, err
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // FilterByBlockHash returns the serialized contents of a block's basic or

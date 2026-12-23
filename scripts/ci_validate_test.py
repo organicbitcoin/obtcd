@@ -42,6 +42,11 @@ fi
 if [[ "$name $*" == "go version" ]]; then
     echo 'go version go1.24.0 test/fixture'
 fi
+if [[ "$name $*" == "python3 -u scripts/ci_go_test.py --check-modules default "* ]]; then
+    # Consume the module markers like the real reporter. Exiting early
+    # would break the runner's pipe before it reaches the next module.
+    cat
+fi
 """
 
 
@@ -56,7 +61,7 @@ class RunnerTests(unittest.TestCase):
         self.tmp.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("make", "git", "go", "gofmt", "docker", "python3"):
+        for name in ("make", "git", "go", "gofmt", "docker", "python3", "python"):
             self.install(self.bin / name, TOOL)
         for name in SCRIPT_PATHS:
             self.install(self.scripts / name, "#!/usr/bin/env bash\nexit 0\n")
@@ -79,12 +84,13 @@ class RunnerTests(unittest.TestCase):
         path.write_text(contents, encoding="utf-8")
         path.chmod(0o700)
 
-    def invoke(self, fail="", *args):
+    def invoke(self, fail="", *args, runner_os="Linux"):
         env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "TMPDIR": str(self.tmp),
             "OBTC_GO_CACHE_ROOT": str(self.root / "cache"),
             "FAIL_AT": fail,
+            "RUNNER_OS": runner_os,
             "CALLS": str(self.calls),
         }
         self.calls.write_text("", encoding="utf-8")
@@ -104,7 +110,7 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
-        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness --require TestRPCNodeStop"
+        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop --require TestWalletSyncSnapshot/growth --require TestWalletSyncSnapshot/empty_extension"
         self.assertIn(required_rpc, calls)
         self.assertIn("make unit-rpctest-race", calls)
         self.assertIn("make check-operator-tests", calls)
@@ -113,6 +119,11 @@ class RunnerTests(unittest.TestCase):
         self.assertIn(rpc_test, calls)
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
+        for scenario in ("TestFullBlocks/reorg-1088",
+                         "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000",
+                         "TestNodeRefundHistoryRestart/rounds-70"):
+            self.assertIn("--require " + scenario, calls)
+            self.assertIn("--require " + scenario, workflow_text)
         self.assertIn("run: " + rpc_test, workflow_text)
         self.assertIn(required_rpc, workflow_text)
         self.assertIn("run: make unit-rpctest-race", workflow_text)
@@ -124,19 +135,59 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
-        packages = ("./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex . "
-                    "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
-                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
-                    "./integration/rpctest ./internal/...")
-        self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
-        self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
+        command = "go test -mod=readonly -json -count=1 -timeout=20m ./..."
+        self.assertEqual(calls.count(command), 7, calls)
+        self.assertIn("scripts/ci_go_test.py --check-modules default", calls)
         for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
                      "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
                      "TestInventoryHandoffStorageFailure", "TestOrphanTransactionStorageFailure",
+                     "TestDisconnectedTransactionStorageFailure", "TestGenerateRetriesChangedParent",
+                     "TestForkPointReadRetry", "TestConnectStatusRollback",
+                     "TestExpiryReorgPreflightRetry", "TestBranchStatusWriteFailure",
+                     "TestPruneStoredTip", "TestPruneInterruptedReattach",
+                     "TestPruneInfoReadRetry", "TestPruneInfoConcurrentCommit", "TestPruneInfoSideBranch",
+                     "TestChainInfoPruneHeight", "TestRPCPruneReadRetry", "TestRandomUint64",
+                     "TestNetworkHashPSShutdown", "TestMiningInfoRateAcrossReorg",
                      "TestFlatFileActiveWriter", "TestFlatFileRollbackPrefix",
                      "TestReconcileCursorBehindIndex", "TestReconcileLocationKey",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
+                     "TestManagerShutdownWhileWaitingForWriter", "TestManagerCommitTip", "TestIndexReadCompletion",
+                     "TestReapPrefixReadCompletion", "TestOrphanSiblingWriteRetry",
+                     "TestGetTxOutDuringConfirmation", "TestGetTxOutTipChange",
+                     "TestRawTransactionDuringConfirmation", "TestAddressHistoryDuringConfirmation",
+                     "TestTransactionQueriesDuringBranchChange", "TestAddressPageIndexFailure",
+                     "TestBatchTransactionIdentity", "TestExpiryIndexStatsReplies", "TestRawTransactionReads",
+                     "TestInterruptedClearReadFailure", "TestExpirySchemaUpgradeRecovery",
+                     "TestNewerExpirySchemaPreserved", "TestShadowResetRecovery", "TestNodeExpirySchemaRestart",
+                     "TestStartupAtomicRecordRepair", "TestStartupStorageVersions", "TestStartupPreservesIncompleteChainState",
+                     "TestBlockSnapshotReadFailure", "TestGenesisStartupInterrupt", "TestGenesisRecordRollback",
+                     "TestUTXOUpgradeRestart", "TestUTXOUpgradeWaitingForWriter", "TestUtxoRecoveryMarkerInterrupt",
+                     "TestUTXOSnapshotRequiresCompletedMigration", "TestDirectExportInterruptedMigration",
+                     "TestShadowResetDuringSourceMigration", "TestShadowResetPreservesPartialNodeState",
+                     "TestNodeReindexSourceRecovery", "TestReindexExpiryWaitingForWriter",
+                     "TestNodeForkSwitchRestart", "TestNodeOptionalIndexRepair",
+                     "TestOptionalIndexWriteRollback", "TestTxIndexResumePoint", "TestFilterIndexResumePoint",
+                     "TestGetTxOutSameBlockSpend", "TestProcessBlockFinalMembership",
+                     "TestBlockLocationIdentity", "TestPendingBlockBufferReuse", "TestStoreBlockAfterBufferReuse",
+                     "TestGetTxOutInterruptedRead", "TestGetBlockInterruptedRead", "TestAddressQueryStopsBetweenParents",
+                     "TestVerifyChainTipChange", "TestRPCBlockLookupIdentity", "TestNodeFeeWindowRestart", "TestFeeWindowTip",
+                     "TestOfflineForkMappings", "TestRebuildRechecksNodeSnapshotOnPublish",
+                     "TestPruneInfoTipMappings", "TestChainInfoWaitingForWriter",
+                     "TestAddBlockCLISmoke", "TestImportResume", "TestFindCheckpointCandidates",
+                     "TestImportDetachedRecord", "TestImportResumesStoredBlock", "TestImportCompletionWaitsForFlush",
+                     "TestBlockRegionReadPlan", "TestTransactionResumeLocations", "TestAddressIndexResumePoint",
+                     "TestAddressTailSpansLevels", "TestIndexDisconnectLocations", "TestFilterResumeContents",
+                     "TestReindexSourceAtCommit", "TestNodeReindexOptionalStartupFailure",
+                     "TestTipSpendJournalRecovery", "TestNodeTipJournalRestart", "TestReplaySpendJournal",
+                     "TestRecoveryTipCoins", "TestCheckpointSameBlockSpends", "TestRecoveryCheckpointAnchor",
+                     "TestCheckpointSnapshotTip", "TestGenesisCheckpointTable", "TestDirectExportTipCoins",
+                     "TestRunConfiguredNode", "TestOBTCCandidateRules", "TestDeploymentEffectiveHeight",
+                     "TestOrphanTransactionStorageFailure/fatal_pause", "TestOrphanTransactionStorageFailure/fatal_queue",
+                     "TestOrphanTransactionStorageFailure/transient_pause", "TestDisconnectedTransactionStorageFailure/queued",
+                     "TestDisconnectedTransactionStorageFailure/before_start", "TestInformationalCommands/--help",
+                     "TestChainSnapshotBlocks", "TestBlockTransactionEntries", "TestBatchLegacyGetBlock",
+                     "TestUTXOReadCompletion", "TestInitialCheckpointWriteInterrupt", "TestReplayFlushInterrupt",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",
@@ -144,7 +195,9 @@ class RunnerTests(unittest.TestCase):
                      "TestNodePrunedExpiryRestart", "TestNodeResumeFilterDrop",
                      "TestWebsocketStopReply",
                      "TestShutdownRPCBranchChange", "TestShutdownRPCDrainBranch",
-                     "TestRPCBranchStorageRetry",
+                     "TestRPCBranchStorageRetry", "TestRPCBranchStorageShutdown",
+                     "TestRPCTransactionStorageShutdown", "TestRPCStorageFailureBeforeStop",
+                     "TestStorageShutdownRPCDrainBranch", "TestFinalCheckpointStopsBranchChanges",
                      "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",
                      "TestFinishOutputFile", "TestPublishPairRollback",
                      "TestDirectExportCloseFailure", "TestExportManifestFailure",
@@ -155,11 +208,30 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
 
+    def test_windows_native_packages(self):
+        run = self.invoke("", runner_os="Windows")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        calls = self.calls.read_text(encoding="utf-8")
+        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient . "
+                    "./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint "
+                    "./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
+                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
+                    "./integration/rpctest ./internal/...")
+        self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
+        self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
+        self.assertIn("python -u scripts/ci_go_test.py --check-packages", calls)
+        self.assertIn("--require TestRecoveryCheckpointAnchor", calls)
+        self.assertNotIn("--check-modules default", calls)
+
     def test_native_storage_checks_are_required(self):
-        for fail in ("go test -mod=readonly -json -count=1 -timeout=10m",
-                     "python3 -u scripts/ci_go_test.py --check-packages"):
-            with self.subTest(fail=fail):
-                run = self.invoke(fail)
+        for host, fail in (
+            ("Linux", "go test -mod=readonly -json -count=1 -timeout=20m"),
+            ("macOS", "python3 -u scripts/ci_go_test.py --check-modules default"),
+            ("Windows", "go test -mod=readonly -json -count=1 -timeout=10m"),
+            ("Windows", "python -u scripts/ci_go_test.py --check-packages"),
+        ):
+            with self.subTest(host=host, fail=fail):
+                run = self.invoke(fail, runner_os=host)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn("  - Build matrix", run.stdout)
 
@@ -299,6 +371,19 @@ class GoTestReport(unittest.TestCase):
         self.assertIn("1 subtest", summary)
         self.assertIn("Skipped 0", summary)
 
+    def test_required_subtest(self):
+        parent = self.event("pass", "TestRecovery")
+        requirement = ("--require", "TestRecovery", "--require", "TestRecovery/long")
+        run, summary = self.invoke([self.event("pass", "TestRecovery/long"), parent], *requirement)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertIn("1 top-level", summary)
+        self.assertIn("1 subtest", summary)
+        for action, name in (("pass", "short"), ("skip", "long"), ("run", "long"), ("fail", "long")):
+            with self.subTest(action=action, name=name):
+                run, _ = self.invoke([self.event(action, "TestRecovery/" + name), parent], *requirement)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("TestRecovery/long", run.stdout)
+
     def test_incomplete_or_failed_runs(self):
         passed = self.event("pass", "TestA")
         for reason, lines in (
@@ -327,6 +412,24 @@ class GoTestReport(unittest.TestCase):
         run, _ = self.invoke([passed], "--require", "TestB")
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("Missing required tests TestB", run.stdout)
+
+    def test_overlapping_starts_cannot_hide_a_missing_result(self):
+        events = [
+            self.event("start"), self.event("run", "TestA"),
+            self.event("run", "TestA/long"), self.event("pass", "TestA/long"),
+            self.event("pass", "TestA"), self.event("pass"),
+        ]
+        for i in range(3):
+            with self.subTest(start=events[i]):
+                run, _ = self.invoke(events[:i+1] + events[i:])
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("Repeated start", run.stdout)
+        # A parallel test can pause and continue without starting twice.
+        parallel = events[:3] + [
+            self.event("pause", "TestA/long"), self.event("cont", "TestA/long"),
+        ] + events[3:]
+        run, _ = self.invoke(parallel)
+        self.assertEqual(run.returncode, 0, run.stdout)
 
     def test_running_tests_with_the_same_name_in_two_packages(self):
         events = []
@@ -376,6 +479,12 @@ func TestB(t *testing.T) {}
                 for name in ("TestA", "TestA/part", "TestB", "FuzzC", "Example")
             ]
             extra = ["Go module extra", self.event("pass", "TestB", "extra")]
+            run, summary = self.invoke(lines + extra, "--check-modules", "default", cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 5 top-level tests", summary)
+            run, _ = self.invoke(lines, "--check-modules", "default", cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("extra", run.stdout)
             options = ("--check-modules", "cover")
             run, summary = self.invoke(lines + extra, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)

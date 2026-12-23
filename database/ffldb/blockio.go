@@ -642,6 +642,15 @@ func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte,
 		return nil, makeDbErr(database.ErrCorruption, str, nil)
 	}
 
+	if err := s.checkRecordPrefix(hash, loc, serializedData); err != nil {
+		return nil, err
+	}
+	end := n - crc32.Size
+	return serializedData[blockRecordHeaderSize:end:end], nil
+}
+
+// checkRecordPrefix checks the framing shared by full and partial reads.
+func (s *blockStore) checkRecordPrefix(hash *chainhash.Hash, loc blockLocation, serializedData []byte) error {
 	// The network associated with the block must match the current active
 	// network, otherwise somebody probably put the block files for the
 	// wrong network in the directory.
@@ -650,19 +659,48 @@ func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte,
 		str := fmt.Sprintf("block data for block %s is for the "+
 			"wrong network - got %d, want %d", hash, serializedNet,
 			uint32(s.network))
-		return nil, makeDbErr(database.ErrDriverSpecific, str, nil)
+		return makeDbErr(database.ErrDriverSpecific, str, nil)
 	}
 
-	// The index and the length stored in the checksummed record must
+	// The index and the length stored in the record must
 	// agree on how many bytes are part of the serialized block.
 	payloadLen := byteOrder.Uint32(serializedData[4:blockRecordHeaderSize])
 	if payloadLen != loc.blockLen-blockRecordOverhead {
 		str := fmt.Sprintf("inconsistent block length for %s: got %d, want %d",
 			hash, payloadLen, loc.blockLen-blockRecordOverhead)
-		return nil, makeDbErr(database.ErrCorruption, str, nil)
+		return makeDbErr(database.ErrCorruption, str, nil)
 	}
-	end := n - crc32.Size
-	return serializedData[blockRecordHeaderSize:end:end], nil
+	return nil
+}
+
+// readCheckedRegion verifies the block identity for a bounds-checked
+// region. Fetch the header and the first transaction in a single read
+// when possible. For later transactions avoid loading the intervening
+// data, which can span most of the block.
+func (s *blockStore) readCheckedRegion(loc blockLocation, r *database.BlockRegion) ([]byte, error) {
+	if loc.blockLen < blockRecordOverhead+blockHdrSize {
+		return nil, makeDbErr(database.ErrCorruption, "block record has no complete header", nil)
+	}
+	end := r.Offset + r.Len
+	size := uint32(blockHdrSize)
+	if r.Offset <= blockHdrSize+wire.MaxVarIntPayload {
+		size = max(size, end)
+	}
+	data, err := s.readBlockData(loc.blockFileNum, loc.fileOffset, blockRecordHeaderSize+size)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkRecordPrefix(r.Hash, loc, data); err != nil {
+		return nil, err
+	}
+	payload := data[blockRecordHeaderSize:]
+	if err := checkBlockIdentity(r.Hash, payload); err != nil {
+		return nil, err
+	}
+	if end <= size {
+		return payload[r.Offset:end:end], nil
+	}
+	return s.readBlockRegion(loc, r.Offset, r.Len)
 }
 
 // readBlockRegion reads the specified amount of data at the provided offset for

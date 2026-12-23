@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -352,5 +353,121 @@ func TestRPCBranchStorageRetry(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, got)
 		require.Equal(t, change.want, s.chain.BestSnapshot().Hash)
+	}
+}
+
+type failNextViewDB struct {
+	database.DB
+	fail  atomic.Bool
+	cause error
+}
+
+func (db *failNextViewDB) View(fn func(database.Tx) error) error {
+	if db.fail.CompareAndSwap(true, false) {
+		return db.cause
+	}
+	return db.DB.View(fn)
+}
+
+// A local submission loads transaction inputs without passing through
+// the sync manager. Distinguish temporary errors from storage loss.
+func TestRPCTransactionStorageShutdown(t *testing.T) {
+	db := &failNextViewDB{DB: startupDB(t), cause: database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable UTXO"}}
+	cfg.RelayNonStd = true
+	s, _, wait := runStorageTestNode(t, db)
+	block := generateRestartBlocks(t, s, 1)
+	tx := wire.NewMsgTx(1)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *block.Transactions()[0].Hash()}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(1000, []byte{txscript.OP_TRUE}))
+	tx.AddTxOut(wire.NewTxOut(0, []byte{txscript.OP_RETURN}))
+	raw, err := messageToHex(tx)
+	require.NoError(t, err)
+	require.NoError(t, s.chain.FlushUtxoCache(blockchain.FlushRequired))
+	cmd := &btcjson.SendRawTransactionCmd{HexTx: raw}
+	db.fail.Store(true)
+	got, err := handleSendRawTransaction(s.rpcServer, cmd, nil)
+	require.Nil(t, got)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.False(t, db.fail.Load())
+	require.ErrorIs(t, wait(), db.cause)
+	require.True(t, s.txMemPool.IsEmpty())
+
+	// A second handler that was already queued must not submit once
+	// a terminal error has been reported.
+	db.fail.Store(true)
+	got, err = handleSendRawTransaction(s.rpcServer, cmd, nil)
+	require.Nil(t, got)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.True(t, db.fail.Load())
+}
+
+func TestRPCStorageFailureBeforeStop(t *testing.T) {
+	s := &rpcServer{storageFailed: make(chan struct{})}
+	s.recordStorageFailure(database.Error{ErrorCode: database.ErrDriverSpecific})
+	require.NoError(t, s.storageFailure())
+	s.recordStorageFailure(fmt.Errorf("disk full: %w", syscall.ENOSPC))
+	s.recordStorageFailure(syscall.EDQUOT)
+	err := s.changeBranch(nil, func(*chainhash.Hash) error {
+		t.Fatal("attempted another write after storage failure")
+		return nil
+	})
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.ErrorIs(t, s.waitForRequests(), syscall.ENOSPC)
+}
+
+func TestRPCPruneReadRetry(t *testing.T) {
+	db := &failNextViewDB{DB: startupDB(t), cause: database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary prune read failure"}}
+	cfg.Prune = 1536
+	s := startBranchServer(t, db)
+	db.fail.Store(true)
+	client := make(chan struct{})
+	close(client)
+	cancelled, err := handleGetBlockChainInfo(s.rpcServer, nil, client)
+	require.ErrorIs(t, err, ErrClientQuit)
+	require.Nil(t, cancelled)
+	require.True(t, db.fail.Load(), "cancelled status query opened a read transaction")
+	info, err := handleGetBlockChainInfo(s.rpcServer, nil, nil)
+	require.Nil(t, info)
+	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+	require.False(t, db.fail.Load())
+	info, err = handleGetBlockChainInfo(s.rpcServer, nil, nil)
+	require.NoError(t, err)
+	status := info.(*btcjson.GetBlockChainInfoResult)
+	require.True(t, status.Pruned)
+	require.Zero(t, status.PruneHeight)
+}
+
+func TestGetBlockInterruptedRead(t *testing.T) {
+	s, db := newRescanViewRPC(t, 2)
+	tip := s.cfg.Chain.BestSnapshot().Hash
+	for _, v := range []int{0, 1, 2} {
+		t.Run(fmt.Sprint(v), func(t *testing.T) {
+			cmd := btcjson.NewGetBlockCmd(tip.String(), &v)
+			s.quit = make(chan int)
+			// Stop inside FetchBlock, before any response encoding.
+			stop := make(chan struct{}, 1)
+			s.cfg.DB = &verifyReadDB{DB: db, onRead: func() { stop <- struct{}{} }}
+			got, err := handleGetBlock(s, cmd, stop)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			s.cfg.DB = db
+			client := make(chan struct{})
+			db.after = func() { close(client) }
+			got, err = handleGetBlock(s, cmd, client)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			db.after = func() { t.Fatal("opened another block read after client disconnect") }
+			got, err = handleGetBlock(s, cmd, client)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			db.after = func() { close(s.quit) }
+			got, err = handleGetBlock(s, cmd, nil)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			s.quit = make(chan int)
+			got, err = handleGetBlock(s, cmd, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+		})
 	}
 }

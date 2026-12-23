@@ -183,3 +183,29 @@ func TestBestSnapshotReattachedTip(t *testing.T) {
 	require.False(t, chain.IsBestSnapshot(tip), "same hash from an earlier publication")
 	require.False(t, chain.IsBestSnapshot(back))
 }
+
+func TestBlockSnapshotReadFailure(t *testing.T) {
+	chain, params := newSnapshotChain(t)
+	blocks, _ := buildOBTCBlocks(t, chain, 3)
+	db := chain.db
+	fail := errors.New("could not finish read transaction")
+	for _, want := range blocks {
+		for _, read := range []func() (*btcutil.Block, error){
+			func() (*btcutil.Block, error) { return chain.BlockByHeight(want.Height()) },
+			func() (*btcutil.Block, error) { return chain.BlockByHash(want.Hash()) },
+		} {
+			chain.db = failedUtxoRead{db, fail}
+			got, err := read()
+			require.ErrorIs(t, err, fail)
+			require.Nil(t, got)
+			chain.db = db
+			got, err = read()
+			require.NoError(t, err)
+			require.Equal(t, want.Hash(), got.Hash())
+			require.Equal(t, want.Height(), got.Height())
+		}
+	}
+	genesis, err := chain.BlockByHash(params.GenesisHash)
+	require.NoError(t, err)
+	require.Zero(t, genesis.Height())
+}

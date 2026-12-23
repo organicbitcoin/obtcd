@@ -225,3 +225,42 @@ func TestImportResumesStoredBlock(t *testing.T) {
 		require.Equal(t, *decodeBlockHex(t, block2Hex).Hash(), bi.chain.BestSnapshot().Hash)
 	}
 }
+
+func TestImportDetachedRecord(t *testing.T) {
+	addBlockTestConfig(t)
+	cfg.TxIndex, cfg.AddrIndex = true, true
+	db := importDB(t)
+	first := decodeBlockHex(t, block1Hex)
+	second := decodeBlockHex(t, block2Hex)
+	records := append(importFrame(importBytes(t, block1Hex)), importFrame(importBytes(t, block2Hex))...)
+	run := func() (*blockImporter, *importResults) {
+		t.Helper()
+		importer, err := newBlockImporter(db, bytes.NewReader(records))
+		require.NoError(t, err)
+		return importer, waitForImport(t, importer.Import())
+	}
+	bi, result := run()
+	require.NoError(t, result.err)
+	require.EqualValues(t, 2, result.blocksImported)
+	require.NoError(t, bi.chain.InvalidateBlock(second.Hash()))
+	require.NoError(t, bi.chain.FlushUtxoCache(blockchain.FlushRequired))
+	require.Equal(t, *first.Hash(), bi.chain.BestSnapshot().Hash)
+
+	// A repeated prefix is fine, but a stored and detached last block
+	// must not make a short import look like it reached the file tip.
+	bi, result = run()
+	require.ErrorContains(t, result.err, second.Hash().String())
+	require.Zero(t, result.blocksImported)
+	require.EqualValues(t, 2, result.blocksProcessed)
+	require.Equal(t, *first.Hash(), bi.chain.BestSnapshot().Hash)
+	snapshot, err := blockchain.BestSnapshotFromDB(db)
+	require.NoError(t, err)
+	require.Equal(t, first.Hash(), snapshot.UTXOStateHash)
+	require.NoError(t, bi.chain.ReconsiderBlock(second.Hash()))
+	require.NoError(t, bi.chain.FlushUtxoCache(blockchain.FlushRequired))
+	bi, result = run()
+	require.NoError(t, result.err)
+	require.Zero(t, result.blocksImported)
+	require.EqualValues(t, 2, result.blocksProcessed)
+	require.Equal(t, *second.Hash(), bi.chain.BestSnapshot().Hash)
+}

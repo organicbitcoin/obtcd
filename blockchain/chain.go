@@ -7,8 +7,11 @@ package blockchain
 
 import (
 	"container/list"
+	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -117,9 +120,17 @@ type BlockChain struct {
 	// fields in this struct below this point.
 	chainLock sync.RWMutex
 
+	// Committed views are retained only while connection notifications
+	// are in progress. Readers can distinguish a just-spent output from
+	// an unknown one until the mempool has processed the block.
+	notifyingViews map[*UtxoViewpoint]*blockNode
+
 	// pruneTarget is the size in bytes the database targets for when the node
 	// is pruned.
 	pruneTarget uint64
+	pruneHeight int32 // lowest block of the contiguous retained chain
+	pruneLookup sync.Mutex
+	pruneLoaded bool // guarded by pruneLookup
 
 	// These fields are related to the memory block index.  They both have
 	// their own locks, however they are often also protected by the chain
@@ -573,6 +584,8 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 	return detachNodes, attachNodes
 }
 
+var errPruneTip = errors.New("prune includes the new chain tip")
+
 // connectBlock handles connecting the passed node/block to the end of the main
 // (best) chain.
 //
@@ -586,7 +599,7 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
-	view *UtxoViewpoint, stxos []SpentTxOut) error {
+	view *UtxoViewpoint, stxos []SpentTxOut, pruneTarget uint64) error {
 
 	if view == nil {
 		return AssertError("connectBlock requires a staged UTXO view")
@@ -632,18 +645,29 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		curTotalTxns+numTxns, CalcPastMedianTime(node),
 	)
 
+	// Stage validity with the best state. A separate status write
+	// after publishing the tip could fail after notifying subscribers.
+	var updates branchUpdates
+	if status := b.index.NodeStatus(node); !status.KnownValid() {
+		updates = branchUpdates{node: status | statusValid}
+	}
+
 	// A prune may need to persist both the previously committed cache
 	// and this block's private view before dropping recovery data.
 	var flushed bool
-	err = b.db.Update(func(dbTx database.Tx) error {
-		// If the pruneTarget isn't 0, we should attempt to delete older blocks
-		// from the database.
-		if b.pruneTarget != 0 {
+	firstRetained := b.pruneHeight
+	commit := func(dbTx database.Tx) error {
+		if pruneTarget != 0 {
 			// When the total block size is under the prune target, prune blocks is
 			// a no-op and the deleted hashes are nil.
-			deletedHashes, err := dbTx.PruneBlocks(b.pruneTarget)
+			deletedHashes, err := dbTx.PruneBlocks(pruneTarget)
 			if err != nil {
 				return err
+			}
+			// A stored candidate can predate newer side blocks. A
+			// successful activation needs a readable tip on restart.
+			if slices.Contains(deletedHashes, node.hash) {
+				return errPruneTip
 			}
 
 			// Only attempt to delete if we have any deleted blocks.
@@ -659,10 +683,8 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 				//
 				// NOTE: the database will never be inconsistent here as the
 				// actual blocks are not deleted until the db.Update returns.
-				needsFlush, err := b.flushNeededAfterPrune(deletedHashes)
-				if err != nil {
-					return err
-				}
+				var needsFlush bool
+				needsFlush, firstRetained = b.pruneEffects(deletedHashes)
 				if needsFlush {
 					// Since the deleted hashes are past our last
 					// flush block, flush the utxo cache now.
@@ -696,6 +718,9 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		if err != nil {
 			return err
 		}
+		if err := updates.store(dbTx); err != nil {
+			return err
+		}
 
 		// Allow the index manager to call each of the currently active
 		// optional indexes with the block being connected so they can
@@ -708,11 +733,19 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		}
 
 		return nil
-	})
+	}
+	err = b.db.Update(commit)
+	if err == errPruneTip {
+		// The staged deletions rolled back before any index callback.
+		// Defer pruning until a later block, retaining all other errors.
+		pruneTarget = 0
+		err = b.db.Update(commit)
+	}
 	if err != nil {
 		return err
 	}
 
+	b.pruneHeight = firstRetained
 	if flushed {
 		b.utxoCache.finishFlush(state)
 	} else {
@@ -722,9 +755,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// The expiry index can reject a block during the database update.
 	// Publish validity only after all indexes have accepted it, before
 	// dropping the chain lock to notify subscribers.
-	if !b.index.NodeStatus(node).KnownValid() {
-		b.index.SetStatusFlags(node, statusValid)
-	}
+	updates.publish(b.index)
 
 	// This node is now the end of the best chain.
 	b.bestChain.SetTip(node)
@@ -742,6 +773,13 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// The caller would typically want to react with actions such as
 	// updating wallets.
 	func() {
+		if len(stxos) != 0 {
+			if b.notifyingViews == nil {
+				b.notifyingViews = make(map[*UtxoViewpoint]*blockNode)
+			}
+			b.notifyingViews[view] = node
+			defer delete(b.notifyingViews, view)
+		}
 		b.chainLock.Unlock()
 		defer b.chainLock.Lock()
 		b.sendNotification(NTBlockConnected, block)
@@ -752,12 +790,12 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	return b.utxoCache.flush(FlushIfNeeded, b.BestSnapshot())
 }
 
-// disconnectBlock handles disconnecting the passed node/block from the end of
-// the main (best) chain. The journal must be the one used by
+// disconnectBlock detaches the tip and publishes its previously loaded
+// parent. The journal must be the one used by
 // disconnectTransactions, including any recovered legacy output metadata.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
+func (b *BlockChain) disconnectBlock(node *blockNode, block, prevBlock *btcutil.Block,
 	view *UtxoViewpoint, stxos []SpentTxOut, updates branchUpdates) error {
 	// Make sure the node being disconnected is the end of the best chain.
 	if !node.hash.IsEqual(&b.bestChain.Tip().hash) {
@@ -765,20 +803,10 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block *btcutil.Block,
 			"block at the end of the main chain")
 	}
 
-	// Load the previous block since some details for it are needed below.
 	prevNode := node.parent
-	var prevBlock *btcutil.Block
-	err := b.db.View(func(dbTx database.Tx) error {
-		var err error
-		prevBlock, err = dbFetchBlockByNode(dbTx, prevNode)
-		return err
-	})
-	if err != nil {
-		return err
-	}
 
 	// Write any block status changes to DB before updating best state.
-	err = b.index.flushToDB()
+	err := b.index.flushToDB()
 	if err != nil {
 		return err
 	}
@@ -929,6 +957,20 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 	oldBest := tip
 	newBest := tip
 
+	// Each detach needs its parent's body to construct the next best
+	// state. All but the fork point are already in detachBlocks. Load
+	// the fork point before changing the tip, since a pruned node can
+	// have all the blocks to detach but no longer have their parent.
+	var forkBlock *btcutil.Block
+	if last := detachNodes.Back(); last != nil {
+		fork := last.Value.(*blockNode).parent
+		var err error
+		forkBlock, err = fetchBlockByNode(b.db, fork)
+		if err != nil {
+			return err
+		}
+	}
+
 	// Each successful step can drop the chain lock to notify subscribers.
 	// A callback may extend the active chain or invalidate the verified
 	// candidate. Check before using the next precomputed journal or view.
@@ -980,7 +1022,11 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 		if n == invalidate {
 			updates = b.branchStatuses(n, b.index.InactiveTips(b.bestChain), true)
 		}
-		err = b.disconnectBlock(n, block, view, stxos, updates)
+		parent := forkBlock
+		if i+1 < len(detachBlocks) {
+			parent = detachBlocks[i+1]
+		}
+		err = b.disconnectBlock(n, block, parent, view, stxos, updates)
 		if err != nil {
 			return err
 		}
@@ -1014,8 +1060,14 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 			return err
 		}
 
-		// Update the database and chain state.
-		if err := b.connectBlock(n, block, pending, stxos); err != nil {
+		// Defer pruning until the final attachment. Keep the fork
+		// point available if a later commit fails and avoid repeated
+		// block file scans while restoring stored candidates.
+		var pruneTarget uint64
+		if e.Next() == nil {
+			pruneTarget = b.pruneTarget
+		}
+		if err := b.connectBlock(n, block, pending, stxos, pruneTarget); err != nil {
 			return b.rejectReorg(e, err)
 		}
 
@@ -1093,12 +1145,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	view.SetBestHash(&tip.hash)
 	for e := detachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
-		var block *btcutil.Block
-		err := b.db.View(func(dbTx database.Tx) error {
-			var err error
-			block, err = dbFetchBlockByNode(dbTx, n)
-			return err
-		})
+		block, stxos, err := fetchBlockWithJournal(b.db, n)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1106,17 +1153,6 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		// Load all of the utxos referenced by the block that aren't
 		// already in the view.
 		err = view.fetchInputUtxos(b.utxoCache, block)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		// Load all of the spent txos for the block from the spend
-		// journal.
-		var stxos []SpentTxOut
-		err = b.db.View(func(dbTx database.Tx) error {
-			stxos, err = dbFetchSpendJournalEntry(dbTx, block)
-			return err
-		})
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1146,12 +1182,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	for e := attachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
 
-		var block *btcutil.Block
-		err := b.db.View(func(dbTx database.Tx) error {
-			var err error
-			block, err = dbFetchBlockByNode(dbTx, n)
-			return err
-		})
+		block, err := fetchBlockByNode(b.db, n)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1209,28 +1240,15 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 // proof of work.  In the typical case, the new block simply extends the main
 // chain.  However, it may also be extending (or creating) a side chain (fork)
 // which may or may not end up becoming the main chain depending on which fork
-// cumulatively has the most proof of work.  It returns whether or not the block
-// ended up on the main chain (either due to extending the main chain or causing
-// a reorganization to become the main chain).
+// cumulatively has the most proof of work.
 //
 // The flags modify the behavior of this function as follows:
 //   - BFFastAdd: Avoids several expensive transaction validation operations.
 //     This is useful when using checkpoints.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, flags BehaviorFlags) (bool, error) {
+func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, flags BehaviorFlags) error {
 	fastAdd := flags&BFFastAdd == BFFastAdd
-
-	flushIndexState := func() {
-		// Intentionally ignore errors writing updated node status to DB. If
-		// it fails to write, it's not the end of the world. If the block is
-		// valid, we flush in connectBlock and if the block is invalid, the
-		// worst that can happen is we revalidate the block after a restart.
-		if writeErr := b.index.flushToDB(); writeErr != nil {
-			log.Warnf("Error flushing block index changes to disk: %v",
-				writeErr)
-		}
-	}
 
 	// We are extending the main (best) chain with a new block.  This is the
 	// most common case.
@@ -1258,18 +1276,13 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 			err = b.checkConnectBlock(node, block, view, &stxos)
 		}
 		if err == nil {
-			err = b.connectBlock(node, block, view, stxos)
+			err = b.connectBlock(node, block, view, stxos, b.pruneTarget)
 		}
 		if _, invalid := err.(RuleError); invalid {
 			b.index.UnsetStatusFlags(node, statusValid)
 			b.index.SetStatusFlags(node, statusValidateFailed)
 		}
-		flushIndexState()
-		if err != nil {
-			return false, err
-		}
-
-		return true, nil
+		return b.flushBranchStatus(err)
 	}
 	if fastAdd {
 		log.Warnf("fastAdd set in the side chain case? %v\n",
@@ -1291,7 +1304,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 				node.hash, fork.height, fork.hash)
 		}
 
-		return false, nil
+		return nil
 	}
 
 	// We're extending (or creating) a side chain and the cumulative work
@@ -1310,19 +1323,12 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		// Invalidation of a still-inactive candidate does not itself
 		// restore the original tip. Select the best remaining branch.
 		if selectErr := b.activateBestBranch(b.index.InactiveTips(b.bestChain)); selectErr != nil {
-			return false, selectErr
+			return selectErr
 		}
 	}
 
-	// Either getReorganizeNodes or reorganizeChain could have made unsaved
-	// changes to the block index, so flush regardless of whether there was an
-	// error. The index would only be dirty if the block failed to connect, so
-	// we can ignore any errors writing.
-	if writeErr := b.index.flushToDB(); writeErr != nil {
-		log.Warnf("Error flushing block index changes to disk: %v", writeErr)
-	}
-
-	return err == nil, err
+	// Either step can change the block index, even on failure.
+	return b.flushBranchStatus(err)
 }
 
 // isCurrent returns whether or not the chain believes it is current.  Several
@@ -1361,6 +1367,55 @@ func (b *BlockChain) IsCurrent() bool {
 	defer b.chainLock.RUnlock()
 
 	return b.isCurrent()
+}
+
+// ChainInfo describes a single tip and the deployment states for its
+// successor. Best is shared and immutable. WorkSum is a private copy.
+type ChainInfo struct {
+	Best        *BestState
+	WorkSum     *big.Int
+	Deployments [chaincfg.DefinedDeployments]ThresholdState
+	Pruned      bool
+	PruneHeight int32
+}
+
+// ChainInfo returns a consistent snapshot even when the best branch
+// changes at a deployment boundary.
+func (b *BlockChain) ChainInfo() (*ChainInfo, error) {
+	return b.ChainInfoWithCancel(nil)
+}
+
+// ChainInfoWithCancel lets a caller stop the initial scan of retained
+// block data. The optional cancelled callback must be nonblocking and
+// must not call back into the chain or database.
+func (b *BlockChain) ChainInfoWithCancel(cancelled func() bool) (*ChainInfo, error) {
+	if cancelled != nil && cancelled() {
+		return nil, ErrInterruptRequested
+	}
+	if b.pruneTarget != 0 {
+		if err := b.loadPruneHeight(cancelled); err != nil {
+			return nil, err
+		}
+	}
+	b.chainLock.Lock()
+	defer b.chainLock.Unlock()
+
+	if cancelled != nil && cancelled() {
+		return nil, ErrInterruptRequested
+	}
+	tip := b.bestChain.Tip()
+	info := &ChainInfo{
+		Best: b.BestSnapshot(), WorkSum: new(big.Int).Set(tip.workSum),
+		Pruned: b.pruneTarget != 0, PruneHeight: b.pruneHeight,
+	}
+	for id := range info.Deployments {
+		state, err := b.deploymentState(tip, uint32(id))
+		if err != nil {
+			return nil, err
+		}
+		info.Deployments[id] = state
+	}
+	return info, nil
 }
 
 // BestSnapshot returns information about the current best chain block and

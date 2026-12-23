@@ -139,7 +139,9 @@ jobs:
         run: |
           make check-chain-recovery GOTEST='go test -json' |
             python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
-              --require TestNodeRefundHistoryRestart
+              --require TestNodeRefundHistoryRestart --require TestFullBlocks/reorg-1088 \
+              --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
+              --require TestNodeRefundHistoryRestart/rounds-70
 
   test-obtc:
     name: OBTC Integration Tests
@@ -245,7 +247,7 @@ jobs:
 
       - name: Run rpctest integration
         shell: bash
-        run: python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness --require TestRPCNodeStop
+        run: python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop --require TestWalletSyncSnapshot/growth --require TestWalletSyncSnapshot/empty_extension
 
       - name: Run rpctest with the race detector in the tests and nodes
         run: make unit-rpctest-race
@@ -305,7 +307,7 @@ jobs:
           cd cmd/btcctl
           go build
 
-      - name: Test native storage, indexes, sync, node recovery and offline tools
+      - name: Run default tests in all modules on Linux and macOS and native node suites on Windows
         shell: bash
         run: bash scripts/check_native_storage.sh
 

@@ -218,7 +218,8 @@ type Tx interface {
 	// StoreBlock stores the provided block into the database.  There are no
 	// checks to ensure the block connects to a previous block, contains
 	// double spends, or any additional functionality such as transaction
-	// indexing.  It simply stores the block in the database.
+	// indexing. After a successful call, the caller may reuse the input
+	// buffer supplied to btcutil.NewBlockFromBytes for the next block.
 	//
 	// The interface contract guarantees at least the following errors will
 	// be returned (other implementation-specific errors are possible):

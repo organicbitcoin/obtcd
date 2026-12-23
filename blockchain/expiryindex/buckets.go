@@ -163,6 +163,20 @@ func dbGetIndexVersion(dbTx database.Tx) (uint16, error) {
 	return version, nil
 }
 
+// A downgrade cannot assume the layout or reset rules of a future
+// schema. Leave it intact for a compatible node to reopen.
+func checkedIndexVersion(tx database.Tx) (uint16, error) {
+	version, err := dbGetIndexVersion(tx)
+	if err != nil {
+		return 0, err
+	}
+	if version > CurrentIndexVersion {
+		return 0, fmt.Errorf("expiry index version %d is newer than supported version %d, use a compatible node",
+			version, CurrentIndexVersion)
+	}
+	return version, nil
+}
+
 type persistedIndexStats struct {
 	totalUTXOs      uint64
 	totalExpiryKeys uint64

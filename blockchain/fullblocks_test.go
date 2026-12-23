@@ -131,10 +131,19 @@ func TestFullBlocks(t *testing.T) {
 	// Each expected disconnect must actually be observed. Otherwise an
 	// absent notification could make all of the UTXO checks pass silently.
 	pending := make(map[chainhash.Hash][]fullblocktests.BlockDisconnectExpectUTXO)
+	type reorg struct{ detached, attached int }
+	var switches []reorg
 	chain.Subscribe(func(n *blockchain.Notification) {
+		if n.Type == blockchain.NTBlockConnected && len(switches) != 0 {
+			switches[len(switches)-1].attached++
+		}
 		if n.Type != blockchain.NTBlockDisconnected {
 			return
 		}
+		if len(switches) == 0 || switches[len(switches)-1].attached != 0 {
+			switches = append(switches, reorg{})
+		}
+		switches[len(switches)-1].detached++
 		block, ok := n.Data.(*btcutil.Block)
 		if !ok {
 			t.Errorf("expected a disconnected block, got %T", n.Data)
@@ -319,5 +328,15 @@ func TestFullBlocks(t *testing.T) {
 	}
 	for hash, checks := range pending {
 		t.Errorf("missing disconnect of %s required for %d UTXO checks", hash, len(checks))
+	}
+	if largeReorg {
+		t.Run("reorg-1088", func(t *testing.T) {
+			// The longer fork wins by one block, then the original
+			// branch catches up and wins by one in the other direction.
+			n := len(switches)
+			if n < 2 || switches[n-2] != (reorg{1088, 1089}) || switches[n-1] != (reorg{1089, 1090}) {
+				t.Fatalf("unexpected detach and attach counts: %+v", switches)
+			}
+		})
 	}
 }

@@ -5,7 +5,9 @@
 package blockchain
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -378,11 +380,21 @@ func (view *UtxoViewpoint) stageBlock(cache *utxoCache, block *btcutil.Block, st
 	return view.connectTransactions(block, stxos)
 }
 
-// connectTransactions replays an already committed block during recovery.
-func (s *utxoCache) connectTransactions(block *btcutil.Block, stxos *[]SpentTxOut) error {
+// replayBlock compares the inputs in the recovered UTXO view against the
+// rollback data before publishing any changes or advancing the checkpoint.
+func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut) error {
 	view := NewUtxoViewpoint()
-	if err := view.stageBlock(s, block, stxos); err != nil {
+	spent := make([]SpentTxOut, 0, len(journal))
+	if err := view.stageBlock(s, block, &spent); err != nil {
 		return err
+	}
+	if !slices.EqualFunc(spent, journal, func(input, stored SpentTxOut) bool {
+		// A zero height marks legacy records without origin metadata.
+		return input.Amount == stored.Amount && bytes.Equal(input.PkScript, stored.PkScript) &&
+			(stored.Height == 0 || (input.Height == stored.Height && input.IsCoinBase == stored.IsCoinBase))
+	}) {
+		return corruptBlockIndex("spend journal disagrees with UTXO replay at block %s (height %d)",
+			block.Hash(), block.Height())
 	}
 	s.applyBlockView(block, view)
 	return nil
@@ -429,6 +441,13 @@ func (s *utxoCache) applyEntry(op wire.OutPoint, entry *UtxoEntry, overwrite boo
 // later write or the database commit itself can still fail. The caller
 // must invoke finishFlush only after the enclosing transaction commits.
 func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
+	return s.writeCacheInterruptible(dbTx, bestState, nil)
+}
+
+func (s *utxoCache) writeCacheInterruptible(dbTx database.Tx, bestState *BestState, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
 	// Update commits and flushes the cache to the database.
 	// NOTE: The database has its own cache which gets atomically written
 	// to leveldb.
@@ -438,6 +457,9 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 	}
 	for i := range s.cachedEntries.maps {
 		for outpoint, entry := range s.cachedEntries.maps[i] {
+			if interrupt != nil && interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
 			switch {
 			// A cached miss has no corresponding row to delete.
 			case entry == nil || !entry.isModified():
@@ -456,7 +478,22 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 			}
 		}
 	}
-	return dbPutUtxoStateConsistency(dbTx, &bestState.Hash)
+	return putRecoveryPoint(dbTx, &bestState.Hash, interrupt)
+}
+
+// A shutdown while staging the marker can still roll back the enclosing
+// transaction. Once committed, the cache must acknowledge that checkpoint.
+func putRecoveryPoint(tx database.Tx, hash *chainhash.Hash, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
+	if err := dbPutUtxoStateConsistency(tx, hash); err != nil {
+		return err
+	}
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
+	return nil
 }
 
 func (s *utxoCache) finishFlush(bestState *BestState) {
@@ -470,6 +507,15 @@ func (s *utxoCache) finishFlush(bestState *BestState) {
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (s *utxoCache) flush(mode FlushMode, bestState *BestState) error {
+	return s.flushInterruptible(mode, bestState, nil)
+}
+
+// Only startup replay supplies an interrupt. The running node's required
+// shutdown flush must still finish after its stop signal has been sent.
+func (s *utxoCache) flushInterruptible(mode FlushMode, bestState *BestState, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
 	var threshold uint64
 	switch mode {
 	case FlushRequired:
@@ -499,7 +545,7 @@ func (s *utxoCache) flush(mode FlushMode, bestState *BestState) error {
 			"this can take up to several minutes...", totalMiB, s.cachedEntries.length())
 
 		if err := s.db.Update(func(tx database.Tx) error {
-			return s.writeCache(tx, bestState)
+			return s.writeCacheInterruptible(tx, bestState, interrupt)
 		}); err != nil {
 			return err
 		}
@@ -520,6 +566,62 @@ func (b *BlockChain) FlushUtxoCache(mode FlushMode) error {
 	return b.utxoCache.flush(mode, b.BestSnapshot())
 }
 
+// checkUtxoTip verifies only the outpoints touched by the checkpoint
+// block. A restored tip marker can be newer than the accompanying table.
+// Applying spends in order also covers outputs spent in the same block.
+func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) error {
+	bucket, err := dbUtxoBucket(tx)
+	if err != nil {
+		return err
+	}
+	if tip.height == 0 {
+		// The genesis coinbase is never entered in the UTXO set.
+		if bucket.Cursor().First() {
+			return corruptBlockIndex("nonempty UTXO table at genesis checkpoint %s", tip.hash)
+		}
+		return nil
+	}
+	block, err := dbFetchBlockByNode(tx, tip)
+	if err != nil {
+		return err
+	}
+	view := NewUtxoViewpoint()
+	for i, transaction := range block.Transactions() {
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
+		if i > 0 {
+			for _, in := range transaction.MsgTx().TxIn {
+				view.entries[in.PreviousOutPoint] = nil
+			}
+		}
+		// Include unspendable outputs in the absence checks, then let
+		// the normal view logic populate all spendable outputs.
+		for n := range transaction.MsgTx().TxOut {
+			view.entries[wire.OutPoint{Hash: *transaction.Hash(), Index: uint32(n)}] = nil
+		}
+		view.AddTxOuts(transaction, tip.height)
+	}
+	for op, want := range view.entries {
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
+		got, err := dbFetchUtxoEntry(tx, bucket, op)
+		if err != nil {
+			return err
+		}
+		if got == nil && want == nil {
+			continue
+		}
+		if got == nil || want == nil || got.Amount() != want.Amount() ||
+			got.BlockHeight() != want.BlockHeight() || got.IsCoinBase() != want.IsCoinBase() ||
+			!bytes.Equal(got.PkScript(), want.PkScript()) {
+			return corruptBlockIndex("UTXO %s disagrees with checkpoint block %s at height %d", op, tip.hash, tip.height)
+		}
+	}
+	return nil
+}
+
 // InitConsistentState checks the consistency status of the utxo state and
 // replays blocks if it lags behind the best state of the blockchain.
 //
@@ -536,17 +638,32 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	var statusBytes []byte
 	if err := s.db.View(func(dbTx database.Tx) error {
 		statusBytes = dbFetchUtxoStateConsistency(dbTx)
+		if bytes.Equal(statusBytes, tip.hash[:]) {
+			return checkUtxoTip(dbTx, tip, interrupt)
+		}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("read UTXO recovery point: %w", err)
 	}
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
 
-	// If no status was found, the database is old and didn't have a cached utxo
-	// state yet. In that case, we set the status to the best state and write
-	// this to the database.
+	// Older databases predate caching. A missing marker can also be the
+	// result of a partial restore. Verify the tip in the writer before
+	// labeling this UTXO table as current.
 	if statusBytes == nil {
 		err := s.db.Update(func(dbTx database.Tx) error {
-			return dbPutUtxoStateConsistency(dbTx, &tip.hash)
+			if interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
+			if dbFetchUtxoStateConsistency(dbTx) != nil {
+				return fmt.Errorf("UTXO recovery point changed during startup")
+			}
+			if err := checkUtxoTip(dbTx, tip, interrupt); err != nil {
+				return err
+			}
+			return putRecoveryPoint(dbTx, &tip.hash, interrupt)
 		})
 		if err != nil {
 			return err
@@ -594,6 +711,16 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			"hash that is not in best chain: %v", statusHash))
 	}
 
+	// A marker can name a valid ancestor while the table belongs to
+	// another height. Check the starting block before skipping over it.
+	// Pruning flushes before removing a checkpoint block.
+	err = s.db.View(func(tx database.Tx) error {
+		return checkUtxoTip(tx, lastFlushNode, interrupt)
+	})
+	if err != nil {
+		return fmt.Errorf("verify UTXO recovery point: %w", err)
+	}
+
 	// Pruning must retain the blocks needed to replay from the persisted
 	// checkpoint. Only a successful flush during or after replay can move
 	// this horizon forward, even if the entire replay fits in memory.
@@ -614,12 +741,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return AssertError("missing active chain block during UTXO recovery")
 		}
 
-		var block *btcutil.Block
-		err := s.db.View(func(dbTx database.Tx) error {
-			var err error
-			block, err = dbFetchBlockByNode(dbTx, node)
-			return err
-		})
+		block, journal, err := fetchBlockWithJournal(s.db, node)
 		if err != nil {
 			return err
 		}
@@ -627,14 +749,14 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return ErrInterruptRequested
 		}
 
-		err = b.utxoCache.connectTransactions(block, nil)
+		err = s.replayBlock(block, journal)
 		if err != nil {
 			return err
 		}
 
 		// Flush the utxo cache if needed.  This will in turn update the
 		// consistent state to this block.
-		err = s.flush(FlushIfNeeded, &BestState{Hash: node.hash, Height: node.height})
+		err = s.flushInterruptible(FlushIfNeeded, &BestState{Hash: node.hash, Height: node.height}, interrupt)
 		if err != nil {
 			return err
 		}
@@ -651,52 +773,32 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	// from disk must see these entries and the correct flush marker together.
 	// Clean startup returns above without an extra flush.
 	if b.indexManager != nil && chaincfg.IsOBTC(b.chainParams) {
-		return b.FlushUtxoCache(FlushRequired)
+		b.chainLock.Lock()
+		defer b.chainLock.Unlock()
+		return s.flushInterruptible(FlushRequired, b.BestSnapshot(), interrupt)
 	}
 
 	return nil
 }
 
-// flushNeededAfterPrune returns true if the utxo cache needs to be flushed after a prune
-// of the block storage.  In the case of an unexpected shutdown, the utxo cache needs
-// to be reconstructed from where the utxo cache was last flushed.  In order for the
-// utxo cache to be reconstructed, we always need to have the blocks since the utxo cache
-// flush last happened.
-//
-// With a checkpoint at height 100, pruning through height 98 needs no
-// flush. Pruning height 100 or above requires a new checkpoint.
-func (b *BlockChain) flushNeededAfterPrune(deletedBlockHashes []chainhash.Hash) (bool, error) {
-	node := b.index.LookupNode(&b.utxoCache.lastFlushHash)
-	if node == nil {
-		// If we couldn't find the node where we last flushed at, have the utxo cache
-		// flush to be safe and that will set the last flush hash again.
-		//
-		// This realistically should never happen as nodes are never deleted from
-		// the block index.  This happening likely means that there's a hardware
-		// error which is something we can't recover from.  The best that we can
-		// do here is to just force a flush and hope that the newly set
-		// lastFlushHash doesn't error.
-		return true, nil
-	}
-
-	lastFlushHeight := node.Height()
-
-	// Loop through all the block hashes and find out what the highest block height
-	// among the deleted hashes is.
-	highestDeletedHeight := int32(-1)
-	for _, deletedBlockHash := range deletedBlockHashes {
-		node := b.index.LookupNode(&deletedBlockHash)
+// pruneEffects computes the checkpoint requirement and the new lower
+// bound for contiguous active-chain data. Only publish the height after
+// commit. A tall side branch must not raise the active prune height.
+func (b *BlockChain) pruneEffects(deleted []chainhash.Hash) (flush bool, first int32) {
+	last := b.index.LookupNode(&b.utxoCache.lastFlushHash)
+	flush = last == nil
+	first = b.pruneHeight
+	for i := range deleted {
+		node := b.index.LookupNode(&deleted[i])
 		if node == nil {
-			// If we couldn't find this node, just skip it and try the next
-			// deleted hash.  This might be a corruption in the database
-			// but there's nothing we can do here to address it except for
-			// moving onto the next block.
 			continue
 		}
-		if node.height > highestDeletedHeight {
-			highestDeletedHeight = node.height
+		if !flush && node.height >= last.height {
+			flush = true
+		}
+		if node.height >= first && b.bestChain.Contains(node) {
+			first = node.height + 1
 		}
 	}
-
-	return highestDeletedHeight >= lastFlushHeight, nil
+	return flush, first
 }

@@ -5,6 +5,7 @@
 package indexers
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 )
 
 var (
@@ -101,6 +103,75 @@ type indexTipChecker interface {
 	CheckIndexTip(database.Tx, chainhash.Hash, int32) error
 }
 
+// Share one decoded block across indexes resuming at the same tip. A
+// previously disabled index may still be catching up at another height.
+// The cache lives only for the duration of a single read transaction.
+type resumeView struct {
+	database.Tx
+	interrupt <-chan struct{}
+	block     *btcutil.Block
+	locs      []wire.TxLoc
+	spent     []blockchain.SpentTxOut
+}
+
+func (v *resumeView) blockAt(hash *chainhash.Hash) (*btcutil.Block, []wire.TxLoc, error) {
+	if v.block != nil && *v.block.Hash() == *hash {
+		return v.block, v.locs, nil
+	}
+	raw, err := v.FetchBlock(hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	if interruptRequested(v.interrupt) {
+		return nil, nil, errInterruptRequested
+	}
+	var block wire.MsgBlock
+	reader := bytes.NewBuffer(raw)
+	locs, err := block.DeserializeTxLoc(reader)
+	if err != nil || len(locs) == 0 || reader.Len() != 0 || block.BlockHash() != *hash {
+		return nil, nil, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid index tip block %s", hash), Err: err}
+	}
+	v.block, v.locs, v.spent = btcutil.NewBlock(&block), locs, nil
+	return v.block, locs, nil
+}
+
+// Address and filter indexes need the same scripts from the spend
+// journal. Only reuse them while the corresponding block is cached.
+func (v *resumeView) blockInputs() ([]blockchain.SpentTxOut, error) {
+	if v.spent == nil {
+		spent, err := blockchain.FetchSpendJournalInTx(v, v.block)
+		if err != nil {
+			return nil, err
+		}
+		v.spent = spent
+	}
+	return v.spent, nil
+}
+
+// Indexes without a private tip can still verify the records needed to
+// resume at the manager's tip. Do this once after offline rollbacks,
+// including when no further blocks need indexing.
+type resumePointChecker interface {
+	checkResumePoint(*resumeView, *chainhash.Hash) error
+}
+
+func dbCheckIndexerTip(tx database.Tx, indexer Indexer, hash *chainhash.Hash, height int32) error {
+	if checker, ok := indexer.(indexTipChecker); ok {
+		return checker.CheckIndexTip(tx, *hash, height)
+	}
+	return nil
+}
+
+// Check the updated private state before publishing the manager tip. A
+// failed read rolls back both the index entries and their progress marker.
+func dbCommitIndexerTip(tx database.Tx, indexer Indexer, hash *chainhash.Hash, height int32) error {
+	if err := dbCheckIndexerTip(tx, indexer, hash, height); err != nil {
+		return err
+	}
+	return dbPutIndexerTip(tx, indexer.Key(), hash, height)
+}
+
 // dbIndexConnectBlock adds all of the index entries associated with the
 // given block using the provided indexer and updates the tip of the indexer
 // accordingly.  An error will be returned if the current tip for the indexer is
@@ -125,10 +196,8 @@ func dbIndexConnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Block
 			curTipHash, block.Hash()))
 	}
 
-	if checker, ok := indexer.(indexTipChecker); ok {
-		if err := checker.CheckIndexTip(dbTx, *curTipHash, height); err != nil {
-			return err
-		}
+	if err := dbCheckIndexerTip(dbTx, indexer, curTipHash, height); err != nil {
+		return err
 	}
 
 	// Notify the indexer with the connected block so it can index it.
@@ -137,7 +206,7 @@ func dbIndexConnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Block
 	}
 
 	// Update the current index tip.
-	return dbPutIndexerTip(dbTx, idxKey, block.Hash(), block.Height())
+	return dbCommitIndexerTip(dbTx, indexer, block.Hash(), block.Height())
 }
 
 // dbIndexDisconnectBlock removes all of the index entries associated with the
@@ -164,10 +233,8 @@ func dbIndexDisconnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Bl
 			curTipHash, block.Hash()))
 	}
 
-	if checker, ok := indexer.(indexTipChecker); ok {
-		if err := checker.CheckIndexTip(dbTx, *curTipHash, height); err != nil {
-			return err
-		}
+	if err := dbCheckIndexerTip(dbTx, indexer, curTipHash, height); err != nil {
+		return err
 	}
 
 	// Notify the indexer with the disconnected block so it can remove all
@@ -178,7 +245,7 @@ func dbIndexDisconnectBlock(dbTx database.Tx, indexer Indexer, block *btcutil.Bl
 
 	// Update the current index tip.
 	prevHash := &block.MsgBlock().Header.PrevBlock
-	return dbPutIndexerTip(dbTx, idxKey, prevHash, block.Height()-1)
+	return dbCommitIndexerTip(dbTx, indexer, prevHash, block.Height()-1)
 }
 
 // Manager defines an index manager that manages multiple optional indexes and
@@ -300,9 +367,26 @@ func checkTipHeight(chain *blockchain.BlockChain, indexer Indexer, hash *chainha
 	}
 }
 
+// initUpdate honors shutdown both before waiting for a write transaction
+// and after acquiring it. Once a block update starts, allow it to finish so
+// the next startup can resume from that block.
+func (m *Manager) initUpdate(interrupt <-chan struct{}, update func(database.Tx) error) error {
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+	return m.db.Update(func(tx database.Tx) error {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
+		return update(tx)
+	})
+}
+
 // syncIndexerTip updates the manager bookkeeping for an index that reports an
 // authoritative tip after performing its own initialization.
-func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer) error {
+func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer,
+	interrupt <-chan struct{}) error {
+
 	tipSource, ok := indexer.(TipSource)
 	if !ok {
 		return nil
@@ -320,8 +404,8 @@ func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer) 
 		return err
 	}
 
-	err = m.db.Update(func(dbTx database.Tx) error {
-		return dbPutIndexerTip(dbTx, indexer.Key(), hash, height)
+	err = m.initUpdate(interrupt, func(dbTx database.Tx) error {
+		return dbCommitIndexerTip(dbTx, indexer, hash, height)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to synchronize %s tip: %w",
@@ -363,7 +447,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	}
 
 	// Create the initial state for the indexes as needed.
-	err := m.db.Update(func(dbTx database.Tx) error {
+	err := m.initUpdate(interrupt, func(dbTx database.Tx) error {
 		// Create the bucket for the current tips as needed.
 		meta := dbTx.Metadata()
 		_, err := meta.CreateBucketIfNotExists(indexTipsBucketName)
@@ -392,7 +476,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		// Some indexes can initialize from a current-state snapshot instead
 		// of replaying every historical block.  Keep the manager's tip in
 		// sync with the authoritative tip produced by that initialization.
-		if err := m.syncIndexerTip(chain, indexer); err != nil {
+		if err := m.syncIndexerTip(chain, indexer, interrupt); err != nil {
 			return err
 		}
 	}
@@ -445,7 +529,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 
 			// With the block and stxo set for that block retrieved,
 			// we can now update the index itself.
-			err = m.db.Update(func(dbTx database.Tx) error {
+			err = m.initUpdate(interrupt, func(dbTx database.Tx) error {
 				// Remove all of the index entries associated
 				// with the block and update the indexer tip.
 				err = dbIndexDisconnectBlock(
@@ -496,11 +580,20 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	lowestHeight := bestHeight
 	indexerHeights := make([]int32, len(m.enabledIndexes))
 	err = m.db.View(func(dbTx database.Tx) error {
+		view := &resumeView{Tx: dbTx, interrupt: interrupt}
 		for i, indexer := range m.enabledIndexes {
+			if interruptRequested(interrupt) {
+				return errInterruptRequested
+			}
 			idxKey := indexer.Key()
 			hash, height, err := dbFetchIndexerTip(dbTx, idxKey)
 			if err != nil {
 				return err
+			}
+			if checker, ok := indexer.(resumePointChecker); ok && height >= 0 {
+				if err := checker.checkResumePoint(view, hash); err != nil {
+					return err
+				}
 			}
 
 			log.Debugf("Current %s tip (height %d, hash %v)",
@@ -514,6 +607,10 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	})
 	if err != nil {
 		return err
+	}
+
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
 	}
 
 	// Nothing to index if all of the indexes are caught up.
@@ -562,7 +659,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 				}
 			}
 
-			err := m.db.Update(func(dbTx database.Tx) error {
+			err := m.initUpdate(interrupt, func(dbTx database.Tx) error {
 				return dbIndexConnectBlock(
 					dbTx, indexer, block, spentTxos,
 				)
@@ -623,9 +720,10 @@ func (m *Manager) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 func (m *Manager) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxo []blockchain.SpentTxOut) error {
 
-	// Call each of the currently active optional indexes with the block
-	// being disconnected so they can update accordingly.
-	for _, index := range m.enabledIndexes {
+	// Undo in reverse dependency order as in offline recovery. The
+	// address index must see the transaction index's block ID until
+	// the address rows have been checked and removed.
+	for _, index := range slices.Backward(m.enabledIndexes) {
 		err := dbIndexDisconnectBlock(dbTx, index, block, stxo)
 		if err != nil {
 			return err

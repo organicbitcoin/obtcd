@@ -266,10 +266,17 @@ func (g GetBlockChainInfoResult) MarshalJSON() ([]byte, error) {
 	case g.SoftForks != nil && g.SoftForks.SoftForks != nil:
 		forks = g.SoftForks.SoftForks
 	}
+	// A zero height distinguishes a pruning node that still has
+	// every block from a reply without pruning information.
+	var first *int32
+	if g.Pruned || g.PruneHeight != 0 {
+		first = &g.PruneHeight
+	}
 	return json.Marshal(struct {
 		info
-		Forks any `json:"softforks,omitempty"`
-	}{info(g), forks})
+		Forks       any    `json:"softforks,omitempty"`
+		PruneHeight *int32 `json:"pruneheight,omitempty"`
+	}{info(g), forks, first})
 }
 
 // UnmarshalJSON disambiguates the two embedded fields named softforks.

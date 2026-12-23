@@ -9,8 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -70,26 +68,4 @@ func TestHTTPWalletPath(t *testing.T) {
 	require.NoError(t, err)
 	checkHTTPHeight(t, strings.TrimPrefix(srv.URL, "http://")+"/wallet/alpha%2Fbeta?node=2")
 	checkHTTPHeight(t, port+"/wallet/alpha%2Fbeta?node=2")
-}
-
-func TestHTTPUnixSocket(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("requires a Unix domain socket")
-	}
-	path := filepath.Join(t.TempDir(), "rpc.sock")
-	ln, err := net.Listen("unix", path)
-	require.NoError(t, err)
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != "unix" {
-			t.Errorf("unexpected host %s", r.Host)
-		}
-		_, _ = io.WriteString(w, `{"id":1,"result":42}`)
-	})}
-	done := make(chan error, 1)
-	go func() { done <- server.Serve(ln) }()
-	t.Cleanup(func() {
-		require.NoError(t, server.Close())
-		require.ErrorIs(t, awaitRPC(t, done), http.ErrServerClosed)
-	})
-	checkHTTPHeight(t, "unix://"+path)
 }

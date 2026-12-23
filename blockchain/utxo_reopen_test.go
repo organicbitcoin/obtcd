@@ -229,7 +229,8 @@ func TestUtxoCacheReplayResumesFromPartialFlush(t *testing.T) {
 	retry := &replayBlockDB{DB: chain.db}
 	chain.utxoCache = newUtxoCache(retry, 1<<20)
 	require.NoError(t, chain.InitConsistentState(tip, nil))
-	require.Equal(t, len(blocks)-6, retry.reads)
+	// Check the height 6 anchor and replay only the following blocks.
+	require.Equal(t, 1+len(blocks)-6, retry.reads)
 	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
 	require.NoError(t, assertConsistencyState(chain, &tip.hash))
 	require.NoError(t, assertNbEntriesOnDisk(chain, len(blocks)))
@@ -309,4 +310,162 @@ func TestExpirySnapshotUsesOneReadView(t *testing.T) {
 			require.Equal(t, *blocks[7].Hash(), hash)
 		}
 	}
+}
+
+type stopRecoveryDB struct {
+	database.DB
+	stop    chan struct{}
+	onWrite bool
+}
+
+func (db stopRecoveryDB) View(fn func(database.Tx) error) error {
+	err := db.DB.View(fn)
+	if !db.onWrite {
+		close(db.stop)
+	}
+	return err
+}
+func (db stopRecoveryDB) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		if db.onWrite {
+			close(db.stop)
+		}
+		return fn(tx)
+	})
+}
+
+func TestUtxoRecoveryMarkerInterrupt(t *testing.T) {
+	for _, stage := range []string{"read existing", "read missing", "waiting for writer"} {
+		t.Run(stage, func(t *testing.T) {
+			db := syntheticUTXODatabase(t, 0)
+			tip := &blockNode{hash: chainhash.Hash{0x72}}
+			var want []byte
+			if stage == "read existing" {
+				want = tip.hash[:]
+				require.NoError(t, db.Update(func(tx database.Tx) error { return dbPutUtxoStateConsistency(tx, &tip.hash) }))
+			}
+			stop := make(chan struct{})
+			cache := newUtxoCache(stopRecoveryDB{db, stop, stage == "waiting for writer"}, 1<<20)
+			chain := &BlockChain{utxoCache: cache}
+			err := chain.InitConsistentState(tip, stop)
+			require.ErrorIs(t, err, ErrInterruptRequested)
+			require.Zero(t, cache.lastFlushHash)
+			require.Zero(t, cache.lastFlushTime)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.Equal(t, want, dbFetchUtxoStateConsistency(tx))
+				return nil
+			}))
+			cache.db = db
+			require.NoError(t, chain.InitConsistentState(tip, nil))
+			require.Equal(t, tip.hash, cache.lastFlushHash)
+			require.NotZero(t, cache.lastFlushTime)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.Equal(t, tip.hash[:], dbFetchUtxoStateConsistency(tx))
+				return nil
+			}))
+		})
+	}
+}
+
+func TestRecoveryCheckpointAnchor(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	prefix := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 2, 1)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	base := prefix[1]
+	extra := branchBlocks(t, chain, base, 3, 2)
+	tip := chain.bestChain.Tip()
+	require.NoError(t, assertConsistencyState(chain, base.Hash()))
+	set := func(block *btcutil.Block) {
+		t.Helper()
+		require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+			return dbPutUtxoStateConsistency(tx, block.Hash())
+		}))
+	}
+	// The height 3 hash is on the right branch, but the table was
+	// restored from height 2. Replaying only 4 and 5 would omit 3.
+	set(extra[0])
+	chain.utxoCache = newUtxoCache(chain.db, 1<<20)
+	chain.utxoCache.maxTotalMemoryUsage = 1
+	err := chain.InitConsistentState(tip, nil)
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, extra[0].Hash().String())
+	require.Zero(t, chain.utxoCache.lastFlushHash)
+	require.NoError(t, assertConsistencyState(chain, extra[0].Hash()))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 2))
+	set(base)
+	require.NoError(t, chain.InitConsistentState(tip, nil))
+	require.NoError(t, assertConsistencyState(chain, &tip.hash))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 5))
+}
+
+func TestCheckpointSnapshotTip(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	blocks := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 3, 1)
+	tip := blocks[2]
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	reward := tip.Transactions()[0]
+	op := wire.OutPoint{Hash: *reward.Hash()}
+	edit := func(restore bool) {
+		t.Helper()
+		require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+			bucket, err := dbUtxoBucket(tx)
+			if err != nil {
+				return err
+			}
+			if !restore {
+				return dbDeleteUtxoEntry(bucket, op)
+			}
+			return dbPutUtxoEntry(bucket, op, NewUtxoEntry(reward.MsgTx().TxOut[0], tip.Height(), true))
+		}))
+	}
+	scan := func() (chainhash.Hash, int, error) {
+		t.Helper()
+		n := 0
+		hash, err := NewExpiryChainAccessor(chain).ForEachUTXOAtTip(tip.Height(), func(wire.OutPoint, int32, int64) error {
+			n++
+			return nil
+		})
+		return hash, n, err
+	}
+	edit(false)
+	hash, n, err := scan()
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.Zero(t, hash)
+	require.Zero(t, n)
+	edit(true)
+	hash, n, err = scan()
+	require.NoError(t, err)
+	require.Equal(t, *tip.Hash(), hash)
+	require.Equal(t, 3, n)
+}
+
+func TestGenesisCheckpointTable(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	genesis := chain.bestChain.Tip()
+	op := wire.OutPoint{Hash: p.GenesisBlock.Transactions[0].TxHash()}
+	update := func(add bool) {
+		t.Helper()
+		require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+			b, err := dbUtxoBucket(tx)
+			if err != nil {
+				return err
+			}
+			if !add {
+				return dbDeleteUtxoEntry(b, op)
+			}
+			return dbPutUtxoEntry(b, op, NewUtxoEntry(wire.NewTxOut(500, []byte{0x51}), 1, true))
+		}))
+	}
+	update(true)
+	verify := func() error {
+		return chain.db.View(func(tx database.Tx) error { return VerifyUTXOCheckpoint(tx, 0, *p.GenesisHash) })
+	}
+	require.True(t, database.IsCorruption(verify()))
+	require.True(t, database.IsCorruption(chain.InitConsistentState(genesis, nil)))
+	update(false)
+	require.NoError(t, verify())
+	require.NoError(t, chain.InitConsistentState(genesis, nil))
 }

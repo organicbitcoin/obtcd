@@ -290,6 +290,28 @@ func TestUTXOUpgradeRestart(t *testing.T) {
 	require.Equal(t, []byte{1, 0, 0, 0}, partial.version)
 	require.Len(t, partial.legacy, len(coins)-1)
 	require.Len(t, partial.current, 1)
+	// The checkpoint still names the correct tip, but four out of
+	// five outputs have not yet moved to the current bucket.
+	readState := func(wantCount int) {
+		t.Helper()
+		count := 0
+		scanErr := ForEachUTXOInDB(db, func(UTXOSnapshotEntry) error {
+			count++
+			return nil
+		})
+		verifyErr := db.View(func(tx database.Tx) error {
+			return VerifyUTXOCheckpoint(tx, prev.Height(), *prev.Hash())
+		})
+		require.Equal(t, wantCount, count)
+		if wantCount == 0 {
+			require.ErrorContains(t, scanErr, "migration")
+			require.ErrorContains(t, verifyErr, "migration")
+		} else {
+			require.NoError(t, scanErr)
+			require.NoError(t, verifyErr)
+		}
+	}
+	readState(0)
 	for k, value := range partial.current {
 		require.Equal(t, want.current[k], value)
 		require.NotContains(t, partial.legacy, k[:chainhash.HashSize])
@@ -301,6 +323,7 @@ func TestUTXOUpgradeRestart(t *testing.T) {
 			db = reopen()
 		}
 		b = start()
+		readState(len(coins))
 		require.Equal(t, want, readUpgradeState(t, db))
 		require.Equal(t, *prev.Hash(), b.BestSnapshot().Hash)
 		for hash, h := range coins {
@@ -446,4 +469,76 @@ func TestUTXOUpgradeBatches(t *testing.T) {
 	})
 	require.NoError(t, err, "after %d outputs", count)
 	require.Equal(t, records*outputs, count)
+}
+
+func TestUTXOSnapshotRequiresCompletedMigration(t *testing.T) {
+	chain, _ := newSnapshotChain(t)
+	blocks, _ := buildOBTCBlocks(t, chain, 2)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	tip := blocks[len(blocks)-1]
+	current := readUpgradeState(t, chain.db)
+	require.NotEmpty(t, current.current)
+	for _, tc := range []struct {
+		name    string
+		version []byte
+		code    database.ErrorCode
+	}{
+		{"unversioned node", nil, database.ErrInvalid},
+		{"awaiting publication", []byte{1, 0, 0, 0}, database.ErrInvalid},
+		{"newer database", []byte{3, 0, 0, 0}, database.ErrInvalid},
+		{"incomplete version", []byte{2}, database.ErrCorruption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := upgradeState{version: tc.version, current: current.current}
+			installUpgradeState(t, chain.db, state)
+			defer installUpgradeState(t, chain.db, current)
+			scanErr := ForEachUTXOInDB(chain.db, func(UTXOSnapshotEntry) error {
+				t.Fatal("output visited before schema check")
+				return nil
+			})
+			verifyErr := chain.db.View(func(tx database.Tx) error {
+				return VerifyUTXOCheckpoint(tx, tip.Height(), *tip.Hash())
+			})
+			for _, err := range []error{scanErr, verifyErr} {
+				var dbErr database.Error
+				require.ErrorAs(t, err, &dbErr)
+				require.Equal(t, tc.code, dbErr.ErrorCode)
+			}
+			require.Equal(t, state, readUpgradeState(t, chain.db))
+		})
+	}
+	count := 0
+	require.NoError(t, ForEachUTXOInDB(chain.db, func(UTXOSnapshotEntry) error { count++; return nil }))
+	require.Equal(t, len(current.current), count)
+}
+
+func TestUTXOUpgradeWaitingForWriter(t *testing.T) {
+	for _, stage := range []string{"initial row", "empty source", "publish version"} {
+		t.Run(stage, func(t *testing.T) {
+			chain, _ := newSnapshotChain(t)
+			hash := chainhash.Hash{0x41}
+			state := upgradeState{legacy: map[string][]byte{}}
+			switch stage {
+			case "initial row":
+				state.legacy[string(hash[:])] = legacyCoinRow()
+			case "publish version":
+				state.version = []byte{1, 0, 0, 0}
+				state.current = map[string][]byte{string(hash[:]) + "\x00": {3, 1, 7, 0x51}}
+			}
+			installUpgradeState(t, chain.db, state)
+			stop := make(chan struct{})
+			aborted := stopRecoveryDB{DB: chain.db, stop: stop, onWrite: true}
+			require.ErrorIs(t, upgradeUtxoSetToV2(aborted, stop), ErrInterruptRequested)
+			require.Equal(t, state, readUpgradeState(t, chain.db))
+			require.NoError(t, chain.maybeUpgradeDbBuckets(nil))
+			after := readUpgradeState(t, chain.db)
+			require.Nil(t, after.legacy)
+			require.Equal(t, []byte{2, 0, 0, 0}, after.version)
+			if stage == "empty source" {
+				require.Empty(t, after.current)
+			} else {
+				require.Equal(t, map[string][]byte{string(hash[:]) + "\x00": {3, 1, 7, 0x51}}, after.current)
+			}
+		})
+	}
 }

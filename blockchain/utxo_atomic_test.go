@@ -114,7 +114,7 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 			connect := func() error {
 				chain.chainLock.Lock()
 				defer chain.chainLock.Unlock()
-				_, err := chain.connectBestChain(node, block, tc.flags)
+				err := chain.connectBestChain(node, block, tc.flags)
 				return err
 			}
 			require.ErrorIs(t, connect(), errTestIndexAbort)
@@ -167,7 +167,7 @@ func TestUtxoCacheAbortBlock(t *testing.T) {
 			disconnect := func() error {
 				chain.chainLock.Lock()
 				defer chain.chainLock.Unlock()
-				return chain.disconnectBlock(node, block, view, journal, nil)
+				return chain.disconnectBlock(node, block, parent, view, journal, nil)
 			}
 			chain.indexManager = fail
 			require.ErrorIs(t, disconnect(), errTestIndexAbort)

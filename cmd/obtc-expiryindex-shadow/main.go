@@ -183,14 +183,15 @@ func run(cfg *config) (report *result, err error) {
 		return nil, fmt.Errorf("read source best snapshot: %w", err)
 	}
 
-	if snapshot.UTXOStateHash == nil || *snapshot.UTXOStateHash != snapshot.Hash {
-		return nil, fmt.Errorf("source UTXO checkpoint does not match best block %s, use a cleanly stopped copy", snapshot.Hash)
+	// A matching tip alone cannot distinguish a complete UTXO set from
+	// an interrupted migration. Check before creating or resetting the
+	// destination, while the offline source is open exclusively.
+	if err := sourceDB.View(func(tx database.Tx) error {
+		return blockchain.VerifyUTXOCheckpoint(tx, snapshot.Height, snapshot.Hash)
+	}); err != nil {
+		return nil, fmt.Errorf("verify source UTXO checkpoint on a cleanly stopped copy: %w", err)
 	}
-	tip, err := blockchain.HashByHeightFromDB(sourceDB, snapshot.Height)
-	if err != nil {
-		return nil, fmt.Errorf("read source tip mapping: %w", err)
-	}
-	if int32(cfg.ForkHeight) > snapshot.Height || *tip != snapshot.Hash {
+	if int32(cfg.ForkHeight) > snapshot.Height {
 		return nil, errors.New("source snapshot disagrees with the main chain height index")
 	}
 

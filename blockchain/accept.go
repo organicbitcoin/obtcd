@@ -12,7 +12,7 @@ import (
 )
 
 // maybeAcceptBlock potentially accepts a block into the block chain and, if
-// accepted, returns whether or not it is on the main chain.  It performs
+// accepted, returns the corresponding node. It performs
 // several validation checks which depend on its position within the block chain
 // before adding it.  The block is expected to have already gone through
 // ProcessBlock before calling this function with it.
@@ -22,17 +22,17 @@ import (
 // their documentation for how the flags modify their behavior.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags, node *blockNode) (bool, error) {
+func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags, node *blockNode) (*blockNode, error) {
 	// The height of this block is one more than the referenced previous
 	// block.
 	prevHash := &block.MsgBlock().Header.PrevBlock
 	prevNode := b.index.LookupNode(prevHash)
 	if prevNode == nil {
 		str := fmt.Sprintf("previous block %s is unknown", prevHash)
-		return false, ruleError(ErrPreviousBlockUnknown, str)
+		return nil, ruleError(ErrPreviousBlockUnknown, str)
 	} else if b.index.NodeStatus(prevNode).KnownInvalid() {
 		str := fmt.Sprintf("previous block %s is known to be invalid", prevHash)
-		return false, ruleError(ErrInvalidAncestorBlock, str)
+		return nil, ruleError(ErrInvalidAncestorBlock, str)
 	}
 
 	blockHeight := prevNode.height + 1
@@ -42,7 +42,7 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 	// position of the block within the block chain.
 	err := b.checkBlockContext(block, prevNode, flags)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
 	// Reuse a pending node on retry. Descendants can already point to it.
@@ -59,7 +59,7 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 			return dbStoreBlockNode(dbTx, node)
 		})
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		b.index.Lock()
 		b.index.addNode(node)
@@ -69,18 +69,16 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 	// Connect the passed block to the chain while respecting proper chain
 	// selection according to the chain with the most proof of work.  This
 	// also handles validation of the transaction scripts.
-	isMainChain, err := b.connectBestChain(node, block, flags)
+	err = b.connectBestChain(node, block, flags)
 	if err != nil {
 		if !b.bestChain.Contains(node) {
-			return false, err
+			return nil, err
 		}
 		// The separate UTXO cache flush failed after the chain commit.
 		// Publish the acceptance exactly once, but stop further writes.
 		// The parent is now a duplicate, so release its immediate
 		// children for redelivery. Their own descendants stay queued.
-		for len(b.prevOrphans[node.hash]) > 0 {
-			b.removeOrphanBlock(b.prevOrphans[node.hash][0])
-		}
+		b.releaseOrphanChildren(node.hash)
 	}
 
 	// Notify the caller that the new block was accepted into the block
@@ -92,5 +90,5 @@ func (b *BlockChain) maybeAcceptBlock(block *btcutil.Block, flags BehaviorFlags,
 		b.sendNotification(NTBlockAccepted, block)
 	}()
 
-	return isMainChain, err
+	return node, err
 }

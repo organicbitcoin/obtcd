@@ -99,19 +99,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 	}
 	stats.ChainTipHash = tipHash.String()
 
-	err := db.Update(func(dbTx database.Tx) error {
-		if blockchain.HasChainState(dbTx) {
-			return fmt.Errorf("refusing to build a shadow index in a node database")
-		}
-		if err := createExpiryIndexBuckets(dbTx); err != nil {
-			return err
-		}
-		return dbPutIndexVersion(dbTx, CurrentIndexVersion)
-	})
-	if err != nil {
-		return nil, err
-	}
-	if err := clearExpiryIndexBucketsBatched(db, nil); err != nil {
+	if err := resetShadowIndex(db); err != nil {
 		return nil, err
 	}
 
@@ -223,7 +211,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		return nil, abort(err)
 	}
 
-	err = db.Update(func(dbTx database.Tx) error {
+	err := db.Update(func(dbTx database.Tx) error {
 		if err := dbPutAccumulatorState(dbTx, mh); err != nil {
 			return err
 		}
@@ -254,14 +242,16 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 	return stats, nil
 }
 
+// Check the destination in the same transaction that invalidates
+// the previous tip. A later batch failure must leave the reset marker.
 func resetShadowIndex(db database.DB) error {
-	if err := db.Update(func(dbTx database.Tx) error {
-		if err := createExpiryIndexBuckets(dbTx); err != nil {
-			return err
+	if err := db.Update(func(tx database.Tx) error {
+		if blockchain.HasChainState(tx) {
+			return fmt.Errorf("refusing to build a shadow index in a node database")
 		}
-		return nil
+		return prepareExpiryReset(tx)
 	}); err != nil {
 		return err
 	}
-	return clearExpiryIndexBucketsBatched(db, nil)
+	return clearExpiryDataBatches(db, nil, defaultClearBatchSize)
 }

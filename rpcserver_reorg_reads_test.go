@@ -6,7 +6,9 @@ package main
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"math"
+	"math/big"
 	"sync"
 	"testing"
 
@@ -42,6 +44,14 @@ func TestRPCReadSnapshotsAcrossReorg(t *testing.T) {
 	older := btcjson.NewGetTxOutCmd(first.Transactions()[0].Hash().String(), 0, &noPool)
 	latest := btcjson.NewGetTxOutCmd(op.Hash.String(), 0, &noPool)
 	heights := map[string]int64{parent.Hash.String(): int64(parent.Height), tip.Hash.String(): int64(tip.Height)}
+	work := make(map[int32]string)
+	sum := new(big.Int)
+	for h := int32(0); h <= tip.Height; h++ {
+		block, err := chain.BlockByHeight(h)
+		require.NoError(t, err)
+		sum.Add(sum, blockchain.CalcWork(block.MsgBlock().Header.Bits))
+		work[h] = fmt.Sprintf("%064x", sum)
+	}
 
 	// Preserve a caller-owned view for the full lifetime of the test.
 	savedView, err := chain.FetchUtxoView(coinbase)
@@ -49,6 +59,12 @@ func TestRPCReadSnapshotsAcrossReorg(t *testing.T) {
 	read := func() {
 		t.Helper()
 		// Each read may observe either state independently.
+		status, err := handleGetBlockChainInfo(s, nil, nil)
+		require.NoError(t, err)
+		info := status.(*btcjson.GetBlockChainInfoResult)
+		require.Contains(t, heights, info.BestBlockHash)
+		require.EqualValues(t, heights[info.BestBlockHash], info.Blocks)
+		require.Equal(t, work[info.Blocks], info.ChainWork)
 		output, err := handleGetTxOut(s, older, nil)
 		require.NoError(t, err)
 		require.NotNil(t, output)

@@ -20,11 +20,12 @@ import (
 type reorgProbe struct {
 	database.DB
 	staticReapPrefixSource
-	stop   string
-	trace  []string
-	err    error
-	tip    chainhash.Hash
-	height int32
+	stop        string
+	trace       []string
+	err         error
+	rollbackErr error
+	tip         chainhash.Hash
+	height      int32
 }
 
 type probeTx struct {
@@ -55,7 +56,10 @@ func (tx *probeTx) Rollback() error {
 	if err := tx.Tx.Rollback(); err != nil {
 		return err
 	}
-	return tx.p.step("rollback")
+	if err := tx.p.step("rollback"); err != nil {
+		return err
+	}
+	return tx.p.rollbackErr
 }
 
 type probeView struct {
@@ -134,6 +138,22 @@ func TestExpiryReorgPreflightRetry(t *testing.T) {
 				}))
 			}
 			checkRollback()
+			// A temporary view error and a failed rollback can occur
+			// together. The latter still needs to stop the node.
+			if stop == "+3" {
+				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "rollback failed"}
+				probe.trace = nil
+				probe.rollbackErr = cause
+				err := chain.ReconsiderBlock(next.Hash())
+				require.ErrorIs(t, err, probe.err)
+				require.ErrorIs(t, err, cause)
+				require.True(t, database.IsStorageUnavailable(err))
+				require.Equal(t, want, probe.trace)
+				require.Equal(t, before, *chain.BestSnapshot())
+				require.Empty(t, events)
+				checkRollback()
+				probe.rollbackErr = nil
+			}
 			for _, b := range branch {
 				assertBranchStatus(t, chain, b, false)
 				require.False(t, chain.index.NodeStatus(chain.index.LookupNode(b.Hash())).KnownValid())

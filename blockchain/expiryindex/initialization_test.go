@@ -118,3 +118,33 @@ func TestExpiryIndexPublishedLegacyStats(t *testing.T) {
 	require.Equal(t, block.Height(), stats.TipHeight)
 	require.Positive(t, stats.TotalUTXOs)
 }
+
+func TestNewerExpirySchemaPreserved(t *testing.T) {
+	for _, op := range []string{"create", "init", "reindex"} {
+		t.Run(op, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexVersion(tx, CurrentIndexVersion+1)
+			}))
+			before := readExpiryRecords(t, db)
+			var err error
+			switch op {
+			case "create":
+				err = db.Update(idx.Create)
+			case "reindex":
+				err = ReindexExpiryIndex(db)
+			case "init":
+				err = idx.Init()
+				require.False(t, idx.initialized)
+			}
+			require.ErrorContains(t, err, "newer")
+			require.Equal(t, before, readExpiryRecords(t, db))
+			// Returning to a compatible binary can still read the entire index.
+			require.NoError(t, db.Update(func(tx database.Tx) error { return dbPutIndexVersion(tx, CurrentIndexVersion) }))
+			require.NoError(t, idx.Init())
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 3, stats.TotalUTXOs)
+		})
+	}
+}

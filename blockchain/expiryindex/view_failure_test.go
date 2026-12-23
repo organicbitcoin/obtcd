@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -62,4 +63,25 @@ func TestExpiryIndexFailedView(t *testing.T) {
 		require.ErrorIs(t, err, failure)
 		require.Nil(t, stats)
 	}
+}
+
+func TestReapPrefixReadCompletion(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	// Move the fixture tip past the expiry of its first output.
+	parent, _, err := idx.IndexTip()
+	require.NoError(t, err)
+	require.NoError(t, db.Update(func(tx database.Tx) error { return dbPutTipHeightIndexed(tx, math.MaxInt32-1) }))
+	want, err := idx.ReapPrefixCandidates(math.MaxInt32, 1)
+	require.NoError(t, err)
+	require.Len(t, want, 1)
+	inputs := []*wire.TxIn{{PreviousOutPoint: want[0].OutPoint}}
+	failure := errors.New("prefix read did not complete")
+	idx.db = failedStatsView{db, failure}
+	got, err := idx.ReapPrefixForBlock(*parent, math.MaxInt32, inputs)
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, got)
+	idx.db = db
+	got, err = idx.ReapPrefixForBlock(*parent, math.MaxInt32, inputs)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }

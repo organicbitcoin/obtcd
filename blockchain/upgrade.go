@@ -532,7 +532,7 @@ func migrateLegacyUTXO(cursor database.Cursor, dest database.Bucket) (int, error
 // orderly interrupt. A restart can continue from the first remaining row.
 func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 	// Use the original names even if a future version renames the buckets.
-	v1BucketName := []byte("utxoset")
+	v1BucketName := legacyUtxoSetBucketName
 	v2BucketName := []byte("utxosetv2")
 	const maxUtxos = 200000
 	log.Infof("Upgrading utxo set to v2.  This will take a while...")
@@ -544,8 +544,12 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 		}
 
 		var count int
-		var interrupted bool
 		err := db.Update(func(tx database.Tx) error {
+			// A stop can arrive while waiting for the writer. Do not
+			// start a batch or retire an empty source after shutdown.
+			if interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
 			meta := tx.Metadata()
 			old := meta.Bucket(v1BucketName)
 			if old == nil {
@@ -558,7 +562,11 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 			}
 
 			cursor := old.Cursor()
-			if !cursor.First() {
+			haveRows := cursor.First()
+			if interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
+			if !haveRows {
 				// Certify completion and retire the source in the same
 				// transaction that observes it is empty.
 				if err := meta.DeleteBucket(v1BucketName); err != nil {
@@ -571,14 +579,13 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 					return err
 				}
 			}
-			for {
+			for !interruptRequested(interrupt) {
 				n, err := migrateLegacyUTXO(cursor, dest)
 				if err != nil {
 					return err
 				}
 				count += n
-				interrupted = interruptRequested(interrupt)
-				if interrupted || count >= maxUtxos || !cursor.Next() {
+				if count >= maxUtxos || interruptRequested(interrupt) || !cursor.Next() {
 					break
 				}
 			}
@@ -587,7 +594,7 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 		if err != nil {
 			return err
 		}
-		if interrupted {
+		if interruptRequested(interrupt) {
 			return ErrInterruptRequested
 		}
 		if count == 0 {
@@ -604,25 +611,31 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 	return nil
 }
 
+// dbUtxoVersion is also used before startup repairs any block metadata.
+func dbUtxoVersion(tx database.Tx) (uint32, error) {
+	version, err := dbFetchVersion(tx, utxoSetVersionKeyName)
+	if err != nil {
+		return 0, err
+	}
+	if version > latestUtxoSetBucketVersion {
+		return 0, database.Error{ErrorCode: database.ErrInvalid,
+			Description: fmt.Sprintf("unsupported UTXO set version %d", version)}
+	}
+	if version == latestUtxoSetBucketVersion && tx.Metadata().Bucket(utxoSetBucketName) == nil {
+		return 0, database.Error{ErrorCode: database.ErrCorruption,
+			Description: "missing current UTXO bucket"}
+	}
+	return version, nil
+}
+
 // maybeUpgradeDbBuckets verifies the UTXO schema before the cache and optional
 // indexes start reading it. Unversioned chain databases used the legacy bucket.
 func (b *BlockChain) maybeUpgradeDbBuckets(interrupt <-chan struct{}) error {
 	var version uint32
 	err := b.db.View(func(tx database.Tx) error {
 		var err error
-		version, err = dbFetchVersion(tx, utxoSetVersionKeyName)
-		if err != nil {
-			return err
-		}
-		if version > latestUtxoSetBucketVersion {
-			return database.Error{ErrorCode: database.ErrInvalid,
-				Description: fmt.Sprintf("unsupported UTXO set version %d", version)}
-		}
-		if version == latestUtxoSetBucketVersion && tx.Metadata().Bucket(utxoSetBucketName) == nil {
-			return database.Error{ErrorCode: database.ErrCorruption,
-				Description: "missing current UTXO bucket"}
-		}
-		return nil
+		version, err = dbUtxoVersion(tx)
+		return err
 	})
 	if err != nil {
 		return err

@@ -88,9 +88,10 @@ def listed_tests(module, packages, *flags):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--require", action="append", default=[], metavar="TEST")
+    parser.add_argument("--require", action="append", default=[], metavar="TEST",
+                        help="require the exact name of a test or subtest, e.g. TestRecovery/long")
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--check-modules", choices=("cover", "race"),
+    scope.add_argument("--check-modules", choices=("default", "cover", "race"),
                        help="verify every selected top-level test in every Go module")
     scope.add_argument("--check-packages", nargs="+", metavar="PACKAGE",
                        help="verify all default tests in the given packages on this host")
@@ -129,6 +130,12 @@ def main():
         package = event.get("Package")
         key = (module or ".", package, name)
         if action in ("start", "run"):
+            # A second start before the first result must not collapse
+            # into one successful run in the set below.
+            if key in running:
+                print("Repeated start for", package, name or "(package)",
+                      "in module", key[0], file=sys.stderr)
+                failed += 1
             running.add(key)
         elif action in ("pass", "fail", "skip"):
             running.discard(key)
@@ -137,11 +144,12 @@ def main():
         # The Go tool also reports a skip for packages with no test files.
         if not name:
             continue
-        if action in ("pass", "fail", "skip") and "/" not in name:
+        if action in ("pass", "fail", "skip"):
             # A failed or skipped test produced a result. Report its actual
             # outcome separately from a test omitted by the runner.
-            observed[(module or ".", package, name.split("#", 1)[0])] += 1
             missing.discard(name)
+            if "/" not in name:
+                observed[(module or ".", package, name.split("#", 1)[0])] += 1
         if action == "fail":
             print(f"Failed {package}.{name}", file=sys.stderr)
         elif action == "skip":
@@ -164,7 +172,7 @@ def main():
             print("Go module mismatch. Expected", sorted(directories),
                   "but ran", sorted(modules), file=sys.stderr)
             return 1
-        flags = ["-race"] if args.check_modules == "race" else ["-cover"]
+        flags = [] if args.check_modules == "default" else ["-" + args.check_modules]
         for directory in sorted(directories):
             tests = listed_tests(directory, ["./..."], *flags)
             if not tests:

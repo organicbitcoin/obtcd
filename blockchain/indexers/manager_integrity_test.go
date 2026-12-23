@@ -91,3 +91,203 @@ func TestManagerRequiresActiveTipAtStoredHeight(t *testing.T) {
 	require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
 	assertIndexerTip(t, db, source, source.hash, 0)
 }
+
+// A matching manager height alone cannot guarantee that the transaction
+// index can look up the last block or derive an ID for its successor.
+func TestTxIndexResumePoint(t *testing.T) {
+	for _, bucket := range [][]byte{idByHashIndexBucketName, hashByIDIndexBucketName} {
+		t.Run(string(bucket), func(t *testing.T) {
+			db, chain := indexResumeChain(t, 3)
+			tip := chain.BestSnapshot()
+			idx := NewTxIndex(db)
+			resume := func() error {
+				return NewManager(db, []Indexer{NewTxIndex(db)}).Init(chain, nil)
+			}
+			require.NoError(t, resume())
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			var id uint32
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				var err error
+				id, err = dbVerifiedBlockID(tx, &tip.Hash)
+				if err != nil {
+					return err
+				}
+				key := tip.Hash[:]
+				if string(bucket) == string(hashByIDIndexBucketName) {
+					key = byteOrder.AppendUint32(nil, id)
+				}
+				return tx.Metadata().Bucket(bucket).Delete(key)
+			}))
+			var bad database.Error
+			require.ErrorAs(t, resume(), &bad)
+			require.Equal(t, database.ErrCorruption, bad.ErrorCode)
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutBlockIDIndexEntry(tx, &tip.Hash, id)
+			}))
+			require.NoError(t, resume())
+			block, err := chain.BlockByHeight(tip.Height)
+			require.NoError(t, err)
+			_, got, err := idx.FetchTransaction(block.Transactions()[0].Hash())
+			require.NoError(t, err)
+			require.Equal(t, &tip.Hash, got)
+		})
+	}
+}
+
+func TestFilterIndexResumePoint(t *testing.T) {
+	for _, tc := range []struct {
+		key        []byte
+		incomplete []byte
+	}{
+		{cfIndexKeys[0], nil},
+		{cfHashKeys[0], []byte{1}},
+		{cfHeaderKeys[0], make([]byte, chainhash.HashSize+1)},
+	} {
+		t.Run(string(tc.key), func(t *testing.T) {
+			db, chain := indexResumeChain(t, 3)
+			tip := chain.BestSnapshot()
+			idx := NewCfIndex(db, &chaincfg.RegressionNetParams)
+			resume := func() error {
+				return NewManager(db, []Indexer{idx}).Init(chain, nil)
+			}
+			require.NoError(t, resume())
+			var saved []byte
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				entry, err := dbFetchFilterIdxEntry(tx, tc.key, &tip.Hash)
+				if err != nil {
+					return err
+				}
+				saved = append([]byte(nil), entry...)
+				require.NotEmpty(t, saved)
+				if tc.incomplete == nil {
+					return dbDeleteFilterIdxEntry(tx, tc.key, &tip.Hash)
+				}
+				return dbStoreFilterIdxEntry(tx, tc.key, &tip.Hash, tc.incomplete)
+			}))
+			var bad database.Error
+			require.ErrorAs(t, resume(), &bad)
+			require.Equal(t, database.ErrCorruption, bad.ErrorCode)
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbStoreFilterIdxEntry(tx, tc.key, &tip.Hash, saved)
+			}))
+			require.NoError(t, resume())
+		})
+	}
+}
+
+type resumeReadTx struct {
+	database.Tx
+	loads int
+	fail  error
+	stop  chan struct{}
+}
+
+func (tx *resumeReadTx) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
+	tx.loads++
+	if tx.fail != nil {
+		return nil, tx.fail
+	}
+	data, err := tx.Tx.FetchBlock(hash)
+	if tx.stop != nil {
+		close(tx.stop)
+		tx.stop = nil
+	}
+	return data, err
+}
+
+func TestAddressIndexResumePoint(t *testing.T) {
+	db, chain := indexResumeChain(t, 3)
+	txi := NewTxIndex(db)
+	addr := NewAddrIndex(db, &chaincfg.RegressionNetParams)
+	cf := NewCfIndex(db, &chaincfg.RegressionNetParams)
+	require.NoError(t, NewManager(db, []Indexer{txi, addr, cf}).Init(chain, nil))
+	tip := chain.BestSnapshot()
+	parent, err := chain.BlockHashByHeight(tip.Height - 1)
+	require.NoError(t, err)
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		counter := &resumeReadTx{Tx: tx}
+		view := &resumeView{Tx: counter}
+		require.NoError(t, txi.checkResumePoint(view, &tip.Hash))
+		require.NoError(t, addr.checkResumePoint(view, &tip.Hash))
+		require.NoError(t, cf.checkResumePoint(view, &tip.Hash))
+		require.Equal(t, 1, counter.loads)
+
+		// Different resume heights must not share the decoded block.
+		block, _, err := view.blockAt(parent)
+		require.NoError(t, err)
+		require.Equal(t, parent, block.Hash())
+		require.Equal(t, 2, counter.loads)
+		counter.fail = database.Error{ErrorCode: database.ErrDriverSpecific, Description: "resume read unavailable"}
+		require.ErrorIs(t, addr.checkResumePoint(view, &tip.Hash), counter.fail)
+		counter.fail = nil
+		counter.stop = make(chan struct{})
+		view.interrupt = counter.stop
+		require.ErrorIs(t, addr.checkResumePoint(view, &tip.Hash), errInterruptRequested)
+		view.interrupt = nil
+		require.NoError(t, addr.checkResumePoint(view, &tip.Hash))
+		require.Equal(t, 5, counter.loads)
+		return nil
+	}))
+	for _, bucket := range [][]byte{addrIndexKey, idByHashIndexBucketName, hashByIDIndexBucketName, []byte("spendjournal")} {
+		t.Run(string(bucket), func(t *testing.T) {
+			tx, err := db.Begin(true)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			require.NoError(t, tx.Metadata().DeleteBucket(bucket))
+			err = addr.checkResumePoint(&resumeView{Tx: tx}, &tip.Hash)
+			require.True(t, database.IsCorruption(err), "got %v", err)
+		})
+	}
+}
+
+// Complete records copied from another height still have valid sizes.
+// Do not use them to extend the active filter history after a restore.
+func TestFilterResumeContents(t *testing.T) {
+	db, chain := indexResumeChain(t, 3)
+	idx := NewCfIndex(db, &chaincfg.RegressionNetParams)
+	resume := func() error { return NewManager(db, []Indexer{idx}).Init(chain, nil) }
+	require.NoError(t, resume())
+	tip := chain.BestSnapshot()
+	parent, err := chain.BlockHashByHeight(tip.Height - 1)
+	require.NoError(t, err)
+	grandparent, err := chain.BlockHashByHeight(tip.Height - 2)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		key       []byte
+		dest, src *chainhash.Hash
+	}{
+		{"filter", cfIndexKeys[0], &tip.Hash, parent},
+		{"filter hash", cfHashKeys[0], &tip.Hash, parent},
+		{"filter header", cfHeaderKeys[0], &tip.Hash, parent},
+		{"parent header", cfHeaderKeys[0], parent, grandparent},
+		{"missing parent", cfHeaderKeys[0], parent, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var saved []byte
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				entry, err := dbFetchFilterIdxEntry(tx, tc.key, tc.dest)
+				require.NoError(t, err)
+				saved = append(saved, entry...)
+				require.NotEmpty(t, saved)
+				if tc.src == nil {
+					return dbDeleteFilterIdxEntry(tx, tc.key, tc.dest)
+				}
+				other, err := dbFetchFilterIdxEntry(tx, tc.key, tc.src)
+				require.NoError(t, err)
+				require.NotEmpty(t, other)
+				require.NotEqual(t, saved, other)
+				return dbStoreFilterIdxEntry(tx, tc.key, tc.dest, other)
+			}))
+			err := resume()
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbStoreFilterIdxEntry(tx, tc.key, tc.dest, saved)
+			}))
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.NoError(t, resume())
+		})
+	}
+}

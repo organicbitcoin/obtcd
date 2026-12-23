@@ -299,3 +299,93 @@ func TestDirectExportCloseFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectExportInterruptedMigration(t *testing.T) {
+	path, hashes := exportDatabase(t, 103, true)
+	cfg := dbConfig(t, path, hashes, "--no-preview")
+	require.NoError(t, run(cfg))
+	data := utxoPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	report := manifestPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	before, manifest := readExportFile(t, data), readExportFile(t, report)
+	setSource := func(version, height byte) {
+		t.Helper()
+		db, err := database.Open(cfg.DBType, path, chaincfg.RegressionNetParams.Net)
+		require.NoError(t, err)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			reverse := tx.Metadata().Bucket([]byte("hashidx"))
+			if err := reverse.Put(hashes[103][:], []byte{height, 0, 0, 0}); err != nil {
+				return err
+			}
+			return tx.Metadata().Put([]byte("utxosetversion"), []byte{version, 0, 0, 0})
+		}))
+		require.NoError(t, db.Close())
+	}
+	cfg.StartHeight = 146
+	for _, state := range []struct{ version, height byte }{
+		{1, 103}, {3, 103}, {2, 102},
+	} {
+		setSource(state.version, state.height)
+		for _, allowStale := range []bool{false, true} {
+			cfg.AllowStaleUTXO = allowStale
+			require.Error(t, run(cfg))
+			require.Equal(t, before, readExportFile(t, data))
+			require.Equal(t, manifest, readExportFile(t, report))
+			items, err := os.ReadDir(cfg.OutDir)
+			require.NoError(t, err)
+			require.Len(t, items, 2)
+		}
+	}
+	setSource(2, 103)
+	require.NoError(t, run(cfg))
+	require.NotEqual(t, before, readExportFile(t, data))
+}
+
+func TestDirectExportTipCoins(t *testing.T) {
+	path, hashes := exportDatabase(t, 103, true)
+	cfg := dbConfig(t, path, hashes, "--no-preview")
+	require.NoError(t, run(cfg))
+	data := utxoPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	report := manifestPathFor(cfg.OutDir, 103, cfg.ForkHash)
+	before, manifest := readExportFile(t, data), readExportFile(t, report)
+	var key, saved []byte
+	change := func(restore bool) {
+		t.Helper()
+		db, err := database.Open(cfg.DBType, path, chaincfg.RegressionNetParams.Net)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		if !restore {
+			require.NoError(t, blockchain.ForEachUTXOInDB(db, func(row blockchain.UTXOSnapshotEntry) error {
+				if row.BlockHeight == 103 {
+					require.Zero(t, row.OutPoint.Index)
+					key = append(row.OutPoint.Hash[:], 0)
+				}
+				return nil
+			}))
+			require.NotEmpty(t, key)
+		}
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("utxosetv2"))
+			if restore {
+				return bucket.Put(key, saved)
+			}
+			saved = bytes.Clone(bucket.Get(key))
+			require.NotEmpty(t, saved)
+			return bucket.Delete(key)
+		}))
+	}
+	// The missing tip output is immature and would not appear in
+	// the export. Still refuse to label this snapshot consistent.
+	change(false)
+	cfg.StartHeight = 146
+	for _, allow := range []bool{false, true} {
+		cfg.AllowStaleUTXO = allow
+		err := run(cfg)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, cfg.ForkHash)
+		require.Equal(t, before, readExportFile(t, data))
+		require.Equal(t, manifest, readExportFile(t, report))
+	}
+	change(true)
+	require.NoError(t, run(cfg))
+	require.NotEqual(t, before, readExportFile(t, data))
+}

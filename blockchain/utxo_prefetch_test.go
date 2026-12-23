@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -93,6 +94,44 @@ func TestSameBlockInputPrefetchForwardReference(t *testing.T) {
 		txs[2].TxIn[1].PreviousOutPoint,
 		source,
 	}, view.findInputsToFetch(shuffled))
+}
+
+func TestCheckpointSameBlockSpends(t *testing.T) {
+	const n = 32
+	block, source := sameBlockSpends(n)
+	tip := &blockNode{hash: *block.Hash(), height: block.Height()}
+	db := syntheticUTXODatabase(t, 0)
+	view := NewUtxoViewpoint()
+	view.entries[source] = NewUtxoEntry(wire.NewTxOut(100000, []byte{0x51}), 10, false)
+	require.NoError(t, view.connectTransactions(block, nil))
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		if err := tx.StoreBlock(block); err != nil {
+			return err
+		}
+		return dbPutUtxoView(tx, view)
+	}))
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		return checkUtxoTip(tx, tip, nil)
+	}))
+	// A spent output and the unspendable final output must both be
+	// absent. The parent's untouched output at n must still exist.
+	parent := block.Transactions()[1]
+	for _, i := range []uint32{0, n, n + 1} {
+		op := wire.OutPoint{Hash: *parent.Hash(), Index: i}
+		err := db.Update(func(tx database.Tx) error {
+			bucket, err := dbUtxoBucket(tx)
+			require.NoError(t, err)
+			if i == n {
+				require.NoError(t, dbDeleteUtxoEntry(bucket, op))
+			} else {
+				entry := NewUtxoEntry(parent.MsgTx().TxOut[i], block.Height(), false)
+				require.NoError(t, dbPutUtxoEntry(bucket, op, entry))
+			}
+			return checkUtxoTip(tx, tip, nil)
+		})
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, op.String())
+	}
 }
 
 func BenchmarkSameBlockInputPrefetch(b *testing.B) {
