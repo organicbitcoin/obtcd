@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -175,7 +176,13 @@ func TestInformationalCommands(t *testing.T) {
 			switch flag {
 			case "-h", "--help":
 				require.Equal(t, 1, strings.Count(text, "Usage:"))
-				require.Contains(t, text, "--obtcregtest")
+				// go-flags accepts both forms on Windows and prints
+				// the native slash prefix in its usage text.
+				option := "--obtcregtest"
+				if runtime.GOOS == "windows" {
+					option = "/obtcregtest"
+				}
+				require.Contains(t, text, option)
 				require.Contains(t, text, "standard input")
 			case "-V", "--version":
 				require.Contains(t, text, "version "+version())
