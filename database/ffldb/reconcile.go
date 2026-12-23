@@ -138,12 +138,15 @@ func reconcileDB(pdb *db, create bool) (database.DB, error) {
 		if err != nil {
 			return err
 		}
-		// A matching cursor covers a single file. Multiple files can
-		// hide a short interior file behind an intact tail.
-		if curFileNum == 0 && wc.curFileNum == 0 && wc.curOffset == curOffset {
+		// Even a file that matches its cursor can be older than
+		// the restored index. Only a new store has no rows to check.
+		if create {
 			return nil
 		}
-		bounds := blockFileBounds{dir: pdb.store.basePath, first: pdb.prune.nextFile, last: curFileNum, end: curOffset}
+		bounds := blockFileBounds{
+			dir: pdb.store.basePath, first: pdb.prune.nextFile,
+			last: curFileNum, end: curOffset,
+		}
 		return bounds.checkIndex(tx.(*transaction).snapshot)
 	})
 	if err != nil {

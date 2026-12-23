@@ -49,27 +49,28 @@ func TestWriteCursorEncoding(t *testing.T) {
 	}
 }
 
+func restoreCursor(t *testing.T, dir string, data []byte) {
+	t.Helper()
+	ldb, err := leveldb.OpenFile(filepath.Join(dir, metadataDbName), nil)
+	require.NoError(t, err)
+	key := bucketizedKey(metadataBucketID, writeLocKeyName)
+	if data == nil {
+		err = ldb.Delete(key, nil)
+	} else {
+		err = ldb.Put(key, data, nil)
+	}
+	require.NoError(t, err)
+	require.NoError(t, ldb.Close())
+}
+
 func TestWriteCursorOpenRepair(t *testing.T) {
 	f := newPruneRecoveryFixture(t)
 	wc := f.db.store.writeCursor
 	row := serializeWriteRow(wc.curFileNum, wc.curOffset)
 	require.NoError(t, f.db.Close())
 	f.db = nil
-	put := func(data []byte) {
-		t.Helper()
-		ldb, err := leveldb.OpenFile(filepath.Join(f.path, metadataDbName), nil)
-		require.NoError(t, err)
-		key := bucketizedKey(metadataBucketID, writeLocKeyName)
-		if data == nil {
-			err = ldb.Delete(key, nil)
-		} else {
-			err = ldb.Put(key, data, nil)
-		}
-		require.NoError(t, err)
-		require.NoError(t, ldb.Close())
-	}
 	for _, raw := range [][]byte{nil, {}, row[:4], row[:11], append(append([]byte{}, row...), 1), make([]byte, 12)} {
-		put(raw)
+		restoreCursor(t, f.path, raw)
 		opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
 		require.Nil(t, opened)
 		var problem database.Error
@@ -77,7 +78,7 @@ func TestWriteCursorOpenRepair(t *testing.T) {
 		require.Equal(t, database.ErrCorruption, problem.ErrorCode)
 		f.checkFiles(t, 0)
 	}
-	put(row)
+	restoreCursor(t, f.path, row)
 	opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
 	require.NoError(t, err)
 	f.db = opened.(*db)
@@ -278,14 +279,7 @@ func TestReconcileCursorBehindIndex(t *testing.T) {
 			file := blockFilePath(f.path, last)
 			original, err := os.ReadFile(file)
 			require.NoError(t, err)
-			set := func(n, pos uint32) {
-				t.Helper()
-				ldb, err := leveldb.OpenFile(filepath.Join(f.path, metadataDbName), nil)
-				require.NoError(t, err)
-				key := bucketizedKey(metadataBucketID, writeLocKeyName)
-				require.NoError(t, ldb.Put(key, serializeWriteRow(n, pos), nil))
-				require.NoError(t, ldb.Close())
-			}
+			set := func(n, pos uint32) { t.Helper(); restoreCursor(t, f.path, serializeWriteRow(n, pos)) }
 			switch mode {
 			case "offset":
 				set(last, end-1)
@@ -311,4 +305,52 @@ func TestReconcileCursorBehindIndex(t *testing.T) {
 			f.checkCurrent(t, mode == "pruned")
 		})
 	}
+}
+
+func TestReconcileSingleFileRestore(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	dir := t.TempDir()
+	store, err := database.Create(dbType, dir, params.Net)
+	require.NoError(t, err)
+	file := blockFilePath(dir, 0)
+	var ends []uint32
+	var blocks []*btcutil.Block
+	for i := range 2 {
+		msg := params.GenesisBlock.Copy()
+		msg.Header.Nonce = uint32(i)
+		block := btcutil.NewBlock(msg)
+		require.NoError(t, store.Update(func(tx database.Tx) error { return tx.StoreBlock(block) }))
+		size, err := blockFileSize(dir, 0)
+		require.NoError(t, err)
+		ends = append(ends, size)
+		blocks = append(blocks, block)
+	}
+	require.NoError(t, store.Close())
+	data, err := os.ReadFile(file)
+	require.NoError(t, err)
+
+	// The block file and cursor match each other. A newer location
+	// index still references another record that was never restored.
+	restoreCursor(t, dir, serializeWriteRow(0, ends[0]))
+	require.NoError(t, os.Truncate(file, int64(ends[0])))
+	store, err = database.Open(dbType, dir, params.Net)
+	if store != nil {
+		require.NoError(t, store.Close())
+	}
+	require.True(t, database.IsCorruption(err), "accepted incomplete single-file restore: %v", err)
+	require.NoError(t, os.WriteFile(file, data, 0600))
+	restoreCursor(t, dir, serializeWriteRow(0, ends[1]))
+	store, err = database.Open(dbType, dir, params.Net)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	require.NoError(t, store.View(func(tx database.Tx) error {
+		for _, block := range blocks {
+			want, err := block.Bytes()
+			require.NoError(t, err)
+			actual, err := tx.FetchBlock(block.Hash())
+			require.NoError(t, err)
+			require.Equal(t, want, actual)
+		}
+		return nil
+	}))
 }
