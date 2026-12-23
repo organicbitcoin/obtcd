@@ -296,16 +296,17 @@ func TestPrunedPrefixReadFailure(t *testing.T) {
 	f := newPruneRecoveryFixture(t)
 	require.NoError(t, f.prune(nil))
 	wc := f.db.store.writeCursor
+	bounds := blockFileBounds{dir: f.path, first: recoveryPruned, last: wc.curFileNum, end: wc.curOffset}
 	err := f.db.View(func(tx database.Tx) error {
 		stopSnapshot(tx)
-		return checkBlockLocations(tx.(*transaction).snapshot, recoveryPruned, wc.curFileNum, wc.curOffset)
+		return bounds.checkIndex(tx.(*transaction).snapshot)
 	})
 	require.ErrorIs(t, err, leveldb.ErrSnapshotReleased)
 	require.NoError(t, f.db.Update(func(tx database.Tx) error {
 		return tx.(*transaction).blockIdxBucket.Put(f.blocks[recoveryPruned].Hash()[:], []byte{1})
 	}))
 	err = f.db.View(func(tx database.Tx) error {
-		return checkBlockLocations(tx.(*transaction).snapshot, recoveryPruned, wc.curFileNum, wc.curOffset)
+		return bounds.checkIndex(tx.(*transaction).snapshot)
 	})
 	requireRegionError(t, err, database.ErrCorruption)
 }

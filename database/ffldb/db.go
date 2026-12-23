@@ -1962,6 +1962,7 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 	// Finish validating the index before staging any deletions. A caller
 	// can continue a manual transaction after a failed prune, and must
 	// never commit a partial list of locations or an unverified file range.
+	bounds := blockFileBounds{dir: tx.db.store.basePath, first: start, last: wc.curFileNum, end: wc.curOffset}
 	var deletedBlockHashes []chainhash.Hash
 	cursor := newCursor(tx.blockIdxBucket, blockIdxBucketID[:], ctFull)
 	defer cursorFinalizer(cursor)
@@ -1975,7 +1976,10 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 			return nil, err
 		}
 
-		if loc.blockFileNum >= start && loc.blockFileNum < end {
+		if err := bounds.check(loc); err != nil {
+			return nil, err
+		}
+		if loc.blockFileNum < end {
 			deletedBlockHashes = append(deletedBlockHashes, chainhash.Hash(key))
 		}
 	}

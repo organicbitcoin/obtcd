@@ -253,3 +253,57 @@ func TestFlatFilePrefixLoss(t *testing.T) {
 		})
 	}
 }
+
+func TestFlatFileShortInterior(t *testing.T) {
+	for _, mode := range []string{"open", "pruned", "rollback", "prune", "prune-retained"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			fileNum := uint32(2)
+			pruning := mode == "prune" || mode == "prune-retained"
+			if mode == "pruned" {
+				require.NoError(t, f.prune(nil))
+				fileNum = recoveryPruned
+			}
+			if mode == "prune-retained" {
+				fileNum = recoveryPruned
+			}
+			if !pruning {
+				require.NoError(t, f.db.Close())
+				f.db = nil
+			}
+			file := blockFilePath(f.path, fileNum)
+			old, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.NoError(t, os.Truncate(file, int64(len(old)-1)))
+			extra := blockFilePath(f.path, recoveryBlocks)
+			if mode == "rollback" {
+				require.NoError(t, os.WriteFile(extra, []byte("partial"), 0600))
+			}
+			if pruning {
+				err = f.prune(nil)
+			} else {
+				var opened database.DB
+				opened, err = database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+				if opened != nil {
+					require.NoError(t, opened.Close())
+				}
+			}
+			require.True(t, database.IsCorruption(err), "accepted short block file: %v", err)
+			if mode == "rollback" {
+				require.FileExists(t, extra)
+			}
+			require.NoError(t, os.WriteFile(file, old, 0600))
+			if pruning {
+				f.checkCurrent(t, false)
+				require.NoError(t, f.prune(nil))
+				f.reopen(t)
+			} else {
+				opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+				require.NoError(t, err)
+				f.db = opened.(*db)
+			}
+			f.checkCurrent(t, pruning || mode == "pruned")
+			require.NoFileExists(t, extra)
+		})
+	}
+}

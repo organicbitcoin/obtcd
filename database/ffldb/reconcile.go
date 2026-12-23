@@ -55,7 +55,44 @@ func deserializeWriteRow(writeRow []byte) (uint32, uint32, error) {
 // A valid prune removes index rows before their files. A valid rollback
 // also removes only unindexed bytes. A mixed restore can leave either
 // boundary wrong even when the write cursor has a valid checksum.
-func checkBlockLocations(snapshot *dbCacheSnapshot, first, last, end uint32) error {
+type blockFileBounds struct {
+	dir              string
+	first, last, end uint32
+	sizes            map[uint32]uint32
+}
+
+// Check the committed part of the current file and stat each older file
+// at most once per scan. No block payloads need to be read.
+func (b *blockFileBounds) check(loc blockLocation) error {
+	n := loc.blockFileNum
+	if n < b.first || n > b.last {
+		desc := fmt.Sprintf("index references file %d outside retained files %d to %d", n, b.first, b.last)
+		return makeDbErr(database.ErrCorruption, desc, nil)
+	}
+	limit := b.end
+	if n != b.last {
+		var ok bool
+		limit, ok = b.sizes[n]
+		if !ok {
+			size, err := blockFileSize(b.dir, n)
+			if err != nil {
+				return convertErr(fmt.Sprintf("check retained block file %d", n), err)
+			}
+			if b.sizes == nil {
+				b.sizes = make(map[uint32]uint32)
+			}
+			b.sizes[n], limit = size, size
+		}
+	}
+	// deserializeBlockLoc already checked the sum for overflow.
+	if end := loc.fileOffset + loc.blockLen; end > limit {
+		desc := fmt.Sprintf("indexed block ends at %d past committed length %d of file %d", end, limit, n)
+		return makeDbErr(database.ErrCorruption, desc, nil)
+	}
+	return nil
+}
+
+func (b *blockFileBounds) checkIndex(snapshot *dbCacheSnapshot) error {
 	// No pending writes at startup. Consume each row before advancing
 	// the iterator to avoid a per-block allocation.
 	rows := snapshot.NewIterator(util.BytesPrefix(blockIdxBucketID[:]))
@@ -65,15 +102,8 @@ func checkBlockLocations(snapshot *dbCacheSnapshot, first, last, end uint32) err
 		if err != nil {
 			return err
 		}
-		if loc.blockFileNum < first {
-			desc := fmt.Sprintf("index references missing block file %d before file %d", loc.blockFileNum, first)
-			return makeDbErr(database.ErrCorruption, desc, nil)
-		}
-		// deserializeBlockLoc already checked the sum for overflow.
-		if loc.blockFileNum > last || (loc.blockFileNum == last && loc.fileOffset+loc.blockLen > end) {
-			desc := fmt.Sprintf("block in file %d ends at %d beyond write cursor %d:%d",
-				loc.blockFileNum, loc.fileOffset+loc.blockLen, last, end)
-			return makeDbErr(database.ErrCorruption, desc, nil)
+		if err := b.check(loc); err != nil {
+			return err
 		}
 	}
 	if err := rows.Error(); err != nil {
@@ -108,10 +138,13 @@ func reconcileDB(pdb *db, create bool) (database.DB, error) {
 		if err != nil {
 			return err
 		}
-		if pdb.prune.nextFile == 0 && wc.curFileNum == curFileNum && wc.curOffset == curOffset {
+		// A matching cursor covers a single file. Multiple files can
+		// hide a short interior file behind an intact tail.
+		if curFileNum == 0 && wc.curFileNum == 0 && wc.curOffset == curOffset {
 			return nil
 		}
-		return checkBlockLocations(tx.(*transaction).snapshot, pdb.prune.nextFile, curFileNum, curOffset)
+		bounds := blockFileBounds{dir: pdb.store.basePath, first: pdb.prune.nextFile, last: curFileNum, end: curOffset}
+		return bounds.checkIndex(tx.(*transaction).snapshot)
 	})
 	if err != nil {
 		return nil, err
