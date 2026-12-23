@@ -5,6 +5,7 @@ package netsync
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -507,6 +508,137 @@ func TestDisconnectedTransactionStorageFailure(t *testing.T) {
 			require.ErrorIs(t, sm.Stop(), failure)
 			require.ErrorContains(t, sm.Stop(), tx.Hash().String())
 			require.Equal(t, 1, read)
+		})
+	}
+}
+
+func prepareSpendFork(t *testing.T, chain *blockchain.BlockChain, params *chaincfg.Params) ([]*btcutil.Block, *btcutil.Tx) {
+	t.Helper()
+	// Fork after height 1. Only the original branch spends its reward.
+	blocks := syncBlocks(t, params, 4)
+	reward := blocks[0].Transactions()[0]
+	op := wire.OutPoint{Hash: *reward.Hash()}
+	spend := reorgSpend(op, reward.MsgTx().TxOut[0].Value-10_000)
+	alternate := blocks[1].MsgBlock().Copy()
+	coinbase := alternate.Transactions[0]
+	coinbase.TxIn[0].SignatureScript = append(coinbase.TxIn[0].SignatureScript, 1, 1)
+	require.NoError(t, alternate.AddTransaction(spend.MsgTx()))
+	alternate.Header.MerkleRoot = blockchain.CalcMerkleRoot(
+		[]*btcutil.Tx{btcutil.NewTx(coinbase), spend}, false,
+	)
+	target := blockchain.CompactToBig(params.PowLimitBits)
+	for {
+		hash := alternate.BlockHash()
+		if blockchain.HashToBig(&hash).Cmp(target) <= 0 {
+			break
+		}
+		alternate.Header.Nonce++
+	}
+	old := btcutil.NewBlock(alternate)
+	for _, block := range []*btcutil.Block{blocks[0], old, blocks[1]} {
+		_, orphan, err := chain.ProcessBlock(block, blockchain.BFNone)
+		require.NoError(t, err)
+		require.False(t, orphan)
+	}
+	require.Equal(t, *old.Hash(), chain.BestSnapshot().Hash)
+	return blocks, spend
+}
+
+// The second branch first wins at height 3. Its arrival disconnects
+// a spend on the old branch, synchronously inside ProcessBlock.
+func TestBlockReorgStorageReply(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		code       database.ErrorCode
+		wantHeight int
+	}{
+		{"temporary", database.ErrDriverSpecific, 4},
+		{"terminal", database.ErrCorruption, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := chaincfg.RegressionNetParams
+			params.CoinbaseMaturity = 1
+			path := filepath.Join(t.TempDir(), "db")
+			db, err := database.Create("ffldb", path, params.Net)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				if db != nil {
+					require.NoError(t, db.Close())
+				}
+			})
+			chain := testChainWithDB(t, db, &params)
+			blocks, spend := prepareSpendFork(t, chain, &params)
+
+			failure := database.Error{ErrorCode: tc.code, Description: "disconnected input lookup"}
+			reads := 0
+			pool := mempool.New(&mempool.Config{
+				ChainParams:    &params,
+				Policy:         mempool.Policy{AcceptNonStd: true, MaxSigOpCostPerTx: blockchain.MaxBlockSigOpsCost / 4},
+				BestHeight:     func() int32 { return chain.BestSnapshot().Height },
+				MedianTimePast: time.Now,
+				FetchUtxoView: func(tx *btcutil.Tx) (*blockchain.UtxoViewpoint, error) {
+					if *tx.Hash() == *spend.Hash() {
+						reads++
+						return nil, failure
+					}
+					return chain.FetchUtxoView(tx)
+				},
+			})
+			sm, err := New(&Config{Chain: chain, TxMemPool: pool, MaxPeers: 1})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sm.Stop() })
+
+			// Both requests must be waiting when the winning block
+			// triggers the failed lookup in its disconnect callback.
+			require.GreaterOrEqual(t, cap(sm.msgChan), 2)
+			enqueue := func(block *btcutil.Block) chan processBlockResponse {
+				ch := make(chan processBlockResponse, 1)
+				sm.enqueue(processBlockMsg{block: block, reply: ch})
+				return ch
+			}
+			wait := func(ch <-chan processBlockResponse) processBlockResponse {
+				t.Helper()
+				select {
+				case result := <-ch:
+					return result
+				case <-time.After(5 * time.Second):
+					t.Fatal("request did not finish")
+				}
+				return processBlockResponse{}
+			}
+			winning := enqueue(blocks[2])
+			queued := enqueue(blocks[3])
+			sm.Start()
+			result := wait(winning)
+			require.NoError(t, result.err)
+			require.False(t, result.isOrphan)
+			second := wait(queued)
+			if tc.code == database.ErrCorruption {
+				require.ErrorIs(t, second.err, ErrShutdown)
+				require.ErrorIs(t, sm.Stop(), failure)
+				require.ErrorContains(t, sm.Stop(), spend.Hash().String())
+			} else {
+				require.NoError(t, second.err)
+				require.False(t, second.isOrphan)
+				require.NoError(t, sm.Stop())
+			}
+			require.Equal(t, 1, reads)
+			want := blocks[tc.wantHeight-1]
+			require.Equal(t, *want.Hash(), chain.BestSnapshot().Hash)
+
+			// Confirm the checkpoint and restored input after a cold reopen.
+			require.NoError(t, db.Close())
+			db, err = database.Open("ffldb", path, params.Net)
+			require.NoError(t, err)
+			snap, err := blockchain.BestSnapshotFromDB(db)
+			require.NoError(t, err)
+			require.Equal(t, want.Hash(), snap.UTXOStateHash)
+			fresh := testChainWithDB(t, db, &params)
+			require.Equal(t, *want.Hash(), fresh.BestSnapshot().Hash)
+			entry, err := fresh.FetchUtxoEntry(spend.MsgTx().TxIn[0].PreviousOutPoint)
+			require.NoError(t, err)
+			require.NotNil(t, entry)
+			require.False(t, entry.IsSpent())
 		})
 	}
 }

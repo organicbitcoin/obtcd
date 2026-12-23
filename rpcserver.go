@@ -1186,8 +1186,14 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			return fmt.Errorf("unexpected record for block %s", hash)
 		}
 		if raw {
-			// Preserve the original serialization, including witness data.
-			serialized = hex.EncodeToString(data)
+			// Preserve witness data and avoid copying a block-sized
+			// hex buffer when converting the result to a string.
+			var encoded strings.Builder
+			encoded.Grow(hex.EncodedLen(len(data)))
+			if _, err := hex.NewEncoder(&encoded).Write(data); err != nil {
+				return err
+			}
+			serialized = encoded.String()
 		}
 		return nil
 	})

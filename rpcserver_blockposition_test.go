@@ -4,6 +4,9 @@
 package main
 
 import (
+	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -87,6 +91,38 @@ func TestRPCUnknownBlockPosition(t *testing.T) {
 		var rpcErr *btcjson.RPCError
 		require.ErrorAs(t, err, &rpcErr)
 		require.Equal(t, btcjson.ErrRPCBlockNotFound, rpcErr.Code)
+	}
+}
+
+// Read the large witness blocks used by the wire benchmarks through
+// ffldb and the raw RPC path, including the final partial encoder chunk.
+func TestGetBlockRawWireRecords(t *testing.T) {
+	files, err := filepath.Glob("wire/testdata/block-*.blk")
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(files), 2)
+	db, err := database.Create("ffldb", filepath.Join(t.TempDir(), "blocks"), wire.MainNet)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	s := &rpcServer{cfg: rpcserverConfig{DB: db}}
+	for _, file := range files {
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			raw, err := os.ReadFile(file)
+			require.NoError(t, err)
+			block, err := btcutil.NewBlockFromBytes(raw)
+			require.NoError(t, err)
+			require.Greater(t, len(raw), block.MsgBlock().SerializeSizeStripped())
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.StoreBlock(block)
+			}))
+
+			verbosity := 0
+			cmd := btcjson.NewGetBlockCmd(block.Hash().String(), &verbosity)
+			result, err := handleGetBlock(s, cmd, nil)
+			require.NoError(t, err)
+			encoded := result.(string)
+			require.Len(t, encoded, hex.EncodedLen(len(raw)))
+			require.True(t, hex.EncodeToString(raw) == encoded, "serialized block changed")
+		})
 	}
 }
 
