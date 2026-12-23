@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -821,4 +822,42 @@ func TestNodeRefundHistoryRestart(t *testing.T) {
 		require.Equal(t, full.Expiry, restartExpiryState(t, s))
 	})
 	require.Equal(t, full, readRestartLedger(t))
+}
+
+func TestNodeExpirySchemaRestart(t *testing.T) {
+	args := append(restartMiningArgs(t), "--expiryindex")
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 146)
+		want = restartExpiryState(t, s)
+	})
+	writeVersion := func(tx database.Tx, version uint16) error {
+		return tx.Metadata().Bucket([]byte("expiry-meta")).Put([]byte("version"), binary.LittleEndian.AppendUint16(nil, version))
+	}
+	const future = expiryindex.CurrentIndexVersion + 1
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error { return writeVersion(tx, future) }))
+	})
+	require.ErrorContains(t, requireNodeStartupError(t, args), "newer")
+	withRestartDB(t, func(db database.DB) {
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		require.Equal(t, want, readExpiryIndexState(t, idx))
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			v := tx.Metadata().Bucket([]byte("expiry-meta")).Get([]byte("version"))
+			require.Equal(t, binary.LittleEndian.AppendUint16(nil, future), v)
+			// Model an older layout which predates the reverse index.
+			// The generic index manager still has a tip at height 146.
+			if err := tx.Metadata().DeleteBucket([]byte("outpoint-to-reap-strict")); err != nil {
+				return err
+			}
+			return writeVersion(tx, expiryindex.CurrentIndexVersion-1)
+		}))
+	})
+	for range 2 {
+		withRestartNode(t, args, func(s *server) {
+			require.Equal(t, want, restartExpiryState(t, s))
+			require.Equal(t, want.Snapshot.TipHash, s.chain.BestSnapshot().Hash)
+		})
+	}
 }
