@@ -23,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/assert"
 )
 
 const (
@@ -118,7 +119,7 @@ func TestBIP0113Activation(t *testing.T) {
 	if err := r.SetUp(true, 1); err != nil {
 		t.Fatalf("unable to setup test chain: %v", err)
 	}
-	defer r.TearDown()
+	defer func() { assert.NoError(t, r.TearDown()) }()
 
 	// Create a fresh output for usage within the test below.
 	const outputValue = btcutil.SatoshiPerBitcoin
@@ -415,7 +416,7 @@ func TestBIP0068AndBIP0112Activation(t *testing.T) {
 	if err := r.SetUp(true, 1); err != nil {
 		t.Fatalf("unable to setup test chain: %v", err)
 	}
-	defer r.TearDown()
+	defer func() { assert.NoError(t, r.TearDown()) }()
 
 	assertSoftForkStatus(r, t, csvKey, blockchain.ThresholdStarted)
 

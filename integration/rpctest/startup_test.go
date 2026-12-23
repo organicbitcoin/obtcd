@@ -175,7 +175,7 @@ func TestHarnessBuildError(t *testing.T) {
 	dir := privateHarnessDir(t)
 	h, err := New(&chaincfg.SimNetParams, nil, nil, "")
 	if h != nil {
-		t.Cleanup(func() { _ = h.TearDown() })
+		t.Cleanup(func() { require.NoError(t, h.TearDown()) })
 	}
 	require.Error(t, err)
 	require.ErrorIs(t, err, exec.ErrNotFound)

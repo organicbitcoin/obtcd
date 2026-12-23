@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/integration/rpctest"
+	"github.com/stretchr/testify/assert"
 )
 
 const (
@@ -137,7 +138,7 @@ func testBIP0009(t *testing.T, forkKey string, deploymentID uint32) {
 	if err := r.SetUp(false, 0); err != nil {
 		t.Fatalf("unable to setup test chain: %v", err)
 	}
-	defer r.TearDown()
+	defer func() { assert.NoError(t, r.TearDown()) }()
 
 	// If the deployment is meant to be always active, then it should be
 	// active from the very first block.
@@ -380,7 +381,7 @@ func TestBIP0009Mining(t *testing.T) {
 	if err := r.SetUp(true, 0); err != nil {
 		t.Fatalf("unable to setup test chain: %v", err)
 	}
-	defer r.TearDown()
+	defer func() { assert.NoError(t, r.TearDown()) }()
 
 	// Assert the chain only consists of the genesis block.
 	assertChainHeight(r, t, 0)

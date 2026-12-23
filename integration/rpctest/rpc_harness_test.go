@@ -21,6 +21,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/assert"
 )
 
 func testSendOutputs(r *Harness, t *testing.T) {
@@ -115,7 +116,7 @@ func testConnectNode(r *Harness, t *testing.T) {
 	if err := harness.SetUp(false, 0); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	// Establish a p2p connection from our new local harness to the main
 	// harness.
@@ -160,7 +161,7 @@ func testActiveHarnesses(r *Harness, t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer harness1.TearDown()
+	defer func() { assert.NoError(t, harness1.TearDown()) }()
 
 	// With the harness created above, a single harness should be detected
 	// as active.
@@ -206,7 +207,7 @@ func testJoinMempools(r *Harness, t *testing.T) {
 	if err := harness.SetUp(false, 0); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	nodeSlice := []*Harness{r, harness}
 
@@ -264,7 +265,7 @@ func testJoinBlocks(r *Harness, t *testing.T) {
 	if err := harness.SetUp(false, 0); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	nodeSlice := []*Harness{r, harness}
 	requireUnsynced(t, nodeSlice, Blocks)
@@ -431,7 +432,7 @@ func testMemWalletReorg(r *Harness, t *testing.T) {
 	if err := harness.SetUp(true, 5); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	// The internal wallet of this harness should now have 250 BTC.
 	expectedBalance := btcutil.Amount(250 * btcutil.SatoshiPerBitcoin)

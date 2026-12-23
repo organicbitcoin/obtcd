@@ -9,6 +9,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/integration/rpctest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,7 +153,7 @@ func TestGetChainTips(t *testing.T) {
 	if err := r.SetUp(true, 0); err != nil {
 		t.Fatalf("TestGetChainTips fail. Unable to setup test chain: %v", err)
 	}
-	defer r.TearDown()
+	defer func() { assert.NoError(t, r.TearDown()) }()
 
 	// Immediately call getchaintips after setting up regtest.
 	gotChainTips, err := r.Client.GetChainTips()
