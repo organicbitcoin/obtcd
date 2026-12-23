@@ -14,10 +14,12 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -546,4 +548,61 @@ func TestNodeCheckpointReindex(t *testing.T) {
 			require.True(t, entry == nil || entry.IsSpent())
 		})
 	}
+}
+
+// Roll over small files and prune the stopped fixture through ffldb.
+// An explicit rebuild has the UTXO checkpoint but no early block bodies.
+func TestNodePrunedExpiryRestart(t *testing.T) {
+	const fileSize = 8192
+	base := append(restartMiningArgs(t), "--expiryindex")
+	args := append(slices.Clone(base), "--prune=1536")
+	var old, tip *btcutil.Block
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		ffldb.TstRunWithMaxBlockFileSize(s.db, fileSize, func() {
+			old = generateRestartBlocks(t, s, 145)
+			tip = generateRestartBlocks(t, s, 145)
+		})
+		want = restartExpiryState(t, s)
+	})
+	func() {
+		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), activeNetParams.Net)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		ffldb.TstRunWithMaxBlockFileSize(db, fileSize, func() {
+			var removed []chainhash.Hash
+			err := db.Update(func(tx database.Tx) error {
+				var err error
+				removed, err = tx.PruneBlocks(2 * fileSize)
+				return err
+			})
+			require.NoError(t, err)
+			require.Contains(t, removed, *old.Hash())
+			require.NotContains(t, removed, *tip.Hash())
+		})
+	}()
+	require.NoFileExists(t, filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb"))
+	require.ErrorContains(t, requireNodeStartupError(t, base), "--prune")
+	require.ErrorContains(t, requireNodeStartupError(t, append(slices.Clone(args), "--nocfilters")), "--dropcfindex")
+	withRestartNode(t, append(slices.Clone(args), "--reindex-expiry"), func(s *server) {
+		require.Equal(t, want, restartExpiryState(t, s))
+		rpc := &rpcServer{cfg: rpcserverConfig{DB: s.db, Chain: s.chain}}
+		raw := 0
+		_, err := handleGetBlock(rpc, btcjson.NewGetBlockCmd(old.Hash().String(), &raw), nil)
+		requireQueryCode(t, err, btcjson.ErrRPCBlockNotFound)
+		encoded, err := handleGetBlock(rpc, btcjson.NewGetBlockCmd(tip.Hash().String(), &raw), nil)
+		require.NoError(t, err)
+		expected, err := messageToHex(tip.MsgBlock())
+		require.NoError(t, err)
+		require.Equal(t, expected, encoded)
+		filter, err := s.cfIndex.FilterByBlockHash(old.Hash(), wire.GCSFilterRegular)
+		require.NoError(t, err)
+		require.NotEmpty(t, filter)
+		tip = generateRestartBlocks(t, s, 1)
+		want = restartExpiryState(t, s)
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, want, restartExpiryState(t, s))
+		require.Equal(t, *tip.Hash(), s.chain.BestSnapshot().Hash)
+	})
 }
