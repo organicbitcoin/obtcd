@@ -169,7 +169,14 @@ storage-triggered shutdown during a branch change. The final UTXO
 checkpoint must match the last committed block. An expiry index upgrade
 test reopens a database missing an older layout's reverse mapping and
 verifies that two restarts preserve the rebuilt index. It also checks
-that a node encountering a newer layout leaves it intact. Transaction
+that a node encountering a newer layout leaves it intact even with
+`--reindex-expiry`. The migration tests stop after one of five UTXOs
+has moved. Offline export and shadow builds must preserve their previous
+results until migration finishes, even if the UTXO checkpoint still
+matches the tip. Startup tests also interrupt genesis creation, legacy
+record repair and index resets while waiting for a database writer.
+
+Transaction
 queries cover branch changes and the short interval when a committed
 transaction is still present in the mempool. The Unix socket client test
 runs on Linux and macOS. Run

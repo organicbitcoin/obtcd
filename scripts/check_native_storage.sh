@@ -38,6 +38,12 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestBatchTransactionIdentity --require TestExpiryIndexStatsReplies --require TestRawTransactionReads \
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
         --require TestNewerExpirySchemaPreserved --require TestShadowResetRecovery --require TestNodeExpirySchemaRestart \
+        --require TestStartupAtomicRecordRepair --require TestStartupStorageVersions --require TestStartupPreservesIncompleteChainState \
+        --require TestBlockSnapshotReadFailure --require TestGenesisStartupInterrupt --require TestGenesisRecordRollback \
+        --require TestUTXOUpgradeRestart --require TestUTXOUpgradeWaitingForWriter --require TestUtxoRecoveryMarkerInterrupt \
+        --require TestUTXOSnapshotRequiresCompletedMigration --require TestDirectExportInterruptedMigration \
+        --require TestShadowResetDuringSourceMigration --require TestShadowResetPreservesPartialNodeState \
+        --require TestNodeReindexSourceRecovery --require TestReindexExpiryWaitingForWriter \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \
