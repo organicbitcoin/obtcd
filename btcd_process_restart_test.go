@@ -681,3 +681,83 @@ func TestNodeResumeFilterDrop(t *testing.T) {
 		})
 	}
 }
+
+type restartLedger struct {
+	Tip    blockchain.DBBestSnapshot
+	Expiry expiryForkState
+	UTXOs  []blockchain.UTXOSnapshotEntry
+}
+
+// Compare the entire on-disk set, including scripts, amounts, heights and
+// coinbase flags. A matching tip alone would not detect a missed refund.
+func readRestartLedger(t *testing.T) restartLedger {
+	t.Helper()
+	var result restartLedger
+	withRestartDB(t, func(db database.DB) {
+		best, err := blockchain.BestSnapshotFromDB(db)
+		require.NoError(t, err)
+		require.Equal(t, &best.Hash, best.UTXOStateHash)
+		result.Tip = *best
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		result.Expiry = readExpiryIndexState(t, idx)
+		require.Equal(t, best.Hash, result.Expiry.Snapshot.TipHash)
+		amounts := make(map[wire.OutPoint]int64, len(result.Expiry.Candidates))
+		for _, candidate := range result.Expiry.Candidates {
+			amounts[candidate.OutPoint] = candidate.Amount
+		}
+		require.NoError(t, blockchain.ForEachUTXOInDB(db, func(entry blockchain.UTXOSnapshotEntry) error {
+			amount, ok := amounts[entry.OutPoint]
+			require.True(t, ok, "missing expiry row for %s", entry.OutPoint)
+			require.Equal(t, entry.Amount, amount, entry.OutPoint)
+			delete(amounts, entry.OutPoint)
+			result.UTXOs = append(result.UTXOs, entry)
+			return nil
+		}))
+		require.Empty(t, amounts)
+		require.Len(t, result.UTXOs, result.Expiry.Stats.TotalUTXOs)
+	})
+	return result
+}
+
+// The refund created at 145 is spent at 289 and its successor at 433.
+// Detach the entire interval, restart, then replay it from retained data.
+func TestNodeRefundHistoryRestart(t *testing.T) {
+	args := restartNodeArgs(t)
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 144)
+	})
+	base := readRestartLedger(t)
+	var first *chainhash.Hash
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 289)
+		var prev *wire.OutPoint
+		for _, height := range []int32{145, 289, 433} {
+			block, err := s.chain.BlockByHeight(height)
+			require.NoError(t, err)
+			require.Len(t, block.Transactions(), 2)
+			tx := block.Transactions()[1]
+			if prev == nil {
+				first = block.Hash()
+			} else {
+				found := slices.ContainsFunc(tx.MsgTx().TxIn, func(input *wire.TxIn) bool {
+					return input.PreviousOutPoint == *prev
+				})
+				require.True(t, found, "refund missing at height %d", height)
+			}
+			prev = &wire.OutPoint{Hash: *tx.Hash()}
+		}
+	})
+	full := readRestartLedger(t)
+	require.EqualValues(t, 433, full.Tip.Height)
+	withRestartNode(t, args, func(s *server) {
+		require.NoError(t, s.chain.InvalidateBlock(first))
+		require.Equal(t, base.Expiry, restartExpiryState(t, s))
+	})
+	require.Equal(t, base, readRestartLedger(t))
+	withRestartNode(t, args, func(s *server) {
+		require.NoError(t, s.chain.ReconsiderBlock(first))
+		require.Equal(t, full.Expiry, restartExpiryState(t, s))
+	})
+	require.Equal(t, full, readRestartLedger(t))
+}
