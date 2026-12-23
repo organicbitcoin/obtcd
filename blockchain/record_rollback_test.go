@@ -68,6 +68,10 @@ func (b recordFaultBucket) Bucket(key []byte) database.Bucket {
 
 func (b recordFaultBucket) Put(key, value []byte) error {
 	name := b.name
+	if b.db.fail == "valid status" && name == string(blockIndexBucketName) &&
+		len(value) == blockHdrSize+1 && blockStatus(value[blockHdrSize]).KnownValid() {
+		return errTestIndexAbort
+	}
 	if name == "" {
 		name = string(key)
 	}
@@ -191,6 +195,38 @@ func checkSpendRecords(t *testing.T, chain *BlockChain, parent, child *btcutil.B
 		require.NoError(t, err)
 		require.Equal(t, coin.live, entry != nil && !entry.IsSpent(), "tx %v", coin.tx.Hash())
 	}
+}
+
+// A node first stores the candidate body. The second header write marks
+// it valid and must commit with its best state, journal and index entries.
+func TestConnectStatusRollback(t *testing.T) {
+	db, restart, chain, parent, child := recordRollbackChain(t)
+	db.fail = "valid status"
+	var events []NotificationType
+	chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+	_, _, err := chain.ProcessBlock(child, BFNone)
+	require.ErrorIs(t, err, errTestIndexAbort)
+	require.Empty(t, events)
+	checkSpendRecords(t, chain, parent, child, false)
+	require.Equal(t, statusDataStored, diskBranchStatus(t, chain, child))
+	assertBranchStatus(t, chain, child, false)
+
+	db.fail = ""
+	chain = restart()
+	checkSpendRecords(t, chain, parent, child, false)
+	chain.Subscribe(func(n *Notification) {
+		events = append(events, n.Type)
+		if n.Type == NTBlockConnected {
+			require.True(t, diskBranchStatus(t, chain, child).KnownValid())
+			assertBranchStatus(t, chain, child, false)
+		}
+	})
+	main, orphan, err := chain.ProcessBlock(child, BFNone)
+	require.NoError(t, err)
+	require.True(t, main)
+	require.False(t, orphan)
+	require.Equal(t, []NotificationType{NTBlockConnected, NTBlockAccepted}, events)
+	checkSpendRecords(t, restart(), parent, child, true)
 }
 
 func TestConnectRecordRollback(t *testing.T) {

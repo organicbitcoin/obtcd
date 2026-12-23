@@ -632,6 +632,13 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		curTotalTxns+numTxns, CalcPastMedianTime(node),
 	)
 
+	// Stage validity with the best state. A separate status write
+	// after publishing the tip could fail after notifying subscribers.
+	var updates branchUpdates
+	if status := b.index.NodeStatus(node); !status.KnownValid() {
+		updates = branchUpdates{node: status | statusValid}
+	}
+
 	// A prune may need to persist both the previously committed cache
 	// and this block's private view before dropping recovery data.
 	var flushed bool
@@ -696,6 +703,9 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		if err != nil {
 			return err
 		}
+		if err := updates.store(dbTx); err != nil {
+			return err
+		}
 
 		// Allow the index manager to call each of the currently active
 		// optional indexes with the block being connected so they can
@@ -722,9 +732,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// The expiry index can reject a block during the database update.
 	// Publish validity only after all indexes have accepted it, before
 	// dropping the chain lock to notify subscribers.
-	if !b.index.NodeStatus(node).KnownValid() {
-		b.index.SetStatusFlags(node, statusValid)
-	}
+	updates.publish(b.index)
 
 	// This node is now the end of the best chain.
 	b.bestChain.SetTip(node)
