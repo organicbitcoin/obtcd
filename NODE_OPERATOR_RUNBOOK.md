@@ -246,6 +246,12 @@ recover spent outputs that are absent from the current UTXO set. During
 recovery from an older UTXO checkpoint the node also compares each
 replayed block's inputs with its journal before advancing the checkpoint.
 
+When the UTXO checkpoint names the tip, startup checks the tip's inputs
+and outputs against the stored UTXO set. The same check runs before
+creating a checkpoint for a legacy database without one. A mismatch can
+mean that the marker and the table came from different backups. Keep them
+together when restoring a database. This check covers only the tip.
+
 Older builds could store a detached child's cumulative work alongside
 the parent's hash and height. When those
 checks agree and a known direct child accounts for the stored work, the node

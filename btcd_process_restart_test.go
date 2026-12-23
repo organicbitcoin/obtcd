@@ -599,7 +599,36 @@ func TestNodeCheckpointReindex(t *testing.T) {
 		require.Equal(t, snapshot.Hash, want.Snapshot.TipHash)
 	})
 
-	for _, startup := range [][]string{append(slices.Clone(args), "--reindex-expiry"), args} {
+	// Losing the marker or restoring just the tip marker must not
+	// relabel the height 144 table or rebuild the index from it.
+	rebuild := append(slices.Clone(args), "--reindex-expiry")
+	marker := []byte("utxostateconsistency")
+	for _, restored := range []*chainhash.Hash{nil, &want.Snapshot.TipHash} {
+		withRestartDB(t, func(db database.DB) {
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if restored == nil {
+					return tx.Metadata().Delete(marker)
+				}
+				return tx.Metadata().Put(marker, restored[:])
+			}))
+		})
+		err := requireNodeStartupError(t, rebuild)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, want.Snapshot.TipHash.String())
+		withRestartDB(t, func(db database.DB) {
+			snapshot, err := blockchain.BestSnapshotFromDB(db)
+			require.NoError(t, err)
+			require.Equal(t, restored, snapshot.UTXOStateHash)
+			idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+			require.NoError(t, err)
+			require.Equal(t, want, readExpiryIndexState(t, idx))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().Put(marker, base.Hash()[:])
+			}))
+		})
+	}
+
+	for _, startup := range [][]string{rebuild, args} {
 		withRestartNode(t, startup, func(s *server) {
 			require.Equal(t, want, restartExpiryState(t, s))
 			tip, err := blockchain.BestSnapshotFromDB(s.db)

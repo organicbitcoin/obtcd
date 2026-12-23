@@ -532,6 +532,59 @@ func (b *BlockChain) FlushUtxoCache(mode FlushMode) error {
 	return b.utxoCache.flush(mode, b.BestSnapshot())
 }
 
+// checkUtxoTip verifies only the outpoints touched by the checkpoint
+// block. A restored tip marker can be newer than the accompanying table.
+// Applying spends in order also covers outputs spent in the same block.
+func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) error {
+	if tip.height == 0 {
+		// The genesis coinbase is never entered in the UTXO set.
+		return nil
+	}
+	block, err := dbFetchBlockByNode(tx, tip)
+	if err != nil {
+		return err
+	}
+	bucket, err := dbUtxoBucket(tx)
+	if err != nil {
+		return err
+	}
+	view := NewUtxoViewpoint()
+	for i, transaction := range block.Transactions() {
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
+		if i > 0 {
+			for _, in := range transaction.MsgTx().TxIn {
+				view.entries[in.PreviousOutPoint] = nil
+			}
+		}
+		// Include unspendable outputs in the absence checks, then let
+		// the normal view logic populate all spendable outputs.
+		for n := range transaction.MsgTx().TxOut {
+			view.entries[wire.OutPoint{Hash: *transaction.Hash(), Index: uint32(n)}] = nil
+		}
+		view.AddTxOuts(transaction, tip.height)
+	}
+	for op, want := range view.entries {
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
+		got, err := dbFetchUtxoEntry(tx, bucket, op)
+		if err != nil {
+			return err
+		}
+		if got == nil && want == nil {
+			continue
+		}
+		if got == nil || want == nil || got.Amount() != want.Amount() ||
+			got.BlockHeight() != want.BlockHeight() || got.IsCoinBase() != want.IsCoinBase() ||
+			!bytes.Equal(got.PkScript(), want.PkScript()) {
+			return corruptBlockIndex("UTXO %s disagrees with checkpoint block %s at height %d", op, tip.hash, tip.height)
+		}
+	}
+	return nil
+}
+
 // InitConsistentState checks the consistency status of the utxo state and
 // replays blocks if it lags behind the best state of the blockchain.
 //
@@ -548,6 +601,9 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	var statusBytes []byte
 	if err := s.db.View(func(dbTx database.Tx) error {
 		statusBytes = dbFetchUtxoStateConsistency(dbTx)
+		if bytes.Equal(statusBytes, tip.hash[:]) {
+			return checkUtxoTip(dbTx, tip, interrupt)
+		}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("read UTXO recovery point: %w", err)
@@ -556,11 +612,20 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		return ErrInterruptRequested
 	}
 
-	// If no status was found, the database is old and didn't have a cached utxo
-	// state yet. In that case, we set the status to the best state and write
-	// this to the database.
+	// Older databases predate caching. A missing marker can also be the
+	// result of a partial restore. Verify the tip in the writer before
+	// labeling this UTXO table as current.
 	if statusBytes == nil {
 		err := s.db.Update(func(dbTx database.Tx) error {
+			if interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
+			if dbFetchUtxoStateConsistency(dbTx) != nil {
+				return fmt.Errorf("UTXO recovery point changed during startup")
+			}
+			if err := checkUtxoTip(dbTx, tip, interrupt); err != nil {
+				return err
+			}
 			if interruptRequested(interrupt) {
 				return ErrInterruptRequested
 			}

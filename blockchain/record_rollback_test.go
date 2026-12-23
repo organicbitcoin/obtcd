@@ -595,3 +595,81 @@ func TestReplaySpendJournal(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveryTipCoins(t *testing.T) {
+	for _, fault := range []string{"missing marker", "wrong marker", "missing reward", "spent input", "amount", "script", "height", "coinbase", "legacy"} {
+		t.Run(fault, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			start := func() (*BlockChain, error) {
+				return New(&Config{DB: db, ChainParams: chain.chainParams, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+			}
+			input := wire.OutPoint{Hash: *parent.Transactions()[0].Hash()}
+			coin, err := chain.FetchUtxoEntry(input)
+			require.NoError(t, err)
+			require.NotNil(t, coin)
+			coin = coin.Clone()
+			main, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			stale := fault == "missing marker" || fault == "wrong marker"
+			if !stale {
+				require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			}
+			op := wire.OutPoint{Hash: *child.Transactions()[1].Hash()}
+			reward := wire.OutPoint{Hash: *child.Transactions()[0].Hash()}
+			var undo func(tx database.Tx) error
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				b := tx.Metadata().Bucket(utxoSetBucketName)
+				switch fault {
+				case "missing marker", "wrong marker", "legacy":
+					undo = func(tx database.Tx) error { return dbPutUtxoStateConsistency(tx, parent.Hash()) }
+					if fault == "wrong marker" {
+						return dbPutUtxoStateConsistency(tx, child.Hash())
+					}
+					return tx.Metadata().Delete(utxoStateConsistencyKeyName)
+				case "spent input":
+					undo = func(tx database.Tx) error { return dbDeleteUtxoEntry(tx.Metadata().Bucket(utxoSetBucketName), input) }
+					return dbPutUtxoEntry(b, input, coin)
+				case "missing reward":
+					op = reward
+				}
+				entry, err := dbFetchUtxoEntry(tx, b, op)
+				require.NoError(t, err)
+				require.NotNil(t, entry)
+				undo = func(tx database.Tx) error { return dbPutUtxoEntry(tx.Metadata().Bucket(utxoSetBucketName), op, entry) }
+				bad := entry.Clone()
+				switch fault {
+				case "missing reward":
+					return dbDeleteUtxoEntry(b, op)
+				case "amount":
+					bad.amount--
+				case "script":
+					bad.pkScript = []byte{0x51, 0x51}
+				case "height":
+					bad.blockHeight++
+				case "coinbase":
+					bad.packedFlags ^= tfCoinBase
+				}
+				return dbPutUtxoEntry(b, op, bad)
+			}))
+			if fault == "legacy" {
+				recovered := restart()
+				require.NoError(t, assertConsistencyState(recovered, child.Hash()))
+				checkSpendRecords(t, recovered, parent, child, true)
+				return
+			}
+			_, err = start()
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.ErrorContains(t, err, child.Hash().String())
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if fault == "missing marker" {
+					require.Nil(t, dbFetchUtxoStateConsistency(tx))
+				} else {
+					require.Equal(t, child.Hash()[:], dbFetchUtxoStateConsistency(tx))
+				}
+				return undo(tx)
+			}))
+			checkSpendRecords(t, restart(), parent, child, true)
+		})
+	}
+}
