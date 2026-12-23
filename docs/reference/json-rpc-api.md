@@ -28,6 +28,10 @@ lowest height with uninterrupted block data through that tip. Zero means
 all blocks are still available. Earlier versions can omit this field.
 Headers and compact filters may remain available below that height.
 Rewinding through the first retained block requires its parent's body.
+For `verifychain`, a depth of `blocks - pruneheight + 1` checks the
+retained range when `pruneheight` is positive. Requesting a pruned
+block after genesis returns `false` even if all retained blocks are
+readable. A depth of zero always requests the full range after genesis.
 
 Each `softforks` entry has a `type` and an `active`
 flag. A `buried` entry includes its activation `height`, which can be zero.

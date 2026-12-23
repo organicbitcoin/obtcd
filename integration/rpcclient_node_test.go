@@ -163,6 +163,8 @@ func TestOBTCChainReadTransports(t *testing.T) {
 	filterResult := batch.GetCFilterAsync(tip, wire.GCSFilterRegular)
 	headerResult := batch.GetCFilterHeaderAsync(tip, wire.GCSFilterRegular)
 	byHeight := batch.GetBlockHashAsync(2)
+	all := batch.VerifyChainBlocksAsync(1, 0)
+	last := batch.VerifyChainBlocksAsync(0, 1)
 	require.NoError(t, batch.Send())
 	info, err := chainResult.Receive()
 	require.NoError(t, err)
@@ -180,6 +182,11 @@ func TestOBTCChainReadTransports(t *testing.T) {
 	hash, err := byHeight.Receive()
 	require.NoError(t, err)
 	require.Equal(t, tip, hash)
+	for _, verification := range []rpcclient.FutureVerifyChainResult{last, all} {
+		ok, err := verification.Receive()
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
 	require.ErrorIs(t, batch.Send(), rpcclient.ErrEmptyBatch)
 }
 

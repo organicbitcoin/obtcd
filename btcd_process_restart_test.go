@@ -571,6 +571,22 @@ func TestNodePrunedExpiryRestart(t *testing.T) {
 		require.Equal(t, first, info.PruneHeight)
 		require.Equal(t, s.chain.BestSnapshot().Hash.String(), info.BestBlockHash)
 		checkChainInfoHelp(t, info)
+
+		// verifychain reads the retained block bodies. Include the
+		// first retained block, then cross that boundary by one.
+		level := int32(0)
+		verify := func(depth int32, expected bool) {
+			t.Helper()
+			got, err := handleVerifyChain(rpc, btcjson.NewVerifyChainCmd(&level, &depth), nil)
+			require.NoError(t, err)
+			require.Equal(t, expected, got)
+		}
+		verify(0, first <= 1)
+		if first > 1 {
+			retained := info.Blocks - first + 1
+			verify(retained, true)
+			verify(retained+1, false)
+		}
 	}
 	base := append(restartMiningArgs(t), "--expiryindex")
 	args := append(slices.Clone(base), "--prune=1536")
