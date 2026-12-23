@@ -217,11 +217,7 @@ func (n *node) stopAfter(grace time.Duration) error {
 	if n.cmd == nil || n.cmd.Process == nil || n.cmd.ProcessState != nil {
 		return nil
 	}
-	signal := os.Interrupt
-	if runtime.GOOS == "windows" {
-		signal = os.Kill
-	}
-	signalErr := n.cmd.Process.Signal(signal)
+	signal, signalErr := signalNode(n.cmd.Process)
 	if signalErr != nil && !errors.Is(signalErr, os.ErrProcessDone) {
 		return signalErr
 	}
