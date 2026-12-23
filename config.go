@@ -115,7 +115,7 @@ type config struct {
 	AddCheckpoints       []string      `long:"addcheckpoint" description:"Add a custom checkpoint in '<height>:<hash>' format with a positive height"`
 	AddPeers             []string      `short:"a" long:"addpeer" description:"Add a peer to connect with at startup"`
 	AddrIndex            bool          `long:"addrindex" description:"Maintain a full address-based transaction index which makes the searchrawtransactions RPC available"`
-	ExpiryIndex          bool          `long:"expiryindex" description:"Enable ExpiryIndex scan/RPC features on OBTC networks. Expiry commitment consensus state is maintained regardless."`
+	ExpiryIndex          bool          `long:"expiryindex" description:"Enable REAP selection in block templates and expiry index RPCs on OBTC networks. The node always maintains expiry commitment state."`
 	ReindexExpiry        bool          `long:"reindex-expiry" description:"Reset the persisted ExpiryIndex state on OBTC networks, then continue startup and rebuild it from chain state."`
 	AgentBlacklist       []string      `long:"agentblacklist" description:"A comma separated list of user-agent substrings which will cause btcd to reject any peers whose user-agent contains any of the blacklisted substrings."`
 	AgentWhitelist       []string      `long:"agentwhitelist" description:"A comma separated list of user-agent substrings which will cause btcd to require all peers' user-agents to contain one of the whitelisted substrings. The blacklist is applied before the whitelist, and an empty whitelist will allow all agents that do not fail the blacklist."`

@@ -37,9 +37,9 @@ Application Options:
 	    --addrindex             Maintain a full address-based transaction index
 	                            which makes the searchrawtransactions RPC
 	                            available
-	    --expiryindex           Enable ExpiryIndex scan/RPC features on OBTC
-	                            networks. Expiry commitment consensus state is
-	                            maintained regardless.
+	    --expiryindex           Enable REAP selection in block templates and
+	                            expiry index RPCs on OBTC networks. The node
+	                            always maintains expiry commitment state.
 	    --banduration=          How long to ban misbehaving peers.  Valid time
 	                            units are {s, m, h}.  Minimum 1 second (default:
 	                            24h0m0s)

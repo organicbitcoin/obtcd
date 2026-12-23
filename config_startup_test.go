@@ -271,7 +271,10 @@ func TestNodeConfigHelp(t *testing.T) {
 		data, err := os.ReadFile(output.Name())
 		require.NoError(t, err)
 		require.Contains(t, strings.Fields(string(data)), option.String())
-		require.Contains(t, strings.Join(strings.Fields(string(data)), " "), "1024 and 65535")
+		help := strings.Join(strings.Fields(string(data)), " ")
+		require.Contains(t, help, "1024 and 65535")
+		require.Contains(t, help, "Enable REAP selection in block templates")
+		require.Contains(t, help, "always maintains expiry commitment state")
 
 		// Closed stdout must not produce a successful help exit.
 		require.ErrorIs(t, btcdMain(nil), os.ErrClosed)

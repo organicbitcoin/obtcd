@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
@@ -388,5 +389,47 @@ func TestNodeOfflineIndexCatchup(t *testing.T) {
 	})
 	withRestartNode(t, indexed, func(s *server) {
 		check(s, longer, replacement, old)
+	})
+}
+
+// The selection flag can change across restarts without a rebuild.
+// Commitments continue to track the parent state in both modes.
+func TestNodeOptionalExpirySelection(t *testing.T) {
+	args := restartMiningArgs(t)
+	var pending expiryForkState
+	var first *btcutil.Block
+	checkCommitment := func(block *btcutil.Block, parent expiryForkState) {
+		t.Helper()
+		_, root, found := expiryindex.ExtractExpiryCommitment(block.Transactions()[0])
+		require.True(t, found)
+		require.Equal(t, parent.Snapshot.Root, root)
+		require.Equal(t, parent.Snapshot.TipHash, block.MsgBlock().Header.PrevBlock)
+	}
+	withRestartNode(t, args, func(s *server) {
+		first = generateRestartBlocks(t, s, 1)
+		generateRestartBlocks(t, s, 143)
+		before := restartExpiryState(t, s)
+		block := generateRestartBlocks(t, s, 1)
+		require.Len(t, block.Transactions(), 1)
+		checkCommitment(block, before)
+		pending = restartExpiryState(t, s)
+		require.EqualValues(t, 145, pending.Snapshot.TipHeight)
+	})
+	var after expiryForkState
+	withRestartNode(t, append(slices.Clone(args), "--expiryindex"), func(s *server) {
+		require.Equal(t, pending, restartExpiryState(t, s))
+		block := generateRestartBlocks(t, s, 1)
+		require.Len(t, block.Transactions(), 2)
+		checkCommitment(block, pending)
+		inputs := block.Transactions()[1].MsgTx().TxIn
+		require.Len(t, inputs, 2)
+		require.Equal(t, *first.Transactions()[0].Hash(), inputs[0].PreviousOutPoint.Hash)
+		after = restartExpiryState(t, s)
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, after, restartExpiryState(t, s))
+		block := generateRestartBlocks(t, s, 1)
+		require.Len(t, block.Transactions(), 1)
+		checkCommitment(block, after)
 	})
 }
