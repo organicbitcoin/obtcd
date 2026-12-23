@@ -118,18 +118,24 @@ func TestRPCBlockLookupIdentity(t *testing.T) {
 	record, err := block.Bytes()
 	require.NoError(t, err)
 	for _, read := range []struct {
-		verbosity int
-		data      []byte
+		name string
+		data []byte
 	}{
-		{0, record[:wire.MaxBlockHeaderPayload-1]},
-		{1, record[:wire.MaxBlockHeaderPayload]},
-		{2, append(record[:len(record):len(record)], record...)},
+		{"short header", record[:wire.MaxBlockHeaderPayload-1]},
+		{"only header", record[:wire.MaxBlockHeaderPayload]},
+		{"no transactions", append(record[:wire.MaxBlockHeaderPayload:wire.MaxBlockHeaderPayload], 0)},
+		{"short transaction", record[:len(record)-1]},
+		{"next record", append(record[:len(record):len(record)], record...)},
 	} {
-		tracked.record = read.data
-		cmd := btcjson.NewGetBlockCmd(hash.String(), &read.verbosity)
-		got, err := handleGetBlock(s, cmd, nil)
-		requireQueryCode(t, err, btcjson.ErrRPCDatabase)
-		require.Nil(t, got)
+		t.Run(read.name, func(t *testing.T) {
+			tracked.record = read.data
+			for v := 0; v <= 2; v++ {
+				cmd := btcjson.NewGetBlockCmd(hash.String(), &v)
+				got, err := handleGetBlock(s, cmd, nil)
+				requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+				require.Nil(t, got)
+			}
+		})
 	}
 	tracked.record = nil
 

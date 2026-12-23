@@ -1174,28 +1174,20 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		if s.requestInterrupted(closeChan) {
 			return ErrClientQuit
 		}
-		// Metadata below comes from the requested hash. Require the
-		// same block from the data store for every verbosity, including
-		// raw replies that otherwise skip deserialization.
+		// A short read can still contain the correct header. Require
+		// one complete block at every verbosity before returning data.
 		reader := bytes.NewReader(data)
-		if raw {
-			var header wire.BlockHeader
-			if err := header.Deserialize(reader); err != nil {
-				return fmt.Errorf("decode header of block %s: %w", hash, err)
-			}
-			if header.BlockHash() != *hash {
-				return fmt.Errorf("unexpected header for block %s", hash)
-			}
-			serialized = hex.EncodeToString(data)
-			return nil
-		}
 		blockSize = len(data)
 		blk, err = btcutil.NewBlockFromReader(reader)
 		if err != nil {
 			return fmt.Errorf("decode stored block %s: %w", hash, err)
 		}
-		if *blk.Hash() != *hash || reader.Len() != 0 {
+		if *blk.Hash() != *hash || reader.Len() != 0 || len(blk.MsgBlock().Transactions) == 0 {
 			return fmt.Errorf("unexpected record for block %s", hash)
+		}
+		if raw {
+			// Preserve the original serialization, including witness data.
+			serialized = hex.EncodeToString(data)
 		}
 		return nil
 	})
