@@ -133,3 +133,28 @@ func TestChainInfoRejectsNullDeploymentEntries(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"softforks":null,"bip9_softforks":null}`), &empty))
 	require.Nil(t, empty.UnifiedSoftForks)
 }
+
+func TestChainInfoPruneHeight(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		pruned bool
+		height int32
+	}{
+		{"archive", false, 0},
+		{"full history with prune enabled", true, 0},
+		{"pruned", true, 42},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			info := GetBlockChainInfoResult{Chain: "regtest", Pruned: test.pruned, PruneHeight: test.height}
+			raw, err := json.Marshal(info)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &fields))
+			_, ok := fields["pruneheight"]
+			require.Equal(t, test.pruned, ok)
+			var decoded GetBlockChainInfoResult
+			require.NoError(t, json.Unmarshal(raw, &decoded))
+			require.Equal(t, info, decoded)
+		})
+	}
+}
