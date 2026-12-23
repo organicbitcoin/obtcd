@@ -3777,8 +3777,11 @@ func handleValidateAddress(s *rpcServer, cmd interface{}, closeChan <-chan struc
 	return result, nil
 }
 
+var errVerifyTipChanged = errors.New("starting tip detached during verification")
+
 func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) error {
-	best := s.cfg.Chain.BestSnapshot()
+	chain := s.cfg.Chain
+	best := chain.BestSnapshot()
 	// Zero requests the entire chain back to the genesis anchor. Bound
 	// positive depths to the same range before subtracting.
 	if depth == 0 || depth > best.Height {
@@ -3790,26 +3793,28 @@ func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) er
 
 	expected := best.Hash
 	for height := best.Height; height > finishHeight; height-- {
-		select {
-		case <-closeChan:
+		if s.requestInterrupted(closeChan) {
 			return ErrClientQuit
-		case <-s.quit:
-			return ErrClientQuit
-		default:
 		}
 
-		// Follow the original tip's ancestry. A different readable
-		// block at the requested height does not verify this chain.
-		block, err := s.cfg.Chain.BlockByHeight(height)
+		// Follow the original ancestry even if a different branch takes
+		// over this height between reads. Never retry a storage failure.
+		block, err := chain.BlockByHash(&expected)
+		if blockchain.IsNotInMainChainErr(err) && chain.BestSnapshot() != best {
+			return errVerifyTipChanged
+		}
 		if err != nil {
 			rpcsLog.Errorf("Verify is unable to fetch block at "+
 				"height %d: %v", height, err)
 			return err
 		}
 
-		if *block.Hash() != expected {
-			return fmt.Errorf("unexpected block at height %d: got %s, expected %s",
-				height, block.Hash(), expected)
+		if block.Height() != height {
+			return fmt.Errorf("unexpected height for %s: got %d, expected %d",
+				expected, block.Height(), height)
+		}
+		if chain.BestSnapshot() != best && !chain.MainChainHasBlock(&best.Hash) {
+			return errVerifyTipChanged
 		}
 		expected = block.MsgBlock().Header.PrevBlock
 
@@ -3824,6 +3829,9 @@ func verifyChain(s *rpcServer, level, depth int32, closeChan <-chan struct{}) er
 				return err
 			}
 		}
+	}
+	if s.requestInterrupted(closeChan) {
+		return ErrClientQuit
 	}
 	rpcsLog.Infof("Chain verify completed successfully")
 
@@ -3846,11 +3854,17 @@ func handleVerifyChain(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInvalidParameter,
 			"Check level and depth must be non-negative")
 	}
-	err := verifyChain(s, checkLevel, checkDepth, closeChan)
-	if errors.Is(err, ErrClientQuit) {
-		return nil, err
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		err := verifyChain(s, checkLevel, checkDepth, closeChan)
+		if err == errVerifyTipChanged {
+			continue
+		}
+		if errors.Is(err, ErrClientQuit) {
+			return nil, err
+		}
+		return err == nil, nil
 	}
-	return err == nil, nil
+	return nil, internalRPCError("Active branch changed while verifying the chain, retry", "")
 }
 
 // handleVerifyMessage implements the verifymessage command.

@@ -610,6 +610,7 @@ var helpDescsEnUS = map[string]string{
 
 	// VerifyChainCmd help.
 	"verifychain--synopsis": "Verifies the block chain database.\n" +
+		"Verification restarts if the starting tip detaches. Repeated changes return a retryable RPC error.\n" +
 		"The actual checks performed by the checklevel parameter are implementation specific.\n" +
 		"For btcd this is:\n" +
 		"checklevel=0 - Look up each block and ensure it can be loaded from the database.\n" +

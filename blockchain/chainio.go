@@ -89,9 +89,10 @@ func (e errNotInMainChain) Error() string {
 	return string(e)
 }
 
-// isNotInMainChainErr returns whether or not the passed error is an
-// errNotInMainChain error.
-func isNotInMainChainErr(err error) bool {
+// IsNotInMainChainErr reports a direct lookup miss on the active chain.
+// Storage failures, including errors joined with a miss, must be handled
+// separately.
+func IsNotInMainChainErr(err error) bool {
 	_, ok := err.(errNotInMainChain)
 	return ok
 }
@@ -1284,14 +1285,14 @@ func (b *BlockChain) createChainState(interrupt <-chan struct{}) error {
 // before startup publishes the tip or converts legacy block locations.
 func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
 	indexedHeight, err := dbFetchHeightByHash(dbTx, &hash)
-	if isNotInMainChainErr(err) {
+	if IsNotInMainChainErr(err) {
 		return corruptBlockIndex("missing height for best block %s", hash)
 	}
 	if err != nil {
 		return fmt.Errorf("read best block height: %w", err)
 	}
 	indexedHash, err := dbFetchHashByHeight(dbTx, height)
-	if isNotInMainChainErr(err) {
+	if IsNotInMainChainErr(err) {
 		return corruptBlockIndex("missing hash for best block at height %d", height)
 	}
 	if err != nil {

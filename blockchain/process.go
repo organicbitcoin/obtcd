@@ -63,7 +63,7 @@ func (b *BlockChain) blockExists(hash *chainhash.Hash) (bool, error) {
 		// instead of only the current main chain so it can be consulted
 		// directly.
 		_, err = dbFetchHeightByHash(dbTx, hash)
-		if isNotInMainChainErr(err) {
+		if IsNotInMainChainErr(err) {
 			exists = false
 			return nil
 		}

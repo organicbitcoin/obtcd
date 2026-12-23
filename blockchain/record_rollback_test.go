@@ -181,9 +181,9 @@ func checkSpendRecords(t *testing.T, chain *BlockChain, parent, child *btcutil.B
 		require.Equal(t, attached, len(journal) > 0)
 		if !attached {
 			_, err := dbFetchHeightByHash(tx, child.Hash())
-			require.True(t, isNotInMainChainErr(err))
+			require.True(t, IsNotInMainChainErr(err))
 			_, err = dbFetchHashByHeight(tx, child.Height())
-			require.True(t, isNotInMainChainErr(err))
+			require.True(t, IsNotInMainChainErr(err))
 		}
 		return nil
 	}))
