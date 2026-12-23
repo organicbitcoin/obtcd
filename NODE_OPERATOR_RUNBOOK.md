@@ -264,8 +264,9 @@ Earlier disconnects can already have committed.
 Startup checks the block ID mappings and every transaction location in
 the last indexed block. It verifies the newest rows for addresses in
 the last block processed by the address index, including addresses
-from spent outputs. At the compact filter index tip it checks the filter,
-hash and header records.
+from spent outputs. At the compact filter index tip it reconstructs the
+filter, hash and header from the block, spent scripts and previous filter
+header and compares them with the stored records.
 These checks cover the resume point only. For missing records, preserve
 the original database and check the restored copy's block history first.
 If the problem is confined to an optional index and the full history is

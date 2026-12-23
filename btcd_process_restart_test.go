@@ -1022,6 +1022,7 @@ func TestNodeOptionalIndexRepair(t *testing.T) {
 		// Its level zero key includes one type byte and one level byte.
 		{"--dropaddrindex", []string{"txbyaddridx"}, make([]byte, 22), "address index location"},
 		{"--dropcfindex", []string{"cfindexparentbucket", "cf0headerbyhashidx"}, block.Hash()[:], "committed filter entry"},
+		{"--dropcfindex", []string{"cfindexparentbucket", "cf0byhashidx"}, block.Hash()[:], "committed filter entry"},
 	} {
 		withRestartDB(t, func(db database.DB) {
 			require.NoError(t, db.Update(func(tx database.Tx) error {
@@ -1031,6 +1032,15 @@ func TestNodeOptionalIndexRepair(t *testing.T) {
 					require.NotNil(t, b)
 				}
 				require.NotEmpty(t, b.Get(tc.key))
+				if tc.buckets[len(tc.buckets)-1] == "cf0byhashidx" {
+					// A complete filter restored from the preceding
+					// height is readable but belongs to another block.
+					prev := block.MsgBlock().Header.PrevBlock
+					row := b.Get(prev[:])
+					require.NotEmpty(t, row)
+					require.NotEqual(t, b.Get(tc.key), row)
+					return b.Put(tc.key, row)
+				}
 				return b.Delete(tc.key)
 			}))
 		})

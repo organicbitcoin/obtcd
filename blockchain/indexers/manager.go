@@ -111,6 +111,7 @@ type resumeView struct {
 	interrupt <-chan struct{}
 	block     *btcutil.Block
 	locs      []wire.TxLoc
+	spent     []blockchain.SpentTxOut
 }
 
 func (v *resumeView) blockAt(hash *chainhash.Hash) (*btcutil.Block, []wire.TxLoc, error) {
@@ -131,8 +132,21 @@ func (v *resumeView) blockAt(hash *chainhash.Hash) (*btcutil.Block, []wire.TxLoc
 		return nil, nil, database.Error{ErrorCode: database.ErrCorruption,
 			Description: fmt.Sprintf("invalid index tip block %s", hash), Err: err}
 	}
-	v.block, v.locs = btcutil.NewBlock(&block), locs
+	v.block, v.locs, v.spent = btcutil.NewBlock(&block), locs, nil
 	return v.block, locs, nil
+}
+
+// Address and filter indexes need the same scripts from the spend
+// journal. Only reuse them while the corresponding block is cached.
+func (v *resumeView) blockInputs() ([]blockchain.SpentTxOut, error) {
+	if v.spent == nil {
+		spent, err := blockchain.FetchSpendJournalInTx(v, v.block)
+		if err != nil {
+			return nil, err
+		}
+		v.spent = spent
+	}
+	return v.spent, nil
 }
 
 // Indexes without a private tip can still verify the records needed to

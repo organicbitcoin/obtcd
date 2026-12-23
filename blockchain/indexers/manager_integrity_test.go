@@ -201,7 +201,8 @@ func TestAddressIndexResumePoint(t *testing.T) {
 	db, chain := indexResumeChain(t, 3)
 	txi := NewTxIndex(db)
 	addr := NewAddrIndex(db, &chaincfg.RegressionNetParams)
-	require.NoError(t, NewManager(db, []Indexer{txi, addr}).Init(chain, nil))
+	cf := NewCfIndex(db, &chaincfg.RegressionNetParams)
+	require.NoError(t, NewManager(db, []Indexer{txi, addr, cf}).Init(chain, nil))
 	tip := chain.BestSnapshot()
 	parent, err := chain.BlockHashByHeight(tip.Height - 1)
 	require.NoError(t, err)
@@ -210,6 +211,7 @@ func TestAddressIndexResumePoint(t *testing.T) {
 		view := &resumeView{Tx: counter}
 		require.NoError(t, txi.checkResumePoint(view, &tip.Hash))
 		require.NoError(t, addr.checkResumePoint(view, &tip.Hash))
+		require.NoError(t, cf.checkResumePoint(view, &tip.Hash))
 		require.Equal(t, 1, counter.loads)
 
 		// Different resume heights must not share the decoded block.
@@ -236,6 +238,56 @@ func TestAddressIndexResumePoint(t *testing.T) {
 			require.NoError(t, tx.Metadata().DeleteBucket(bucket))
 			err = addr.checkResumePoint(&resumeView{Tx: tx}, &tip.Hash)
 			require.True(t, database.IsCorruption(err), "got %v", err)
+		})
+	}
+}
+
+// Complete records copied from another height still have valid sizes.
+// Do not use them to extend the active filter history after a restore.
+func TestFilterResumeContents(t *testing.T) {
+	db, chain := indexResumeChain(t, 3)
+	idx := NewCfIndex(db, &chaincfg.RegressionNetParams)
+	resume := func() error { return NewManager(db, []Indexer{idx}).Init(chain, nil) }
+	require.NoError(t, resume())
+	tip := chain.BestSnapshot()
+	parent, err := chain.BlockHashByHeight(tip.Height - 1)
+	require.NoError(t, err)
+	grandparent, err := chain.BlockHashByHeight(tip.Height - 2)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		key       []byte
+		dest, src *chainhash.Hash
+	}{
+		{"filter", cfIndexKeys[0], &tip.Hash, parent},
+		{"filter hash", cfHashKeys[0], &tip.Hash, parent},
+		{"filter header", cfHeaderKeys[0], &tip.Hash, parent},
+		{"parent header", cfHeaderKeys[0], parent, grandparent},
+		{"missing parent", cfHeaderKeys[0], parent, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var saved []byte
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				entry, err := dbFetchFilterIdxEntry(tx, tc.key, tc.dest)
+				require.NoError(t, err)
+				saved = append(saved, entry...)
+				require.NotEmpty(t, saved)
+				if tc.src == nil {
+					return dbDeleteFilterIdxEntry(tx, tc.key, tc.dest)
+				}
+				other, err := dbFetchFilterIdxEntry(tx, tc.key, tc.src)
+				require.NoError(t, err)
+				require.NotEmpty(t, other)
+				require.NotEqual(t, saved, other)
+				return dbStoreFilterIdxEntry(tx, tc.key, tc.dest, other)
+			}))
+			err := resume()
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbStoreFilterIdxEntry(tx, tc.key, tc.dest, saved)
+			}))
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.NoError(t, resume())
 		})
 	}
 }

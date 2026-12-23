@@ -882,7 +882,7 @@ func (idx *AddrIndex) checkResumePoint(tx *resumeView, hash *chainhash.Hash) err
 	if err != nil {
 		return err
 	}
-	spent, err := blockchain.FetchSpendJournalInTx(tx, block)
+	spent, err := tx.blockInputs()
 	if err != nil {
 		return err
 	}
