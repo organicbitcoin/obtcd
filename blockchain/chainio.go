@@ -491,6 +491,22 @@ func FetchSpendJournalInTx(dbTx database.Tx, block *btcutil.Block) ([]SpentTxOut
 	return stxos, nil
 }
 
+// Only a retained active block is guaranteed to have rollback data. A
+// missing entry for a block with spends is a storage error in this case.
+// Side chains and pruned history can legitimately lack that data.
+func activeSpendJournal(tx database.Tx, block *btcutil.Block) ([]SpentTxOut, error) {
+	stxos, err := FetchSpendJournalInTx(tx, block)
+	if _, missing := err.(AssertError); missing {
+		return nil, database.Error{
+			ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("missing spend journal for active block %s at height %d",
+				block.Hash(), block.Height()),
+			Err: err,
+		}
+	}
+	return stxos, err
+}
+
 // dbPutSpendJournalEntry uses an existing database transaction to update the
 // spend journal entry for the given block hash using the provided slice of
 // spent txouts.   The spent txouts slice must contain an entry for every txout
@@ -1476,6 +1492,11 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 
 		block, err := dbFetchBlockByNode(dbTx, tip)
 		if err != nil {
+			return err
+		}
+		// Check just the recovered tip before repairing records or
+		// allowing new blocks to bury an unreadable rollback point.
+		if _, err := activeSpendJournal(dbTx, block); err != nil {
 			return err
 		}
 		b.bestChain.SetTip(tip)

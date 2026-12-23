@@ -1152,3 +1152,48 @@ func TestNodeReindexOptionalStartupFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeTipJournalRestart(t *testing.T) {
+	args := append(restartMiningArgs(t), "--expiryindex")
+	var block *btcutil.Block
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		block = generateRestartBlocks(t, s, 145)
+		require.Len(t, block.Transactions(), 2)
+		want = restartExpiryState(t, s)
+	})
+	var saved []byte
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("spendjournal"))
+			saved = slices.Clone(bucket.Get(block.Hash()[:]))
+			require.NotEmpty(t, saved)
+			return bucket.Delete(block.Hash()[:])
+		}))
+	})
+	// Neither ordinary startup nor a requested expiry rebuild can
+	// restore the missing rollback data from the current UTXO set.
+	reindex := append(slices.Clone(args), "--reindex-expiry")
+	for _, startup := range [][]string{args, reindex} {
+		err := requireNodeStartupError(t, startup)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, block.Hash().String())
+	}
+	withRestartDB(t, func(db database.DB) {
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		require.Equal(t, want, readExpiryIndexState(t, idx))
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Bucket([]byte("spendjournal")).Put(block.Hash()[:], saved)
+		}))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, want, restartExpiryState(t, s))
+		require.NoError(t, s.chain.InvalidateBlock(block.Hash()))
+		require.Equal(t, block.Height()-1, s.chain.BestSnapshot().Height)
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.NoError(t, s.chain.ReconsiderBlock(block.Hash()))
+		require.Equal(t, want, restartExpiryState(t, s))
+	})
+}

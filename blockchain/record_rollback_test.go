@@ -477,3 +477,49 @@ func TestPruneInterruptedReattach(t *testing.T) {
 		return err
 	}))
 }
+
+// A restored database can have a matching tip, UTXO checkpoint and
+// block body but lack the spent outputs required to undo its last block.
+func TestTipSpendJournalRecovery(t *testing.T) {
+	for _, fault := range []string{"missing", "incomplete"} {
+		t.Run(fault, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			main, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			var saved []byte
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				bucket := tx.Metadata().Bucket(spendJournalBucketName)
+				saved = append(saved, bucket.Get(child.Hash()[:])...)
+				require.Greater(t, len(saved), 1)
+				if fault == "missing" {
+					return bucket.Delete(child.Hash()[:])
+				}
+				return bucket.Put(child.Hash()[:], saved[:len(saved)-1])
+			}))
+			t.Run("startup", func(t *testing.T) {
+				_, err := New(&Config{DB: db, ChainParams: chain.chainParams, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+				require.Error(t, err)
+				require.True(t, database.IsCorruption(err), "%v", err)
+				require.ErrorContains(t, err, child.Hash().String())
+			})
+			t.Run("disconnect", func(t *testing.T) {
+				err := chain.InvalidateBlock(child.Hash())
+				require.Error(t, err)
+				require.True(t, database.IsCorruption(err), "%v", err)
+				require.ErrorContains(t, err, child.Hash().String())
+			})
+			assertBestRecord(t, chain)
+			assertBranchStatus(t, chain, child, false)
+			require.NoError(t, assertConsistencyState(chain, child.Hash()))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().Bucket(spendJournalBucketName).Put(child.Hash()[:], saved)
+			}))
+			chain = restart()
+			checkSpendRecords(t, chain, parent, child, true)
+			require.NoError(t, chain.InvalidateBlock(child.Hash()))
+			checkSpendRecords(t, restart(), parent, child, false)
+		})
+	}
+}

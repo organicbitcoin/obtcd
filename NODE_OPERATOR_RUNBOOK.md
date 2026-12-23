@@ -238,8 +238,14 @@ start as a stalled process.
 ### Block index consistency after a restart
 
 The node checks header keys, the stored best block and both directions of
-the tip's height mapping on startup. Older builds could store a detached
-child's cumulative work alongside the parent's hash and height. When those
+the tip's height mapping on startup. It also reads the spend journal for
+the current tip, even with optional indexes disabled. If the tip spent
+outputs and its journal is missing or incomplete, preserve the database
+and recover a consistent copy. Rebuilding an optional index cannot
+recover spent outputs that are absent from the current UTXO set.
+
+Older builds could store a detached child's cumulative work alongside
+the parent's hash and height. When those
 checks agree and a known direct child accounts for the stored work, the node
 recomputes the parent's work from the header chain and logs
 `Repaired legacy disconnect work`. The chosen tip stays the same.

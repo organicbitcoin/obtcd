@@ -1161,7 +1161,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		// journal.
 		var stxos []SpentTxOut
 		err = b.db.View(func(dbTx database.Tx) error {
-			stxos, err = FetchSpendJournalInTx(dbTx, block)
+			stxos, err = activeSpendJournal(dbTx, block)
 			return err
 		})
 		if err != nil {
