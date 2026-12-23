@@ -723,18 +723,25 @@ func readRestartLedger(t *testing.T) restartLedger {
 // The refund created at 145 is spent at 289 and its successor at 433.
 // Detach the entire interval, restart, then replay it from retained data.
 func TestNodeRefundHistoryRestart(t *testing.T) {
+	const lifetime = 144
+	rounds := 3
+	if os.Getenv("OBTC_TEST_LARGE_REORG") == "1" {
+		rounds = 14
+	}
+	lastHeight := int32(rounds*lifetime + 1)
+	t.Logf("replaying %d blocks across %d refund rounds through height %d", lastHeight-lifetime, rounds, lastHeight)
 	args := restartNodeArgs(t)
 	withRestartNode(t, args, func(s *server) {
-		generateRestartBlocks(t, s, 144)
+		generateRestartBlocks(t, s, lifetime)
 	})
 	base := readRestartLedger(t)
 	var first *chainhash.Hash
 	withRestartNode(t, args, func(s *server) {
-		generateRestartBlocks(t, s, 289)
 		var prev *wire.OutPoint
-		for _, height := range []int32{145, 289, 433} {
-			block, err := s.chain.BlockByHeight(height)
-			require.NoError(t, err)
+		for height := int32(lifetime + 1); height <= lastHeight; height += lifetime {
+			step := height - s.chain.BestSnapshot().Height
+			block := generateRestartBlocks(t, s, uint32(step))
+			require.Equal(t, height, block.Height())
 			require.Len(t, block.Transactions(), 2)
 			tx := block.Transactions()[1]
 			if prev == nil {
@@ -749,7 +756,7 @@ func TestNodeRefundHistoryRestart(t *testing.T) {
 		}
 	})
 	full := readRestartLedger(t)
-	require.EqualValues(t, 433, full.Tip.Height)
+	require.Equal(t, lastHeight, full.Tip.Height)
 	withRestartNode(t, args, func(s *server) {
 		require.NoError(t, s.chain.InvalidateBlock(first))
 		require.Equal(t, base.Expiry, restartExpiryState(t, s))

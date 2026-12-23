@@ -103,6 +103,7 @@ class RunnerTests(unittest.TestCase):
         for mode in ("cover", "race"):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
+        self.assertIn("--require TestNodeRefundHistoryRestart", calls)
         required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness"
         self.assertIn(required_rpc, calls)
         self.assertIn("make unit-rpctest-race", calls)

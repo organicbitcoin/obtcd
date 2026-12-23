@@ -184,8 +184,12 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=1 python3 scripts/ci_coverage.py
 ```
 
 Run `make check-chain-recovery` separately to exercise the 1,088-block
-competing branch and an expiry bucket with 100,000 outputs. Allow several
-GiB of temporary disk space. The build matrix also checks the node and
+competing branch and an expiry bucket with 100,000 outputs. It also
+extends the node restart test from three to fourteen refund rounds. The
+node mines to height 2,017 on OBTC regtest, detaches 1,873 blocks and
+restores them after a restart. The test compares every stored UTXO and
+expiry entry at both tips. Allow several GiB of temporary disk space.
+The build matrix also checks the node and
 command-line client for Linux, Windows and both macOS architectures.
 
 For a public test node, follow the [testnet setup](testnet-join.md)

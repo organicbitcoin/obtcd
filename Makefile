@@ -101,12 +101,12 @@ check-go-modules:
 check-ci-runner:
 	python3 scripts/ci_validate_test.py
 
-#? check-chain-recovery: Exercise a full reorganization and a large expiry bucket
+#? check-chain-recovery: Exercise deep reorganizations, refund replay and a large expiry bucket
 check-chain-recovery:
 	OBTC_TEST_LARGE_REORG=1 OBTC_EXPIRY_PRESSURE_OUTPUTS=100000 \
 		$(GOTEST) -p 1 -count=1 -timeout=20m \
-		-run '^(TestFullBlocks|TestSingleExpiryKeyTheoreticalMaxPressure)$$' \
-		./blockchain ./blockchain/expiryindex
+		-run '^(TestFullBlocks|TestSingleExpiryKeyTheoreticalMaxPressure|TestNodeRefundHistoryRestart)$$' \
+		./blockchain ./blockchain/expiryindex .
 
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:

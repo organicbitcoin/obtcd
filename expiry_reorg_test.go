@@ -4,6 +4,7 @@
 package main
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -79,7 +80,7 @@ func readExpiryIndexState(t *testing.T, idx *expiryindex.ExpiryIndex) expiryFork
 	audit, err := idx.AuditStats()
 	require.NoError(t, err)
 	require.Equal(t, audit, stats)
-	rows, err := idx.ReapPrefixCandidates(1000, 1000)
+	rows, err := idx.ReapPrefixCandidates(math.MaxInt32, stats.TotalUTXOs+1)
 	require.NoError(t, err)
 	require.EqualValues(t, stats.TotalUTXOs, len(rows))
 	return expiryForkState{snap, *stats, rows}
