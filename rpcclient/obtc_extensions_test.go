@@ -20,6 +20,7 @@ func TestExpiryRPCRequests(t *testing.T) {
 	start, end, maxItems := int32(12), int32(144), 20
 	minAmount := int64(9007199254740993)
 	page := btcjson.ListExpiringResult{
+		TipHash: id,
 		ExpiringUTXOs: []btcjson.ExpiringUTXOResult{{
 			TxID: id, Vout: math.MaxUint32, ExpiryHeight: 44, CreateHeight: 1,
 			BlocksToExpiry: -2, AmountSat: 1,
@@ -154,6 +155,8 @@ func TestExpiringPageIntegrity(t *testing.T) {
 		strings.Replace(page, `"amount_sat":0`, `"amount_sat":-1`, 1),
 		strings.Replace(page, id, "0", 1),
 		strings.Replace(page, row, "null", 1),
+		withCursor(`"tip_hash":"bad"`),
+		withCursor(`"tip_hash":""`),
 		withCursor(`"next_height":0`),
 		withCursor(`"next_outpoint":"tx:0"`),
 		withCursor(`"next_height":1,"next_outpoint":"bad"`),

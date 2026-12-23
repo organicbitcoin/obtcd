@@ -34,7 +34,11 @@ the new start height and `start_after` (`txid:vout`). Keep the end height
 and filter fixed. `total_results` counts this page's returned rows. The
 amount filter applies after scanning, so an empty `expiring_utxos` array
 can still have a continuation cursor. Stop when the cursor is absent.
-Restart a consistent report if its underlying tip changes. Listing order
+Each page includes `tip_hash`, the chain tip checked inside the index
+read transaction. Compare it to the expected block hash on every page,
+including empty pages, and restart the report if it changes. Older nodes
+omit the field. Comparing just the heights cannot detect a change of
+block at the same height. Listing order
 is not the canonical amount-ordered mining prefix.
 
 For a stale preview, refresh the chain and index tips before retrying.

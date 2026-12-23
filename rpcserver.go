@@ -4194,6 +4194,8 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	}
 
 	return &btcjson.ListExpiringResult{
+		// The index checked this hash inside the read transaction above.
+		TipHash:       best.Hash.String(),
 		ExpiringUTXOs: results,
 		StartHeight:   startHeight,
 		EndHeight:     endHeight,

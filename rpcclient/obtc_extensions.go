@@ -20,6 +20,7 @@ import (
 // explicitly so a partial row never turns into a different outpoint or
 // a synthetic zero amount. Decode the whole page in one pass.
 type expiryPage struct {
+	TipHash      *string `json:"tip_hash"`
 	Start        *int32  `json:"start_height"`
 	End          *int32  `json:"end_height"`
 	Total        *int    `json:"total_results"`
@@ -73,6 +74,14 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 		page.Total == nil || page.Outputs == nil || *page.Total != len(page.Outputs) {
 		return nil, errors.New("incomplete or inconsistent expiry page")
 	}
+	var tipHash string
+	if page.TipHash != nil {
+		tip, err := decodeChainHash(*page.TipHash)
+		if err != nil {
+			return nil, fmt.Errorf("invalid expiry page tip: %w", err)
+		}
+		tipHash = tip.String()
+	}
 	last := uint64(*page.Start)
 	var pageHeight int64
 	rows := make([]btcjson.ExpiringUTXOResult, len(page.Outputs))
@@ -105,6 +114,7 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 		return nil, err
 	}
 	return &btcjson.ListExpiringResult{
+		TipHash:       tipHash,
 		ExpiringUTXOs: rows, StartHeight: *page.Start, EndHeight: *page.End, TotalResults: *page.Total,
 		NextHeight: page.NextHeight, NextOutpoint: page.NextOutpoint,
 	}, nil

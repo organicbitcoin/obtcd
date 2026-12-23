@@ -28,6 +28,10 @@ type ExpiringUTXOResult struct {
 
 // ListExpiringResult models the data returned from the listexpiring command.
 type ListExpiringResult struct {
+	// TipHash identifies the index snapshot used for this page. Older
+	// nodes omit the field.
+	TipHash string `json:"tip_hash,omitempty"`
+
 	// ExpiringUTXOs is the list of UTXOs approaching expiration
 	ExpiringUTXOs []ExpiringUTXOResult `json:"expiring_utxos"`
 

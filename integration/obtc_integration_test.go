@@ -883,6 +883,9 @@ func TestOBTCListExpiringOrderingAndCursorContract(t *testing.T) {
 
 	fullPage, err := r.Client.ListExpiring(&startHeight, &endHeight, &maxResults, nil, &minAmount)
 	require.NoError(t, err)
+	tip, err := r.Client.GetBestBlockHash()
+	require.NoError(t, err)
+	require.Equal(t, tip.String(), fullPage.TipHash)
 	require.Len(t, fullPage.ExpiringUTXOs, 3, "expected only the high-value outputs from the crafted transaction")
 
 	for i, utxo := range fullPage.ExpiringUTXOs {
@@ -901,6 +904,7 @@ func TestOBTCListExpiringOrderingAndCursorContract(t *testing.T) {
 			&scanStart, &scanEnd, &pageSize, cursor, &minAmount,
 		)
 		require.NoError(t, err)
+		require.Equal(t, tip.String(), page.TipHash)
 		paginated = append(paginated, page.ExpiringUTXOs...)
 		if page.NextOutpoint == nil {
 			break
