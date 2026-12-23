@@ -1411,6 +1411,9 @@ func (b *BlockChain) ChainInfoWithCancel(cancelled func() bool) (*ChainInfo, err
 	b.chainLock.Lock()
 	defer b.chainLock.Unlock()
 
+	if cancelled != nil && cancelled() {
+		return nil, ErrInterruptRequested
+	}
 	tip := b.bestChain.Tip()
 	info := &ChainInfo{
 		Best: b.BestSnapshot(), WorkSum: new(big.Int).Set(tip.workSum),

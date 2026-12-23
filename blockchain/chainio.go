@@ -1774,6 +1774,9 @@ func (b *BlockChain) loadPruneHeight(cancelled func() bool) error {
 		if tip == nil || tip.height != best.Height {
 			return database.Error{ErrorCode: database.ErrCorruption, Description: "missing prune tip in block index"}
 		}
+		if err := checkBestMappings(tx, best.Hash, best.Height); err != nil {
+			return err
+		}
 		for node := tip; node != nil; node = node.parent {
 			if cancelled != nil && cancelled() {
 				return ErrInterruptRequested
@@ -1799,8 +1802,11 @@ func (b *BlockChain) loadPruneHeight(cancelled func() bool) error {
 	// Disconnects require a retained parent. A concurrent prune can
 	// advance this boundary while the read transaction is open.
 	b.chainLock.Lock()
+	defer b.chainLock.Unlock()
+	if cancelled != nil && cancelled() {
+		return ErrInterruptRequested
+	}
 	b.pruneHeight = max(b.pruneHeight, first)
-	b.chainLock.Unlock()
 	b.pruneLoaded = true
 	return nil
 }
