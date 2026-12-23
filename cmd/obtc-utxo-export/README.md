@@ -36,9 +36,11 @@ row count against that value only for a stable, complete scan. Use a
 separate output directory for each range at a given snapshot, since the
 filenames use the snapshot height and hash.
 
-The chain tip is checked before and after export. By default the command fails
-after writing the manifest if the tip changes during export. Use
-`--allow-moving-tip` only when deliberately collecting a moving-tip sample.
+The exporter checks the chain tip before and after scanning. If the tip changes,
+the command fails by default and preserves any existing snapshot or manifest
+for the starting tip. In a fresh directory it writes a diagnostic sample with
+`snapshot_stable` set to `false`. Use `--allow-moving-tip` only when deliberately
+collecting a moving-tip sample, including when replacing a previous export.
 
 ## BTC ffldb Direct Export
 

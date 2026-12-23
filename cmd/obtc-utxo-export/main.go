@@ -191,13 +191,17 @@ func run(cfg *config) error {
 	fmt.Printf("utxo_snapshot=%s\nmanifest=%s\n", utxoPath, manifestPath)
 
 	if !manifest.SnapshotStable && !cfg.AllowMovingTip {
-		return fmt.Errorf("chain tip changed during export: started %d/%s ended %d/%s",
-			manifest.SnapshotHeight, manifest.SnapshotHash, manifest.FinalHeight, manifest.FinalHash)
+		return movedTipError(manifest)
 	}
 	if cfg.NoPreview {
 		return nil
 	}
 	return generatePreview(cfg, params, utxoPath, manifest)
+}
+
+func movedTipError(m *exportManifest) error {
+	return fmt.Errorf("chain tip changed during export: started %d/%s ended %d/%s",
+		m.SnapshotHeight, m.SnapshotHash, m.FinalHeight, m.FinalHash)
 }
 
 func exportOnline(cfg *config) (string, *exportManifest, error) {
@@ -285,6 +289,18 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 		finalInfo.BestBlockHash == chainInfo.BestBlockHash
 	if err := validateManifest(manifest); err != nil {
 		return "", nil, err
+	}
+	// A diagnostic from a rejected run may be useful in an empty
+	// directory. Never replace a previous export with that sample.
+	if !manifest.SnapshotStable && !cfg.AllowMovingTip {
+		report := manifestPathFor(cfg.OutDir, manifest.SnapshotHeight, manifest.SnapshotHash)
+		for _, path := range []string{utxoPath, report} {
+			if _, err := os.Lstat(path); err == nil {
+				return "", nil, fmt.Errorf("%w (kept previous export)", movedTipError(manifest))
+			} else if !os.IsNotExist(err) {
+				return "", nil, err
+			}
+		}
 	}
 	if err := writer.Close(); err != nil {
 		return "", nil, err

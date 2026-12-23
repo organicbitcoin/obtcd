@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -364,5 +365,52 @@ func TestManifestIntegrityErrors(t *testing.T) {
 		if got := compareUTXORowsExportOrder(tc.a, tc.b); got != tc.want {
 			t.Errorf("ordering %d want %d", got, tc.want)
 		}
+	}
+}
+
+func TestRPCExportMovingTipPreservesPrevious(t *testing.T) {
+	tip := testExportTip(7)
+	moved := testExportTip(8)
+	reorg := tip
+	reorg.BestBlockHash = moved.BestBlockHash
+	script := func(final btcjson.GetBlockChainInfoResult, amount int64) []exportReply {
+		return []exportReply{
+			{"getblockchaininfo", "", tip},
+			{"getexpiryindexstats", "", exportStats(1)},
+			{"listexpiring", "[0,151,2]", exportPage(0, 151, false, testExportRow(144, 1, amount))},
+			{"getblockchaininfo", "", final},
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		final btcjson.GetBlockChainInfoResult
+	}{{"new block", moved}, {"same height", reorg}} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := append(script(tip, 3), script(tc.final, 5)...)
+			steps = append(steps, script(tc.final, 5)...)
+			cfg := exportConfig(t, false, steps, "--no-preview")
+			if err := run(cfg); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := utxoPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+			report := manifestPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+			data, manifest := readExportFile(t, snapshot), readExportFile(t, report)
+			if err := run(cfg); err == nil || !strings.Contains(err.Error(), "chain tip changed") {
+				t.Fatalf("moving export: %v", err)
+			}
+			if !bytes.Equal(data, readExportFile(t, snapshot)) || !bytes.Equal(manifest, readExportFile(t, report)) {
+				t.Fatal("failed export replaced a complete snapshot or its manifest")
+			}
+			cfg.AllowMovingTip = true
+			if err := run(cfg); err != nil {
+				t.Fatal(err)
+			}
+			var m exportManifest
+			readReport(t, report, &m)
+			if m.SnapshotStable || m.SumAmountSat != 5 {
+				t.Fatalf("wrong sample: %+v", m)
+			}
+			checkGzipHashes(t, snapshot, m.SHA256, m.FileSHA256)
+		})
 	}
 }
