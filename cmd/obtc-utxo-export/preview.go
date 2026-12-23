@@ -99,12 +99,10 @@ func writePreviewFiles(rows []utxoRow, network string, params *chaincfg.Params,
 	if err != nil {
 		return err
 	}
-	if err := writer.Close(); err != nil {
-		return err
-	}
-	summary.DetailSHA256 = writer.SHA256()
-	summary.DetailFileSHA256 = writer.FileSHA256()
-	return reapscan.WriteJSON(summaryPath, summary)
+	return writer.publishWithReport(summaryPath, func() any {
+		summary.DetailSHA256, summary.DetailFileSHA256 = writer.SHA256(), writer.FileSHA256()
+		return summary
+	})
 }
 
 func previewParameters(p reap.REAPParams) reapPreviewParams {

@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/cmd/internal/reapscan"
+	"github.com/btcsuite/btcd/mining/reap"
 	"github.com/stretchr/testify/require"
 )
 
@@ -110,6 +113,45 @@ func TestPublishPairRollback(t *testing.T) {
 			files, err := filepath.Glob(filepath.Join(dir, ".obtc-publish-*"))
 			require.NoError(t, err)
 			require.Empty(t, files)
+		})
+	}
+}
+
+func TestPreviewSummaryFailure(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	p := reap.DefaultREAPParamsForNet(params, reap.SortModeStrict)
+	cfg := &config{Network: params.Name, PreviewShardSpan: 64}
+	tip := testExportTip(7)
+	for _, mode := range []string{"detail", "aggregate"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			data, report := filepath.Join(dir, "rows.gz"), filepath.Join(dir, "summary.json")
+			require.NoError(t, os.WriteFile(data, []byte("previous"), 0600))
+			require.NoError(t, os.Mkdir(report, 0700))
+			publish := func() error {
+				if mode == "detail" {
+					return writePreviewFiles(nil, cfg.Network, params, tip.Blocks, tip.BestBlockHash, data, report, 10)
+				}
+				s := &reapscan.Snapshot{}
+				s.Height, s.Hash = tip.Blocks, tip.BestBlockHash
+				return writeAggregatePreviewFiles(s, cfg, p, data, report, 10)
+			}
+			require.Error(t, publish())
+			require.Equal(t, []byte("previous"), readExportFile(t, data))
+			require.NoError(t, os.Remove(report))
+			require.NoError(t, publish())
+			if mode == "detail" {
+				var summary reapPreviewSummary
+				readReport(t, report, &summary)
+				checkGzipHashes(t, data, summary.DetailSHA256, summary.DetailFileSHA256)
+			} else {
+				var summary reapAggregateSummary
+				readReport(t, report, &summary)
+				checkGzipHashes(t, data, summary.BlocksSHA256, summary.BlocksFileSHA256)
+			}
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, entries, 2)
 		})
 	}
 }
