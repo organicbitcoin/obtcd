@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
@@ -21,9 +22,17 @@ type cacheBucket = database.Bucket
 type cacheWriteBucket struct {
 	cacheBucket
 	deletes, puts [][]byte
+	afterPut      func()
 }
 
 func (tx cacheWriteTx) Metadata() database.Bucket { return tx.writes }
+func (b *cacheWriteBucket) Put(k, v []byte) error {
+	err := b.cacheBucket.Put(k, v)
+	if b.afterPut != nil {
+		b.afterPut()
+	}
+	return err
+}
 func (b *cacheWriteBucket) Bucket(name []byte) database.Bucket {
 	if bytes.Equal(name, utxoSetBucketName) {
 		return &tracedCoins{b.cacheBucket.Bucket(name), b}
@@ -42,7 +51,11 @@ func (b *tracedCoins) Delete(k []byte) error {
 }
 func (b *tracedCoins) Put(k, v []byte) error {
 	b.writes.puts = append(b.writes.puts, bytes.Clone(k))
-	return b.cacheBucket.Put(k, v)
+	err := b.cacheBucket.Put(k, v)
+	if b.writes.afterPut != nil {
+		b.writes.afterPut()
+	}
+	return err
 }
 
 // A negative cache entry remembers a failed lookup, not a pending deletion.
@@ -116,4 +129,90 @@ func TestUtxoCacheMissingTable(t *testing.T) {
 	entries, err = cache.fetchEntries([]wire.OutPoint{op})
 	require.NoError(t, err)
 	require.EqualValues(t, 42, entries[0].Amount())
+}
+
+type replayFlushDB struct {
+	database.DB
+	stop chan struct{}
+	at   int
+	puts int
+}
+
+func (db *replayFlushDB) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		if db.at == 0 {
+			close(db.stop)
+		}
+		writes := &cacheWriteBucket{cacheBucket: tx.Metadata(), afterPut: func() {
+			db.puts++
+			if db.puts == db.at {
+				close(db.stop)
+			}
+		}}
+		return fn(cacheWriteTx{tx, writes})
+	})
+}
+
+// Shutdown during startup must keep the previous recovery point, whether
+// the cache filled up mid-replay or an index needs the final snapshot.
+func TestReplayFlushInterrupt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		midReplay bool
+		at        int
+	}{
+		{"batch waiting for writer", true, 0},
+		{"batch last row", true, 1},
+		{"batch marker", true, 2},
+		{"final waiting for writer", false, 0},
+		{"final first row", false, 1},
+		{"final last row", false, 4},
+		{"final marker", false, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := chaincfg.ObtcRegTestParams
+			db := deploymentTestDB(t, &p)
+			chain, err := New(&Config{DB: db, ChainParams: &p, TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+			require.NoError(t, err)
+			genesis, err := chain.BlockByHeight(0)
+			require.NoError(t, err)
+			branchBlocks(t, chain, genesis, 4, 1)
+			tip := chain.bestChain.Tip()
+			require.NoError(t, assertConsistencyState(chain, p.GenesisHash))
+			driver := &replayFlushDB{DB: db, stop: make(chan struct{}), at: tc.at}
+			chain.indexManager = new(abortingIndex)
+			chain.utxoCache = newUtxoCache(driver, 1<<20)
+			if tc.midReplay {
+				chain.utxoCache.maxTotalMemoryUsage = 1
+			}
+			err = chain.InitConsistentState(tip, driver.stop)
+			require.ErrorIs(t, err, ErrInterruptRequested)
+			require.Equal(t, tc.at, driver.puts)
+			require.Equal(t, *p.GenesisHash, chain.utxoCache.lastFlushHash)
+			require.NoError(t, assertConsistencyState(chain, p.GenesisHash))
+			require.NoError(t, assertNbEntriesOnDisk(chain, 0))
+
+			chain.utxoCache = newUtxoCache(db, 1<<20)
+			require.NoError(t, chain.InitConsistentState(tip, nil))
+			require.NoError(t, assertConsistencyState(chain, &tip.hash))
+			require.NoError(t, assertNbEntriesOnDisk(chain, 4))
+		})
+	}
+}
+
+func TestInitialCheckpointWriteInterrupt(t *testing.T) {
+	db := syntheticUTXODatabase(t, 0)
+	driver := &replayFlushDB{DB: db, stop: make(chan struct{}), at: 1}
+	tip := &blockNode{hash: chainhash.Hash{0x71}}
+	chain := &BlockChain{utxoCache: newUtxoCache(driver, 1<<20)}
+	require.ErrorIs(t, chain.InitConsistentState(tip, driver.stop), ErrInterruptRequested)
+	require.Zero(t, chain.utxoCache.lastFlushHash)
+	require.Zero(t, chain.utxoCache.lastFlushTime)
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		require.Nil(t, dbFetchUtxoStateConsistency(tx))
+		return nil
+	}))
+	chain.utxoCache.db = db
+	require.NoError(t, chain.InitConsistentState(tip, nil))
+	require.Equal(t, tip.hash, chain.utxoCache.lastFlushHash)
 }

@@ -441,6 +441,13 @@ func (s *utxoCache) applyEntry(op wire.OutPoint, entry *UtxoEntry, overwrite boo
 // later write or the database commit itself can still fail. The caller
 // must invoke finishFlush only after the enclosing transaction commits.
 func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
+	return s.writeCacheInterruptible(dbTx, bestState, nil)
+}
+
+func (s *utxoCache) writeCacheInterruptible(dbTx database.Tx, bestState *BestState, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
 	// Update commits and flushes the cache to the database.
 	// NOTE: The database has its own cache which gets atomically written
 	// to leveldb.
@@ -450,6 +457,9 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 	}
 	for i := range s.cachedEntries.maps {
 		for outpoint, entry := range s.cachedEntries.maps[i] {
+			if interrupt != nil && interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
 			switch {
 			// A cached miss has no corresponding row to delete.
 			case entry == nil || !entry.isModified():
@@ -468,7 +478,22 @@ func (s *utxoCache) writeCache(dbTx database.Tx, bestState *BestState) error {
 			}
 		}
 	}
-	return dbPutUtxoStateConsistency(dbTx, &bestState.Hash)
+	return putRecoveryPoint(dbTx, &bestState.Hash, interrupt)
+}
+
+// A shutdown while staging the marker can still roll back the enclosing
+// transaction. Once committed, the cache must acknowledge that checkpoint.
+func putRecoveryPoint(tx database.Tx, hash *chainhash.Hash, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
+	if err := dbPutUtxoStateConsistency(tx, hash); err != nil {
+		return err
+	}
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
+	return nil
 }
 
 func (s *utxoCache) finishFlush(bestState *BestState) {
@@ -482,6 +507,15 @@ func (s *utxoCache) finishFlush(bestState *BestState) {
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (s *utxoCache) flush(mode FlushMode, bestState *BestState) error {
+	return s.flushInterruptible(mode, bestState, nil)
+}
+
+// Only startup replay supplies an interrupt. The running node's required
+// shutdown flush must still finish after its stop signal has been sent.
+func (s *utxoCache) flushInterruptible(mode FlushMode, bestState *BestState, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
 	var threshold uint64
 	switch mode {
 	case FlushRequired:
@@ -511,7 +545,7 @@ func (s *utxoCache) flush(mode FlushMode, bestState *BestState) error {
 			"this can take up to several minutes...", totalMiB, s.cachedEntries.length())
 
 		if err := s.db.Update(func(tx database.Tx) error {
-			return s.writeCache(tx, bestState)
+			return s.writeCacheInterruptible(tx, bestState, interrupt)
 		}); err != nil {
 			return err
 		}
@@ -629,10 +663,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			if err := checkUtxoTip(dbTx, tip, interrupt); err != nil {
 				return err
 			}
-			if interruptRequested(interrupt) {
-				return ErrInterruptRequested
-			}
-			return dbPutUtxoStateConsistency(dbTx, &tip.hash)
+			return putRecoveryPoint(dbTx, &tip.hash, interrupt)
 		})
 		if err != nil {
 			return err
@@ -725,7 +756,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 
 		// Flush the utxo cache if needed.  This will in turn update the
 		// consistent state to this block.
-		err = s.flush(FlushIfNeeded, &BestState{Hash: node.hash, Height: node.height})
+		err = s.flushInterruptible(FlushIfNeeded, &BestState{Hash: node.hash, Height: node.height}, interrupt)
 		if err != nil {
 			return err
 		}
@@ -742,7 +773,9 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	// from disk must see these entries and the correct flush marker together.
 	// Clean startup returns above without an extra flush.
 	if b.indexManager != nil && chaincfg.IsOBTC(b.chainParams) {
-		return b.FlushUtxoCache(FlushRequired)
+		b.chainLock.Lock()
+		defer b.chainLock.Unlock()
+		return s.flushInterruptible(FlushRequired, b.BestSnapshot(), interrupt)
 	}
 
 	return nil
