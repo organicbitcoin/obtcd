@@ -31,7 +31,7 @@ func labExpiryPage(dust, normal int) btcjson.ListExpiringResult {
 }
 
 func TestLabRejectsInconsistentExpiryReplies(t *testing.T) {
-	for _, tc := range []string{"disabled", "stale index", "changed tip", "bad final read", "page unavailable", "wrong range", "invalid outpoint", "invalid cursor", "inconsistent count", "negative", "too large", "duplicate across heights", "row after tip"} {
+	for _, tc := range []string{"disabled", "stale index", "changed tip", "bad final read", "page unavailable", "wrong page tip", "wrong range", "invalid outpoint", "invalid cursor", "inconsistent count", "negative", "too large", "duplicate across heights", "row after tip"} {
 		t.Run(tc, func(t *testing.T) {
 			s, node := labDetailFixture(t, 144, func(method string, n int, _ []json.RawMessage, v any) any {
 				switch method {
@@ -62,6 +62,8 @@ func TestLabRejectsInconsistentExpiryReplies(t *testing.T) {
 					p := labExpiryPage(2, 0)
 					row := &p.ExpiringUTXOs[1]
 					switch tc {
+					case "wrong page tip":
+						p.TipHash = strings.Repeat("c", 64)
 					case "wrong range":
 						p.EndHeight--
 					case "invalid outpoint":

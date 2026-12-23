@@ -16,6 +16,7 @@ import (
 // derives ranks, amounts or eligibility from the result.
 func fetchExpiryPage(ctx context.Context, caller rpcCaller, start, end int32, limit int) (*btcjson.ListExpiringResult, error) {
 	var page struct {
+		TipHash      *string `json:"tip_hash"`
 		Start        *int32  `json:"start_height"`
 		End          *int32  `json:"end_height"`
 		Total        *int    `json:"total_results"`
@@ -40,6 +41,13 @@ func fetchExpiryPage(ctx context.Context, caller rpcCaller, start, end int32, li
 		StartHeight: *page.Start, EndHeight: *page.End, TotalResults: *page.Total,
 		NextHeight: page.NextHeight, NextOutpoint: page.NextOutpoint,
 		ExpiringUTXOs: make([]btcjson.ExpiringUTXOResult, len(page.Rows)),
+	}
+	if page.TipHash != nil {
+		hash, err := checkedBlockHash(*page.TipHash)
+		if err != nil {
+			return nil, fmt.Errorf("invalid listexpiring tip: %w", err)
+		}
+		out.TipHash = hash
 	}
 	for i, r := range page.Rows {
 		if r.Vout == nil || r.Expiry == nil || r.Created == nil || r.Remaining == nil || r.Amount == nil {
