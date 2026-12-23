@@ -135,6 +135,12 @@ node with the two nodes that mined competing branches across the first
 REAP transaction. It checks every indexed output and the next REAP plan
 before and after the next block.
 
+The RPC job repeats the tagged suite with `make unit-rpctest-race`.
+This enables Go's race detector in the tests and the node executables
+they build. The harness verifies the node's build information. An
+unexpected node exit or a forced stop after the shutdown timeout fails
+the test.
+
 The **Build Matrix** runs the default tests in the root node package,
 `./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and
 `./blockchain/expiryindex` on Linux, Windows and macOS. It also runs

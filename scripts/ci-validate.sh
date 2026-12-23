@@ -245,7 +245,8 @@ job_rpctest() {
 
     print_status "Running rpctest integration suite"
     python3 -u scripts/ci_go_test.py --run-tag rpctest |
-        python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync || return 1
+        python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness || return 1
+    run_cmd "Running rpctest with instrumented nodes" make unit-rpctest-race || return 1
 }
 
 job_quality() {

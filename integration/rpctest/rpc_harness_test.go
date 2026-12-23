@@ -11,6 +11,7 @@ package rpctest
 
 import (
 	"context"
+	"debug/buildinfo"
 	"os"
 	"testing"
 	"time"
@@ -512,6 +513,22 @@ var harnessTestCases = []HarnessTestCase{
 	testMemWalletLockedOutputs,
 }
 
+// A go test -race invocation alone does not instrument the node built
+// separately by the harness. Check the actual binary used by this test.
+func requireNodeRaceBuild(t *testing.T, n *node) {
+	t.Helper()
+	info, err := buildinfo.ReadFile(n.cmd.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" && setting.Value == "true" {
+			return
+		}
+	}
+	t.Fatal("RPC race run requires a node built with -race")
+}
+
 func TestHarness(t *testing.T) {
 	// Each invocation mutates the chain and tears down its nodes. A
 	// process-wide harness would be spent and stopped on the next run.
@@ -521,6 +538,9 @@ func TestHarness(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { testTearDownAll(t) })
+	if os.Getenv("OBTC_RPCTEST_RACE") == "1" {
+		requireNodeRaceBuild(t, mainHarness.node)
+	}
 	if err := mainHarness.SetUp(true, numMatureOutputs); err != nil {
 		t.Fatal(err)
 	}

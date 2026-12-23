@@ -139,7 +139,12 @@ func (n *nodeConfig) arguments() []string {
 
 // command returns the exec.Cmd which will be used to start the btcd process.
 func (n *nodeConfig) command() *exec.Cmd {
-	return exec.Command(n.exe, n.arguments()...)
+	cmd := exec.Command(n.exe, n.arguments()...)
+	if os.Getenv("OBTC_RPCTEST_RACE") == "1" {
+		// The runtime reports races on stderr in the node process.
+		cmd.Stderr = os.Stderr
+	}
+	return cmd
 }
 
 // rpcConnConfig returns the rpc connection config that can be used to connect

@@ -103,7 +103,9 @@ class RunnerTests(unittest.TestCase):
         for mode in ("cover", "race"):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
-        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync", calls)
+        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness"
+        self.assertIn(required_rpc, calls)
+        self.assertIn("make unit-rpctest-race", calls)
         self.assertIn("make check-operator-tests", calls)
         self.assertIn("python3 scripts/ci_coverage.py", calls)
         rpc_test = "python3 -u scripts/ci_go_test.py --run-tag rpctest"
@@ -111,7 +113,8 @@ class RunnerTests(unittest.TestCase):
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: " + rpc_test, workflow_text)
-        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync", workflow_text)
+        self.assertIn(required_rpc, workflow_text)
+        self.assertIn("run: make unit-rpctest-race", workflow_text)
         for mode in ("cover", "race"):
             self.assertIn(f"unit-{mode} GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules {mode}", workflow_text)
         for binary in ("btcd", "btcctl"):
@@ -162,6 +165,7 @@ class RunnerTests(unittest.TestCase):
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
+            ("make unit-rpctest-race", "RPC integration (rpctest)"),
             ("python3 -u scripts/ci_go_test.py --run-tag", "RPC integration (rpctest)"),
             ("go vet", "Code quality"),
             ("gofmt", "Code quality"),

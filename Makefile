@@ -135,7 +135,12 @@ unit:
 
 #? unit-rpctest: Run and verify all packages with additional rpctest files
 unit-rpctest:
-	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync'
+	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness'
+
+#? unit-rpctest-race: Instrument the tagged tests and their node subprocesses
+unit-rpctest-race:
+	CGO_ENABLED=1 GOFLAGS="$(GOFLAGS) -race" OBTC_RPCTEST_RACE=1 \
+		GORACE="halt_on_error=1 atexit_sleep_ms=0" $(MAKE) unit-rpctest
 
 #? unit-cover: Run unit coverage tests
 unit-cover:
@@ -190,6 +195,7 @@ tidy-module:
 	check-obtc-parameters-tests \
 	unit \
 	unit-rpctest \
+	unit-rpctest-race \
 	unit-cover \
 	unit-race \
 	fmt \

@@ -92,11 +92,14 @@ fi
 if [[ " $* " == *" -list "* ]]; then
     echo '{"Action":"output","Output":"TestOBTCChainSnapshotRPC","Package":"sample"}'
     echo '{"Action":"output","Output":"TestOBTCExpiryBranchSync","Package":"sample"}'
+    echo '{"Action":"output","Output":"TestHarness","Package":"sample"}'
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
     echo '{"Action":"pass","Test":"TestOBTCChainSnapshotRPC","Package":"sample"}'
     echo '{"Action":"pass","Test":"TestOBTCExpiryBranchSync","Package":"sample"}'
+    echo '{"Action":"pass","Test":"TestHarness","Package":"sample"}'
+    echo "$CGO_ENABLED $OBTC_RPCTEST_RACE $GOFLAGS $GORACE" >> "$TEST_ROOT/tag-env"
     echo "$*" >> "$TEST_ROOT/tagged"
     exit 0
 fi
@@ -144,11 +147,20 @@ fi
         tagged = (self.root / "tagged").read_text().splitlines()
         self.assertEqual(len(tagged), 1)
         self.assertIn("-p 1 -tags=rpctest", tagged[0])
-        self.assertIn("Verified 2 top-level tests", result.stdout)
+        self.assertIn("Verified 3 top-level tests", result.stdout)
         (self.root / "tagged").unlink()
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "tagged").exists())
+
+    def test_tagged_race_build(self):
+        result, _ = self.invoke(["make", "unit-rpctest-race"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        flags = (self.root / "tag-env").read_text().split()
+        self.assertEqual(flags[:2], ["1", "1"])
+        self.assertIn("-race", flags)
+        self.assertIn("halt_on_error=1", flags)
+        self.assertIn("Verified 3 top-level tests", result.stdout)
 
     def test_coverage_paths_and_cleanup(self):
         result, _ = self.invoke(["make", "unit-cover"])
