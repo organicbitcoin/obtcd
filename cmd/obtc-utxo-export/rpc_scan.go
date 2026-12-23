@@ -4,7 +4,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -12,26 +11,6 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/rpcclient"
 )
-
-// Numeric zero is valid for these fields. Decode the reply with pointers
-// so missing or null values cannot be written as real output data.
-type expiryRow struct {
-	TxID           string  `json:"txid"`
-	Vout           *uint32 `json:"vout"`
-	AmountSat      *int64  `json:"amount_sat"`
-	ExpiryHeight   *uint64 `json:"expiry_height"`
-	CreateHeight   *uint64 `json:"create_height"`
-	BlocksToExpiry *int64  `json:"blocks_to_expiry"`
-}
-
-type expiryPage struct {
-	Rows         []expiryRow `json:"expiring_utxos"`
-	StartHeight  int32       `json:"start_height"`
-	EndHeight    int32       `json:"end_height"`
-	TotalResults int         `json:"total_results"`
-	NextHeight   *int32      `json:"next_height"`
-	NextOutpoint *string     `json:"next_outpoint"`
-}
 
 func validHash(s string) bool {
 	// The expiry index sorts by the lowercase display representation.
@@ -64,33 +43,27 @@ func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlG
 	var cursor *string
 	start, end, limit := m.StartHeight, m.EndHeight, m.PageSize
 	for {
-		data, err := rpcclient.ReceiveFuture(client.ListExpiringAsync(&start, &end, &limit, cursor))
+		page, err := client.ListExpiring(&start, &end, &limit, cursor)
 		if err != nil {
 			return fmt.Errorf("listexpiring page %d at height %d: %w", m.Pages+1, start, err)
 		}
-		page := expiryPage{StartHeight: -1, EndHeight: -1, TotalResults: -1}
-		if err := json.Unmarshal(data, &page); err != nil {
-			return fmt.Errorf("decode listexpiring page %d: %w", m.Pages+1, err)
-		}
 		m.Pages++
 		if page.StartHeight != start || page.EndHeight != end ||
-			page.TotalResults != len(page.Rows) || len(page.Rows) > limit {
+			page.TotalResults > limit {
 			return fmt.Errorf("inconsistent range or count on listexpiring page %d", m.Pages)
 		}
-		for i, item := range page.Rows {
-			if !validHash(item.TxID) || item.Vout == nil || item.AmountSat == nil ||
-				item.ExpiryHeight == nil || item.CreateHeight == nil || item.BlocksToExpiry == nil ||
-				*item.ExpiryHeight < uint64(start) || *item.ExpiryHeight > uint64(end) {
+		for i, item := range page.ExpiringUTXOs {
+			if !validHash(item.TxID) {
 				return fmt.Errorf("invalid listexpiring row %d on page %d", i+1, m.Pages)
 			}
 			row := utxoRow{
 				TxID:           item.TxID,
-				Vout:           *item.Vout,
-				Outpoint:       fmt.Sprintf("%s:%d", item.TxID, *item.Vout),
-				AmountSat:      *item.AmountSat,
-				CreateHeight:   *item.CreateHeight,
-				ExpiryHeight:   *item.ExpiryHeight,
-				BlocksToExpiry: *item.BlocksToExpiry,
+				Vout:           item.Vout,
+				Outpoint:       fmt.Sprintf("%s:%d", item.TxID, item.Vout),
+				AmountSat:      item.AmountSat,
+				CreateHeight:   item.CreateHeight,
+				ExpiryHeight:   item.ExpiryHeight,
+				BlocksToExpiry: item.BlocksToExpiry,
 				SnapshotHeight: m.SnapshotHeight,
 				SnapshotHash:   m.SnapshotHash,
 			}
@@ -108,7 +81,7 @@ func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlG
 		if page.NextHeight == nil && page.NextOutpoint == nil {
 			return nil
 		}
-		if page.NextHeight == nil || page.NextOutpoint == nil || len(page.Rows) == 0 ||
+		if page.NextHeight == nil || page.NextOutpoint == nil || len(page.ExpiringUTXOs) == 0 ||
 			*page.NextHeight != int32(previous.ExpiryHeight) || *page.NextOutpoint != previous.Outpoint {
 			return fmt.Errorf("invalid continuation on listexpiring page %d", m.Pages)
 		}

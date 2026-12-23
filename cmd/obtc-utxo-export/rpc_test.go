@@ -106,6 +106,10 @@ func testExportRow(expiry uint64, vout uint32, amount int64) btcjson.ExpiringUTX
 	return btcjson.ExpiringUTXOResult{TxID: fmt.Sprintf("%064x", 1), Vout: vout, AmountSat: amount, ExpiryHeight: expiry, CreateHeight: expiry - 144, BlocksToExpiry: int64(expiry) - 7}
 }
 func exportPage(start, end int32, more bool, rows ...btcjson.ExpiringUTXOResult) btcjson.ListExpiringResult {
+	// The node encodes an empty scan as an explicit JSON array.
+	if rows == nil {
+		rows = []btcjson.ExpiringUTXOResult{}
+	}
 	page := btcjson.ListExpiringResult{StartHeight: start, EndHeight: end, TotalResults: len(rows), ExpiringUTXOs: rows}
 	if more {
 		last := rows[len(rows)-1]
@@ -250,6 +254,9 @@ func TestRPCExportRejectsBrokenPages(t *testing.T) {
 		{"wrong start", 1, []exportReply{full(exportPage(1, 151, false, a))}},
 		{"wrong end", 1, []exportReply{full(exportPage(0, 152, false, a))}},
 		{"wrong count", 1, []exportReply{mutate(func(p *btcjson.ListExpiringResult) { p.TotalResults++ })}},
+		{"missing empty list", 0, []exportReply{full(map[string]int{"start_height": 0, "end_height": 151, "total_results": 0})}},
+		{"null empty list", 0, []exportReply{full(btcjson.ListExpiringResult{EndHeight: 151})}},
+		{"created after expiry", 1, []exportReply{missing("create_height", 145, false)}},
 		{"more than asked", 3, []exportReply{full(exportPage(0, 151, false, a, b, testExportRow(145, 4, 3)))}},
 		{"invalid result type", 1, []exportReply{full("unavailable")}},
 		{"invalid txid character", 1, []exportReply{missing("txid", strings.Repeat("x", 64), false)}},
