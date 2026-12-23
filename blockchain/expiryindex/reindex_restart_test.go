@@ -25,14 +25,7 @@ func TestReindexExpiryIndexInterrupt(t *testing.T) {
 	// Interrupt after the reset has started. The commit records that
 	// the stale rows must be cleared on restart.
 	stop = make(chan struct{})
-	wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
-		select {
-		case <-stop:
-		default:
-			close(stop)
-		}
-		return meta
-	}}
+	wrapped := &reindexStopDB{DB: db, stop: stop, after: 1}
 	require.ErrorIs(t, ReindexExpiryIndexWithInterrupt(wrapped, stop), ErrRebuildInterrupted)
 	_, err := idx.GetStats()
 	require.ErrorIs(t, err, errIndexClearing)
@@ -159,14 +152,7 @@ func (db failedClearView) View(fn func(database.Tx) error) error {
 func TestInterruptedClearReadFailure(t *testing.T) {
 	db, idx := publishedStatsFixture(t)
 	stop := make(chan struct{})
-	wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
-		select {
-		case <-stop:
-		default:
-			close(stop)
-		}
-		return meta
-	}}
+	wrapped := &reindexStopDB{DB: db, stop: stop, after: 1}
 	require.ErrorIs(t, ReindexExpiryIndexWithInterrupt(wrapped, stop), ErrRebuildInterrupted)
 	before := readExpiryRecords(t, db)
 	require.NotEmpty(t, before[string(bktOutpoint2Expiry)])
@@ -244,6 +230,63 @@ func TestExpirySchemaUpgradeRecovery(t *testing.T) {
 				}
 				return err
 			}))
+		})
+	}
+}
+
+// Close stop when Update has acquired the requested writer, or just
+// after the requested transaction commits.
+type reindexStopDB struct {
+	database.DB
+	stop       chan struct{}
+	after      int
+	at, writes int
+}
+
+func (db *reindexStopDB) Update(fn func(database.Tx) error) error {
+	db.writes++
+	err := db.DB.Update(func(tx database.Tx) error {
+		if db.writes == db.at {
+			close(db.stop)
+		}
+		return fn(tx)
+	})
+	if err == nil && db.writes == db.after {
+		close(db.stop)
+	}
+	return err
+}
+
+func TestReindexExpiryWaitingForWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   int
+	}{{"reset", 1}, {"delete", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			before := readExpiryRecords(t, db)
+			stop := make(chan struct{})
+			wrapped := &reindexStopDB{DB: db, stop: stop, at: tc.at}
+			require.ErrorIs(t, ReindexExpiryIndexWithInterrupt(wrapped, stop), ErrRebuildInterrupted)
+			require.Equal(t, tc.at, wrapped.writes)
+			after := readExpiryRecords(t, db)
+			if tc.at == 1 {
+				require.Equal(t, before, after)
+			} else {
+				_, err := idx.GetStats()
+				require.ErrorIs(t, err, errIndexClearing)
+				for _, name := range expiryDataBuckets {
+					require.Equal(t, before[string(name)], after[string(name)])
+				}
+			}
+			require.NoError(t, idx.Init())
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			if tc.at == 1 {
+				require.Equal(t, 3, stats.TotalUTXOs)
+			} else {
+				require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+			}
 		})
 	}
 }

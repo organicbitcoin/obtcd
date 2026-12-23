@@ -131,6 +131,11 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 	for {
 		deleted := 0
 		err := db.Update(func(dbTx database.Tx) error {
+			// Acquiring the single writer may have blocked on a
+			// previous transaction after the outer interrupt check.
+			if isInterruptRequested(interrupt) {
+				return ErrRebuildInterrupted
+			}
 			meta := dbTx.Metadata()
 			for _, bucketName := range expiryDataBuckets {
 				bucket := meta.Bucket(bucketName)
@@ -244,7 +249,12 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}) error
 	}
 	// A crash can happen before the very first deletion batch. Never
 	// commit a new version above a live tip or expose old rows as current.
-	if err := db.Update(prepareExpiryReset); err != nil {
+	if err := db.Update(func(tx database.Tx) error {
+		if isInterruptRequested(interrupt) {
+			return ErrRebuildInterrupted
+		}
+		return prepareExpiryReset(tx)
+	}); err != nil {
 		return err
 	}
 	if err := clearExpiryDataBatches(db, interrupt, defaultClearBatchSize); err != nil {

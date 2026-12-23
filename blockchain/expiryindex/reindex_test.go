@@ -308,15 +308,8 @@ func TestInterruptedBatchedClearResumesBeforeStatsMigration(t *testing.T) {
 	}
 
 	interrupt := make(chan struct{})
-	updates := 0
-	wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
-		updates++
-		if updates == 2 {
-			// The first deletion batch will commit before the next interrupt check.
-			close(interrupt)
-		}
-		return meta
-	}}
+	// Stop after invalidating the tip and committing the first deletion.
+	wrapped := &reindexStopDB{DB: db, stop: interrupt, after: 2}
 	err := clearExpiryIndexBucketsBatchedWithSize(wrapped, interrupt, 1)
 	if !errors.Is(err, ErrRebuildInterrupted) {
 		t.Fatalf("clear returned %v, want interrupt", err)
