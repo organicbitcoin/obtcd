@@ -507,6 +507,26 @@ func activeSpendJournal(tx database.Tx, block *btcutil.Block) ([]SpentTxOut, err
 	return stxos, err
 }
 
+// fetchBlockWithJournal reads a retained active block and its rollback
+// data from one snapshot. Neither result is usable if the view fails.
+func fetchBlockWithJournal(db database.DB, node *blockNode) (*btcutil.Block, []SpentTxOut, error) {
+	var block *btcutil.Block
+	var spent []SpentTxOut
+	err := db.View(func(tx database.Tx) error {
+		var err error
+		block, err = dbFetchBlockByNode(tx, node)
+		if err != nil {
+			return err
+		}
+		spent, err = activeSpendJournal(tx, block)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return block, spent, nil
+}
+
 // dbPutSpendJournalEntry uses an existing database transaction to update the
 // spend journal entry for the given block hash using the provided slice of
 // spent txouts.   The spent txouts slice must contain an entry for every txout

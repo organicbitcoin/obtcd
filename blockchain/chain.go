@@ -1145,7 +1145,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	view.SetBestHash(&tip.hash)
 	for e := detachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
-		block, err := fetchBlockByNode(b.db, n)
+		block, stxos, err := fetchBlockWithJournal(b.db, n)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1153,17 +1153,6 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		// Load all of the utxos referenced by the block that aren't
 		// already in the view.
 		err = view.fetchInputUtxos(b.utxoCache, block)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		// Load all of the spent txos for the block from the spend
-		// journal.
-		var stxos []SpentTxOut
-		err = b.db.View(func(dbTx database.Tx) error {
-			stxos, err = activeSpendJournal(dbTx, block)
-			return err
-		})
 		if err != nil {
 			return nil, nil, nil, err
 		}

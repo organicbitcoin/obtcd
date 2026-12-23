@@ -5,7 +5,9 @@
 package blockchain
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -378,11 +380,21 @@ func (view *UtxoViewpoint) stageBlock(cache *utxoCache, block *btcutil.Block, st
 	return view.connectTransactions(block, stxos)
 }
 
-// connectTransactions replays an already committed block during recovery.
-func (s *utxoCache) connectTransactions(block *btcutil.Block, stxos *[]SpentTxOut) error {
+// replayBlock compares the inputs in the recovered UTXO view against the
+// rollback data before publishing any changes or advancing the checkpoint.
+func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut) error {
 	view := NewUtxoViewpoint()
-	if err := view.stageBlock(s, block, stxos); err != nil {
+	spent := make([]SpentTxOut, 0, len(journal))
+	if err := view.stageBlock(s, block, &spent); err != nil {
 		return err
+	}
+	if !slices.EqualFunc(spent, journal, func(input, stored SpentTxOut) bool {
+		// A zero height marks legacy records without origin metadata.
+		return input.Amount == stored.Amount && bytes.Equal(input.PkScript, stored.PkScript) &&
+			(stored.Height == 0 || (input.Height == stored.Height && input.IsCoinBase == stored.IsCoinBase))
+	}) {
+		return corruptBlockIndex("spend journal disagrees with UTXO replay at block %s (height %d)",
+			block.Hash(), block.Height())
 	}
 	s.applyBlockView(block, view)
 	return nil
@@ -620,7 +632,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return AssertError("missing active chain block during UTXO recovery")
 		}
 
-		block, err := fetchBlockByNode(s.db, node)
+		block, journal, err := fetchBlockWithJournal(s.db, node)
 		if err != nil {
 			return err
 		}
@@ -628,7 +640,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return ErrInterruptRequested
 		}
 
-		err = b.utxoCache.connectTransactions(block, nil)
+		err = s.replayBlock(block, journal)
 		if err != nil {
 			return err
 		}

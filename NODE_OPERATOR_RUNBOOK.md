@@ -242,7 +242,9 @@ the tip's height mapping on startup. It also reads the spend journal for
 the current tip, even with optional indexes disabled. If the tip spent
 outputs and its journal is missing or incomplete, preserve the database
 and recover a consistent copy. Rebuilding an optional index cannot
-recover spent outputs that are absent from the current UTXO set.
+recover spent outputs that are absent from the current UTXO set. During
+recovery from an older UTXO checkpoint the node also compares each
+replayed block's inputs with its journal before advancing the checkpoint.
 
 Older builds could store a detached child's cumulative work alongside
 the parent's hash and height. When those

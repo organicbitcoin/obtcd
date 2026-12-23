@@ -523,3 +523,75 @@ func TestTipSpendJournalRecovery(t *testing.T) {
 		})
 	}
 }
+
+// The last spend can precede a coinbase-only tip. Replaying a stale
+// checkpoint must not silently advance it past a missing or mismatched
+// journal, even if the record is well formed and has the right count.
+func TestReplaySpendJournal(t *testing.T) {
+	for _, fault := range []string{"missing", "amount", "script", "height", "coinbase", "legacy"} {
+		t.Run(fault, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			main, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			tip, _, err := newBlock(chain, child, nil)
+			require.NoError(t, err)
+			main, _, err = chain.ProcessBlock(tip, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+			outputs, err := chain.FetchSpendJournal(child)
+			require.NoError(t, err)
+			require.Len(t, outputs, 1)
+			original := serializeSpendJournalEntry(outputs)
+			switch fault {
+			case "missing":
+				outputs = nil
+			case "amount":
+				outputs[0].Amount--
+			case "script":
+				outputs[0].PkScript = []byte{0x51, 0x51}
+			case "height":
+				outputs[0].Height++
+			case "coinbase":
+				outputs[0].IsCoinBase = !outputs[0].IsCoinBase
+			case "legacy":
+				outputs[0].Height = 0
+				outputs[0].IsCoinBase = false
+			}
+			store := func(data []byte) {
+				t.Helper()
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					b := tx.Metadata().Bucket(spendJournalBucketName)
+					if data == nil {
+						return b.Delete(child.Hash()[:])
+					}
+					return b.Put(child.Hash()[:], data)
+				}))
+			}
+			store(serializeSpendJournalEntry(outputs))
+			chain.utxoCache = newUtxoCache(db, 1<<20)
+			chain.utxoCache.maxTotalMemoryUsage = 1
+			err = chain.InitConsistentState(chain.bestChain.Tip(), nil)
+			if fault == "legacy" {
+				require.NoError(t, err)
+				require.NoError(t, assertConsistencyState(chain, tip.Hash()))
+				return
+			}
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.ErrorContains(t, err, child.Hash().String())
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+			checkSpend := wire.OutPoint{Hash: *parent.Transactions()[0].Hash()}
+			entry, err := chain.FetchUtxoEntry(checkSpend)
+			require.NoError(t, err)
+			require.NotNil(t, entry)
+			require.False(t, entry.IsSpent())
+			store(original)
+			chain = restart()
+			require.NoError(t, chain.InvalidateBlock(tip.Hash()))
+			checkSpendRecords(t, chain, parent, child, true)
+			require.NoError(t, chain.InvalidateBlock(child.Hash()))
+			checkSpendRecords(t, restart(), parent, child, false)
+		})
+	}
+}
