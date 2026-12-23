@@ -2897,6 +2897,17 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	return txOutReply, nil
 }
 
+// changeBranch serializes manual changes with mining tip reads. Unlike
+// submitblock, these commands update the chain outside the sync manager.
+func (s *rpcServer) changeBranch(hash *chainhash.Hash, apply func(*chainhash.Hash) error) error {
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
+	if atomic.LoadInt32(&s.shutdown) != 0 {
+		return btcjson.NewRPCError(btcjson.ErrRPCVerify, "Cannot change branches during shutdown")
+	}
+	return apply(hash)
+}
+
 // handleInvalidateBlock implements the invalidateblock command.
 func handleInvalidateBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.InvalidateBlockCmd)
@@ -2910,10 +2921,7 @@ func handleInvalidateBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
-	s.branchChange.Lock()
-	defer s.branchChange.Unlock()
-	err = s.cfg.Chain.InvalidateBlock(invalidateHash)
-	return nil, err
+	return nil, s.changeBranch(invalidateHash, s.cfg.Chain.InvalidateBlock)
 }
 
 // handleHelp implements the help command.
@@ -3166,10 +3174,7 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
-	s.branchChange.Lock()
-	defer s.branchChange.Unlock()
-	err = s.cfg.Chain.ReconsiderBlock(reconsiderHash)
-	return nil, err
+	return nil, s.changeBranch(reconsiderHash, s.cfg.Chain.ReconsiderBlock)
 }
 
 // handleSearchRawTransactions implements the searchrawtransactions command.
@@ -4567,6 +4572,11 @@ func (s *rpcServer) stopAccepting() error {
 	}
 	s.ntfnMgr.WaitForShutdown()
 	s.wg.Wait()
+	// Drain a branch change that began before shutdown. The sync
+	// manager can now write its final checkpoint without a later
+	// invalidateblock or reconsiderblock moving the chain underneath it.
+	s.branchChange.Lock()
+	s.branchChange.Unlock()
 	err = errors.Join(err, errors.Join(s.serveErrors...))
 	rpcsLog.Infof("RPC listeners stopped")
 	s.shutdownErr = err
