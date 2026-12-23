@@ -9,7 +9,7 @@ if [[ "${RUNNER_OS:-}" == Windows ]]; then python=python; fi
 export PYTHONUTF8=1
 
 packages=(
-    ./database/... ./mempool ./netsync ./blockchain/... ./mining/... .
+    ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson .
     ./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
     ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
     ./integration/rpctest ./internal/...
@@ -23,9 +23,15 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \
         --require TestForkPointReadRetry --require TestConnectStatusRollback \
         --require TestExpiryReorgPreflightRetry --require TestBranchStatusWriteFailure \
+        --require TestPruneStoredTip --require TestPruneInterruptedReattach \
+        --require TestPruneInfoReadRetry --require TestPruneInfoConcurrentCommit --require TestPruneInfoSideBranch \
+        --require TestChainInfoPruneHeight --require TestRPCPruneReadRetry --require TestRandomUint64 \
+        --require TestNetworkHashPSShutdown --require TestMiningInfoRateAcrossReorg \
         --require TestFlatFileActiveWriter --require TestFlatFileRollbackPrefix \
         --require TestReconcileCursorBehindIndex --require TestReconcileLocationKey \
         --require TestRebuildStorageCapacity --require TestManagerInitResume \
+        --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
+        --require TestNewerExpirySchemaPreserved --require TestShadowResetRecovery --require TestNodeExpirySchemaRestart \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \

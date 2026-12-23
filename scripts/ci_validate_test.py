@@ -124,7 +124,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
-        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... . "
+        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson . "
                     "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
                     "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
                     "./integration/rpctest ./internal/...")
@@ -137,9 +137,15 @@ class RunnerTests(unittest.TestCase):
                      "TestDisconnectedTransactionStorageFailure", "TestGenerateRetriesChangedParent",
                      "TestForkPointReadRetry", "TestConnectStatusRollback",
                      "TestExpiryReorgPreflightRetry", "TestBranchStatusWriteFailure",
+                     "TestPruneStoredTip", "TestPruneInterruptedReattach",
+                     "TestPruneInfoReadRetry", "TestPruneInfoConcurrentCommit", "TestPruneInfoSideBranch",
+                     "TestChainInfoPruneHeight", "TestRPCPruneReadRetry", "TestRandomUint64",
+                     "TestNetworkHashPSShutdown", "TestMiningInfoRateAcrossReorg",
                      "TestFlatFileActiveWriter", "TestFlatFileRollbackPrefix",
                      "TestReconcileCursorBehindIndex", "TestReconcileLocationKey",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
+                     "TestInterruptedClearReadFailure", "TestExpirySchemaUpgradeRecovery",
+                     "TestNewerExpirySchemaPreserved", "TestShadowResetRecovery", "TestNodeExpirySchemaRestart",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",
