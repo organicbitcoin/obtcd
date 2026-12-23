@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -59,12 +60,16 @@ func generateRestartBlocks(t *testing.T, s *server, count uint32) *btcutil.Block
 	return block
 }
 
-func restartNodeArgs(t *testing.T) []string {
+func restartMiningArgs(t *testing.T) []string {
 	t.Helper()
 	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), &chaincfg.ObtcRegTestParams)
 	require.NoError(t, err)
-	return append(nodeMainArgs(t), "--txindex", "--addrindex", "--expiryindex",
-		"--miningaddr="+addr.EncodeAddress())
+	return append(nodeMainArgs(t), "--miningaddr="+addr.EncodeAddress())
+}
+
+func restartNodeArgs(t *testing.T) []string {
+	t.Helper()
+	return append(restartMiningArgs(t), "--txindex", "--addrindex", "--expiryindex")
 }
 
 func restartExpiryState(t *testing.T, s *server) expiryForkState {
@@ -329,4 +334,59 @@ func TestNodeCheckpointRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An operator can stop maintaining optional indexes, switch branches
+// and later enable them again. The old branch and its spend journals
+// are no longer active when the indexes need to undo those entries.
+func TestNodeOfflineIndexCatchup(t *testing.T) {
+	args := restartMiningArgs(t)
+	indexed := append(slices.Clone(args), "--addrindex", "--expiryindex")
+	var old, replacement *btcutil.Block
+	var shorter, longer expiryForkState
+	withRestartNode(t, indexed, func(s *server) {
+		old = generateRestartBlocks(t, s, 145)
+		checkRestartIndexes(t, s, old, blockActive)
+		shorter = restartExpiryState(t, s)
+	})
+	withRestartNode(t, append(slices.Clone(args), "--nocfilters", "--expiryindex"), func(s *server) {
+		require.Nil(t, s.txIndex)
+		require.Nil(t, s.addrIndex)
+		require.Nil(t, s.cfIndex)
+		require.NoError(t, s.chain.InvalidateBlock(old.Hash()))
+		replacement = generateRestartBlocks(t, s, 1)
+		require.NotEqual(t, old.Hash(), replacement.Hash())
+		require.Len(t, replacement.Transactions(), 2)
+		require.Equal(t, old.Transactions()[1].Hash(), replacement.Transactions()[1].Hash())
+		generateRestartBlocks(t, s, 2)
+		longer = restartExpiryState(t, s)
+	})
+	check := func(s *server, want expiryForkState, active, detached *btcutil.Block) {
+		t.Helper()
+		require.Equal(t, want, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, active, blockActive)
+		oldReward := detached.Transactions()[0].Hash()
+		region, err := s.txIndex.TxBlockRegion(oldReward)
+		require.NoError(t, err)
+		require.Nil(t, region)
+		filter, err := s.cfIndex.FilterByBlockHash(detached.Hash(), wire.GCSFilterRegular)
+		require.NoError(t, err)
+		require.Empty(t, filter)
+		entries, _, err := s.addrIndex.TxRegionsForAddress(nil, cfg.miningAddrs[0], 0, 1000, false)
+		require.NoError(t, err)
+		for _, entry := range entries {
+			require.NotEqual(t, detached.Hash(), entry.Hash)
+		}
+	}
+	withRestartNode(t, indexed, func(s *server) {
+		check(s, longer, replacement, old)
+		require.NoError(t, s.chain.ReconsiderBlock(old.Hash()))
+		require.NoError(t, s.chain.InvalidateBlock(replacement.Hash()))
+		check(s, shorter, old, replacement)
+		require.NoError(t, s.chain.ReconsiderBlock(replacement.Hash()))
+		check(s, longer, replacement, old)
+	})
+	withRestartNode(t, indexed, func(s *server) {
+		check(s, longer, replacement, old)
+	})
 }
