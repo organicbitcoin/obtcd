@@ -225,3 +225,20 @@ func TestHarnessExecutableLifetime(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "other checkout", string(got))
 }
+
+func TestHarnessTearDownAllFailures(t *testing.T) {
+	// Whichever child is visited first, its failed exit must not keep
+	// the other process or either test directory alive.
+	a, b := exitedHarness(t), exitedHarness(t)
+	err := TearDownAll()
+	var failures interface{ Unwrap() []error }
+	require.ErrorAs(t, err, &failures)
+	require.Len(t, failures.Unwrap(), 2)
+	for _, h := range []*Harness{a, b} {
+		require.NotNil(t, h.node.cmd.ProcessState)
+		require.Equal(t, 23, h.node.cmd.ProcessState.ExitCode())
+		require.NoDirExists(t, h.testNodeDir)
+		require.NotContains(t, ActiveHarnesses(), h)
+	}
+	require.NoError(t, TearDownAll())
+}
