@@ -296,3 +296,55 @@ func TestOrphanRetryAfterCommittedFlushFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessBlockFinalMembership(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		depth  int
+		detach bool
+		want   bool
+	}{
+		{"tie", 2, false, false},
+		{"longer", 3, false, true},
+		{"detached by subscriber", 1, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			chain, params, done := utxoCacheTestChain(t.Name())
+			defer done()
+			genesis := btcutil.NewBlock(params.GenesisBlock)
+			genesis.SetHeight(0)
+			if !test.detach {
+				branchBlocks(t, chain, genesis, 2, 43)
+			}
+			blocks := make([]*btcutil.Block, 0, test.depth)
+			parent := genesis
+			for range test.depth {
+				next, _, err := newBlock(chain, parent, nil)
+				require.NoError(t, err)
+				blocks = append(blocks, next)
+				parent = next
+			}
+			for i := len(blocks) - 1; i >= 1; i-- {
+				main, orphan, err := chain.ProcessBlock(blocks[i], BFNone)
+				require.NoError(t, err)
+				require.False(t, main)
+				require.True(t, orphan)
+			}
+			first := blocks[0]
+			if test.detach {
+				chain.Subscribe(func(n *Notification) {
+					if n.Type == NTBlockAccepted {
+						require.NoError(t, chain.InvalidateBlock(first.Hash()))
+					}
+				})
+			}
+			main, orphan, err := chain.ProcessBlock(first, BFNone)
+			require.NoError(t, err)
+			require.False(t, orphan)
+			require.Empty(t, chain.orphans)
+			require.Equal(t, test.want, chain.MainChainHasBlock(first.Hash()))
+			require.Equal(t, test.want, main)
+			assertBestRecord(t, chain)
+		})
+	}
+}

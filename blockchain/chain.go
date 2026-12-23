@@ -1251,16 +1251,14 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 // proof of work.  In the typical case, the new block simply extends the main
 // chain.  However, it may also be extending (or creating) a side chain (fork)
 // which may or may not end up becoming the main chain depending on which fork
-// cumulatively has the most proof of work.  It returns whether or not the block
-// ended up on the main chain (either due to extending the main chain or causing
-// a reorganization to become the main chain).
+// cumulatively has the most proof of work.
 //
 // The flags modify the behavior of this function as follows:
 //   - BFFastAdd: Avoids several expensive transaction validation operations.
 //     This is useful when using checkpoints.
 //
 // This function MUST be called with the chain state lock held (for writes).
-func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, flags BehaviorFlags) (bool, error) {
+func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, flags BehaviorFlags) error {
 	fastAdd := flags&BFFastAdd == BFFastAdd
 
 	// We are extending the main (best) chain with a new block.  This is the
@@ -1295,8 +1293,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 			b.index.UnsetStatusFlags(node, statusValid)
 			b.index.SetStatusFlags(node, statusValidateFailed)
 		}
-		err = b.flushBranchStatus(err)
-		return err == nil, err
+		return b.flushBranchStatus(err)
 	}
 	if fastAdd {
 		log.Warnf("fastAdd set in the side chain case? %v\n",
@@ -1318,7 +1315,7 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 				node.hash, fork.height, fork.hash)
 		}
 
-		return false, nil
+		return nil
 	}
 
 	// We're extending (or creating) a side chain and the cumulative work
@@ -1337,13 +1334,12 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		// Invalidation of a still-inactive candidate does not itself
 		// restore the original tip. Select the best remaining branch.
 		if selectErr := b.activateBestBranch(b.index.InactiveTips(b.bestChain)); selectErr != nil {
-			return false, selectErr
+			return selectErr
 		}
 	}
 
 	// Either step can change the block index, even on failure.
-	err = b.flushBranchStatus(err)
-	return err == nil, err
+	return b.flushBranchStatus(err)
 }
 
 // isCurrent returns whether or not the chain believes it is current.  Several

@@ -278,7 +278,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 
 	// The block has passed all context independent checks and appears sane
 	// enough to potentially accept it into the block chain.
-	isMainChain, err := b.maybeAcceptBlock(block, flags, pending)
+	accepted, err := b.maybeAcceptBlock(block, flags, pending)
 	if err != nil {
 		return false, false, err
 	}
@@ -293,5 +293,7 @@ func (b *BlockChain) ProcessBlock(block *btcutil.Block, flags BehaviorFlags) (bo
 
 	log.Debugf("Accepted block %v", blockHash)
 
-	return isMainChain, false, nil
+	// Both the accepted notification and processing waiting descendants
+	// can change the best chain before this call returns.
+	return b.bestChain.Contains(accepted), false, nil
 }
