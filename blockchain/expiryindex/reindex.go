@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 )
@@ -237,13 +238,37 @@ func ReindexExpiryIndexWithInterrupt(db database.DB, interrupt <-chan struct{}) 
 		return fmt.Errorf("db is nil")
 	}
 	log.Warnf("ExpiryIndex: explicit reindex requested, clearing persisted state")
-	return resetExpiryIndexForRebuild(db, interrupt)
+	return resetExpiryIndexForRebuild(db, interrupt, nil)
+}
+
+// A node rebuild relies on a recovered snapshot in the same database.
+// Check it in the writer that marks the old index unavailable, including
+// after waiting for another writer. Standalone indexes can use replay.
+func (idx *ExpiryIndex) resetFromChain() error {
+	if idx.interruptRequested() {
+		return ErrRebuildInterrupted
+	}
+	var check func(database.Tx) error
+	if _, pinned := idx.chain.(snapshotChainAccessor); pinned {
+		height := idx.chain.BestHeight()
+		hash, err := idx.rebuildTip(height)
+		if err != nil {
+			return err
+		}
+		check = func(tx database.Tx) error {
+			if err := blockchain.VerifyUTXOCheckpoint(tx, height, hash); err != nil {
+				return fmt.Errorf("verify expiry rebuild source: %w", err)
+			}
+			return nil
+		}
+	}
+	return resetExpiryIndexForRebuild(idx.db, idx.interrupt, check)
 }
 
 // An older schema may lack entire buckets even if the manager already
 // has a tip. Create the current layout and mark it unavailable in one
 // transaction for both explicit resets and schema upgrades.
-func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}) error {
+func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}, check func(database.Tx) error) error {
 	if isInterruptRequested(interrupt) {
 		return ErrRebuildInterrupted
 	}
@@ -252,6 +277,11 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}) error
 	if err := db.Update(func(tx database.Tx) error {
 		if isInterruptRequested(interrupt) {
 			return ErrRebuildInterrupted
+		}
+		if check != nil {
+			if err := check(tx); err != nil {
+				return err
+			}
 		}
 		return prepareExpiryReset(tx)
 	}); err != nil {

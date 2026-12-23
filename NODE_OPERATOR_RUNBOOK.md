@@ -277,7 +277,10 @@ Each index can commit changes separately. After an interruption, repeat
 the same request to finish the remaining work. Remove these options before
 restarting the node. Recreating historical indexes requires the corresponding
 blocks, so check the available history before dropping indexes on a pruned
-node. Use `--reindex-expiry` in a separate startup.
+node. Use `--reindex-expiry` in a separate startup. Missing tables in an
+enabled transaction, address or compact filter index stop initialization
+before the expiry reset. The node rechecks the recovered UTXO checkpoint
+in the same transaction that marks the old expiry index for rebuilding.
 
 If startup reports `failed to clear expiry index for rebuild`, preserve
 the error and the stopped database. The node refuses to replay blocks

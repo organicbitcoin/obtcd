@@ -1110,3 +1110,45 @@ func TestNodeFeeWindowRestart(t *testing.T) {
 		require.Equal(t, replacement.Height()+1, s.feeEstimator.LastKnownHeight())
 	})
 }
+
+func TestNodeReindexOptionalStartupFailure(t *testing.T) {
+	for bucket, drop := range map[string]string{
+		"txbyhashidx":         "--droptxindex",
+		"txbyaddridx":         "--dropaddrindex",
+		"cfindexparentbucket": "--dropcfindex",
+	} {
+		t.Run(bucket, func(t *testing.T) {
+			base := restartMiningArgs(t)
+			args := append(slices.Clone(base), "--txindex", "--addrindex", "--expiryindex")
+			var want expiryForkState
+			withRestartNode(t, args, func(s *server) {
+				generateRestartBlocks(t, s, 145)
+				want = restartExpiryState(t, s)
+			})
+			withRestartDB(t, func(db database.DB) {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return tx.Metadata().DeleteBucket([]byte(bucket))
+				}))
+			})
+			// A restored manager tip can outlive an optional bucket.
+			// Refuse startup before clearing an unrelated working index.
+			reindex := append(slices.Clone(args), "--reindex-expiry")
+			require.ErrorContains(t, requireNodeStartupError(t, reindex), bucket)
+			withRestartDB(t, func(db database.DB) {
+				idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+				require.NoError(t, err)
+				require.Equal(t, want, readExpiryIndexState(t, idx))
+			})
+			os.Args = append(slices.Clone(base), drop)
+			require.NoError(t, btcdMain(nil))
+			for _, startup := range [][]string{reindex, args} {
+				withRestartNode(t, startup, func(s *server) {
+					require.Equal(t, want, restartExpiryState(t, s))
+					tip, err := s.chain.BlockByHeight(145)
+					require.NoError(t, err)
+					checkRestartIndexes(t, s, tip, blockActive)
+				})
+			}
+		})
+	}
+}

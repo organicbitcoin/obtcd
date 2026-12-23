@@ -106,8 +106,18 @@ type ExpiryIndex struct {
 	// from rebuilding before Init has loaded the persisted index state.
 	initialized bool
 
+	// A requested reset must wait until the preceding optional indexes
+	// have initialized and the node's source snapshot is available.
+	reindexOnInit bool
+
 	// interrupt is closed when node shutdown is requested.
 	interrupt <-chan struct{}
+}
+
+// RequestReindex schedules one explicit reset during node initialization.
+// Call before Init with the recovered chain accessor configured.
+func (idx *ExpiryIndex) RequestReindex() {
+	idx.reindexOnInit = true
 }
 
 // SetInterrupt provides the node shutdown signal used by long-running rebuild
@@ -265,6 +275,17 @@ func (idx *ExpiryIndex) Init() error {
 		return fmt.Errorf("expiry parameters not available for network")
 	}
 
+	if idx.reindexOnInit {
+		if err := idx.requireChain(); err != nil {
+			return err
+		}
+		log.Warnf("ExpiryIndex: explicit reindex requested")
+		if err := idx.resetFromChain(); err != nil {
+			return err
+		}
+		idx.reindexOnInit = false
+	}
+
 	// Open a read transaction to get the current tip height
 	var indexTipHeight int32 = -1
 	var storedVersion uint16
@@ -301,7 +322,7 @@ func (idx *ExpiryIndex) Init() error {
 		}
 		log.Infof("ExpiryIndex: resetting index for version upgrade %d -> %d",
 			storedVersion, CurrentIndexVersion)
-		err = resetExpiryIndexForRebuild(idx.db, idx.interrupt)
+		err = idx.resetFromChain()
 		if err != nil {
 			return fmt.Errorf("failed to reset index for version upgrade: %w", err)
 		}

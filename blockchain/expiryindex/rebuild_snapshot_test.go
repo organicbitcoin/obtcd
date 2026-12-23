@@ -500,3 +500,48 @@ func TestShadowResetPreservesPartialNodeState(t *testing.T) {
 		})
 	}
 }
+
+func TestReindexSourceAtCommit(t *testing.T) {
+	for _, mode := range []string{"explicit", "upgrade"} {
+		t.Run(mode, func(t *testing.T) {
+			db, idx := snapshotIndex(t)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB: db, ChainParams: idx.params, TimeSource: blockchain.NewMedianTime(), UtxoCacheMaxSize: 8 << 20,
+			})
+			require.NoError(t, err)
+			source := blockchain.NewExpiryChainAccessor(chain)
+			idx.SetChainAccessor(source)
+			require.NoError(t, idx.Init())
+			if mode == "upgrade" {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return dbPutIndexVersion(tx, CurrentIndexVersion-1)
+				}))
+			}
+			before := readExpiryRecords(t, db)
+			store := &checkpointChange{DB: db, change: true}
+			idx, err = NewExpiryIndex(store, idx.params)
+			require.NoError(t, err)
+			if mode == "explicit" {
+				idx.RequestReindex()
+				require.ErrorContains(t, idx.Init(), "chain accessor")
+			}
+			idx.SetChainAccessor(source)
+			stop := make(chan struct{})
+			close(stop)
+			idx.SetInterrupt(stop)
+			require.ErrorIs(t, idx.Init(), ErrRebuildInterrupted)
+			require.True(t, store.change)
+			idx.SetInterrupt(nil)
+			require.ErrorContains(t, idx.Init(), "verify expiry rebuild source")
+			require.False(t, store.change)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, idx.Init())
+			require.False(t, idx.reindexOnInit)
+			hash, height, err := idx.IndexTip()
+			require.NoError(t, err)
+			require.Zero(t, height)
+			require.Equal(t, idx.params.GenesisHash, hash)
+			require.NoError(t, idx.Init())
+		})
+	}
+}
