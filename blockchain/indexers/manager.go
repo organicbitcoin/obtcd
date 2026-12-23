@@ -312,9 +312,26 @@ func checkTipHeight(chain *blockchain.BlockChain, indexer Indexer, hash *chainha
 	}
 }
 
+// initUpdate honors shutdown both before waiting for a write transaction
+// and after acquiring it. Once a block update starts, allow it to finish so
+// the next startup can resume from that block.
+func (m *Manager) initUpdate(interrupt <-chan struct{}, update func(database.Tx) error) error {
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+	return m.db.Update(func(tx database.Tx) error {
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
+		return update(tx)
+	})
+}
+
 // syncIndexerTip updates the manager bookkeeping for an index that reports an
 // authoritative tip after performing its own initialization.
-func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer) error {
+func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer,
+	interrupt <-chan struct{}) error {
+
 	tipSource, ok := indexer.(TipSource)
 	if !ok {
 		return nil
@@ -332,7 +349,7 @@ func (m *Manager) syncIndexerTip(chain *blockchain.BlockChain, indexer Indexer) 
 		return err
 	}
 
-	err = m.db.Update(func(dbTx database.Tx) error {
+	err = m.initUpdate(interrupt, func(dbTx database.Tx) error {
 		return dbCommitIndexerTip(dbTx, indexer, hash, height)
 	})
 	if err != nil {
@@ -375,7 +392,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 	}
 
 	// Create the initial state for the indexes as needed.
-	err := m.db.Update(func(dbTx database.Tx) error {
+	err := m.initUpdate(interrupt, func(dbTx database.Tx) error {
 		// Create the bucket for the current tips as needed.
 		meta := dbTx.Metadata()
 		_, err := meta.CreateBucketIfNotExists(indexTipsBucketName)
@@ -404,7 +421,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		// Some indexes can initialize from a current-state snapshot instead
 		// of replaying every historical block.  Keep the manager's tip in
 		// sync with the authoritative tip produced by that initialization.
-		if err := m.syncIndexerTip(chain, indexer); err != nil {
+		if err := m.syncIndexerTip(chain, indexer, interrupt); err != nil {
 			return err
 		}
 	}
@@ -457,7 +474,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 
 			// With the block and stxo set for that block retrieved,
 			// we can now update the index itself.
-			err = m.db.Update(func(dbTx database.Tx) error {
+			err = m.initUpdate(interrupt, func(dbTx database.Tx) error {
 				// Remove all of the index entries associated
 				// with the block and update the indexer tip.
 				err = dbIndexDisconnectBlock(
@@ -528,6 +545,10 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 		return err
 	}
 
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+
 	// Nothing to index if all of the indexes are caught up.
 	if lowestHeight == bestHeight {
 		return nil
@@ -574,7 +595,7 @@ func (m *Manager) Init(chain *blockchain.BlockChain, interrupt <-chan struct{}) 
 				}
 			}
 
-			err := m.db.Update(func(dbTx database.Tx) error {
+			err := m.initUpdate(interrupt, func(dbTx database.Tx) error {
 				return dbIndexConnectBlock(
 					dbTx, indexer, block, spentTxos,
 				)

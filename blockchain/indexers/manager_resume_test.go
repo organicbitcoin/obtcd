@@ -208,11 +208,11 @@ func TestManagerTipErrorChain(t *testing.T) {
 	manager := NewManager(db, nil)
 	failure := errors.New("source offline")
 	idx := &testTipSourceIndexer{err: failure}
-	require.ErrorIs(t, manager.syncIndexerTip(chain, idx), failure)
+	require.ErrorIs(t, manager.syncIndexerTip(chain, idx, nil), failure)
 	idx.err = nil
 	idx.hash = &chainhash.Hash{9}
 	var dbErr database.Error
-	require.ErrorAs(t, manager.syncIndexerTip(chain, idx), &dbErr)
+	require.ErrorAs(t, manager.syncIndexerTip(chain, idx, nil), &dbErr)
 	require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
 }
 
@@ -345,4 +345,68 @@ func TestManagerCommitTip(t *testing.T) {
 	reject = nil
 	require.NoError(t, db.Update(undo))
 	assertIndexerTip(t, db, idx, genesis.Hash(), 0)
+}
+
+// Simulate shutdown while the index manager is waiting for a writer.
+// The previous completed block may be retained, but do not start a new one.
+type stopIndexWriter struct {
+	database.DB
+	stop      chan struct{}
+	remaining int
+}
+
+func (db *stopIndexWriter) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		db.remaining--
+		if db.remaining == 0 {
+			close(db.stop)
+		}
+		return fn(tx)
+	})
+}
+
+func TestManagerShutdownWhileWaitingForWriter(t *testing.T) {
+	for _, stage := range []string{"create", "rebuild", "catch up", "undo"} {
+		t.Run(stage, func(t *testing.T) {
+			db, chain := indexResumeChain(t, 2)
+			var events []string
+			idx := &resumeIndex{name: "a", hook: func(event string) error { events = append(events, event); return nil }}
+			writer := &stopIndexWriter{DB: db, stop: make(chan struct{}), remaining: 2}
+			var index Indexer = idx
+			expected := []string{"a init"}
+			want := &chainhash.Hash{}
+			height := int32(-1)
+			switch stage {
+			case "create":
+				writer.remaining = 1
+				expected = nil
+			case "rebuild":
+				index = &testTipSourceIndexer{hash: &chain.BestSnapshot().Hash, height: 2}
+				expected = nil
+				initIndexesAtTip(t, db, want, height, index)
+			case "catch up":
+				initIndexesAtTip(t, db, want, height, index)
+			case "undo":
+				require.NoError(t, NewManager(db, []Indexer{idx}).Init(chain, nil))
+				want = &chain.BestSnapshot().Hash
+				height = 2
+				require.NoError(t, chain.InvalidateBlock(want))
+			}
+			events = nil
+			manager := NewManager(writer, []Indexer{index})
+			require.ErrorIs(t, manager.Init(chain, writer.stop), errInterruptRequested)
+			require.Equal(t, expected, events)
+			if stage == "create" {
+				require.NoError(t, db.View(func(tx database.Tx) error {
+					require.Nil(t, tx.Metadata().Bucket(idx.Key()))
+					return nil
+				}))
+			} else {
+				assertIndexerTip(t, db, index, want, height)
+			}
+			require.NoError(t, manager.Init(chain, nil))
+			tip := chain.BestSnapshot()
+			assertIndexerTip(t, db, index, &tip.Hash, tip.Height)
+		})
+	}
 }
