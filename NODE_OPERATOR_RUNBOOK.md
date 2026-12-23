@@ -253,8 +253,9 @@ Earlier disconnects can already have committed.
 
 ### Interrupted index rebuild or delayed pruning
 
-Startup checks the block ID mappings at the transaction index tip and
-the filter, hash and header records at the compact filter index tip.
+Startup checks the block ID mappings and every transaction location in
+the last indexed block. At the compact filter index tip it checks the
+filter, hash and header records.
 These checks cover the resume point only. For missing records, preserve
 the original database and check the restored copy's block history first.
 If the problem is confined to an optional index and the full history is

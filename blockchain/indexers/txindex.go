@@ -344,15 +344,44 @@ func (idx *TxIndex) Init() error {
 	return idx.db.View(checkTxIndexBuckets)
 }
 
-// Both directions are required to read transactions at this tip and
-// allocate the next block ID. Existing databases can have gaps in IDs.
+// The manager resumes after this block. A missing transaction row would
+// otherwise remain missing even though both block ID mappings exist.
+// Check just this block, including exact witness-aware record boundaries.
 func (idx *TxIndex) checkResumePoint(tx database.Tx, hash *chainhash.Hash) error {
-	_, err := dbVerifiedBlockID(tx, hash)
+	id, err := dbVerifiedBlockID(tx, hash)
 	if err == errNoBlockIDEntry {
 		return database.Error{ErrorCode: database.ErrCorruption,
 			Description: fmt.Sprintf("missing transaction index block ID mapping for tip %s", hash)}
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	raw, err := tx.FetchBlock(hash)
+	if err != nil {
+		return err
+	}
+	var block wire.MsgBlock
+	reader := bytes.NewBuffer(raw)
+	locs, err := block.DeserializeTxLoc(reader)
+	if err != nil || len(locs) == 0 || reader.Len() != 0 || block.BlockHash() != *hash {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid transaction index tip block %s", hash), Err: err}
+	}
+
+	bucket := tx.Metadata().Bucket(txIndexKey)
+	if bucket == nil {
+		return database.Error{ErrorCode: database.ErrCorruption, Description: "missing transaction index bucket"}
+	}
+	var expected [txEntrySize]byte
+	for i, loc := range locs {
+		txid := block.Transactions[i].TxHash()
+		putTxIndexEntry(expected[:], id, loc)
+		if !bytes.Equal(bucket.Get(txid[:]), expected[:]) {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("missing or inconsistent transaction index location for %s at tip %s", txid, hash)}
+		}
+	}
+	return nil
 }
 
 // Key returns the database key to use for the index as a byte slice.

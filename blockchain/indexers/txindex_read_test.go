@@ -90,3 +90,56 @@ func TestTxIndexQueryWitnessAndExactRegion(t *testing.T) {
 	require.ErrorAs(t, err, &bad)
 	require.Equal(t, database.ErrCorruption, bad.ErrorCode)
 }
+
+func TestTransactionResumeLocations(t *testing.T) {
+	db := createIndexersTestDB(t, &chaincfg.ObtcRegTestParams)
+	idx := NewTxIndex(db)
+	initIndexesAtTip(t, db, &chainhash.Hash{}, -1, idx)
+	cb := makeCoinbaseTx(0, []byte{0x51}, 10)
+	cb.TxIn[0].Witness = wire.TxWitness{make([]byte, 32)}
+	spend := makeSpendTx(chainhash.Hash{1}, 0, []byte{0x51}, 3)
+	block := makeTestBlock(chainhash.Hash{}, 21, 0, cb, spend)
+	storeBlock(t, db, block)
+	require.NoError(t, db.Update(func(tx database.Tx) error { return idx.ConnectBlock(tx, block, nil) }))
+	check := func(tx database.Tx) error { return idx.checkResumePoint(tx, block.Hash()) }
+	require.NoError(t, db.View(check))
+	raw, err := block.Bytes()
+	require.NoError(t, err)
+	for _, incomplete := range [][]byte{raw[:len(raw)-1], append(bytes.Clone(raw), 0)} {
+		require.True(t, database.IsCorruption(offlineBlockDB{db, incomplete}.View(check)))
+	}
+	hash := spend.TxHash()
+	for _, name := range []string{"bucket", "missing", "block", "offset", "size", "extra"} {
+		t.Run(name, func(t *testing.T) {
+			tx, err := db.Begin(true)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			if name == "bucket" {
+				require.NoError(t, tx.Metadata().DeleteBucket(txIndexKey))
+				require.True(t, database.IsCorruption(check(tx)))
+				return
+			}
+			b := tx.Metadata().Bucket(txIndexKey)
+			entry := bytes.Clone(b.Get(hash[:]))
+			original := bytes.Clone(entry)
+			switch name {
+			case "missing":
+				require.NoError(t, b.Delete(hash[:]))
+			case "block":
+				entry[0]++
+			case "offset":
+				entry[4]++
+			case "size":
+				entry[8]++
+			case "extra":
+				entry = append(entry, 0)
+			}
+			if name != "missing" {
+				require.NoError(t, b.Put(hash[:], entry))
+			}
+			require.True(t, database.IsCorruption(check(tx)))
+			require.NoError(t, b.Put(hash[:], original))
+			require.NoError(t, check(tx))
+		})
+	}
+}

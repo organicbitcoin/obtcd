@@ -930,10 +930,12 @@ func TestNodeOptionalIndexRepair(t *testing.T) {
 	for _, tc := range []struct {
 		drop    string
 		buckets []string
+		key     []byte
 		reason  string
 	}{
-		{"--droptxindex", []string{"idbyhashidx"}, "transaction index block ID"},
-		{"--dropcfindex", []string{"cfindexparentbucket", "cf0headerbyhashidx"}, "committed filter entry"},
+		{"--droptxindex", []string{"idbyhashidx"}, block.Hash()[:], "transaction index block ID"},
+		{"--droptxindex", []string{"txbyhashidx"}, block.Transactions()[0].Hash()[:], "transaction index location"},
+		{"--dropcfindex", []string{"cfindexparentbucket", "cf0headerbyhashidx"}, block.Hash()[:], "committed filter entry"},
 	} {
 		withRestartDB(t, func(db database.DB) {
 			require.NoError(t, db.Update(func(tx database.Tx) error {
@@ -942,8 +944,8 @@ func TestNodeOptionalIndexRepair(t *testing.T) {
 					b = b.Bucket([]byte(name))
 					require.NotNil(t, b)
 				}
-				require.NotEmpty(t, b.Get(block.Hash()[:]))
-				return b.Delete(block.Hash()[:])
+				require.NotEmpty(t, b.Get(tc.key))
+				return b.Delete(tc.key)
 			}))
 		})
 		require.ErrorContains(t, requireNodeStartupError(t, startup), tc.reason)
