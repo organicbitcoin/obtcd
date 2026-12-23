@@ -52,6 +52,15 @@ func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlG
 			page.TotalResults > limit {
 			return fmt.Errorf("inconsistent range or count on listexpiring page %d", m.Pages)
 		}
+		// The RPC client checks that each row implies the same height
+		// within a page. Also compare across pages in case the tip moves
+		// and returns to the starting block before the final probe.
+		if m.FirstChangedPage == 0 && len(page.ExpiringUTXOs) > 0 {
+			first := page.ExpiringUTXOs[0]
+			if int64(first.ExpiryHeight)-first.BlocksToExpiry != int64(m.SnapshotHeight) {
+				m.FirstChangedPage = m.Pages
+			}
+		}
 		for i, item := range page.ExpiringUTXOs {
 			if !validHash(item.TxID) {
 				return fmt.Errorf("invalid listexpiring row %d on page %d", i+1, m.Pages)

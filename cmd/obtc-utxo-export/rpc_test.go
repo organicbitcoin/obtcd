@@ -421,3 +421,45 @@ func TestRPCExportMovingTipPreservesPrevious(t *testing.T) {
 		})
 	}
 }
+
+func TestRPCExportIntermediateTip(t *testing.T) {
+	tip := testExportTip(7)
+	for _, change := range []string{"advanced", "rewound"} {
+		t.Run(change, func(t *testing.T) {
+			first := exportPage(0, 151, true, testExportRow(144, 1, 2))
+			next := exportPage(144, 151, false, testExportRow(145, 2, 3))
+			if change == "advanced" {
+				next.ExpiringUTXOs[0].BlocksToExpiry--
+			} else {
+				next.ExpiringUTXOs[0].BlocksToExpiry++
+			}
+			// The tip returns to the original block before the last probe.
+			script := []exportReply{
+				{"getblockchaininfo", "", tip},
+				{"getexpiryindexstats", "", exportStats(2)},
+				{"listexpiring", "[0,151,2]", first},
+				{"listexpiring", fmt.Sprintf("[144,151,2,%q]", *first.NextOutpoint), next},
+				{"getblockchaininfo", "", tip},
+			}
+			cfg := exportConfig(t, false, append(script, script...), "--no-preview")
+			snapshot := utxoPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+			if err := os.WriteFile(snapshot, []byte("previous"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(cfg); err == nil || !strings.Contains(err.Error(), "page 2") {
+				t.Errorf("expected a tip change on page 2, got %v", err)
+			}
+			checkPreviousSnapshot(t, snapshot)
+			cfg.AllowMovingTip = true
+			if err := run(cfg); err != nil {
+				t.Fatal(err)
+			}
+			var m exportManifest
+			readReport(t, manifestPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash), &m)
+			if m.SnapshotStable || m.FirstChangedPage != 2 || m.RowCount != 2 || m.SnapshotHash != m.FinalHash {
+				t.Errorf("unmarked mixed snapshot: %+v", m)
+			}
+			checkGzipHashes(t, snapshot, m.SHA256, m.FileSHA256)
+		})
+	}
+}

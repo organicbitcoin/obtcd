@@ -196,6 +196,9 @@ func run(cfg *config) error {
 }
 
 func movedTipError(m *exportManifest) error {
+	if m.FirstChangedPage != 0 {
+		return fmt.Errorf("chain tip changed during export on listexpiring page %d", m.FirstChangedPage)
+	}
 	return fmt.Errorf("chain tip changed during export: started %d/%s ended %d/%s",
 		m.SnapshotHeight, m.SnapshotHash, m.FinalHeight, m.FinalHash)
 }
@@ -281,7 +284,7 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	}
 	manifest.FinalHeight = finalInfo.Blocks
 	manifest.FinalHash = finalInfo.BestBlockHash
-	manifest.SnapshotStable = finalInfo.Blocks == chainInfo.Blocks &&
+	manifest.SnapshotStable = manifest.FirstChangedPage == 0 && finalInfo.Blocks == chainInfo.Blocks &&
 		finalInfo.BestBlockHash == chainInfo.BestBlockHash
 	if err := validateManifest(manifest); err != nil {
 		return "", nil, err

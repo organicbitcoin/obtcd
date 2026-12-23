@@ -36,7 +36,9 @@ row count against that value only for a stable, complete scan. Use a
 separate output directory for each range at a given snapshot, since the
 filenames use the snapshot height and hash.
 
-The exporter checks the chain tip before and after scanning. If the tip changes,
+The exporter checks the chain tip before and after scanning and compares
+each nonempty page's height with the starting tip. The manifest records
+the first differing page as `first_changed_page`, starting at 1. If the tip changes,
 the command fails by default and preserves any existing snapshot or manifest
 for the starting tip. In a fresh directory it writes a diagnostic sample with
 `snapshot_stable` set to `false`. Use `--allow-moving-tip` only when deliberately
