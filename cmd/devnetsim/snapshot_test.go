@@ -77,6 +77,13 @@ func snapshotServer(t *testing.T, w *wallet, fault string) (string, *atomic.Int3
 	extension := &wire.MsgBlock{Header: wire.BlockHeader{
 		PrevBlock: tip, Timestamp: time.Unix(2, 0),
 	}}
+	// Even a block without new payments includes its coinbase.
+	if fault != "empty extension" {
+		reward := genesis.Transactions[0].Copy()
+		reward.TxIn[0].SignatureScript = []byte{1, 2}
+		extension.Header.MerkleRoot = reward.TxHash()
+		require.NoError(t, extension.AddTransaction(reward))
+	}
 	nextTip := extension.BlockHash()
 	encode := func(item interface{ Serialize(io.Writer) error }) string {
 		var buf bytes.Buffer
@@ -109,7 +116,7 @@ func snapshotServer(t *testing.T, w *wallet, fault string) (string, *atomic.Int3
 			if fault == "negative" {
 				return btcjson.GetBestBlockResult{Hash: tip.String(), Height: -1}, nil
 			}
-			if fault == "growth" && n >= 2 {
+			if (fault == "growth" || fault == "empty extension") && n >= 2 {
 				return btcjson.GetBestBlockResult{Hash: nextTip.String(), Height: 2}, nil
 			}
 			if fault == "recheck" && n == 2 {
@@ -169,7 +176,7 @@ func snapshotServer(t *testing.T, w *wallet, fault string) (string, *atomic.Int3
 }
 
 func TestWalletSyncSnapshot(t *testing.T) {
-	for _, fault := range []string{"stable", "once", "growth", "moving", "network", "parent",
+	for _, fault := range []string{"stable", "once", "growth", "empty extension", "moving", "network", "parent",
 		"block id", "tx id", "negative", "getcurrentnet", "getbestblock", "recheck", "getblockhash", "getblock",
 		"getrawmempool", "getrawtransaction"} {
 		t.Run(fault, func(t *testing.T) {
@@ -191,6 +198,9 @@ func TestWalletSyncSnapshot(t *testing.T) {
 			err = sim.syncWallet(w)
 			if fault != "stable" && fault != "once" && fault != "growth" {
 				require.Error(t, err)
+				if fault == "empty extension" {
+					require.ErrorContains(t, err, "block without transactions")
+				}
 				require.Equal(t, old.currentHeight, w.currentHeight)
 				require.Equal(t, old.confirmed, w.confirmed)
 				require.Equal(t, old.pending, w.pending)
