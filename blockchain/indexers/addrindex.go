@@ -997,6 +997,68 @@ func (idx *AddrIndex) UnconfirmedTxnsForAddress(addr btcutil.Address) []*btcutil
 	return result
 }
 
+// TxPageForAddress returns confirmed regions and pending transactions for
+// one page. Pending rows follow the regions in forward order and precede
+// them in reverse order. The caller must read the regions in the same tx.
+func (idx *AddrIndex) TxPageForAddress(tx database.Tx, addr btcutil.Address,
+	skip, count uint32, reverse bool) ([]database.BlockRegion, []*btcutil.Tx, error) {
+
+	if tx == nil {
+		return nil, nil, AssertError("address page requires a read transaction")
+	}
+
+	// A block can commit before the corresponding pool notifications.
+	// Exclude mined transactions before applying skip or count, even
+	// when their confirmed positions are outside the requested page.
+	var pending []*btcutil.Tx
+	readPending := func() error {
+		candidates := idx.UnconfirmedTxnsForAddress(addr)
+		if reverse {
+			slices.Reverse(candidates)
+		}
+		for _, candidate := range candidates {
+			if count == 0 {
+				break
+			}
+			region, err := dbFetchTxIndexEntry(tx, candidate.Hash())
+			if err != nil {
+				return err
+			}
+			if region != nil {
+				continue
+			}
+			if skip > 0 {
+				skip--
+				continue
+			}
+			pending = append(pending, candidate)
+			count--
+		}
+		return nil
+	}
+
+	if reverse && count > 0 {
+		if err := readPending(); err != nil {
+			return nil, nil, err
+		}
+	}
+	if count == 0 {
+		return nil, pending, nil
+	}
+	regions, skipped, err := idx.TxRegionsForAddress(tx, addr, skip, count, reverse)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !reverse && uint32(len(regions)) < count {
+		skip -= skipped
+		count -= uint32(len(regions))
+		if err := readPending(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return regions, pending, nil
+}
+
 // NewAddrIndex returns a new instance of an indexer that is used to create a
 // mapping of all addresses in the blockchain to the respective transactions
 // that involve them.

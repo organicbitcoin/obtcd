@@ -73,3 +73,54 @@ func TestRawTransactionDuringConfirmation(t *testing.T) {
 	require.NoError(t, err)
 	query(0, "")
 }
+
+func TestAddressHistoryDuringConfirmation(t *testing.T) {
+	s, block, addr := indexedConfirmation(t)
+	pending := btcutil.NewTx(block.Transactions[1])
+	coinbase := block.Transactions[0].TxHash().String()
+	hash := block.BlockHash()
+	check := func(mined bool) {
+		t.Helper()
+		for _, reverse := range []bool{false, true} {
+			cmd := &btcjson.SearchRawTransactionsCmd{Address: addr.EncodeAddress(), Reverse: &reverse}
+			got, err := handleSearchRawTransactions(s, cmd, nil)
+			require.NoError(t, err)
+			rows := got.([]btcjson.SearchRawTransactionsResult)
+			if !mined {
+				require.Len(t, rows, 1)
+				require.Empty(t, rows[0].BlockHash)
+				require.Equal(t, pending.Hash().String(), rows[0].Txid)
+				continue
+			}
+			require.Len(t, rows, 2)
+			a, b := 0, 1
+			if reverse {
+				a, b = b, a
+			}
+			require.Equal(t, coinbase, rows[a].Txid)
+			require.Equal(t, pending.Hash().String(), rows[b].Txid)
+			for i, row := range rows {
+				require.Equal(t, hash.String(), row.BlockHash)
+				require.EqualValues(t, 1, row.Confirmations)
+				cmd.Skip, cmd.Count = btcjson.Int(i), btcjson.Int(1)
+				page, err := handleSearchRawTransactions(s, cmd, nil)
+				require.NoError(t, err)
+				require.Equal(t, rows[i:i+1], page)
+			}
+			cmd.Skip = btcjson.Int(2)
+			page, err := handleSearchRawTransactions(s, cmd, nil)
+			require.Nil(t, page)
+			requireQueryCode(t, err, btcjson.ErrRPCNoTxInfo)
+		}
+	}
+	check(false)
+	processExpiryBlock(t, s, block, true)
+	require.Len(t, s.cfg.AddrIndex.UnconfirmedTxnsForAddress(addr), 1)
+	check(true)
+	s.cfg.TxMemPool.RemoveTransaction(pending, false)
+	check(true)
+	require.NoError(t, s.cfg.Chain.InvalidateBlock(&hash))
+	_, err := s.cfg.TxMemPool.ProcessTransaction(pending, false, false, 0)
+	require.NoError(t, err)
+	check(false)
+}

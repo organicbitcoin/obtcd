@@ -3155,27 +3155,6 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 	return vinList, nil
 }
 
-// fetchMempoolTxnsForAddress queries the address index for all unconfirmed
-// transactions that involve the provided address.  The results will be limited
-// by the number to skip and the number requested.
-func fetchMempoolTxnsForAddress(s *rpcServer, addr btcutil.Address, numToSkip, numRequested uint32, reverse bool) ([]*btcutil.Tx, uint32) {
-	// There are no entries to return when there are less available than the
-	// number being skipped.
-	mpTxns := s.cfg.AddrIndex.UnconfirmedTxnsForAddress(addr)
-	numAvailable := uint32(len(mpTxns))
-	if numToSkip > numAvailable {
-		return nil, numAvailable
-	}
-
-	// Filter the available entries based on the number to skip and number
-	// requested.
-	if reverse {
-		slices.Reverse(mpTxns)
-	}
-	rangeEnd := numToSkip + min(numRequested, numAvailable-numToSkip)
-	return mpTxns[numToSkip:rangeEnd], numToSkip
-}
-
 // handleReconsiderBlock implements the reconsiderblock command.
 func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.ReconsiderBlockCmd)
@@ -3281,79 +3260,43 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		reverse = *c.Reverse
 	}
 
-	// Add transactions from mempool first if client asked for reverse
-	// order.  Otherwise, they will be added last (as needed depending on
-	// the requested counts).
-	//
-	// NOTE: This code doesn't sort by dependency.  This might be something
-	// to do in the future for the client's convenience, or leave it to the
-	// client.
-	numSkipped := uint32(0)
+	// Select the complete page in one index snapshot. The serialized
+	// transaction bytes must outlive the read transaction.
 	addressTxns := make([]retrievedTx, 0, min(numRequested, 100))
-	if reverse {
-		// Transactions in the mempool are not in a block header yet,
-		// so the block header field in the retrieved transaction struct
-		// is left nil.
-		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
-			uint32(numToSkip), uint32(numRequested), true)
-		numSkipped += mpSkipped
-		for _, tx := range mpTxns {
-			addressTxns = append(addressTxns, retrievedTx{tx: tx})
+	err = s.cfg.DB.View(func(dbTx database.Tx) error {
+		regions, pending, err := addrIndex.TxPageForAddress(
+			dbTx, addr, uint32(numToSkip), uint32(numRequested), reverse,
+		)
+		if err != nil {
+			return err
 		}
-	}
-
-	// Fetch transactions from the database in the desired order if more are
-	// needed.
-	if len(addressTxns) < numRequested {
-		err = s.cfg.DB.View(func(dbTx database.Tx) error {
-			regions, dbSkipped, err := addrIndex.TxRegionsForAddress(
-				dbTx, addr, uint32(numToSkip)-numSkipped,
-				uint32(numRequested-len(addressTxns)), reverse)
+		addPending := func() {
+			for _, tx := range pending {
+				addressTxns = append(addressTxns, retrievedTx{tx: tx})
+			}
+		}
+		if reverse {
+			addPending()
+		}
+		if len(regions) != 0 {
+			serialized, err := dbTx.FetchBlockRegions(regions)
 			if err != nil {
 				return err
 			}
-
-			// Load the raw transaction bytes from the database.
-			serializedTxns, err := dbTx.FetchBlockRegions(regions)
-			if err != nil {
-				return err
-			}
-
-			// Add the transaction and the hash of the block it is
-			// contained in to the list.  Note that the transaction
-			// is left serialized here since the caller might have
-			// requested non-verbose output and hence there would be
-			// no point in deserializing it just to reserialize it
-			// later.
-			for i, serializedTx := range serializedTxns {
+			for i, data := range serialized {
 				addressTxns = append(addressTxns, retrievedTx{
-					txBytes: bytes.Clone(serializedTx),
+					txBytes: bytes.Clone(data),
 					blkHash: regions[i].Hash,
 				})
 			}
-			numSkipped += dbSkipped
-
-			return nil
-		})
-		if err != nil {
-			return nil, rpcDatabaseError(err, "Could not read address index entries")
 		}
-
-	}
-
-	// Add transactions from mempool last if client did not request reverse
-	// order and the number of results is still under the number requested.
-	if !reverse && len(addressTxns) < numRequested {
-		// Transactions in the mempool are not in a block header yet,
-		// so the block header field in the retrieved transaction struct
-		// is left nil.
-		mpTxns, mpSkipped := fetchMempoolTxnsForAddress(s, addr,
-			uint32(numToSkip)-numSkipped, uint32(numRequested-
-				len(addressTxns)), false)
-		numSkipped += mpSkipped
-		for _, tx := range mpTxns {
-			addressTxns = append(addressTxns, retrievedTx{tx: tx})
+		if !reverse {
+			addPending()
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, rpcDatabaseError(err, "Could not read address index entries")
 	}
 
 	// Address has never been used if neither source yielded any results.

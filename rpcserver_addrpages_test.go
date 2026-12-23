@@ -108,6 +108,16 @@ func TestAddressRPCPagesCrossMempoolBoundary(t *testing.T) {
 	}
 	check()
 	idx := s.cfg.AddrIndex
+	// All of these transactions are confirmed but the pool has yet
+	// to process the block notification. Skip counts still apply to
+	// distinct transactions, even on a one-row reverse page.
+	for _, tx := range all[:3] {
+		idx.AddUnconfirmedTx(tx, blockchain.NewUtxoViewpoint())
+	}
+	check()
+	for _, tx := range all[:3] {
+		idx.RemoveUnconfirmedTx(tx.Hash())
+	}
 	idx.AddUnconfirmedTx(all[3], blockchain.NewUtxoViewpoint())
 	check()
 	idx.RemoveUnconfirmedTx(all[3].Hash())
@@ -135,9 +145,13 @@ func TestAddressRPCPagesCrossMempoolBoundary(t *testing.T) {
 
 func TestAddressRPCMempoolPageBounds(t *testing.T) {
 	s, addr, all := addressRPCFixture(t)
-	got, skipped := fetchMempoolTxnsForAddress(s, addr, 1, math.MaxUint32, false)
-	require.EqualValues(t, 1, skipped)
-	require.Len(t, got, len(all)-4)
+	require.NoError(t, s.cfg.DB.View(func(tx database.Tx) error {
+		regions, pending, err := s.cfg.AddrIndex.TxPageForAddress(tx, addr, 4, math.MaxUint32, false)
+		require.NoError(t, err)
+		require.Empty(t, regions)
+		require.Equal(t, all[4:], pending)
+		return nil
+	}))
 }
 
 func TestAddressRPCMempoolParallelReads(t *testing.T) {
@@ -259,4 +273,35 @@ func TestAddressRPCRejectsMisdirectedLocation(t *testing.T) {
 	msg.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: *id}, nil, nil))
 	_, err = fetchInputTxos(s, msg)
 	require.Error(t, err)
+}
+
+func TestAddressPageIndexFailure(t *testing.T) {
+	s, addr, all := addressRPCFixture(t)
+	idx := s.cfg.AddrIndex
+	regions, pending, err := idx.TxPageForAddress(nil, addr, 0, 3, false)
+	require.Error(t, err)
+	require.Nil(t, regions)
+	require.Nil(t, pending)
+	for _, reverse := range []bool{false, true} {
+		// Break the location of one pending candidate only within this
+		// transaction. Discard confirmed and pending rows on either path.
+		err := s.cfg.DB.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("txbyhashidx"))
+			id := all[8].Hash()
+			require.NoError(t, bucket.Put(id[:], []byte{1}))
+			confirmed, pending, err := idx.TxPageForAddress(tx, addr, 0, 100, reverse)
+			require.Nil(t, confirmed)
+			require.Nil(t, pending)
+			return err
+		})
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+		require.NoError(t, s.cfg.DB.View(func(tx database.Tx) error {
+			confirmed, pending, err := idx.TxPageForAddress(tx, addr, 0, 100, reverse)
+			require.Len(t, confirmed, 3)
+			require.Len(t, pending, len(all)-3)
+			return err
+		}))
+	}
 }
