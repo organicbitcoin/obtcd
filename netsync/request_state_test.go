@@ -316,3 +316,56 @@ func TestPendingInventoryActiveHandoff(t *testing.T) {
 		})
 	}
 }
+
+func TestPendingInventoryWaitsForCatchup(t *testing.T) {
+	for _, event := range []string{"notfound", "disconnect", "alternate-left", "withdrawn", "connected"} {
+		t.Run(event, func(t *testing.T) {
+			sm, _ := inventoryLookupManager(t)
+			original, a := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			backup, b := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(original)
+			sm.handleNewPeerMsg(backup)
+			blocks := syncBlocks(t, sm.chainParams, 2)
+			iv := wire.InvVect{Type: wire.InvTypeBlock, Hash: *blocks[1].Hash()}
+			tx := reorgSpend(wire.OutPoint{Index: 1}, 50000)
+			it := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+			announceInventory(t, sm, original, iv, it)
+			require.Len(t, nextRequest(t, a.data).InvList, 2)
+			announceInventory(t, sm, backup, iv, it)
+
+			// Both announcements preceded a new peer's catch-up.
+			source, _ := observeSyncPeer(t, sm.chainParams, 1, syncServices)
+			sm.handleNewPeerMsg(source)
+			require.False(t, sm.current())
+			if event == "disconnect" {
+				sm.handleDonePeerMsg(original)
+			} else {
+				missingInventory(t, sm, original, iv, it)
+			}
+			sm.handleStallSample()
+			require.Empty(t, sm.requestedBlocks)
+			require.Empty(t, sm.requestedTxns)
+			connectSyncBlock(t, sm, blocks[0])
+			require.True(t, sm.current())
+			iv.Type, it.Type = wire.InvTypeWitnessBlock, wire.InvTypeWitnessTx
+			want := []*wire.InvVect{&iv, &it}
+			switch event {
+			case "connected":
+				connectSyncBlock(t, sm, blocks[1])
+				want = want[1:]
+			case "alternate-left":
+				sm.handleDonePeerMsg(backup)
+				want = nil
+			case "withdrawn":
+				missingInventory(t, sm, backup, iv, it)
+				want = nil
+			}
+			sm.handleStallSample()
+			require.Zero(t, sm.deferredCount)
+			require.Equal(t, len(want), len(sm.requestedBlocks)+len(sm.requestedTxns))
+			if len(want) > 0 {
+				require.ElementsMatch(t, want, nextRequest(t, b.data).InvList)
+			}
+		})
+	}
+}

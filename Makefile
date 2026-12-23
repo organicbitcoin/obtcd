@@ -101,12 +101,12 @@ check-go-modules:
 check-ci-runner:
 	python3 scripts/ci_validate_test.py
 
-#? check-chain-recovery: Exercise a full reorganization and a large expiry bucket
+#? check-chain-recovery: Exercise deep reorganizations, refund replay and a large expiry bucket
 check-chain-recovery:
 	OBTC_TEST_LARGE_REORG=1 OBTC_EXPIRY_PRESSURE_OUTPUTS=100000 \
 		$(GOTEST) -p 1 -count=1 -timeout=20m \
-		-run '^(TestFullBlocks|TestSingleExpiryKeyTheoreticalMaxPressure)$$' \
-		./blockchain ./blockchain/expiryindex
+		-run '^(TestFullBlocks|TestSingleExpiryKeyTheoreticalMaxPressure|TestNodeRefundHistoryRestart)$$' \
+		./blockchain ./blockchain/expiryindex .
 
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
@@ -135,7 +135,12 @@ unit:
 
 #? unit-rpctest: Run and verify all packages with additional rpctest files
 unit-rpctest:
-	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC'
+	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness --require TestRPCNodeStop'
+
+#? unit-rpctest-race: Instrument the tagged tests and their node subprocesses
+unit-rpctest-race:
+	CGO_ENABLED=1 GOFLAGS="$(GOFLAGS) -race" OBTC_RPCTEST_RACE=1 \
+		GORACE="halt_on_error=1 atexit_sleep_ms=0" $(MAKE) unit-rpctest
 
 #? unit-cover: Run unit coverage tests
 unit-cover:
@@ -190,6 +195,7 @@ tidy-module:
 	check-obtc-parameters-tests \
 	unit \
 	unit-rpctest \
+	unit-rpctest-race \
 	unit-cover \
 	unit-race \
 	fmt \

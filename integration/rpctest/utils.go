@@ -7,6 +7,7 @@ package rpctest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -202,13 +203,14 @@ func TearDownAll() error {
 	harnessStateMtx.Lock()
 	defer harnessStateMtx.Unlock()
 
+	var failures []error
 	for _, harness := range testInstances {
 		if err := harness.tearDown(); err != nil {
-			return err
+			failures = append(failures, err)
 		}
 	}
 
-	return nil
+	return errors.Join(failures...)
 }
 
 // ActiveHarnesses returns a slice of all currently active test harnesses. A

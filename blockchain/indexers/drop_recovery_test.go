@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -104,6 +105,7 @@ func assertDropFinished(t *testing.T, db database.DB, idx Indexer, roots [][]byt
 		tips := m.Bucket(indexTipsBucketName)
 		require.Nil(t, tips.Get(idx.Key()))
 		require.Nil(t, tips.Get(indexDropKey(idx.Key())))
+		require.False(t, CfIndexDropPending(tx))
 		require.Equal(t, []byte{77}, m.Bucket([]byte("unrelated")).Get([]byte("row")))
 		return nil
 	}))
@@ -136,6 +138,7 @@ func TestDropIndexRecoveryAfterEveryTransaction(t *testing.T) {
 						require.NoError(t, db.DB.View(func(tx database.Tx) error {
 							tips := tx.Metadata().Bucket(indexTipsBucketName)
 							require.Equal(t, idx.Key(), tips.Get(indexDropKey(idx.Key())))
+							require.Equal(t, kind == "filter", CfIndexDropPending(tx))
 							require.NotNil(t, tips.Get(idx.Key()))
 							return nil
 						}))
@@ -152,7 +155,7 @@ func TestDropIndexAlreadyInterrupted(t *testing.T) {
 	db, idx, _ := dropFixture(t, "tx")
 	stop := make(chan struct{})
 	close(stop)
-	require.ErrorIs(t, dropIndex(db, idx.Key(), idx.Name(), stop), errInterruptRequested)
+	require.ErrorIs(t, dropIndex(db, idx.Key(), idx.Name(), stop), blockchain.ErrInterruptRequested)
 	require.Zero(t, db.writes)
 	assertIndexerTip(t, db.DB, idx, &chainhash.Hash{44}, 5)
 }

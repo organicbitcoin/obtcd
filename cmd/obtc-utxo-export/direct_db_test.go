@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPreviewNetworkStart(t *testing.T) {
@@ -247,5 +249,53 @@ func TestDirectExportRequiresFlushedState(t *testing.T) {
 	}
 	if _, _, err := exportBTCDDB(cfg, &chaincfg.MainNetParams); err == nil {
 		t.Fatal("expected missing expiry parameters")
+	}
+}
+
+type exportCloseDB struct {
+	database.DB
+	failure error
+	closes  int
+}
+
+func (db *exportCloseDB) Close() error {
+	db.closes++
+	return errors.Join(db.DB.Close(), db.failure)
+}
+
+func TestDirectExportCloseFailure(t *testing.T) {
+	path, hashes := exportDatabase(t, 103, true)
+	params := &chaincfg.ObtcRegTestParams
+	for _, mode := range []string{"close", "anchor and close"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := dbConfig(t, path, hashes, "--no-preview")
+			require.NoError(t, run(cfg))
+			data := utxoPathFor(cfg.OutDir, 103, cfg.ForkHash)
+			report := manifestPathFor(cfg.OutDir, 103, cfg.ForkHash)
+			before, meta := readExportFile(t, data), readExportFile(t, report)
+			// A filtered retry would replace the full export.
+			cfg.StartHeight = 146
+			if mode == "anchor and close" {
+				cfg.ForkHash = hashes[1].String()
+			}
+			store, err := database.Open(cfg.DBType, path, chaincfg.RegressionNetParams.Net)
+			require.NoError(t, err)
+			db := &exportCloseDB{DB: store, failure: errors.New("source close failed")}
+			name, m, err := exportOpenedDB(cfg, params, chaincfg.GetExpiryParams(params).WindowBlocks, db)
+			require.Equal(t, 1, db.closes)
+			require.ErrorIs(t, err, db.failure)
+			if mode == "anchor and close" {
+				require.ErrorContains(t, err, "anchor mismatch")
+			}
+			require.Empty(t, name)
+			require.Nil(t, m)
+			require.Equal(t, before, readExportFile(t, data))
+			require.Equal(t, meta, readExportFile(t, report))
+			entries, err := os.ReadDir(cfg.OutDir)
+			require.NoError(t, err)
+			require.Len(t, entries, 2)
+			cfg.ForkHash = hashes[103].String()
+			require.NoError(t, run(cfg))
+		})
 	}
 }

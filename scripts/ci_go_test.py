@@ -92,6 +92,8 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--check-modules", choices=("cover", "race"),
                        help="verify every selected top-level test in every Go module")
+    scope.add_argument("--check-packages", nargs="+", metavar="PACKAGE",
+                       help="verify all default tests in the given packages on this host")
     scope.add_argument("--check-tag", metavar="TAG",
                        help="require tests in every package that gains tests under TAG")
     scope.add_argument("--run-tag", metavar="TAG",
@@ -135,7 +137,14 @@ def main():
         # The Go tool also reports a skip for packages with no test files.
         if not name:
             continue
-        if action == "skip":
+        if action in ("pass", "fail", "skip") and "/" not in name:
+            # A failed or skipped test produced a result. Report its actual
+            # outcome separately from a test omitted by the runner.
+            observed[(module or ".", package, name.split("#", 1)[0])] += 1
+            missing.discard(name)
+        if action == "fail":
+            print(f"Failed {package}.{name}", file=sys.stderr)
+        elif action == "skip":
             skipped += 1
             print(f"Skipped {event['Package']}.{name}", file=sys.stderr)
         elif action == "pass":
@@ -143,9 +152,6 @@ def main():
                 subtests += 1
             else:
                 passed += 1
-                # Count internal and external tests even when names coincide.
-                observed[(module or ".", package, name.split("#", 1)[0])] += 1
-                missing.discard(name)
                 if module:
                     modules[module] += 1
 
@@ -164,6 +170,11 @@ def main():
             if not tests:
                 empty.append(directory)
             expected.update(tests)
+    if args.check_packages:
+        expected.update(listed_tests(".", args.check_packages))
+        if not expected:
+            print("No tests listed for", *args.check_packages, file=sys.stderr)
+            return 1
     if args.check_tag:
         selected = dict(tagged_packages(args.check_tag))
         if not selected:
@@ -177,10 +188,14 @@ def main():
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
-    unexpected = observed - expected if args.check_modules or args.check_tag else Counter()
+    verifying = args.check_modules or args.check_tag or args.check_packages
+    unexpected = observed - expected if verifying else Counter()
     for directory, package, name in sorted(unexpected):
         print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
-    if expected and not omitted and not unexpected:
+    incomplete = failed or skipped or missing or omitted or unexpected or empty or running or not passed
+    if incomplete:
+        report += " Go test run failed. See the job log for details."
+    elif expected:
         report += f" Verified {sum(expected.values())} top-level tests against go test -list."
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -196,8 +211,7 @@ def main():
         print("Missing required tests", *sorted(missing), file=sys.stderr)
     if not passed:
         print("No top-level Go tests passed", file=sys.stderr)
-    incomplete = failed or skipped or missing or omitted or unexpected or empty or running
-    return 1 if incomplete or not passed else 0
+    return 1 if incomplete else 0
 
 
 if __name__ == "__main__":

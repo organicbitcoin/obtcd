@@ -60,7 +60,8 @@ class RunnerTests(unittest.TestCase):
             self.install(self.bin / name, TOOL)
         for name in SCRIPT_PATHS:
             self.install(self.scripts / name, "#!/usr/bin/env bash\nexit 0\n")
-        for name in ("ci-validate.sh", "for_each_go_module.sh", "check_script_entrypoints.sh"):
+        for name in ("ci-validate.sh", "for_each_go_module.sh", "check_script_entrypoints.sh",
+                     "check_native_storage.sh"):
             shutil.copy(ROOT / "scripts" / name, self.scripts)
         for module in (".", "btcec", "btcutil", "btcutil/psbt", "chaincfg/chainhash",
                        "scripts/validation", "v2transport"):
@@ -102,7 +103,10 @@ class RunnerTests(unittest.TestCase):
         for mode in ("cover", "race"):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
-        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", calls)
+        self.assertIn("--require TestNodeRefundHistoryRestart", calls)
+        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness --require TestRPCNodeStop"
+        self.assertIn(required_rpc, calls)
+        self.assertIn("make unit-rpctest-race", calls)
         self.assertIn("make check-operator-tests", calls)
         self.assertIn("python3 scripts/ci_coverage.py", calls)
         rpc_test = "python3 -u scripts/ci_go_test.py --run-tag rpctest"
@@ -110,7 +114,8 @@ class RunnerTests(unittest.TestCase):
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: " + rpc_test, workflow_text)
-        self.assertIn("--check-tag rpctest --require TestOBTCChainSnapshotRPC", workflow_text)
+        self.assertIn(required_rpc, workflow_text)
+        self.assertIn("run: make unit-rpctest-race", workflow_text)
         for mode in ("cover", "race"):
             self.assertIn(f"unit-{mode} GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules {mode}", workflow_text)
         for binary in ("btcd", "btcctl"):
@@ -118,17 +123,41 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(calls.count(f"/{binary}-{target} "), 1, calls)
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
-        checks = "TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure"
-        self.assertIn(checks, calls)
-        self.assertIn(checks, workflow_text)
-        required = " ".join("--require " + name for name in checks.split("|"))
-        self.assertIn(required, calls)
-        self.assertIn(required, workflow_text)
+        self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
+        packages = ("./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex . "
+                    "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
+                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
+                    "./integration/rpctest ./internal/...")
+        self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
+        self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
+        for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
+                     "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
+                     "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
+                     "TestInventoryHandoffStorageFailure", "TestOrphanTransactionStorageFailure",
+                     "TestFlatFileActiveWriter", "TestFlatFileRollbackPrefix",
+                     "TestReconcileCursorBehindIndex", "TestReconcileLocationKey",
+                     "TestRebuildStorageCapacity", "TestManagerInitResume",
+                     "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
+                     "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
+                     "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",
+                     "TestNodeOfflineIndexCatchup", "TestNodeOptionalExpirySelection",
+                     "TestNodePrunedExpiryRestart", "TestNodeResumeFilterDrop",
+                     "TestWebsocketStopReply",
+                     "TestShutdownRPCBranchChange", "TestShutdownRPCDrainBranch",
+                     "TestRPCBranchStorageRetry",
+                     "TestSubmitBlockStorageRetry", "TestSendRawTransactionStorageRetry",
+                     "TestFinishOutputFile", "TestPublishPairRollback",
+                     "TestDirectExportCloseFailure", "TestExportManifestFailure",
+                     "TestPreviewSummaryFailure", "TestExportOutputFailure", "TestRPCExportIntermediateTip",
+                     "TestRehearsalCLI", "TestShadowCommand", "TestSingleCause",
+                     "TestHarnessNodeFailure", "TestHarnessChildIgnoresInterrupt",
+                     "TestHarnessTearDownAllFailures", "TestOperatorBranchTransactionRetry"):
+            self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
 
     def test_native_storage_checks_are_required(self):
-        for fail in ("go test -json -count=1 -timeout=5m -run",
-                     "python3 -u scripts/ci_go_test.py --require TestStorageCapacityErrors"):
+        for fail in ("go test -mod=readonly -json -count=1 -timeout=10m",
+                     "python3 -u scripts/ci_go_test.py --check-packages"):
             with self.subTest(fail=fail):
                 run = self.invoke(fail)
                 self.assertNotEqual(run.returncode, 0)
@@ -147,6 +176,7 @@ class RunnerTests(unittest.TestCase):
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
+            ("make unit-rpctest-race", "RPC integration (rpctest)"),
             ("python3 -u scripts/ci_go_test.py --run-tag", "RPC integration (rpctest)"),
             ("go vet", "Code quality"),
             ("gofmt", "Code quality"),
@@ -370,6 +400,33 @@ func TestB(t *testing.T) {}
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("extra", run.stdout)
 
+    def test_native_package_inventory(self):
+        with tempfile.TemporaryDirectory(prefix="native tests ") as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            for package in ("store", "store/data", "sync", "other"):
+                base = root / package
+                base.mkdir()
+                (base / "test_test.go").write_text(
+                    'package example\nimport "testing"\nfunc TestRead(t *testing.T) {}\n'
+                )
+            options = ("--check-packages", "./store/...", "./sync", "--require", "TestRead")
+            events = [self.event("pass", "TestRead", "sample/" + path)
+                      for path in ("store", "store/data", "sync")]
+            run, summary = self.invoke(events, *options, cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 3 top-level tests", summary)
+            for partial in (events[1:], events + events[:1],
+                            events + [self.event("pass", "TestRead", "sample/other")]):
+                run, summary = self.invoke(partial, *options, cwd=temp)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertNotIn("Verified", summary)
+            (root / "empty").mkdir()
+            (root / "empty" / "doc.go").write_text("package empty\n")
+            run, _ = self.invoke(events, "--check-packages", "./empty", cwd=temp)
+            self.assertNotEqual(run.returncode, 0, run.stdout)
+            self.assertIn("No tests listed for", run.stdout)
+
     def test_matching_internal_and_external_test_names(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -386,6 +443,32 @@ func TestB(t *testing.T) {}
                                        "--check-modules", "cover", cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 2 top-level tests", summary)
+
+    def test_terminal_results_and_failed_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "sample_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestA(t *testing.T) {}\n'
+            )
+            options = ("--check-packages", ".", "--require", "TestA")
+            passed = self.event("pass", "TestA", "sample")
+            for name, events in (
+                ("failed", [self.event("fail", "TestA", "sample")]),
+                ("skipped", [self.event("skip", "TestA", "sample")]),
+                ("subtest", [self.event("skip", "TestA/part", "sample"), passed]),
+                ("package", [passed, self.event("fail", package="sample")]),
+                ("unfinished", [self.event("start", package="sample"), passed]),
+            ):
+                with self.subTest(name=name):
+                    run, summary = self.invoke(events, *options, cwd=temp)
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertNotIn("Missing test result", run.stdout)
+                    self.assertNotIn("Missing required tests", run.stdout)
+                    self.assertNotIn("Verified", summary)
+                    self.assertIn("Go test run failed", summary)
+                    if name == "failed":
+                        self.assertIn("Failed sample.TestA", run.stdout)
 
     def test_tagged_nested_module(self):
         with tempfile.TemporaryDirectory() as temp:

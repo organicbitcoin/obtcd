@@ -11,6 +11,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/wire"
@@ -18,14 +19,28 @@ import (
 )
 
 func TestTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"temporary", "corruption"} {
+	for _, mode := range []string{"temporary", "corruption", "requested", "alternate", "headers", "combined", "combined fatal", "interrupted"} {
 		t.Run(mode, func(t *testing.T) {
 			params := &chaincfg.ObtcRegTestParams
+			requested := mode == "requested" || mode == "alternate" || mode == "headers" || mode == "combined" || mode == "interrupted"
+			if requested {
+				params = currentSyncParams()
+			}
 			funding := reorgSpend(wire.OutPoint{Index: 1}, 50000)
 			tx := reorgSpend(wire.OutPoint{Hash: *funding.Hash()}, 40000)
 			failure := errors.New("temporary UTXO read failure")
-			if mode == "corruption" {
+			terminal := mode == "corruption" || mode == "combined fatal"
+			if terminal {
 				failure = database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable UTXO"}
+			}
+			if mode == "combined" || mode == "combined fatal" {
+				if !terminal {
+					failure = database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary UTXO failure"}
+				}
+				failure = errors.Join(mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}}, failure)
+			}
+			if mode == "interrupted" {
+				failure = errors.Join(blockchain.ErrInterruptRequested, mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}})
 			}
 			unavailable := true
 			pool := mempool.New(&mempool.Config{
@@ -45,11 +60,61 @@ func TestTransactionStorageFailure(t *testing.T) {
 					return &blockchain.SequenceLock{Seconds: -1, BlockHeight: -1}, nil
 				},
 			})
-			sm, err := New(&Config{Chain: createNetsyncTestChain(t, params), TxMemPool: pool, MaxPeers: 1})
+			var checkpoints []chaincfg.Checkpoint
+			var checkpoint *btcutil.Block
+			if mode == "headers" {
+				checkpoint = syncBlocks(t, params, 1)[0]
+				checkpoints = []chaincfg.Checkpoint{{Height: 1, Hash: checkpoint.Hash()}}
+			}
+			chain := createNetsyncTestChain(t, params, checkpoints...)
+			sm, err := New(&Config{Chain: chain, TxMemPool: pool, MaxPeers: 2})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = sm.Stop() })
 			p, received := observeSyncPeer(t, params, 0, syncServices)
-			sm.peerStates[p] = newPeerSyncState()
+			sm.handleNewPeerMsg(p)
+			if requested {
+				item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+				want := []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, tx.Hash())}
+				announceInventory(t, sm, p, item)
+				require.Equal(t, want, nextRequest(t, received.data).InvList)
+				source, requests := p, received
+				if mode == "alternate" {
+					source, requests = observeSyncPeer(t, params, 0, syncServices)
+					sm.handleNewPeerMsg(source)
+					announceInventory(t, sm, source, item)
+				}
+				finish := func() {}
+				if mode == "headers" {
+					next, headers := observeSyncPeer(t, params, 1, syncServices)
+					sm.handleNewPeerMsg(next)
+					requireHeaderRequest(t, headers, params.GenesisHash, checkpoint.Hash())
+					finish = func() {
+						sm.handleStallSample()
+						require.Empty(t, sm.requestedTxns)
+						sendSyncHeaders(t, sm, next, checkpoint)
+						requireBlockRequests(t, headers, checkpoint)
+						sm.handleBlockMsg(&blockMsg{peer: next, block: checkpoint})
+						require.Equal(t, syncByInv, sm.phase)
+					}
+				}
+				sm.handleTxMsg(&txMsg{peer: p, tx: tx})
+				require.False(t, pool.HaveTransaction(tx.Hash()))
+				require.Empty(t, sm.requestedTxns)
+				require.Empty(t, sm.rejectedTxns)
+				if mode == "alternate" {
+					sm.handleDonePeerMsg(p)
+				}
+				unavailable = false
+				finish()
+				sm.handleStallSample()
+				require.Same(t, sm.peerStates[source], sm.requestedTxns[item.Hash].owner)
+				require.Equal(t, want, nextRequest(t, requests.data).InvList)
+				sm.handleTxMsg(&txMsg{peer: source, tx: tx})
+				require.True(t, pool.IsTransactionInPool(tx.Hash()))
+				require.Empty(t, sm.requestedTxns)
+				require.Empty(t, sm.deferred)
+				return
+			}
 			sm.Start()
 			submit := func() {
 				t.Helper()
@@ -63,7 +128,7 @@ func TestTransactionStorageFailure(t *testing.T) {
 			}
 			submit()
 			require.False(t, pool.HaveTransaction(tx.Hash()))
-			if mode == "corruption" {
+			if terminal {
 				select {
 				case <-sm.StorageFailed():
 				case <-time.After(5 * time.Second):
@@ -77,6 +142,262 @@ func TestTransactionStorageFailure(t *testing.T) {
 				require.NoError(t, sm.Stop())
 			}
 			require.Empty(t, received.rejects)
+		})
+	}
+}
+
+func TestOrphanTransactionStorageFailure(t *testing.T) {
+	for _, mode := range []string{
+		"parent", "local", "confirmed", "already-arrived", "source-left",
+		"fatal", "combined", "combined fatal", "interrupted",
+		"stop", "fatal stop", "fatal flush", "fatal sample", "fatal block", "fatal idle",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			sm, db := inventoryLookupManager(t)
+			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			spend := func(tx *btcutil.Tx, amount int64) *btcutil.Tx {
+				return reorgSpend(wire.OutPoint{Hash: *tx.Hash()}, amount)
+			}
+			funding := reorgSpend(wire.OutPoint{Index: 1}, 50000)
+			parent := spend(funding, 40000)
+			child := spend(parent, 30000)
+			leaf := spend(child, 20000)
+			var failure error
+			confirmed := false
+			pool := mempool.New(&mempool.Config{
+				ChainParams:    sm.chainParams,
+				Policy:         mempool.Policy{AcceptNonStd: true, MaxSigOpCostPerTx: blockchain.MaxBlockSigOpsCost / 4, MaxOrphanTxs: 3, MaxOrphanTxSize: 1000},
+				BestHeight:     func() int32 { return 1 },
+				MedianTimePast: time.Now,
+				FetchUtxoView: func(tx *btcutil.Tx) (*blockchain.UtxoViewpoint, error) {
+					if tx == child && failure != nil {
+						err := failure
+						failure = nil
+						return nil, err
+					}
+					view := blockchain.NewUtxoViewpoint()
+					view.Entries()[tx.MsgTx().TxIn[0].PreviousOutPoint] = nil
+					view.AddTxOut(funding, 0, 1)
+					if confirmed {
+						view.AddTxOut(parent, 0, 1)
+					}
+					return view, nil
+				},
+				CalcSequenceLock: func(*btcutil.Tx, *blockchain.UtxoViewpoint) (*blockchain.SequenceLock, error) {
+					return &blockchain.SequenceLock{Seconds: -1, BlockHeight: -1}, nil
+				},
+			})
+			sm.txMemPool = pool
+			for _, tx := range []*btcutil.Tx{leaf, child} {
+				announceInventory(t, sm, p, wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()})
+				require.Equal(t, *tx.Hash(), nextRequest(t, received.data).InvList[0].Hash)
+				sm.handleTxMsg(&txMsg{peer: p, tx: tx})
+				require.True(t, pool.IsOrphanInPool(tx.Hash()))
+			}
+			failure = errors.New("temporary child view failure")
+			if mode == "interrupted" {
+				failure = errors.Join(blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut}, blockchain.ErrInterruptRequested)
+			}
+			if mode == "combined" {
+				failure = errors.Join(blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut},
+					database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary child view failure"})
+			}
+			switch mode {
+			case "confirmed":
+				confirmed = true
+				msg := wire.NewMsgBlock(&wire.BlockHeader{})
+				require.NoError(t, msg.AddTransaction(sm.chainParams.GenesisBlock.Transactions[0]))
+				require.NoError(t, msg.AddTransaction(parent.MsgTx()))
+				sm.handleBlockchainNotification(&blockchain.Notification{Type: blockchain.NTBlockConnected, Data: btcutil.NewBlock(msg)})
+			case "stop", "fatal stop", "fatal flush", "fatal sample", "fatal block", "fatal idle":
+				// Local acceptance can release a child while the sync
+				// handler is idle, or just as the node shuts down.
+				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable child UTXO"}
+				if mode != "stop" {
+					failure = cause
+				}
+				switch mode {
+				case "fatal idle":
+					sm.Start()
+					require.True(t, sm.IsCurrent())
+				case "stop", "fatal stop", "fatal flush":
+					if mode == "fatal flush" {
+						db.failAfterStore = sm.chainParams.GenesisHash
+					}
+					sm.Start()
+					defer close(sm.Pause())
+				}
+				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
+				require.NoError(t, err)
+				require.Len(t, accepted, 1)
+				require.NoError(t, failure)
+				switch mode {
+				case "fatal sample":
+					sm.handleStallSample()
+					require.ErrorIs(t, sm.stopErr, cause)
+				case "fatal block":
+					block := syncBlocks(t, sm.chainParams, 1)[0]
+					orphan, connected, err := sm.processBlock(block, blockchain.BFNone)
+					require.NoError(t, err)
+					require.False(t, orphan)
+					require.True(t, connected)
+					require.ErrorIs(t, sm.stopErr, cause)
+				case "fatal idle":
+					select {
+					case <-sm.StorageFailed():
+					case <-time.After(5 * time.Second):
+						t.Fatal("idle handler waiting for the next stall sample")
+					}
+				}
+				err = sm.Stop()
+				if mode == "stop" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, cause)
+					require.ErrorIs(t, sm.Stop(), cause)
+					if mode == "fatal flush" {
+						require.ErrorContains(t, err, "flush UTXO cache")
+					}
+				}
+				require.Empty(t, pool.TakeOrphanFailures())
+				require.Empty(t, sm.deferred)
+				require.Empty(t, received.rejects)
+				return
+			case "local":
+				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
+				require.NoError(t, err)
+				require.Len(t, accepted, 1)
+			case "fatal", "combined fatal":
+				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable child UTXO"}
+				failure = cause
+				if mode == "combined fatal" {
+					failure = errors.Join(cause, blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut})
+				}
+				sm.Start()
+				done := make(chan struct{}, 1)
+				sm.QueueTx(parent, p, done)
+				select {
+				case <-sm.StorageFailed():
+				case <-time.After(5 * time.Second):
+					t.Fatal("orphan storage failure did not reach sync owner")
+				}
+				require.ErrorIs(t, sm.Stop(), cause)
+				require.Len(t, done, 1)
+				require.True(t, pool.IsTransactionInPool(parent.Hash()))
+				require.Empty(t, received.rejects)
+				return
+			default:
+				sm.handleTxMsg(&txMsg{peer: p, tx: parent})
+				require.True(t, pool.IsTransactionInPool(parent.Hash()))
+			}
+			require.NoError(t, failure)
+			require.False(t, pool.HaveTransaction(child.Hash()))
+			require.True(t, pool.IsOrphanInPool(leaf.Hash()))
+			switch mode {
+			case "already-arrived":
+				sm.handleTxMsg(&txMsg{peer: p, tx: child})
+			case "source-left":
+				sm.handleDonePeerMsg(p)
+			}
+			sm.handleStallSample()
+			if mode != "already-arrived" && mode != "source-left" {
+				require.Len(t, sm.requestedTxns, 1)
+				require.Equal(t, []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, child.Hash())}, nextRequest(t, received.data).InvList)
+				sm.handleTxMsg(&txMsg{peer: p, tx: child})
+			}
+			require.Equal(t, mode != "source-left", pool.IsTransactionInPool(child.Hash()))
+			require.Equal(t, mode != "source-left", pool.IsTransactionInPool(leaf.Hash()))
+			require.Empty(t, sm.requestedTxns)
+			require.Empty(t, sm.deferred)
+			require.Empty(t, sm.rejectedTxns)
+			require.Empty(t, received.rejects)
+		})
+	}
+}
+
+// Rejection can depend on the chain tip. Blocks accepted through local
+// submission must expire this cache just as downloaded blocks do.
+func TestLocalBlockExpiresTransactionRejections(t *testing.T) {
+	sm, _ := inventoryLookupManager(t)
+	p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+	sm.handleNewPeerMsg(p)
+	tx := reorgSpend(wire.OutPoint{Index: 1}, 50000)
+	item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+	sm.rejectedTxns[item.Hash] = struct{}{}
+	blocks := syncBlocks(t, sm.chainParams, 2)
+	sm.Start()
+	orphan, err := sm.ProcessBlock(blocks[1], blockchain.BFNone)
+	require.NoError(t, err)
+	require.True(t, orphan)
+	resume := sm.Pause()
+	retained := len(sm.rejectedTxns)
+	close(resume)
+	require.Equal(t, 1, retained)
+
+	orphan, err = sm.ProcessBlock(blocks[0], blockchain.BFNone)
+	require.NoError(t, err)
+	require.False(t, orphan)
+	resume = sm.Pause()
+	defer close(resume)
+	require.Equal(t, *blocks[1].Hash(), sm.chain.BestSnapshot().Hash)
+	require.Empty(t, sm.rejectedTxns)
+	announceInventory(t, sm, p, item)
+	require.Equal(t, []*wire.InvVect{wire.NewInvVect(wire.InvTypeWitnessTx, tx.Hash())},
+		nextRequest(t, received.data).InvList)
+}
+
+// Operator branch changes bypass SyncManager.ProcessBlock. Exercise all
+// three places where stale rejection state could suppress a transaction.
+func TestOperatorBranchTransactionRetry(t *testing.T) {
+	for _, mode := range []string{"announcement", "deferred", "in flight"} {
+		t.Run(mode, func(t *testing.T) {
+			sm, _ := inventoryLookupManager(t)
+			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
+			sm.handleNewPeerMsg(p)
+			blocks := syncBlocks(t, sm.chainParams, 2)
+			for _, block := range blocks {
+				_, connected, err := sm.processBlock(block, blockchain.BFNone)
+				require.NoError(t, err)
+				require.True(t, connected)
+			}
+			confirmed, notify := newReorgPool(sm, func() int32 { return sm.chain.BestSnapshot().Height })
+			sm.peerNotifier = &headerNotifier{notify}
+			for i, change := range []func(*chainhash.Hash) error{sm.chain.InvalidateBlock, sm.chain.ReconsiderBlock} {
+				funding := reorgSpend(wire.OutPoint{Index: uint32(i + 1)}, 50000)
+				prev := wire.OutPoint{Hash: *funding.Hash()}
+				confirmed[prev] = funding
+				tx := reorgSpend(prev, 40000)
+				item := wire.InvVect{Type: wire.InvTypeTx, Hash: *tx.Hash()}
+				if mode == "in flight" {
+					announceInventory(t, sm, p, item)
+					require.Contains(t, sm.requestedTxns, item.Hash)
+					require.Equal(t, item.Hash, nextRequest(t, received.data).InvList[0].Hash)
+				}
+				// Cache a previous verdict at this tip. Repeated offers
+				// for this tip alone should remain suppressed.
+				sm.rejectedTxns[item.Hash] = struct{}{}
+				if mode != "in flight" {
+					announceInventory(t, sm, p, item)
+					require.NotContains(t, sm.requestedTxns, item.Hash)
+				}
+				require.NoError(t, change(blocks[1].Hash()))
+				switch mode {
+				case "announcement":
+					announceInventory(t, sm, p, item)
+				case "deferred":
+					sm.deferInventory(p.ID(), wire.InvTypeTx, item.Hash)
+					sm.handleStallSample()
+				}
+				if mode != "in flight" {
+					require.Contains(t, sm.requestedTxns, item.Hash)
+					require.Equal(t, item.Hash, nextRequest(t, received.data).InvList[0].Hash)
+				}
+				sm.handleTxMsg(&txMsg{peer: p, tx: tx})
+				require.True(t, sm.txMemPool.IsTransactionInPool(tx.Hash()))
+				require.Empty(t, sm.requestedTxns)
+				require.Empty(t, sm.rejectedTxns)
+			}
 		})
 	}
 }

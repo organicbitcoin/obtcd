@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
@@ -288,4 +289,120 @@ func TestHandoffDuringShutdownFlush(t *testing.T) {
 			t.Fatal("shutdown result not delivered")
 		}
 	}
+}
+
+func TestShutdownRPCBranchChange(t *testing.T) {
+	block := btcutil.NewBlock(generatePeerBlock(t))
+	for _, command := range []string{"invalidateblock", "reconsiderblock"} {
+		t.Run(command, func(t *testing.T) {
+			db := startupDB(t)
+			cfg.DisableListen = true
+			s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+			require.NoError(t, err)
+			s.Start()
+			t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+			orphan, err := s.syncManager.ProcessBlock(block, blockchain.BFNone)
+			require.NoError(t, err)
+			require.False(t, orphan)
+			if command == "reconsiderblock" {
+				require.NoError(t, s.chain.InvalidateBlock(block.Hash()))
+			}
+			tip := s.chain.BestSnapshot().Hash
+
+			// A handler admitted before shutdown can be delayed until
+			// after the sync manager's final UTXO checkpoint.
+			rpc := s.rpcServer
+			require.True(t, rpc.beginRequest())
+			finish := sync.OnceFunc(rpc.requests.Done)
+			defer finish()
+			stopped := make(chan error, 1)
+			go func() { stopped <- s.Stop() }()
+			select {
+			case <-rpc.quit:
+			case <-time.After(5 * time.Second):
+				t.Fatal("RPC shutdown did not start")
+			}
+			require.NoError(t, s.syncManager.Stop())
+			hash := block.Hash().String()
+			var changeErr error
+			if command == "reconsiderblock" {
+				_, changeErr = handleReconsiderBlock(rpc, btcjson.NewReconsiderBlockCmd(hash), nil)
+			} else {
+				_, changeErr = handleInvalidateBlock(rpc, btcjson.NewInvalidateBlockCmd(hash), nil)
+			}
+			finish()
+			require.NoError(t, <-stopped)
+			best, err := blockchain.BestSnapshotFromDB(db)
+			require.NoError(t, err)
+			require.Equal(t, &best.Hash, best.UTXOStateHash)
+			require.Equal(t, tip, best.Hash)
+			requireQueryCode(t, changeErr, btcjson.ErrRPCVerify)
+		})
+	}
+}
+
+func startBranchServer(t *testing.T, db database.DB) *server {
+	t.Helper()
+	cfg.DisableListen = true
+	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), activeNetParams.Params)
+	require.NoError(t, err)
+	cfg.miningAddrs = []btcutil.Address{addr}
+	s, err := newServer(nil, nil, nil, db, activeNetParams.Params, nil)
+	require.NoError(t, err)
+	s.Start()
+	t.Cleanup(func() { require.NoError(t, s.Stop()); s.WaitForShutdown() })
+	require.Zero(t, s.ConnectedCount())
+	return s
+}
+
+// The chain releases its lock between notifications during a multi-block
+// reattach. Shutdown must wait for the entire operator command.
+func TestShutdownRPCDrainBranch(t *testing.T) {
+	db := startupDB(t)
+	s := startBranchServer(t, db)
+	tip := generateRestartBlocks(t, s, 2)
+	first, err := s.chain.BlockHashByHeight(1)
+	require.NoError(t, err)
+	require.NoError(t, s.chain.InvalidateBlock(first))
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	s.chain.Subscribe(func(n *blockchain.Notification) {
+		if n.Type == blockchain.NTBlockConnected && s.chain.BestSnapshot().Height == 1 {
+			close(reached)
+			<-release
+		}
+	})
+	rpc := s.rpcServer
+	changed := make(chan error, 1)
+	require.True(t, rpc.beginRequest())
+	go func() {
+		defer rpc.requests.Done()
+		_, err := handleReconsiderBlock(rpc, btcjson.NewReconsiderBlockCmd(first.String()), nil)
+		changed <- err
+	}()
+	select {
+	case <-reached:
+	case err := <-changed:
+		t.Fatalf("reconsiderblock returned before first notification: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first block not reattached")
+	}
+	drained := make(chan error, 1)
+	go func() { drained <- rpc.stopAccepting() }()
+	<-rpc.quit
+	select {
+	case err := <-drained:
+		t.Fatalf("RPC shutdown allowed a checkpoint between blocks: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	unblock()
+	require.NoError(t, <-changed)
+	require.NoError(t, <-drained)
+	require.NoError(t, s.Stop())
+	best, err := blockchain.BestSnapshotFromDB(db)
+	require.NoError(t, err)
+	require.Equal(t, *tip.Hash(), best.Hash)
+	require.Equal(t, tip.Hash(), best.UTXOStateHash)
 }

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -63,18 +64,23 @@ type expiryForkState struct {
 
 func readExpiryForkState(t *testing.T, s *rpcServer) expiryForkState {
 	t.Helper()
-	idx := s.cfg.ExpiryIndex
+	state := readExpiryIndexState(t, s.cfg.ExpiryIndex)
+	best := s.cfg.Chain.BestSnapshot()
+	require.Equal(t, best.Height, state.Snapshot.TipHeight)
+	require.Equal(t, best.Hash, state.Snapshot.TipHash)
+	return state
+}
+
+func readExpiryIndexState(t *testing.T, idx *expiryindex.ExpiryIndex) expiryForkState {
+	t.Helper()
 	snap, err := idx.GetAccumulatorSnapshot()
 	require.NoError(t, err)
-	best := s.cfg.Chain.BestSnapshot()
-	require.Equal(t, best.Height, snap.TipHeight)
-	require.Equal(t, best.Hash, snap.TipHash)
 	stats, err := idx.GetStats()
 	require.NoError(t, err)
 	audit, err := idx.AuditStats()
 	require.NoError(t, err)
 	require.Equal(t, audit, stats)
-	rows, err := idx.ReapPrefixCandidates(1000, 1000)
+	rows, err := idx.ReapPrefixCandidates(math.MaxInt32, stats.TotalUTXOs+1)
 	require.NoError(t, err)
 	require.EqualValues(t, stats.TotalUTXOs, len(rows))
 	return expiryForkState{snap, *stats, rows}

@@ -4,7 +4,10 @@
 
 package database
 
-import "fmt"
+import (
+	"fmt"
+	"syscall"
+)
 
 // ErrorCode identifies a kind of error.
 type ErrorCode int
@@ -194,22 +197,58 @@ func (e Error) Error() string {
 // encountered while rolling back a failed write.
 func (e Error) Unwrap() error { return e.Err }
 
+type storageMatch uint8
+
+const (
+	matchCorruption storageMatch = iota
+	matchUnavailable
+	matchStorage
+)
+
 // IsCorruption reports whether any database operation in err detected
 // corruption. A failed rollback can wrap or precede the original error,
 // so checking only the first matching database Error can miss the cause.
 func IsCorruption(err error) bool {
+	return checkStorageError(err, matchCorruption)
+}
+
+var diskSpaceErrors = []error{syscall.ENOSPC, syscall.EDQUOT}
+
+// IsStorageUnavailable reports corruption and disk capacity errors that
+// require node shutdown. Check every cause, including rollback errors.
+func IsStorageUnavailable(err error) bool {
+	return checkStorageError(err, matchUnavailable)
+}
+
+// IsStorageError reports a database Error or a disk capacity error, even
+// alongside another result. Use IsStorageUnavailable for shutdown decisions.
+func IsStorageError(err error) bool {
+	return checkStorageError(err, matchStorage)
+}
+
+func checkStorageError(err error, match storageMatch) bool {
 	for err != nil {
+		if match != matchCorruption {
+			// Compare one level at a time so a typed nil *Error does
+			// not prevent inspecting the rest of a joined failure.
+			matcher, _ := err.(interface{ Is(error) bool })
+			for _, cause := range diskSpaceErrors {
+				if err == cause || matcher != nil && matcher.Is(cause) {
+					return true
+				}
+			}
+		}
 		switch e := err.(type) {
 		case Error:
-			if e.ErrorCode == ErrCorruption {
+			if match == matchStorage || e.ErrorCode == ErrCorruption {
 				return true
 			}
 			err = e.Err
 		case *Error:
-			return e != nil && IsCorruption(*e)
+			return e != nil && checkStorageError(*e, match)
 		case interface{ Unwrap() []error }:
 			for _, cause := range e.Unwrap() {
-				if IsCorruption(cause) {
+				if checkStorageError(cause, match) {
 					return true
 				}
 			}

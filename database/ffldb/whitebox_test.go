@@ -626,7 +626,7 @@ func TestFailureScenarios(t *testing.T) {
 	// various file-related errors.
 	store := idb.(*db).store
 	store.maxBlockFileSize = 1024 // 1KiB
-	store.openWriteFileFunc = func(fileNum uint32) (filer, error) {
+	store.openWriteFileFunc = func(fileNum, _ uint32) (filer, error) {
 		if file, ok := tc.files[fileNum]; ok {
 			// "Reopen" the file.
 			file.Lock()

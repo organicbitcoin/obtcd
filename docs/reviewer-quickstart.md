@@ -129,13 +129,43 @@ For a plain run, `make unit` runs each module's default tests and then
 `make unit-rpctest`. The latter discovers packages with additional test
 files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
-in the plain run.
+in the plain run. The RPC job requires a chain snapshot test and
+`TestOBTCExpiryBranchSync`. The latter compares a newly synchronized
+node with the two nodes that mined competing branches across the first
+REAP transaction. It checks every indexed output and the next REAP plan
+before and after the next block.
 
-The **Build Matrix** also exercises native disk space errors, prune
-recovery and metadata flush retries on Linux, Windows and macOS. Each
-runner must report a pass for all three tests. The local workflow script
-runs these checks on the host and cross-compiles the node and CLI for
-all target platforms.
+The RPC job repeats the tagged suite with `make unit-rpctest-race`.
+This enables Go's race detector in the tests and the node executables
+they build. The harness verifies the node's build information. An
+unexpected node exit or a forced stop after the shutdown timeout fails
+the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
+separate regtest nodes. It checks each reply, exit status, UTXO
+checkpoint and expiry index tip before any restart.
+
+The **Build Matrix** runs the default tests in the root node package,
+`./database/...`, `./mempool`, `./netsync`, `./blockchain/indexers` and
+`./blockchain/expiryindex` on Linux, Windows and macOS. It also exercises
+RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`
+and the UTXO export, parameter scan, fork rehearsal and shadow index
+command tests. Each runner checks the results against
+its own Go test list. This covers native disk errors, prune recovery,
+index rebuilds, RPC retries, shutdown and report publication. A regtest
+subprocess also exits with an unflushed block at height 145. Its parent
+reopens the database, replays that block and verifies the recovered state
+after a clean restart. The checkpoint tests start with a committed tip
+two blocks ahead of the UTXO set and repeat recovery with a 146-block
+gap and an explicit expiry index rebuild. Branch tests interrupt a
+two-block detach or reattach, restart the node and repeat the original
+operation. They check retained block data, UTXOs, the expiry index and
+the optional transaction, address and compact filter indexes. A pruned
+fixture removes old block files before rebuilding the expiry index.
+The tests cover interrupted compact filter removal with and without
+the history needed for a rebuild. The RPC tests also check shutdown
+during a branch change. Run
+`bash scripts/check_native_storage.sh` to repeat the checks on your
+host. The local workflow also cross-compiles the node and CLI for all
+target platforms.
 
 The **Unit coverage** job reports per-module and total statement coverage
 in the Actions summary. It counts each source range once across test
@@ -156,8 +186,14 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=1 python3 scripts/ci_coverage.py
 ```
 
 Run `make check-chain-recovery` separately to exercise the 1,088-block
-competing branch and an expiry bucket with 100,000 outputs. Allow several
-GiB of temporary disk space. The build matrix also checks the node and
+competing branch and an expiry bucket with 100,000 outputs. It also
+extends the node restart test from three to 70 refund rounds. The node
+mines to height 10,081 on OBTC regtest, detaches 9,937 blocks and restores
+them after a restart. This crosses the point where the regtest subsidy
+reaches zero. The test compares every stored UTXO and expiry entry at both
+tips and checks the total value against cumulative block subsidies.
+Allow several GiB of temporary disk space.
+The build matrix also checks the node and
 command-line client for Linux, Windows and both macOS architectures.
 
 For a public test node, follow the [testnet setup](testnet-join.md)

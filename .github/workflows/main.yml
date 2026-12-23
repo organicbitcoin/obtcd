@@ -138,7 +138,8 @@ jobs:
         shell: bash
         run: |
           make check-chain-recovery GOTEST='go test -json' |
-            python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure
+            python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
+              --require TestNodeRefundHistoryRestart
 
   test-obtc:
     name: OBTC Integration Tests
@@ -227,7 +228,7 @@ jobs:
   test-rpctest:
     name: RPC Integration (rpctest)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v6
@@ -244,7 +245,10 @@ jobs:
 
       - name: Run rpctest integration
         shell: bash
-        run: python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC
+        run: python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness --require TestRPCNodeStop
+
+      - name: Run rpctest with the race detector in the tests and nodes
+        run: make unit-rpctest-race
 
   vet:
     name: Code Quality
@@ -301,13 +305,9 @@ jobs:
           cd cmd/btcctl
           go build
 
-      - name: Check native disk errors and storage recovery
+      - name: Test native storage, indexes, sync, node recovery and offline tools
         shell: bash
-        run: |
-          python=python3
-          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
-          go test -json -count=1 -timeout=5m -run '^(TestStorageCapacityErrors|TestPruneRecoveryIncompleteScan|TestCacheFlushRetriesAfterSyncFailure)$' ./netsync ./database/ffldb |
-            "$python" -u scripts/ci_go_test.py --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan --require TestCacheFlushRetriesAfterSyncFailure
+        run: bash scripts/check_native_storage.sh
 
       - name: Build for Apple Silicon and check both macOS architectures
         if: runner.os == 'macOS'

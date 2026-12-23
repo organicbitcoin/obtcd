@@ -136,6 +136,21 @@ func TestDiagnosticExpiryBounds(t *testing.T) {
 	require.Zero(t, page.Returned)
 	require.Equal(t, 1, page.Limit)
 	require.Zero(t, f.count("getblock"), "empty pages need no historical block data")
+	// A temporary switch at the same height is invisible to the
+	// getblockchaininfo calls around the page, even for an empty result.
+	f.change(func() { f.page.TipHash = "unknown" })
+	page, err = src.LoadExpiryOrdering(context.Background(), node, -1, -1, 0)
+	require.ErrorContains(t, err, "invalid listexpiring tip")
+	require.Nil(t, page)
+	f.change(func() { f.page.TipHash = f.blocks[1].BlockHash().String() })
+	page, err = src.LoadExpiryOrdering(context.Background(), node, -1, -1, 0)
+	require.ErrorContains(t, err, "tip")
+	require.Nil(t, page)
+	f.change(func() { f.page.TipHash = f.blocks[2].BlockHash().String() })
+	page, err = src.LoadExpiryOrdering(context.Background(), node, -1, -1, 0)
+	require.NoError(t, err)
+	require.Zero(t, page.Returned)
+	require.Zero(t, f.count("getblock"))
 }
 
 func TestDiagnosticExpiryCursor(t *testing.T) {

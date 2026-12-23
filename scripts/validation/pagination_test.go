@@ -225,3 +225,34 @@ func TestCursorRequiresRangeAndLimit(t *testing.T) {
 		t.Errorf("missing limit returned page=%+v, err=%v", page, err)
 	}
 }
+
+func TestPaginationConsistentTip(t *testing.T) {
+	a, b := fmt.Sprintf("%064x", 1), fmt.Sprintf("%064x", 2)
+	for _, tc := range []struct {
+		name, first, second string
+		moved, wantErr      bool
+	}{
+		{"legacy", "", "", false, false},
+		{"stable", a, a, false, false},
+		{"same height", a, b, false, true},
+		{"legacy new block", "", "", true, true},
+		{"inconsistent height", a, a, true, true},
+		{"lost metadata", a, "", false, true},
+		{"invalid continuation tip", a, "unknown", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := samplePage(0, 7, true, sampleRow(5, 1, 0))
+			next := samplePage(5, 7, false, sampleRow(6, 2, 0))
+			first.TipHash, next.TipHash = tc.first, tc.second
+			if tc.moved {
+				next.ExpiringUTXOs[0].BlocksToExpiry--
+			}
+			ctx := fixtureContext(t,
+				rpcStep{"listexpiring", "[0,7,1]", first},
+				rpcStep{"listexpiring", fmt.Sprintf("[5,7,3,%q]", *first.NextOutpoint), next})
+			if _, err := testPagination(ctx); (err != nil) != tc.wantErr {
+				t.Fatalf("pagination result %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}

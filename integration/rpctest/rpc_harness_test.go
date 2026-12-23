@@ -11,6 +11,7 @@ package rpctest
 
 import (
 	"context"
+	"debug/buildinfo"
 	"os"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/assert"
 )
 
 func testSendOutputs(r *Harness, t *testing.T) {
@@ -114,7 +116,7 @@ func testConnectNode(r *Harness, t *testing.T) {
 	if err := harness.SetUp(false, 0); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	// Establish a p2p connection from our new local harness to the main
 	// harness.
@@ -159,7 +161,7 @@ func testActiveHarnesses(r *Harness, t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer harness1.TearDown()
+	defer func() { assert.NoError(t, harness1.TearDown()) }()
 
 	// With the harness created above, a single harness should be detected
 	// as active.
@@ -205,7 +207,7 @@ func testJoinMempools(r *Harness, t *testing.T) {
 	if err := harness.SetUp(false, 0); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	nodeSlice := []*Harness{r, harness}
 
@@ -263,7 +265,7 @@ func testJoinBlocks(r *Harness, t *testing.T) {
 	if err := harness.SetUp(false, 0); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	nodeSlice := []*Harness{r, harness}
 	requireUnsynced(t, nodeSlice, Blocks)
@@ -430,7 +432,7 @@ func testMemWalletReorg(r *Harness, t *testing.T) {
 	if err := harness.SetUp(true, 5); err != nil {
 		t.Fatalf("unable to complete rpctest setup: %v", err)
 	}
-	defer harness.TearDown()
+	defer func() { assert.NoError(t, harness.TearDown()) }()
 
 	// The internal wallet of this harness should now have 250 BTC.
 	expectedBalance := btcutil.Amount(250 * btcutil.SatoshiPerBitcoin)
@@ -512,6 +514,22 @@ var harnessTestCases = []HarnessTestCase{
 	testMemWalletLockedOutputs,
 }
 
+// A go test -race invocation alone does not instrument the node built
+// separately by the harness. Check the actual binary used by this test.
+func requireNodeRaceBuild(t *testing.T, n *node) {
+	t.Helper()
+	info, err := buildinfo.ReadFile(n.cmd.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" && setting.Value == "true" {
+			return
+		}
+	}
+	t.Fatal("RPC race run requires a node built with -race")
+}
+
 func TestHarness(t *testing.T) {
 	// Each invocation mutates the chain and tears down its nodes. A
 	// process-wide harness would be spent and stopped on the next run.
@@ -521,6 +539,9 @@ func TestHarness(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { testTearDownAll(t) })
+	if os.Getenv("OBTC_RPCTEST_RACE") == "1" {
+		requireNodeRaceBuild(t, mainHarness.node)
+	}
 	if err := mainHarness.SetUp(true, numMatureOutputs); err != nil {
 		t.Fatal(err)
 	}

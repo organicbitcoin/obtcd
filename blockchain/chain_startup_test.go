@@ -104,7 +104,7 @@ func TestStartupLegacyBlockIndex(t *testing.T) {
 					db := &startupStopDB{DB: chain.db, stop: make(chan struct{}), stopAt: after}
 					_, err := New(&Config{DB: db, ChainParams: p, TimeSource: NewMedianTime(),
 						Interrupt: db.stop, UtxoCacheMaxSize: 1 << 20})
-					require.ErrorIs(t, err, errInterruptRequested)
+					require.ErrorIs(t, err, ErrInterruptRequested)
 					require.Equal(t, after, db.count)
 					require.NoError(t, chain.db.View(func(tx database.Tx) error {
 						require.Nil(t, tx.Metadata().Bucket(blockIndexBucketName))

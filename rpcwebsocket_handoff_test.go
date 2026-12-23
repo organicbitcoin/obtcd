@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"net"
 	"net/http"
@@ -30,24 +31,26 @@ func (q *blockedCountQuery) ConnectedCount() int32 {
 	return 2
 }
 
-// Fail the deadline reset after the HTTP upgrade.
-type wsDeadlineWriter struct{ http.ResponseWriter }
+type wsHandoffWriter struct {
+	http.ResponseWriter
+	wrap func(net.Conn) net.Conn
+}
 
-func (w wsDeadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+func (w wsHandoffWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
 	if err != nil {
 		return nil, nil, err
 	}
-	return badRPCDeadline{conn}, rw, nil
+	return w.wrap(conn), rw, nil
 }
 
-func openHandoffWebsocket(t *testing.T, s *rpcServer, failDeadline bool) *websocket.Conn {
+func openHandoffWebsocket(t *testing.T, s *rpcServer, wrap func(net.Conn) net.Conn) *websocket.Conn {
 	t.Helper()
 	finished := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(finished)
-		if failDeadline {
-			w = wsDeadlineWriter{w}
+		if wrap != nil {
+			w = wsHandoffWriter{w, wrap}
 		}
 		conn, err := websocket.Upgrade(w, r, nil, 0, 0)
 		if err != nil {
@@ -96,7 +99,7 @@ func TestWebsocketShutdownActiveRPC(t *testing.T) {
 			s, query := websocketQueryRPC(t)
 			release := sync.OnceFunc(func() { close(query.release) })
 			defer release()
-			conn := openHandoffWebsocket(t, s, false)
+			conn := openHandoffWebsocket(t, s, nil)
 			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(payload)))
 			select {
 			case <-query.entered:
@@ -136,7 +139,11 @@ func TestWebsocketFailedHandoff(t *testing.T) {
 			if mode == "already stopped" {
 				require.NoError(t, s.Stop())
 			}
-			conn := openHandoffWebsocket(t, s, mode == "deadline")
+			var wrap func(net.Conn) net.Conn
+			if mode == "deadline" {
+				wrap = func(conn net.Conn) net.Conn { return badRPCDeadline{conn} }
+			}
+			conn := openHandoffWebsocket(t, s, wrap)
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 			if err := conn.WriteMessage(websocket.TextMessage, []byte(wsCountRequest)); err == nil {
 				_, _, err = conn.ReadMessage()
@@ -150,6 +157,71 @@ func TestWebsocketFailedHandoff(t *testing.T) {
 			case <-query.entered:
 				t.Fatal("query dispatched after failed handoff")
 			default:
+			}
+		})
+	}
+}
+
+type heldStopReply struct {
+	net.Conn
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c heldStopReply) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte("btcd stopping.")) {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Conn.Write(data)
+}
+
+func TestWebsocketStopReply(t *testing.T) {
+	const stop = `{"jsonrpc":"2.0","id":2,"method":"stop","params":[]}`
+	for _, mode := range []string{"single", "batch", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			s, _ := websocketQueryRPC(t)
+			s.requestProcessShutdown = make(chan struct{}, 1)
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			conn := openHandoffWebsocket(t, s, func(conn net.Conn) net.Conn {
+				return heldStopReply{conn, entered, release}
+			})
+			request := stop
+			if mode == "batch" {
+				request = "[" + stop + "," + strings.Replace(stop, `"id":2`, `"id":3`, 1) + "]"
+			}
+			started := time.Now()
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(request)))
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stop reply never reached the connection")
+			}
+			select {
+			case <-s.RequestedProcessShutdown():
+				t.Fatal("shutdown requested before writing the stop reply")
+			default:
+			}
+			if mode != "timeout" {
+				unblock()
+				require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+				_, reply, err := conn.ReadMessage()
+				require.NoError(t, err)
+				want := 1
+				if mode == "batch" {
+					want = 2
+				}
+				require.Equal(t, want, bytes.Count(reply, []byte("btcd stopping.")))
+			}
+			select {
+			case <-s.RequestedProcessShutdown():
+				if mode == "timeout" {
+					require.GreaterOrEqual(t, time.Since(started), rpcShutdownWriteTimeout)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("stop request lost")
 			}
 		})
 	}

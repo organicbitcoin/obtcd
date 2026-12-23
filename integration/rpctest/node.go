@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -138,7 +139,12 @@ func (n *nodeConfig) arguments() []string {
 
 // command returns the exec.Cmd which will be used to start the btcd process.
 func (n *nodeConfig) command() *exec.Cmd {
-	return exec.Command(n.exe, n.arguments()...)
+	cmd := exec.Command(n.exe, n.arguments()...)
+	if os.Getenv("OBTC_RPCTEST_RACE") == "1" {
+		// The runtime reports races on stderr in the node process.
+		cmd.Stderr = os.Stderr
+	}
+	return cmd
 }
 
 // rpcConnConfig returns the rpc connection config that can be used to connect
@@ -211,25 +217,30 @@ func (n *node) stopAfter(grace time.Duration) error {
 	if n.cmd == nil || n.cmd.Process == nil || n.cmd.ProcessState != nil {
 		return nil
 	}
-	signal := os.Interrupt
-	if runtime.GOOS == "windows" {
-		signal = os.Kill
-	}
-	if err := n.cmd.Process.Signal(signal); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return err
+	signal, signalErr := signalNode(n.cmd.Process)
+	if signalErr != nil && !errors.Is(signalErr, os.ErrProcessDone) {
+		return signalErr
 	}
 	// A refused or failed RPC connection does not imply the child has
 	// exited. Do not leave an unresponsive test node blocking teardown.
 	process := n.cmd.Process
-	timer := time.AfterFunc(grace, func() {
-		_ = process.Kill()
-	})
+	timer := time.AfterFunc(grace, func() { _ = process.Kill() })
 	defer timer.Stop()
 	err := n.cmd.Wait()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		// The requested signal can produce a non-zero exit status.
-		return nil
+		// Only the signal requested by the harness is expected.
+		// A node can instead report a flush error or a race at exit.
+		if signalErr == nil {
+			if runtime.GOOS == "windows" && exitErr.ExitCode() == 1 {
+				// os.Kill uses TerminateProcess with status 1.
+				return nil
+			}
+			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == signal {
+				return nil
+			}
+		}
+		return fmt.Errorf("unexpected test node exit: %w", err)
 	}
 	return err
 }

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 The OBTC developers
 // Use of this source code is governed by an ISC license.
 
-package netsync
+package database
 
 import "golang.org/x/sys/windows"
 

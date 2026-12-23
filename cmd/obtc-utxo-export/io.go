@@ -14,9 +14,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/btcsuite/btcd/cmd/internal/outputfile"
 )
 
-// A snapshot becomes visible only after Close finishes the gzip stream.
+// A snapshot becomes visible only after we finish the gzip stream.
 // Callers defer Abort to discard a partial export on any earlier failure.
 type jsonlGzipWriter struct {
 	file     *os.File
@@ -68,19 +70,20 @@ func (w *jsonlGzipWriter) Abort() {
 }
 
 func (w *jsonlGzipWriter) Close() error {
+	return w.finish(func(temp string) error { return os.Rename(temp, w.path) })
+}
+
+func (w *jsonlGzipWriter) finish(publish func(string) error) error {
 	if w.file == nil {
 		return os.ErrClosed
 	}
 	f := w.file
 	w.file = nil
-	err := errors.Join(w.err, w.gz.Close(), f.Close())
-	if err == nil {
-		err = os.Rename(f.Name(), w.path)
+	defer os.Remove(f.Name())
+	if err := outputfile.Finish(f, errors.Join(w.err, w.gz.Close())); err != nil {
+		return err
 	}
-	if err != nil {
-		_ = os.Remove(f.Name())
-	}
-	return err
+	return publish(f.Name())
 }
 
 func (w *jsonlGzipWriter) SHA256() string {

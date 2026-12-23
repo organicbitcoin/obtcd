@@ -140,6 +140,8 @@ func TestExpiryRPCTransportBatch(t *testing.T) {
 			require.Nil(t, last.NextOutpoint)
 			require.Nil(t, last.NextHeight)
 			require.NoError(t, json.Unmarshal(replies[3].Result, &hidden))
+			require.Equal(t, before.commitment.TipHash, last.TipHash)
+			require.Equal(t, before.commitment.TipHash, hidden.TipHash)
 			require.Equal(t, []btcjson.ExpiringUTXOResult{}, hidden.ExpiringUTXOs)
 			require.Equal(t, &h, hidden.NextHeight)
 			require.NotNil(t, hidden.NextOutpoint)

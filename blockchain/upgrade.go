@@ -26,9 +26,9 @@ const (
 	blockHdrOffset = 12
 )
 
-// errInterruptRequested indicates that an operation was cancelled due
+// ErrInterruptRequested indicates that an operation was cancelled due
 // to a user-requested interrupt.
-var errInterruptRequested = errors.New("interrupt requested")
+var ErrInterruptRequested = errors.New("interrupt requested")
 
 // interruptRequested returns true when the provided channel has been closed.
 // This simplifies early shutdown slightly since the caller can just use an if
@@ -117,7 +117,7 @@ func migrateBlockIndex(db database.DB, genesis *chainhash.Hash, interrupt <-chan
 		// bucket and insert all rows into the new one.
 		err = v1BlockIdxBucket.ForEach(func(hashBytes, blockRow []byte) error {
 			if interruptRequested(interrupt) {
-				return errInterruptRequested
+				return ErrInterruptRequested
 			}
 			endOffset := blockHdrOffset + blockHdrSize
 			headerBytes := blockRow[blockHdrOffset:endOffset:endOffset]
@@ -156,7 +156,7 @@ func migrateBlockIndex(db database.DB, genesis *chainhash.Hash, interrupt <-chan
 			return err
 		}
 		if interruptRequested(interrupt) {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 		return nil
 	})
@@ -176,7 +176,7 @@ func readBlockTree(v1BlockIdxBucket database.Bucket, interrupt <-chan struct{}) 
 	blocksMap := make(map[chainhash.Hash]*blockChainContext)
 	err := v1BlockIdxBucket.ForEach(func(key, blockRow []byte) error {
 		if interruptRequested(interrupt) {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 		var header wire.BlockHeader
 		endOffset := blockHdrOffset + blockHdrSize
@@ -233,7 +233,7 @@ func determineBlockHeights(blocksMap map[chainhash.Hash]*blockChainContext, inte
 
 	for e := queue.Front(); e != nil; e = queue.Front() {
 		if interruptRequested(interrupt) {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 		queue.Remove(e)
 		hash := e.Value.(*chainhash.Hash)
@@ -259,7 +259,7 @@ func determineMainChainBlocks(blocksMap map[chainhash.Hash]*blockChainContext, t
 	}
 	for nextHash := tip; *nextHash != zeroHash; nextHash = blocksMap[*nextHash].parent {
 		if interruptRequested(interrupt) {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 		node := blocksMap[*nextHash]
 		if node == nil || node.parent == nil || node.height < 0 || node.mainChain {
@@ -540,7 +540,7 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 	var totalUtxos uint64
 	for {
 		if interruptRequested(interrupt) {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 
 		var count int
@@ -588,7 +588,7 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 			return err
 		}
 		if interrupted {
-			return errInterruptRequested
+			return ErrInterruptRequested
 		}
 		if count == 0 {
 			break

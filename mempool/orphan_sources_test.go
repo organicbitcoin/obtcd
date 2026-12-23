@@ -7,6 +7,7 @@ package mempool
 import (
 	"errors"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,6 +51,18 @@ func TestOrphanPromotionReadRetry(t *testing.T) {
 		require.True(t, pool.IsTransactionInPool(other.Hash()))
 		require.False(t, pool.HaveTransaction(child.Hash()))
 		require.Equal(t, !rule, pool.IsOrphanInPool(leaf.Hash()))
+		require.Equal(t, !rule, len(pool.OrphanFailuresReady()) != 0)
+		failures := pool.TakeOrphanFailures()
+		require.Empty(t, pool.OrphanFailuresReady())
+		if rule {
+			require.Empty(t, failures)
+		} else {
+			require.Len(t, failures, 1)
+			require.Equal(t, *child.Hash(), failures[0].Hash)
+			require.Equal(t, Tag(1), failures[0].Tag)
+			require.ErrorContains(t, failures[0].Err, "temporary view failure")
+		}
+		require.Empty(t, pool.TakeOrphanFailures())
 
 		unavailable = false
 		added, err = pool.ProcessTransaction(child, true, false, 2)
@@ -180,4 +194,51 @@ func TestOrphanSourceRemovalConcurrent(t *testing.T) {
 	require.Equal(t, [2]uint64{4, 4}, n)
 	require.True(t, h.txPool.IsEmpty())
 	require.Empty(t, h.txPool.orphansByPrev)
+}
+
+// Multiple local submissions can promote orphans between handler ticks.
+// A full retry queue must still report a subsequent terminal error.
+func TestOrphanFailureLimit(t *testing.T) {
+	h, outputs, err := newPoolHarness(&chaincfg.ObtcRegTestParams)
+	require.NoError(t, err)
+	root := h.newGraphTx(t, 3, outputs...)
+	for _, cause := range []error{syscall.ENOSPC, database.Error{ErrorCode: database.ErrCorruption}} {
+		cfg := h.txPool.cfg
+		cfg.Policy.MaxOrphanTxs = 1
+		var failed *btcutil.Tx
+		var reason error
+		cfg.FetchUtxoView = func(tx *btcutil.Tx) (*blockchain.UtxoViewpoint, error) {
+			if tx == failed {
+				return nil, reason
+			}
+			return h.chain.FetchUtxoView(tx)
+		}
+		pool := New(&cfg)
+		_, err := pool.ProcessTransaction(root, false, false, 0)
+		require.NoError(t, err)
+		var want chainhash.Hash
+		for i := range 3 {
+			parent := h.newGraphTx(t, 1, txOutToSpendableOut(root, uint32(i)))
+			child := h.newGraphTx(t, 1, txOutToSpendableOut(parent, 0))
+			added, err := pool.ProcessTransaction(child, true, false, Tag(i+1))
+			require.NoError(t, err)
+			require.Empty(t, added)
+			failed, reason = child, errors.New("temporary view failure")
+			if i == 1 {
+				reason = cause
+				want = *child.Hash()
+			}
+			added, err = pool.ProcessTransaction(parent, false, false, 0)
+			require.NoError(t, err)
+			require.Len(t, added, 1)
+		}
+		require.Len(t, pool.OrphanFailuresReady(), 1)
+		failures := pool.TakeOrphanFailures()
+		require.Empty(t, pool.OrphanFailuresReady())
+		require.Len(t, failures, 1)
+		require.ErrorIs(t, failures[0].Err, cause)
+		require.Equal(t, Tag(2), failures[0].Tag)
+		require.Equal(t, want, failures[0].Hash)
+		require.Empty(t, pool.TakeOrphanFailures())
+	}
 }

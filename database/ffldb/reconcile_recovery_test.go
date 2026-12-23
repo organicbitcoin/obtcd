@@ -13,7 +13,9 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
 )
@@ -49,27 +51,28 @@ func TestWriteCursorEncoding(t *testing.T) {
 	}
 }
 
+func restoreCursor(t *testing.T, dir string, data []byte) {
+	t.Helper()
+	ldb, err := leveldb.OpenFile(filepath.Join(dir, metadataDbName), nil)
+	require.NoError(t, err)
+	key := bucketizedKey(metadataBucketID, writeLocKeyName)
+	if data == nil {
+		err = ldb.Delete(key, nil)
+	} else {
+		err = ldb.Put(key, data, nil)
+	}
+	require.NoError(t, err)
+	require.NoError(t, ldb.Close())
+}
+
 func TestWriteCursorOpenRepair(t *testing.T) {
 	f := newPruneRecoveryFixture(t)
 	wc := f.db.store.writeCursor
 	row := serializeWriteRow(wc.curFileNum, wc.curOffset)
 	require.NoError(t, f.db.Close())
 	f.db = nil
-	put := func(data []byte) {
-		t.Helper()
-		ldb, err := leveldb.OpenFile(filepath.Join(f.path, metadataDbName), nil)
-		require.NoError(t, err)
-		key := bucketizedKey(metadataBucketID, writeLocKeyName)
-		if data == nil {
-			err = ldb.Delete(key, nil)
-		} else {
-			err = ldb.Put(key, data, nil)
-		}
-		require.NoError(t, err)
-		require.NoError(t, ldb.Close())
-	}
 	for _, raw := range [][]byte{nil, {}, row[:4], row[:11], append(append([]byte{}, row...), 1), make([]byte, 12)} {
-		put(raw)
+		restoreCursor(t, f.path, raw)
 		opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
 		require.Nil(t, opened)
 		var problem database.Error
@@ -77,7 +80,7 @@ func TestWriteCursorOpenRepair(t *testing.T) {
 		require.Equal(t, database.ErrCorruption, problem.ErrorCode)
 		f.checkFiles(t, 0)
 	}
-	put(row)
+	restoreCursor(t, f.path, row)
 	opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
 	require.NoError(t, err)
 	f.db = opened.(*db)
@@ -184,11 +187,11 @@ func TestReconcileIOErrors(t *testing.T) {
 			require.Nil(t, wc.curFile.file)
 			injected := errors.New("injected " + op)
 			open := store.openWriteFileFunc
-			store.openWriteFileFunc = func(n uint32) (filer, error) {
+			store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
 				if op == "open" {
 					return nil, injected
 				}
-				file, err := open(n)
+				file, err := open(n, minimum)
 				if err != nil {
 					return nil, err
 				}
@@ -198,7 +201,7 @@ func TestReconcileIOErrors(t *testing.T) {
 				wc.curFileNum++
 				require.NoError(t, os.WriteFile(blockFilePath(f.path, wc.curFileNum), []byte("tail"), 0600))
 				if op == "close" {
-					file, err := store.openWriteFileFunc(wc.curFileNum)
+					file, err := store.openWriteFileFunc(wc.curFileNum, 0)
 					require.NoError(t, err)
 					wc.curFile.file = file
 				} else {
@@ -229,11 +232,11 @@ func TestReconcileCommitErrors(t *testing.T) {
 	open, remove := store.openWriteFileFunc, store.deleteFileFunc
 	writeFailure := errors.New("open for write")
 	cleanupFailure := errors.New("clean up after write")
-	store.openWriteFileFunc = func(n uint32) (filer, error) {
+	store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
 		if n == recoveryBlocks {
 			return nil, writeFailure
 		}
-		return open(n)
+		return open(n, minimum)
 	}
 	store.deleteFileFunc = func(uint32) error { return cleanupFailure }
 	msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
@@ -260,4 +263,139 @@ func TestReconcileCommitErrors(t *testing.T) {
 		require.Equal(t, bytes, got)
 		return nil
 	}))
+}
+
+// A cursor from an older backup can be well formed but disagree with
+// current block locations. None of the live files is a disposable tail.
+func TestReconcileCursorBehindIndex(t *testing.T) {
+	for _, mode := range []string{"offset", "file", "origin", "pruned"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			if mode == "pruned" {
+				require.NoError(t, f.prune(nil))
+			}
+			wc := f.db.store.writeCursor
+			last, end := wc.curFileNum, wc.curOffset
+			require.NoError(t, f.db.Close())
+			f.db = nil
+			file := blockFilePath(f.path, last)
+			original, err := os.ReadFile(file)
+			require.NoError(t, err)
+			set := func(n, pos uint32) { t.Helper(); restoreCursor(t, f.path, serializeWriteRow(n, pos)) }
+			switch mode {
+			case "offset":
+				set(last, end-1)
+			case "origin":
+				set(0, 0)
+			default:
+				size, err := blockFileSize(f.path, last-1)
+				require.NoError(t, err)
+				set(last-1, size)
+			}
+			opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			if opened != nil {
+				require.NoError(t, opened.Close())
+			}
+			require.True(t, database.IsCorruption(err), "accepted stale write cursor: %v", err)
+			data, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, original, data)
+			set(last, end)
+			opened, err = database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			require.NoError(t, err)
+			f.db = opened.(*db)
+			f.checkCurrent(t, mode == "pruned")
+		})
+	}
+}
+
+func TestReconcileSingleFileRestore(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	dir := t.TempDir()
+	store, err := database.Create(dbType, dir, params.Net)
+	require.NoError(t, err)
+	file := blockFilePath(dir, 0)
+	var ends []uint32
+	var blocks []*btcutil.Block
+	for i := range 2 {
+		msg := params.GenesisBlock.Copy()
+		msg.Header.Nonce = uint32(i)
+		block := btcutil.NewBlock(msg)
+		require.NoError(t, store.Update(func(tx database.Tx) error { return tx.StoreBlock(block) }))
+		size, err := blockFileSize(dir, 0)
+		require.NoError(t, err)
+		ends = append(ends, size)
+		blocks = append(blocks, block)
+	}
+	require.NoError(t, store.Close())
+	data, err := os.ReadFile(file)
+	require.NoError(t, err)
+
+	// The block file and cursor match each other. A newer location
+	// index still references another record that was never restored.
+	restoreCursor(t, dir, serializeWriteRow(0, ends[0]))
+	require.NoError(t, os.Truncate(file, int64(ends[0])))
+	store, err = database.Open(dbType, dir, params.Net)
+	if store != nil {
+		require.NoError(t, store.Close())
+	}
+	require.True(t, database.IsCorruption(err), "accepted incomplete single-file restore: %v", err)
+	require.NoError(t, os.WriteFile(file, data, 0600))
+	restoreCursor(t, dir, serializeWriteRow(0, ends[1]))
+	store, err = database.Open(dbType, dir, params.Net)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	require.NoError(t, store.View(func(tx database.Tx) error {
+		for _, block := range blocks {
+			want, err := block.Bytes()
+			require.NoError(t, err)
+			actual, err := tx.FetchBlock(block.Hash())
+			require.NoError(t, err)
+			require.Equal(t, want, actual)
+		}
+		return nil
+	}))
+}
+
+// A location with an incomplete key cannot be read back by block
+// hash. Verify the same index invariant on recovery and pruning before
+// removing any uncommitted bytes.
+func TestReconcileLocationKey(t *testing.T) {
+	for _, size := range []int{chainhash.HashSize - 1, chainhash.HashSize, chainhash.HashSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			hash := f.blocks[0].Hash()
+			key := append(hash[:], byte(0))[:size]
+			require.NoError(t, f.db.Update(func(tx database.Tx) error {
+				idx := tx.(*transaction).blockIdxBucket
+				loc := append([]byte(nil), idx.Get(hash[:])...)
+				require.Len(t, loc, blockLocSize)
+				if err := idx.Delete(hash[:]); err != nil {
+					return err
+				}
+				// Old records may have extra bytes after the location.
+				return idx.Put(key, append(loc, make([]byte, wire.MaxBlockHeaderPayload)...))
+			}))
+			n := f.db.store.writeCursor.curFileNum
+			require.NoError(t, f.db.Close())
+			f.db = nil
+			tail := blockFilePath(f.path, n+1)
+			require.NoError(t, os.WriteFile(tail, []byte("uncommitted"), 0600))
+			opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+			if opened != nil {
+				f.db = opened.(*db)
+			}
+			if size == chainhash.HashSize {
+				require.NoError(t, err)
+				require.NoFileExists(t, tail)
+				f.checkCurrent(t, false)
+				return
+			}
+			require.True(t, database.IsCorruption(err), "reopened incomplete block index: %v", err)
+			require.Nil(t, opened)
+			data, err := os.ReadFile(tail)
+			require.NoError(t, err)
+			require.Equal(t, "uncommitted", string(data))
+		})
+	}
 }

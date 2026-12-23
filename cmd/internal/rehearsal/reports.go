@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/btcsuite/btcd/cmd/internal/outputfile"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -134,7 +135,11 @@ func Publish(path string, value any, stdout io.Writer) error {
 	}
 	body = append(body, '\n')
 	if path != "" {
-		if err := writeReport(filepath.Clean(path), body); err != nil {
+		err := outputfile.Publish(filepath.Clean(path), func(w io.Writer) error {
+			_, err := w.Write(body)
+			return err
+		})
+		if err != nil {
 			return fmt.Errorf("write result: %w", err)
 		}
 	}
@@ -146,22 +151,4 @@ func Publish(path string, value any, stdout io.Writer) error {
 		return fmt.Errorf("write stdout: %w", err)
 	}
 	return nil
-}
-
-// Publish a complete result without truncating an existing file in place.
-func writeReport(path string, body []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".obtc-report-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(body)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
 }

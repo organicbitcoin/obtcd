@@ -53,10 +53,8 @@ func writeAggregatePreviewFiles(snapshot *reapscan.Snapshot, cfg *config,
 	if err != nil {
 		return err
 	}
-	if err := writer.Close(); err != nil {
-		return err
-	}
-	summary.BlocksSHA256 = writer.SHA256()
-	summary.BlocksFileSHA256 = writer.FileSHA256()
-	return reapscan.WriteJSON(summaryPath, summary)
+	return writer.publishWithReport(summaryPath, func() any {
+		summary.BlocksSHA256, summary.BlocksFileSHA256 = writer.SHA256(), writer.FileSHA256()
+		return summary
+	})
 }

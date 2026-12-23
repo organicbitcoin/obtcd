@@ -179,7 +179,7 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	if cfg.ReindexExpiry {
 		btcdLog.Warnf("Resetting ExpiryIndex state due to --reindex-expiry")
 		err := expiryindex.ReindexExpiryIndexWithInterrupt(db, interrupt)
-		if errors.Is(err, expiryindex.ErrRebuildInterrupted) {
+		if startupInterrupted(err, interrupt) {
 			return nil
 		}
 		if err != nil {
@@ -201,17 +201,34 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	// drop unveil and tty
 	pledgex("stdio rpath wpath cpath flock dns inet")
 
-	// Create server and start it.
+	return startNodeServer(db, serverChan, interrupt)
+}
+
+// A simultaneous stop must not hide a database or listener failure.
+// Follow ordinary context wrappers, but leave joined errors intact so
+// a failed cleanup is always reported.
+func startupInterrupted(err error, interrupt <-chan struct{}) bool {
+	if !interruptRequested(interrupt) || database.IsStorageUnavailable(err) {
+		return false
+	}
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == blockchain.ErrInterruptRequested || err == expiryindex.ErrRebuildInterrupted {
+			return true
+		}
+	}
+	return false
+}
+
+func startNodeServer(db database.DB, serverChan chan<- *server, interrupt <-chan struct{}) error {
 	server, err := newServer(cfg.Listeners, cfg.AgentBlacklist,
 		cfg.AgentWhitelist, db, activeNetParams.Params, interrupt)
 	if err != nil {
 		// A long-running index initialization can return its interrupt error
 		// after the operator has requested shutdown.  Treat that as a clean
 		// stop instead of a failed node startup.
-		if interruptRequested(interrupt) {
+		if startupInterrupted(err, interrupt) {
 			return nil
 		}
-		// TODO: this logging could do with some beautifying.
 		btcdLog.Errorf("Unable to start server on %v: %v",
 			cfg.Listeners, err)
 		return err
@@ -267,6 +284,8 @@ func checkPruning(db database.DB, c *config) error {
 			return errors.New("--txindex cannot be enabled on a previously pruned database")
 		case pruned && c.AddrIndex:
 			return errors.New("--addrindex cannot be enabled on a previously pruned database")
+		case pruned && indexers.CfIndexDropPending(tx):
+			return errors.New("compact filter index drop interrupted on a pruned database, finish with --dropcfindex then restart with --nocfilters")
 		case pruned && !indexes.CfIndex && !c.NoCFilters:
 			return errors.New("compact filters require unpruned history to initialize, use --nocfilters with this database")
 		case indexes.CfIndex && c.NoCFilters:

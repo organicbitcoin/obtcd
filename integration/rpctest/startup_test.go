@@ -8,6 +8,7 @@ package rpctest
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -24,6 +26,9 @@ import (
 
 // Use the test binary as a local child for startup and shutdown tests.
 func TestHarnessChild(t *testing.T) {
+	if os.Getenv("RPCTEST_CHILD") == "failure" {
+		os.Exit(23)
+	}
 	if os.Getenv("RPCTEST_CHILD") != "1" {
 		return
 	}
@@ -32,6 +37,30 @@ func TestHarnessChild(t *testing.T) {
 		require.NoError(t, os.WriteFile(ready, []byte("ready"), 0o600))
 	}
 	time.Sleep(30 * time.Second)
+}
+
+// Wait for the child to close its output without collecting its process
+// status. The harness must observe that status itself during teardown.
+func exitedHarness(t *testing.T) *Harness {
+	t.Helper()
+	h := newStartupHarness(t)
+	h.node.cmd.Env = append(h.node.cmd.Env, "RPCTEST_CHILD=failure")
+	stdout, err := h.node.cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, h.node.start())
+	_, err = io.Copy(io.Discard, stdout)
+	require.NoError(t, err)
+	return h
+}
+
+func TestHarnessNodeFailure(t *testing.T) {
+	h := exitedHarness(t)
+	var exit *exec.ExitError
+	require.ErrorAs(t, h.TearDown(), &exit)
+	require.Equal(t, 23, exit.ExitCode())
+	require.NoDirExists(t, h.testNodeDir)
+	require.NotContains(t, ActiveHarnesses(), h)
+	require.NoError(t, h.TearDown())
 }
 
 func newStartupHarness(t *testing.T) *Harness {
@@ -118,7 +147,13 @@ func TestHarnessChildIgnoresInterrupt(t *testing.T) {
 		_, err := os.Stat(ready)
 		return err == nil
 	}, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, h.node.stopAfter(20*time.Millisecond))
+	err := h.node.stopAfter(20 * time.Millisecond)
+	if runtime.GOOS == "windows" {
+		require.NoError(t, err) // Windows always requests os.Kill.
+	} else {
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit, "an unresponsive node needed a forced stop")
+	}
 	require.NotNil(t, h.node.cmd.ProcessState)
 	require.False(t, h.node.cmd.ProcessState.Success())
 }
@@ -140,7 +175,7 @@ func TestHarnessBuildError(t *testing.T) {
 	dir := privateHarnessDir(t)
 	h, err := New(&chaincfg.SimNetParams, nil, nil, "")
 	if h != nil {
-		t.Cleanup(func() { _ = h.TearDown() })
+		t.Cleanup(func() { require.NoError(t, h.TearDown()) })
 	}
 	require.Error(t, err)
 	require.ErrorIs(t, err, exec.ErrNotFound)
@@ -189,4 +224,21 @@ func TestHarnessExecutableLifetime(t *testing.T) {
 	got, err := os.ReadFile(shared)
 	require.NoError(t, err)
 	require.Equal(t, "other checkout", string(got))
+}
+
+func TestHarnessTearDownAllFailures(t *testing.T) {
+	// Whichever child is visited first, its failed exit must not keep
+	// the other process or either test directory alive.
+	a, b := exitedHarness(t), exitedHarness(t)
+	err := TearDownAll()
+	var failures interface{ Unwrap() []error }
+	require.ErrorAs(t, err, &failures)
+	require.Len(t, failures.Unwrap(), 2)
+	for _, h := range []*Harness{a, b} {
+		require.NotNil(t, h.node.cmd.ProcessState)
+		require.Equal(t, 23, h.node.cmd.ProcessState.ExitCode())
+		require.NoDirExists(t, h.testNodeDir)
+		require.NotContains(t, ActiveHarnesses(), h)
+	}
+	require.NoError(t, TearDownAll())
 }

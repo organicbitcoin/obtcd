@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/wire"
+	flags "github.com/jessevdk/go-flags"
 	"github.com/stretchr/testify/require"
 )
 
@@ -251,6 +252,10 @@ func TestNodeConfigLogPath(t *testing.T) {
 }
 
 func TestNodeConfigHelp(t *testing.T) {
+	// go-flags renders /obtcregtest on Windows and --obtcregtest
+	// on POSIX builds. Check the full option token in either case.
+	option := flags.NewParser(&config{}, flags.None).FindOptionByLongName("obtcregtest")
+	require.NotNil(t, option)
 	previousArgs, previousLog, previousStdout := os.Args, logRotator, os.Stdout
 	defer func() { os.Args, logRotator, os.Stdout = previousArgs, previousLog, previousStdout }()
 	logRotator = nil
@@ -265,8 +270,11 @@ func TestNodeConfigHelp(t *testing.T) {
 		require.Nil(t, logRotator)
 		data, err := os.ReadFile(output.Name())
 		require.NoError(t, err)
-		require.Contains(t, string(data), "--obtcregtest")
-		require.Contains(t, strings.Join(strings.Fields(string(data)), " "), "1024 and 65535")
+		require.Contains(t, strings.Fields(string(data)), option.String())
+		help := strings.Join(strings.Fields(string(data)), " ")
+		require.Contains(t, help, "1024 and 65535")
+		require.Contains(t, help, "Enable REAP selection in block templates")
+		require.Contains(t, help, "always maintains expiry commitment state")
 
 		// Closed stdout must not produce a successful help exit.
 		require.ErrorIs(t, btcdMain(nil), os.ErrClosed)

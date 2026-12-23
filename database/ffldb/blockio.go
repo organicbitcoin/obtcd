@@ -10,6 +10,7 @@ package ffldb
 import (
 	"container/list"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -184,7 +185,7 @@ type blockStore struct {
 	// default, but are exposed here to allow the whitebox tests to replace
 	// them when working with mock files.
 	openFileFunc      func(fileNum uint32) (*lockableFile, error)
-	openWriteFileFunc func(fileNum uint32) (filer, error)
+	openWriteFileFunc func(fileNum, minimum uint32) (filer, error)
 	deleteFileFunc    func(fileNum uint32) error
 }
 
@@ -238,19 +239,39 @@ func blockFilePath(dbPath string, fileNum uint32) string {
 }
 
 // openWriteFile returns a file handle for the passed flat file number in
-// read/write mode.  The file will be created if needed.  It is typically used
+// read/write mode. Only a new file may be created. It is typically used
 // for the current file that will have all new data appended.  Unlike openFile,
 // this function does not keep track of the open file and it is not subject to
 // the maxOpenFiles limit.
-func (s *blockStore) openWriteFile(fileNum uint32) (filer, error) {
+func (s *blockStore) openWriteFile(fileNum, minimum uint32) (filer, error) {
 	// The current block file needs to be read-write so it is possible to
 	// append to it.  Also, it shouldn't be part of the least recently used
 	// file.
 	filePath := blockFilePath(s.basePath, fileNum)
-	file, err := os.OpenFile(filePath, os.O_RDWR|os.O_CREATE, 0666)
+	flags := os.O_RDWR
+	if minimum == 0 {
+		flags |= os.O_CREATE
+	}
+	file, err := os.OpenFile(filePath, flags, 0666)
 	if err != nil {
+		if minimum != 0 && os.IsNotExist(err) {
+			return nil, makeDbErr(database.ErrCorruption, "missing block file at write cursor", err)
+		}
 		str := fmt.Sprintf("failed to open file %q: %v", filePath, err)
 		return nil, makeDbErr(database.ErrDriverSpecific, str, err)
+	}
+	// Never fill a lost prefix with zeroes via WriteAt or Truncate.
+	if minimum != 0 {
+		info, err := file.Stat()
+		if err != nil {
+			_ = file.Close()
+			return nil, makeDbErr(database.ErrDriverSpecific, "stat block file at write cursor", err)
+		}
+		if info.Size() < int64(minimum) {
+			_ = file.Close()
+			desc := fmt.Sprintf("block file %d has %d bytes, need %d", fileNum, info.Size(), minimum)
+			return nil, makeDbErr(database.ErrCorruption, desc, nil)
+		}
 	}
 
 	return file, nil
@@ -471,6 +492,17 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 		// any readers currently reading from it.
 		wc.Lock()
 		wc.curFile.Lock()
+		// After reopening, the first append can already be in the
+		// next file. Verify the committed tail before moving past it.
+		if wc.curFile.file == nil && wc.curOffset != 0 {
+			file, err := s.openWriteFileFunc(wc.curFileNum, wc.curOffset)
+			if err != nil {
+				wc.curFile.Unlock()
+				wc.Unlock()
+				return blockLocation{}, err
+			}
+			wc.curFile.file = file
+		}
 		if wc.curFile.file != nil {
 			// A later commit syncs the current file only. Flush this one
 			// before advancing the write cursor across the file boundary.
@@ -506,7 +538,7 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	// load.  However, it might also be the case if rollbacks happened after
 	// file writes started during a transaction commit.
 	if wc.curFile.file == nil {
-		file, err := s.openWriteFileFunc(wc.curFileNum)
+		file, err := s.openWriteFileFunc(wc.curFileNum, wc.curOffset)
 		if err != nil {
 			return blockLocation{}, err
 		}
@@ -549,6 +581,37 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	return loc, nil
 }
 
+// readBlockData reads a range the index says is present. A missing
+// file or premature end of file means the durable location is no longer
+// usable. Keep other I/O errors available for a later retry.
+func (s *blockStore) readBlockData(fileNum, offset, size uint32) ([]byte, error) {
+	file, err := s.blockFile(fileNum)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			desc := fmt.Sprintf("missing indexed block file %d", fileNum)
+			return nil, makeDbErr(database.ErrCorruption, desc, err)
+		}
+		return nil, err
+	}
+
+	data := make([]byte, size)
+	n, err := file.file.ReadAt(data, int64(offset))
+	file.RUnlock()
+	// ReaderAt permits EOF with a complete read at the file boundary.
+	if n == len(data) && (err == nil || err == io.EOF) {
+		return data, nil
+	}
+	if err == nil {
+		err = io.ErrUnexpectedEOF
+	}
+	code := database.ErrDriverSpecific
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		code = database.ErrCorruption
+	}
+	desc := fmt.Sprintf("read %d of %d indexed bytes from block file %d at offset %d", n, size, fileNum, offset)
+	return nil, makeDbErr(code, desc, err)
+}
+
 // readBlock reads the specified block record and returns the serialized block.
 // It ensures the integrity of the block data by checking that the serialized
 // network matches the current network associated with the block store and
@@ -557,29 +620,14 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 // and closing files as necessary to stay within the maximum allowed open files
 // limit.
 //
-// Returns ErrDriverSpecific if the data fails to read for any reason and
-// ErrCorruption if the checksum of the read data doesn't match the checksum
-// read from the file.
-//
-// Format: <network><block length><serialized block><checksum>
+// Missing or incomplete data and inconsistent checksums are reported
+// as ErrCorruption.
 func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte, error) {
-	// Get the referenced block file handle opening the file as needed.  The
-	// function also handles closing files as needed to avoid going over the
-	// max allowed open files.
-	blockFile, err := s.blockFile(loc.blockFileNum)
+	serializedData, err := s.readBlockData(loc.blockFileNum, loc.fileOffset, loc.blockLen)
 	if err != nil {
 		return nil, err
 	}
-
-	serializedData := make([]byte, loc.blockLen)
-	n, err := blockFile.file.ReadAt(serializedData, int64(loc.fileOffset))
-	blockFile.RUnlock()
-	if err != nil {
-		str := fmt.Sprintf("failed to read block %s from file %d, "+
-			"offset %d: %v", hash, loc.blockFileNum, loc.fileOffset,
-			err)
-		return nil, makeDbErr(database.ErrDriverSpecific, str, err)
-	}
+	n := len(serializedData)
 
 	// Calculate the checksum of the read data and ensure it matches the
 	// serialized checksum.  This will detect any data corruption in the
@@ -623,32 +671,36 @@ func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte,
 // function automatically handles all file management such as opening and
 // closing files as necessary to stay within the maximum allowed open files
 // limit.
-//
-// Returns ErrDriverSpecific if the data fails to read for any reason.
 func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32) ([]byte, error) {
-	// Get the referenced block file handle opening the file as needed.  The
-	// function also handles closing files as needed to avoid going over the
-	// max allowed open files.
-	blockFile, err := s.blockFile(loc.blockFileNum)
-	if err != nil {
-		return nil, err
-	}
-
-	// Regions are offsets into the actual block, however the serialized
-	// data for a block includes an initial 4 bytes for network + 4 bytes
-	// for block length.  Thus, add 8 bytes to adjust.
+	// Region offsets exclude the network and length prefix.
 	readOffset := loc.fileOffset + blockRecordHeaderSize + offset
-	serializedData := make([]byte, numBytes)
-	_, err = blockFile.file.ReadAt(serializedData, int64(readOffset))
-	blockFile.RUnlock()
-	if err != nil {
-		str := fmt.Sprintf("failed to read region from block file %d, "+
-			"offset %d, len %d: %v", loc.blockFileNum, readOffset,
-			numBytes, err)
-		return nil, makeDbErr(database.ErrDriverSpecific, str, err)
-	}
+	return s.readBlockData(loc.blockFileNum, readOffset, numBytes)
+}
 
-	return serializedData, nil
+// checkActiveFile verifies an already open writer. The first open checks
+// the committed length, but an open descriptor can outlive a file restore
+// or a mount change. The minimum is the length that must survive the
+// current operation, including a rollback. Hold both cursor locks.
+func (s *blockStore) checkActiveFile(minimum uint32) error {
+	wc := s.writeCursor
+	file, ok := wc.curFile.file.(*os.File)
+	if !ok {
+		// No writer yet, or an in-memory file without a filesystem path.
+		return nil
+	}
+	opened, err := file.Stat()
+	if err != nil {
+		return makeDbErr(database.ErrDriverSpecific, "stat active block writer", err)
+	}
+	current, err := os.Stat(blockFilePath(s.basePath, wc.curFileNum))
+	if err != nil && !os.IsNotExist(err) {
+		return makeDbErr(database.ErrDriverSpecific, "stat active block path", err)
+	}
+	if err != nil || !os.SameFile(opened, current) || current.Size() < int64(minimum) {
+		desc := fmt.Sprintf("active block file %d changed at offset %d", wc.curFileNum, minimum)
+		return makeDbErr(database.ErrCorruption, desc, err)
+	}
+	return nil
 }
 
 // syncBlocks performs a file system sync on the flat file associated with the
@@ -669,6 +721,9 @@ func (s *blockStore) syncBlocks() error {
 	defer wc.curFile.RUnlock()
 	if wc.curFile.file == nil {
 		return nil
+	}
+	if err := s.checkActiveFile(wc.curOffset); err != nil {
+		return err
 	}
 
 	// Sync the file to disk.
@@ -733,11 +788,16 @@ func (s *blockStore) handleRollback(oldBlockFileNum, oldBlockOffset uint32) erro
 	wc.curFile.Lock()
 	defer wc.curFile.Unlock()
 	if wc.curFile.file == nil {
-		file, err := s.openWriteFileFunc(wc.curFileNum)
+		file, err := s.openWriteFileFunc(wc.curFileNum, oldBlockOffset)
 		if err != nil {
 			return fmt.Errorf("open block file %d: %w", wc.curFileNum, err)
 		}
 		wc.curFile.file = file
+	}
+	// A partial write may have lost its tail. Check only the prefix
+	// that must survive before Truncate can extend it with zeroes.
+	if err := s.checkActiveFile(oldBlockOffset); err != nil {
+		return err
 	}
 	if err := wc.curFile.file.Truncate(int64(oldBlockOffset)); err != nil {
 		return fmt.Errorf("truncate block file %d: %w", wc.curFileNum, err)
@@ -762,6 +822,7 @@ func scanBlockFiles(dbPath string) (int, int, uint32, error) {
 		return 0, 0, 0, err
 	}
 	first, last := -1, -1
+	var count uint64
 	for _, entry := range entries {
 		name := entry.Name()
 		stem, ok := strings.CutSuffix(name, blockFileExtension)
@@ -776,6 +837,7 @@ func scanBlockFiles(dbPath string) (int, int, uint32, error) {
 			return 0, 0, 0, fmt.Errorf("block file %q is a directory", name)
 		}
 		n := int(number)
+		count++
 		if first < 0 || n < first {
 			first = n
 		}
@@ -785,6 +847,13 @@ func scanBlockFiles(dbPath string) (int, int, uint32, error) {
 	}
 	if last < 0 {
 		return -1, -1, 0, nil
+	}
+	// Numbers are unique because only canonical names are accepted.
+	// Pruning may remove a prefix, never an interior file. Check the
+	// span without iterating over potentially absent file numbers.
+	if uint64(last-first)+1 != count {
+		desc := fmt.Sprintf("missing block files between %d and %d (%d present)", first, last, count)
+		return 0, 0, 0, makeDbErr(database.ErrCorruption, desc, nil)
 	}
 
 	size, err := blockFileSize(dbPath, uint32(last))
@@ -808,17 +877,18 @@ func blockFileSize(dbPath string, fileNum uint32) (uint32, error) {
 	return uint32(info.Size()), nil
 }
 
-// newBlockStore returns a new block store with the current block file number
-// and offset set and all fields initialized.
-func newBlockStore(basePath string, network wire.BitcoinNet) (*blockStore, error) {
+// newBlockStore returns a block store and the first file still present
+// on disk. An empty store starts at file zero.
+func newBlockStore(basePath string, network wire.BitcoinNet) (*blockStore, uint32, error) {
 	// Look for the end of the latest block to file to determine what the
 	// write cursor position is from the viewpoint of the block files on
 	// disk.
-	_, fileNum, fileOff, err := scanBlockFiles(basePath)
+	first, fileNum, fileOff, err := scanBlockFiles(basePath)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if fileNum == -1 {
+		first = 0
 		fileNum = 0
 		fileOff = 0
 	}
@@ -840,5 +910,5 @@ func newBlockStore(basePath string, network wire.BitcoinNet) (*blockStore, error
 	store.openFileFunc = store.openFile
 	store.openWriteFileFunc = store.openWriteFile
 	store.deleteFileFunc = store.deleteFile
-	return store, nil
+	return store, uint32(first), nil
 }

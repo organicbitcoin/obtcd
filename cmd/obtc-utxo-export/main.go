@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/cmd/internal/reapscan"
 	"github.com/btcsuite/btcd/rpcclient"
 )
 
@@ -159,6 +159,10 @@ func parseConfig(args []string) (*config, error) {
 }
 
 func run(cfg *config) error {
+	return runWithOutput(cfg, os.Stdout)
+}
+
+func runWithOutput(cfg *config, out io.Writer) error {
 	params, err := resolveParams(cfg.Network)
 	if err != nil {
 		return err
@@ -168,7 +172,7 @@ func run(cfg *config) error {
 	}
 
 	if cfg.InputPath != "" {
-		return generatePreview(cfg, params, cfg.InputPath, nil)
+		return generatePreview(cfg, params, cfg.InputPath, nil, out)
 	}
 
 	var utxoPath string
@@ -185,19 +189,27 @@ func run(cfg *config) error {
 		return err
 	}
 	manifestPath := manifestPathFor(cfg.OutDir, manifest.SnapshotHeight, manifest.SnapshotHash)
-	if err := writeManifest(manifestPath, manifest); err != nil {
-		return fmt.Errorf("write manifest: %w", err)
+	_, reportErr := fmt.Fprintf(out, "utxo_snapshot=%s\nmanifest=%s\n", utxoPath, manifestPath)
+	if reportErr != nil {
+		reportErr = fmt.Errorf("report snapshot paths: %w", reportErr)
 	}
-	fmt.Printf("utxo_snapshot=%s\nmanifest=%s\n", utxoPath, manifestPath)
-
 	if !manifest.SnapshotStable && !cfg.AllowMovingTip {
-		return fmt.Errorf("chain tip changed during export: started %d/%s ended %d/%s",
-			manifest.SnapshotHeight, manifest.SnapshotHash, manifest.FinalHeight, manifest.FinalHash)
+		return errors.Join(movedTipError(manifest), reportErr)
 	}
 	if cfg.NoPreview {
-		return nil
+		return reportErr
 	}
-	return generatePreview(cfg, params, utxoPath, manifest)
+	// A reporting failure must not discard a completed snapshot or
+	// silently skip the requested preview.
+	return errors.Join(reportErr, generatePreview(cfg, params, utxoPath, manifest, out))
+}
+
+func movedTipError(m *exportManifest) error {
+	if m.FirstChangedPage != 0 {
+		return fmt.Errorf("chain tip changed during export on listexpiring page %d", m.FirstChangedPage)
+	}
+	return fmt.Errorf("chain tip changed during export: started %d/%s ended %d/%s",
+		m.SnapshotHeight, m.SnapshotHash, m.FinalHeight, m.FinalHash)
 }
 
 func exportOnline(cfg *config) (string, *exportManifest, error) {
@@ -281,19 +293,26 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	}
 	manifest.FinalHeight = finalInfo.Blocks
 	manifest.FinalHash = finalInfo.BestBlockHash
-	manifest.SnapshotStable = finalInfo.Blocks == chainInfo.Blocks &&
+	manifest.SnapshotStable = manifest.FirstChangedPage == 0 && finalInfo.Blocks == chainInfo.Blocks &&
 		finalInfo.BestBlockHash == chainInfo.BestBlockHash
 	if err := validateManifest(manifest); err != nil {
 		return "", nil, err
 	}
-	if err := writer.Close(); err != nil {
+	// A diagnostic from a rejected run may be useful in an empty
+	// directory. Never replace a previous export with that sample.
+	if !manifest.SnapshotStable && !cfg.AllowMovingTip {
+		report := manifestPathFor(cfg.OutDir, manifest.SnapshotHeight, manifest.SnapshotHash)
+		for _, path := range []string{utxoPath, report} {
+			if _, err := os.Lstat(path); err == nil {
+				return "", nil, fmt.Errorf("%w (kept previous export)", movedTipError(manifest))
+			} else if !os.IsNotExist(err) {
+				return "", nil, err
+			}
+		}
+	}
+	if err := writer.publishSnapshot(cfg, manifest); err != nil {
 		return "", nil, err
 	}
-	finishedAt := time.Now().UTC()
-	manifest.ExportFinishedAt = finishedAt
-	manifest.DurationSeconds = finishedAt.Sub(startedAt).Seconds()
-	manifest.SHA256 = writer.SHA256()
-	manifest.FileSHA256 = writer.FileSHA256()
 
 	return utxoPath, manifest, nil
 }
@@ -389,10 +408,6 @@ func rpcClient(cfg *config) (*rpcclient.Client, error) {
 		connCfg.Certificates = cert
 	}
 	return rpcclient.New(connCfg, nil)
-}
-
-func writeManifest(path string, manifest *exportManifest) error {
-	return reapscan.WriteJSON(path, manifest)
 }
 
 func (cfg *config) partialRange(tip int32, end int, window uint64) bool {

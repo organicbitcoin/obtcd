@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run the platform's complete storage and sync suites, including the
+# host-specific file operations and disk error codes selected by Go.
+set -euo pipefail
+
+cd -- "$(dirname -- "$0")/.."
+python=python3
+if [[ "${RUNNER_OS:-}" == Windows ]]; then python=python; fi
+export PYTHONUTF8=1
+
+packages=(
+    ./database/... ./mempool ./netsync ./blockchain/indexers ./blockchain/expiryindex .
+    ./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
+    ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
+    ./integration/rpctest ./internal/...
+)
+go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
+    "$python" -u scripts/ci_go_test.py --check-packages "${packages[@]}" \
+        --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
+        --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
+        --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
+        --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
+        --require TestFlatFileActiveWriter --require TestFlatFileRollbackPrefix \
+        --require TestReconcileCursorBehindIndex --require TestReconcileLocationKey \
+        --require TestRebuildStorageCapacity --require TestManagerInitResume \
+        --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
+        --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
+        --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \
+        --require TestNodeOfflineIndexCatchup --require TestNodeOptionalExpirySelection \
+        --require TestNodePrunedExpiryRestart --require TestNodeResumeFilterDrop \
+        --require TestNodeRefundHistoryRestart --require TestWebsocketStopReply \
+        --require TestShutdownRPCBranchChange --require TestShutdownRPCDrainBranch \
+        --require TestRPCBranchStorageRetry \
+        --require TestSubmitBlockStorageRetry --require TestSendRawTransactionStorageRetry \
+        --require TestFinishOutputFile --require TestPublishPairRollback \
+        --require TestDirectExportCloseFailure --require TestExportManifestFailure \
+        --require TestPreviewSummaryFailure --require TestExportOutputFailure --require TestRPCExportIntermediateTip \
+        --require TestRehearsalCLI --require TestShadowCommand --require TestSingleCause \
+        --require TestHarnessNodeFailure --require TestHarnessChildIgnoresInterrupt \
+        --require TestHarnessTearDownAllFailures --require TestOperatorBranchTransactionRetry

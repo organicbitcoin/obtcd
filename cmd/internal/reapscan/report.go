@@ -6,8 +6,10 @@ package reapscan
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
-	"path/filepath"
+
+	"github.com/btcsuite/btcd/cmd/internal/outputfile"
 )
 
 // CheckOutput prevents using the source snapshot as its own report, even
@@ -35,15 +37,9 @@ func CheckOutput(input, output string) error {
 
 // WriteJSON publishes a complete private report via a same-directory rename.
 func WriteJSON(path string, value any) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".reap-report-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err := errors.Join(enc.Encode(value), f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
+	return outputfile.Publish(path, func(w io.Writer) error {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(value)
+	})
 }

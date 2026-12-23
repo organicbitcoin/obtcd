@@ -132,8 +132,8 @@ func TestHandleTestMempoolAcceptMixedResults(t *testing.T) {
 	expectedResults := make([]*btcjson.TestMempoolAcceptResult, 3)
 
 	// We now mock the first call to `CheckMempoolAcceptance` to return an
-	// error.
-	dummyErr := errors.New("dummy error")
+	// rule rejection. Local read failures terminate the RPC instead.
+	dummyErr := mempool.RuleError{Err: errors.New("dummy error")}
 	mm.On("CheckMempoolAcceptance", tx1).Return(nil, dummyErr).Once()
 
 	// Since the call failed, we expect the first result to give us the

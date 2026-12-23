@@ -171,7 +171,7 @@ func TestUTXOUpgradeAlreadyInterrupted(t *testing.T) {
 	before := readUpgradeState(t, b.db)
 	stop := make(chan struct{})
 	close(stop)
-	require.ErrorIs(t, b.maybeUpgradeDbBuckets(stop), errInterruptRequested)
+	require.ErrorIs(t, b.maybeUpgradeDbBuckets(stop), ErrInterruptRequested)
 	require.Equal(t, before, readUpgradeState(t, b.db))
 }
 
@@ -283,7 +283,7 @@ func TestUTXOUpgradeRestart(t *testing.T) {
 	stop := make(chan struct{})
 	interrupted, err := New(&Config{DB: upgradeStopDB{db, stop}, ChainParams: &params,
 		TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20, Interrupt: stop})
-	require.ErrorIs(t, err, errInterruptRequested)
+	require.ErrorIs(t, err, ErrInterruptRequested)
 	require.Nil(t, interrupted)
 	db = reopen()
 	partial := readUpgradeState(t, db)

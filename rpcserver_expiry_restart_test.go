@@ -51,6 +51,8 @@ func readExpiryRPCState(t *testing.T, s *rpcServer) expiryRPCState {
 	require.Equal(t, index.Stats.TotalExpiryKeys, state.stats.TotalExpiryKeys)
 	require.Equal(t, index.Snapshot.TipHeight, state.commitment.TipHeight)
 	require.Equal(t, index.Snapshot.TipHash.String(), state.commitment.TipHash)
+	require.Equal(t, index.Snapshot.TipHash.String(), state.due.TipHash)
+	require.Equal(t, index.Snapshot.TipHash.String(), state.refunds.TipHash)
 	require.Equal(t, hex.EncodeToString(index.Snapshot.Root[:]), state.commitment.Root)
 	require.Equal(t, index.Snapshot.TipHeight+1, state.plan.Height)
 	require.True(t, state.plan.Enabled && state.plan.Active)

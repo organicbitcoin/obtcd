@@ -27,7 +27,7 @@ func TestPrune(t *testing.T) {
 	if err := r.SetUp(false, 0); err != nil {
 		require.NoError(t, err)
 	}
-	t.Cleanup(func() { r.TearDown() })
+	t.Cleanup(func() { require.NoError(t, r.TearDown()) })
 
 	// Check that the rpc call for block chain info comes back correctly.
 	chainInfo, err := r.Client.GetBlockChainInfo()

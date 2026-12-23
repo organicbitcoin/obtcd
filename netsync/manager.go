@@ -13,7 +13,6 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -21,6 +20,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/errutil"
 	"github.com/btcsuite/btcd/mempool"
 	peerpkg "github.com/btcsuite/btcd/peer"
 	"github.com/btcsuite/btcd/wire"
@@ -281,8 +281,12 @@ type SyncManager struct {
 
 	// These fields should only be accessed from the blockHandler thread
 	rejectedTxns     map[chainhash.Hash]struct{}
+	rejectedTip      *blockchain.BestState
 	requestedTxns    requestOwners
 	requestedBlocks  requestOwners
+	orphanSources    map[chainhash.Hash]orphanSource
+	deferred         map[int32]*deferredBatch
+	deferredCount    int
 	peerStates       map[*peerpkg.Peer]*peerSyncState
 	lastProgressTime time.Time
 
@@ -318,6 +322,12 @@ func requestBlocks(peer *peerpkg.Peer, locator blockchain.BlockLocator, stop *ch
 // requestOrphanParents searches from the latest local tip to the earliest
 // known orphan, whether its body or another announcement triggered the search.
 func (sm *SyncManager) requestOrphanParents(peer *peerpkg.Peer, hash *chainhash.Hash) {
+	// Another source may announce the child after we downloaded it.
+	// Preserve that offer if the original provider goes away.
+	if src, ok := sm.orphanSources[*hash]; ok && src.peer != peer.ID() && peer.IsWitnessEnabled() {
+		src.alternate = peer.ID()
+		sm.orphanSources[*hash] = src
+	}
 	root := sm.chain.GetOrphanRoot(hash)
 	locator, err := sm.chain.LatestBlockLocator()
 	if err != nil {
@@ -532,6 +542,21 @@ func (sm *SyncManager) handleStallSample() {
 		return
 	}
 
+	// Local submissions can promote orphans outside this handler.
+	if sm.checkOrphanFailures() {
+		return
+	}
+
+	// A temporary read error may have interrupted the only announcement
+	// of a block or transaction. Retry even when we are caught up and
+	// have no selected sync peer. New errors wait for the next tick.
+	if sm.phase == syncByInv && sm.deferredCount != 0 {
+		sm.retryDeferred()
+		if sm.stopErr != nil {
+			return
+		}
+	}
+
 	// A connected peer can become usable without a new connection.
 	syncPeer := sm.syncPeer.Load()
 	if syncPeer == nil {
@@ -602,6 +627,10 @@ func (sm *SyncManager) handleDonePeerMsg(peer *peerpkg.Peer) {
 
 	// Remove the peer from the list of candidate peers.
 	delete(sm.peerStates, peer)
+	if batch := sm.deferred[state.id]; batch != nil {
+		sm.deferredCount -= len(batch.order)
+		delete(sm.deferred, state.id)
+	}
 
 	log.Infof("Lost peer %s", peer)
 
@@ -638,41 +667,144 @@ func (r requestRetries) add(id int32, kind wire.InvType, hash chainhash.Hash) {
 	}
 }
 
+// Preserve block order within each source while coalescing repeated
+// announcements. A notfound withdraws an item until reannounced.
+type deferredBatch struct {
+	order  []wire.InvVect
+	wanted map[wire.InvVect]bool
+}
+
+// Keep at most one inventory message worth of local retries across all
+// peers. Only retain identifiers, never the incoming message or a peer.
+func (sm *SyncManager) deferInventory(id int32, kind wire.InvType, hash chainhash.Hash) {
+	if id == 0 {
+		return
+	}
+	iv := wire.InvVect{Type: kind, Hash: hash}
+	batch := sm.deferred[id]
+	if batch != nil {
+		if _, exists := batch.wanted[iv]; exists {
+			batch.wanted[iv] = true
+			return
+		}
+	}
+	if sm.deferredCount >= wire.MaxInvPerMsg {
+		return
+	}
+	if sm.deferred == nil {
+		sm.deferred = make(map[int32]*deferredBatch)
+	}
+	if batch == nil {
+		batch = &deferredBatch{wanted: make(map[wire.InvVect]bool)}
+		sm.deferred[id] = batch
+	}
+	batch.order = append(batch.order, iv)
+	batch.wanted[iv] = true
+	sm.deferredCount++
+}
+
+// A source that was current at announcement time may be temporarily
+// ineligible while a higher peer catches us up. Keep its batch until
+// we can use it again or the peer leaves.
+func (sm *SyncManager) retryDeferred() {
+	active, current := sm.syncPeer.Load(), sm.current()
+	// A backup can leave before the owner's write fails. Start with
+	// an empty queue so stale IDs cannot occupy slots indefinitely.
+	batches := sm.deferred
+	sm.deferred = make(map[int32]*deferredBatch)
+	sm.deferredCount = 0
+	for peer, state := range sm.peerStates {
+		batch := batches[state.id]
+		if batch == nil || !peer.Connected() {
+			continue
+		}
+		if peer != active && !current {
+			sm.deferred[state.id] = batch
+			sm.deferredCount += len(batch.order)
+			continue
+		}
+		pending := batch.order[:0]
+		for _, iv := range batch.order {
+			if batch.wanted[iv] {
+				pending = append(pending, iv)
+			}
+		}
+		sm.retryFromPeer(peer, state, pending)
+		if sm.stopErr != nil {
+			return
+		}
+	}
+}
+
 func (sm *SyncManager) retryInventory(retries requestRetries) {
-	if len(retries) == 0 || sm.phase != syncByInv {
+	if len(retries) == 0 {
 		return
 	}
 	active := sm.syncPeer.Load()
 	current := sm.current()
 	for peer, state := range sm.peerStates {
 		items := retries[state.id]
-		if len(items) == 0 || !peer.Connected() || (peer != active && !current) {
+		if len(items) == 0 || !peer.Connected() {
 			continue
 		}
-		// The chain or pool may have caught up since the announcement.
-		for i := range items {
-			iv := &items[i]
-			if iv.Type == wire.InvTypeTx {
-				if _, rejected := sm.rejectedTxns[iv.Hash]; rejected {
-					continue
-				}
+		// A new sync source can take us out of inventory mode or
+		// temporarily make a valid backup ineligible. Keep its only
+		// announcement until the next sample after catch-up.
+		if sm.phase != syncByInv || (peer != active && !current) {
+			for _, item := range items {
+				sm.deferInventory(state.id, item.Type, item.Hash)
 			}
-			have, err := sm.haveInventory(iv)
-			if err != nil {
-				if sm.recordStorageFailure(err) {
-					return
-				}
+			continue
+		}
+		sm.retryFromPeer(peer, state, items)
+		if sm.stopErr != nil {
+			return
+		}
+	}
+}
+
+func (sm *SyncManager) retryFromPeer(peer *peerpkg.Peer, state *peerSyncState, items []wire.InvVect) {
+	active := sm.syncPeer.Load()
+	sm.updateRejectionTip(sm.chain.BestSnapshot())
+	// The chain or pool may have caught up since the announcement.
+	for i := range items {
+		iv := &items[i]
+		owners := sm.requestedBlocks
+		if iv.Type == wire.InvTypeTx {
+			owners = sm.requestedTxns
+			if _, rejected := sm.rejectedTxns[iv.Hash]; rejected {
 				continue
 			}
-			if !have {
-				state.requestQueue = append(state.requestQueue, iv)
+		}
+		// A new announcement may already have started the download.
+		// Record a backup without extending the stall deadline.
+		if owners.pending(state, iv.Hash) {
+			continue
+		}
+		have, err := sm.haveInventory(iv)
+		if iv.Type == wire.InvTypeBlock && peer == active && (err != nil || !have) {
+			// Time waiting on our database is not a peer stall.
+			sm.lastProgressTime = time.Now()
+		}
+		if err != nil {
+			if sm.recordStorageFailure(err) {
+				return
 			}
+			sm.deferInventory(state.id, iv.Type, iv.Hash)
+			continue
 		}
-		// A departing peer can have both a full transaction window
-		// and a full block window.
-		for len(state.requestQueue) > 0 {
-			sm.sendInventoryRequests(peer, state)
+		if !have {
+			state.requestQueue = append(state.requestQueue, iv)
+		} else if iv.Type == wire.InvTypeBlock && sm.chain.IsKnownOrphan(&iv.Hash) {
+			// The body is here but its missing parents still need
+			// the same search a successful announcement would start.
+			sm.requestOrphanParents(peer, &iv.Hash)
 		}
+	}
+	// A departing peer can have both a full transaction window
+	// and a full block window.
+	for len(state.requestQueue) > 0 {
+		sm.sendInventoryRequests(peer, state)
 	}
 }
 
@@ -711,6 +843,24 @@ func (sm *SyncManager) updateSyncPeer(dcSyncPeer bool) {
 	sm.startSync()
 }
 
+// checkOrphanFailures runs on the block handler. A failed child does
+// not invalidate the accepted parent. Retry from its original source.
+func (sm *SyncManager) checkOrphanFailures() bool {
+	if sm.txMemPool == nil {
+		return false
+	}
+	for _, failure := range sm.txMemPool.TakeOrphanFailures() {
+		if sm.recordStorageFailure(failure.Err) {
+			return true
+		}
+		id := int32(failure.Tag)
+		if mempool.Tag(id) == failure.Tag {
+			sm.deferInventory(id, wire.InvTypeTx, failure.Hash)
+		}
+	}
+	return false
+}
+
 // handleTxMsg handles transaction messages from all peers.
 func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 	peer := tmsg.peer
@@ -732,11 +882,13 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 
 	// A copy from another peer might already have been rejected.
 	// Finish this peer's own request even when skipping processing.
+	_, requested := state.requestedTxns[*txHash]
 	delete(state.requestedTxns, *txHash)
-	sm.requestedTxns.release(state, *txHash)
+	alternate := sm.requestedTxns.release(state, *txHash)
 	if sm.txMemPool == nil {
 		return
 	}
+	sm.updateRejectionTip(sm.chain.BestSnapshot())
 	if _, exists = sm.rejectedTxns[*txHash]; exists {
 		log.Debugf("Ignoring previously rejected "+
 			"transaction %v from %s", txHash, peer)
@@ -750,12 +902,17 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 
 	if err != nil {
 		var rule mempool.RuleError
-		if !errors.As(err, &rule) {
-			// A temporary local read failure leaves the transaction
-			// eligible for the next announcement, even at this tip.
+		if database.IsStorageError(err) || !errutil.SingleCause(err) || !errors.As(err, &rule) {
+			// Retry only a transaction we explicitly requested. There
+			// may be no second announcement after a local read failure.
 			log.Errorf("Failed to process transaction %v: %v",
 				txHash, err)
-			sm.recordStorageFailure(err)
+			// A response can arrive during a checkpoint download.
+			// The retry timer already waits for inventory mode.
+			if !sm.recordStorageFailure(err) && requested {
+				sm.deferInventory(state.id, wire.InvTypeTx, *txHash)
+				sm.deferInventory(alternate, wire.InvTypeTx, *txHash)
+			}
 			return
 		}
 		limitAdd(sm.rejectedTxns, *txHash, struct{}{}, maxRejectedTxns)
@@ -765,6 +922,9 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 		return
 	}
 
+	if sm.checkOrphanFailures() {
+		return
+	}
 	if sm.peerNotifier != nil {
 		sm.peerNotifier.AnnounceNewTransactions(acceptedTxs)
 	}
@@ -783,6 +943,60 @@ func (sm *SyncManager) current() bool {
 	return peer == nil || sm.chain.BestSnapshot().Height >= peer.LastBlock()
 }
 
+// Operator actions such as invalidateblock can change the active chain
+// outside the sync handler. Refresh once per batch or delivery and keep
+// the cache exclusively on the handler goroutine. If the tip changes
+// during admission, the next lookup also expires that result.
+func (sm *SyncManager) updateRejectionTip(tip *blockchain.BestState) {
+	if sm.rejectedTip != tip {
+		clear(sm.rejectedTxns)
+		sm.rejectedTip = tip
+	}
+}
+
+// The chain owns the bounded orphan pool and the block bodies. Keep
+// only the IDs needed for another download if a child's write fails.
+type orphanSource struct {
+	peer, alternate int32
+}
+
+// processBlock reconciles releases from the orphan pool for both local
+// submissions and peer deliveries. A parent's write can succeed while
+// the child's fails. The parent is then a duplicate and only the child
+// can restart the branch. NeedsBlock filters out successful siblings.
+func (sm *SyncManager) processBlock(block *btcutil.Block, flags blockchain.BehaviorFlags) (orphan, connected bool, err error) {
+	before := sm.chain.BestSnapshot()
+	connected, orphan, err = sm.chain.ProcessBlock(block, flags)
+	// A transaction rejected at one tip can be valid at the next.
+	// Local submission and partial success (a parent committed before
+	// a child's write failed) can both change the tip.
+	if after := sm.chain.BestSnapshot(); after != before {
+		sm.updateRejectionTip(after)
+		if err != nil {
+			// ProcessBlock's first result is only defined on success.
+			connected = sm.chain.MainChainHasBlock(block.Hash())
+		}
+	}
+	if err != nil && sm.recordStorageFailure(err) {
+		return orphan, connected, err
+	}
+	if sm.checkOrphanFailures() {
+		return orphan, connected, err
+	}
+	_, ruleErr := err.(blockchain.RuleError)
+	for hash, source := range sm.orphanSources {
+		if sm.chain.IsKnownOrphan(&hash) {
+			continue
+		}
+		delete(sm.orphanSources, hash)
+		if err != nil && !ruleErr {
+			sm.deferInventory(source.peer, wire.InvTypeBlock, hash)
+			sm.deferInventory(source.alternate, wire.InvTypeBlock, hash)
+		}
+	}
+	return orphan, connected, err
+}
+
 // handleBlockMsg handles block messages from all peers.
 func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 	peer := bmsg.peer
@@ -794,7 +1008,8 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// If we didn't ask for this block then the peer is misbehaving.
 	blockHash := bmsg.block.Hash()
-	if _, exists = state.requestedBlocks[*blockHash]; !exists {
+	_, requested := state.requestedBlocks[*blockHash]
+	if !requested {
 		// The regression test intentionally sends some blocks twice
 		// to test duplicate block insertion fails.  Don't disconnect
 		// the peer or ignore the block when we're in regression test
@@ -818,16 +1033,22 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		}
 	}
 
-	// Remove block from request maps. Either chain will know about it and
-	// so we shouldn't have any more instances of trying to fetch it, or we
-	// will fail the insert and thus we'll retry next time we get an inv.
+	// Release the completed request. Keep the alternate source in case
+	// a local write fails after receiving the block.
 	delete(state.requestedBlocks, *blockHash)
-	sm.requestedBlocks.release(state, *blockHash)
+	alternate := sm.requestedBlocks.release(state, *blockHash)
 
 	// Process the block to include validation, best chain selection, orphan
 	// handling, etc.
-	_, isOrphan, err := sm.chain.ProcessBlock(bmsg.block, behaviorFlags)
-	if err != nil {
+	isOrphan, connected, err := sm.processBlock(bmsg.block, behaviorFlags)
+	if sm.stopErr != nil {
+		return
+	}
+	if err != nil && connected {
+		// Record progress for the committed parent and leave retries
+		// for released children to processBlock.
+		log.Errorf("Error after connecting block %v: %v", blockHash, err)
+	} else if err != nil {
 		// Only a rule error rejects a block. Local storage failures and
 		// concurrent tip changes may require another download.
 		if _, ok := err.(blockchain.RuleError); ok {
@@ -838,8 +1059,13 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		} else {
 			log.Errorf("Failed to process block %v: %v",
 				blockHash, err)
-			if sm.recordStorageFailure(err) {
-				return
+			// A temporary write error can leave the block on disk
+			// without activating it. Recheck NeedsBlock on the next
+			// inventory sample, even if a checkpoint download started
+			// after this block was requested.
+			if requested && peer.IsWitnessEnabled() {
+				sm.deferInventory(state.id, wire.InvTypeBlock, *blockHash)
+				sm.deferInventory(alternate, wire.InvTypeBlock, *blockHash)
 			}
 		}
 		sm.advanceHeaderBlocks()
@@ -860,6 +1086,13 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 
 	// Request the parents for the orphan block from the peer that sent it.
 	if isOrphan {
+		if requested && peer.IsWitnessEnabled() {
+			if sm.orphanSources == nil {
+				sm.orphanSources = make(map[chainhash.Hash]orphanSource)
+			}
+			sm.orphanSources[*blockHash] = orphanSource{state.id, alternate}
+		}
+
 		// We've just received an orphan block from a peer. In order
 		// to update the height of the peer, we try to extract the
 		// block height from the scriptSig of the coinbase transaction.
@@ -901,9 +1134,6 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) {
 		best := sm.chain.BestSnapshot()
 		heightUpdate = best.Height
 		blkHashUpdate = &best.Hash
-
-		// Clear the rejected transactions.
-		sm.rejectedTxns = make(map[chainhash.Hash]struct{})
 	}
 
 	// Update the block height for this peer. But only send a message to
@@ -1194,8 +1424,23 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 	missingBlock := false
 	retries := make(requestRetries)
 	for _, inv := range nfmsg.notFound.InvList {
+		if batch := sm.deferred[state.id]; batch != nil {
+			item := wire.InvVect{Type: inv.Type &^ wire.InvWitnessFlag, Hash: inv.Hash}
+			if batch.wanted[item] {
+				batch.wanted[item] = false
+			}
+		}
 		switch inv.Type {
 		case wire.InvTypeWitnessBlock, wire.InvTypeBlock:
+			if src, ok := sm.orphanSources[inv.Hash]; ok {
+				if src.peer == state.id {
+					src.peer = 0
+				}
+				if src.alternate == state.id {
+					src.alternate = 0
+				}
+				sm.orphanSources[inv.Hash] = src
+			}
 			if sm.requestedBlocks[inv.Hash].owner == state {
 				missingBlock = true
 			}
@@ -1323,6 +1568,7 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 		}
 	}
 
+	sm.updateRejectionTip(sm.chain.BestSnapshot())
 	// Request the advertised inventory if we don't already have it.  Also,
 	// request parent blocks of orphans if we receive one we already have.
 	// Finally, attempt to detect potential stalls due to long side chains
@@ -1355,6 +1601,9 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 			log.Warnf("Unexpected failure when checking for "+
 				"existing inventory during inv message "+
 				"processing: %v", err)
+			if kind != wire.InvTypeBlock || witness {
+				sm.deferInventory(state.id, kind, iv.Hash)
+			}
 			continue
 		}
 		if !haveInv {
@@ -1469,21 +1718,10 @@ func (sm *SyncManager) StorageFailed() <-chan struct{} {
 	return sm.storageFailed
 }
 
-var diskSpaceErrors = []error{syscall.ENOSPC, syscall.EDQUOT}
-
-func storageUnavailable(err error) bool {
-	for _, cause := range diskSpaceErrors {
-		if errors.Is(err, cause) {
-			return true
-		}
-	}
-	return database.IsCorruption(err)
-}
-
 // recordStorageFailure is called only from the block handler. Local
 // database errors are independent of block and transaction validity.
 func (sm *SyncManager) recordStorageFailure(err error) bool {
-	if !storageUnavailable(err) {
+	if !database.IsStorageUnavailable(err) {
 		return false
 	}
 	sm.stopErr = fmt.Errorf("block storage failure: %w", err)
@@ -1500,6 +1738,10 @@ func (sm *SyncManager) blockHandler() {
 	defer sm.wg.Done()
 	stallTicker := time.NewTicker(stallSampleInterval)
 	defer stallTicker.Stop()
+	var orphanFailures <-chan struct{}
+	if sm.txMemPool != nil {
+		orphanFailures = sm.txMemPool.OrphanFailuresReady()
+	}
 
 out:
 	for {
@@ -1544,12 +1786,8 @@ out:
 				msg.reply <- peerID
 
 			case processBlockMsg:
-				_, isOrphan, err := sm.chain.ProcessBlock(
-					msg.block, msg.flags)
-				if err != nil {
-					sm.recordStorageFailure(err)
-				}
-				if err == nil && !isOrphan {
+				isOrphan, connected, err := sm.processBlock(msg.block, msg.flags)
+				if sm.stopErr == nil && (connected || (err == nil && !isOrphan)) {
 					sm.continueSync()
 				}
 				msg.reply <- processBlockResponse{
@@ -1574,6 +1812,9 @@ out:
 				log.Warnf("Invalid message type in block "+
 					"handler: %T", msg)
 			}
+		case <-orphanFailures:
+			sm.checkOrphanFailures()
+
 		case <-stallTicker.C:
 			sm.handleStallSample()
 
@@ -1845,11 +2086,26 @@ func (sm *SyncManager) Stop() error {
 		for _, state := range sm.peerStates {
 			sm.removePeerOrphans(state)
 		}
+		// A local submission can promote a peer's orphan between the
+		// last sync event and shutdown. Drain after removing the peer
+		// orphans so no remaining one can be promoted concurrently.
+		// Preserve fatal storage errors alongside any checkpoint error.
+		if sm.txMemPool != nil {
+			for _, failure := range sm.txMemPool.TakeOrphanFailures() {
+				if database.IsStorageUnavailable(failure.Err) {
+					sm.stopErr = errors.Join(sm.stopErr,
+						fmt.Errorf("orphan transaction %s: %w", failure.Hash, failure.Err))
+				}
+			}
+		}
 		sm.syncPeer.Store(nil)
 		sm.peerStates = nil
 		sm.requestedTxns = nil
 		sm.requestedBlocks = nil
+		sm.orphanSources = nil
+		sm.deferred, sm.deferredCount = nil, 0
 		sm.rejectedTxns = nil
+		sm.rejectedTip = nil
 		sm.resetHeaderState()
 	})
 	return sm.stopErr
@@ -1912,6 +2168,7 @@ func New(config *Config) (*SyncManager, error) {
 		chainParams:        params,
 		disableCheckpoints: config.DisableCheckpoints,
 		rejectedTxns:       make(map[chainhash.Hash]struct{}),
+		rejectedTip:        config.Chain.BestSnapshot(),
 		requestedTxns:      make(requestOwners),
 		requestedBlocks:    make(requestOwners),
 		peerStates:         make(map[*peerpkg.Peer]*peerSyncState),

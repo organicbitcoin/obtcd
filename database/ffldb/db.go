@@ -141,6 +141,10 @@ func makeDbErr(c database.ErrorCode, desc string, err error) database.Error {
 // equivalent error code  and the passed description.  It also sets the passed
 // error as the underlying error.
 func convertErr(desc string, ldbErr error) database.Error {
+	if dbErr, ok := ldbErr.(database.Error); ok {
+		return dbErr
+	}
+
 	// Use the driver-specific error code by default.  The code below will
 	// update this with the converted error if it's recognized.
 	var code = database.ErrDriverSpecific
@@ -1828,7 +1832,16 @@ func (tx *transaction) writePendingAndCommit() error {
 	wc.RLock()
 	oldBlkFileNum := wc.curFileNum
 	oldBlkOffset := wc.curOffset
+	var checkErr error
+	if len(tx.pendingBlockData) != 0 {
+		wc.curFile.RLock()
+		checkErr = tx.db.store.checkActiveFile(wc.curOffset)
+		wc.curFile.RUnlock()
+	}
 	wc.RUnlock()
+	if checkErr != nil {
+		return checkErr
+	}
 
 	// Preserve the original commit error if cleanup also fails.
 	rollback := func(cause error) error {
@@ -1902,9 +1915,23 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 			targetSize, maxSize)
 	}
 
-	first, last, lastFileSize, err := scanBlockFiles(tx.db.store.basePath)
+	first, last, lastFileSize, err := tx.db.prune.scan(tx.db.store)
 	if err != nil {
 		return nil, err
+	}
+	// The writer owns this cursor. Pending appends have not touched
+	// disk yet, so a missing or shortened tail means the retained
+	// block data changed independently of this transaction.
+	wc := tx.db.store.writeCursor
+	empty := last < 0 && wc.curFileNum == 0 && wc.curOffset == 0
+	if !empty && (last < int(wc.curFileNum) ||
+		last == int(wc.curFileNum) && lastFileSize < wc.curOffset) {
+		desc := fmt.Sprintf("incomplete block data at file %d, offset %d", wc.curFileNum, wc.curOffset)
+		return nil, makeDbErr(database.ErrCorruption, desc, nil)
+	}
+	if last > int(wc.curFileNum) {
+		return nil, makeDbErr(database.ErrDriverSpecific,
+			"reopen database to reconcile uncommitted block files before pruning", nil)
 	}
 
 	// If we have no files on disk or just a single file on disk, return early.
@@ -1944,6 +1971,7 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 	// Finish validating the index before staging any deletions. A caller
 	// can continue a manual transaction after a failed prune, and must
 	// never commit a partial list of locations or an unverified file range.
+	bounds := blockFileBounds{dir: tx.db.store.basePath, first: start, last: wc.curFileNum, end: wc.curOffset}
 	var deletedBlockHashes []chainhash.Hash
 	cursor := newCursor(tx.blockIdxBucket, blockIdxBucketID[:], ctFull)
 	defer cursorFinalizer(cursor)
@@ -1957,7 +1985,10 @@ func (tx *transaction) PruneBlocks(targetSize uint64) ([]chainhash.Hash, error) 
 			return nil, err
 		}
 
-		if loc.blockFileNum >= start && loc.blockFileNum < end {
+		if err := bounds.check(loc); err != nil {
+			return nil, err
+		}
+		if loc.blockFileNum < end {
 			deletedBlockHashes = append(deletedBlockHashes, chainhash.Hash(key))
 		}
 	}
@@ -1992,7 +2023,7 @@ func (tx *transaction) BeenPruned() (bool, error) {
 	}
 	// Older databases have no marker. One retained file is sufficient
 	// evidence when its number is greater than zero.
-	first, _, _, err := scanBlockFiles(tx.db.store.basePath)
+	first, _, _, err := tx.db.prune.scan(tx.db.store)
 	return first > 0, err
 }
 
@@ -2381,13 +2412,14 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 	// according to the data that is actually on disk.  Also create the
 	// database cache which wraps the underlying leveldb database to provide
 	// write caching.
-	store, err := newBlockStore(dbPath, network)
+	store, first, err := newBlockStore(dbPath, network)
 	if err != nil {
 		_ = ldb.Close()
 		return nil, convertErr(err.Error(), err)
 	}
 	cache := newDbCache(ldb, store, defaultCacheSize, defaultFlushSecs)
 	pdb := &db{store: store, cache: cache}
+	pdb.prune.nextFile = first
 
 	// Perform any reconciliation needed between the block and metadata as
 	// well as database initialization, if needed.

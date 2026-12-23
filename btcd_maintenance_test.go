@@ -6,12 +6,14 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/blockchain/indexers"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -142,24 +144,192 @@ func TestNodeMainReindexExpiry(t *testing.T) {
 		want = readExpiryForkState(t, fixture)
 		require.Positive(t, want.Stats.TotalUTXOs)
 	}()
+	checkStored := func() {
+		t.Helper()
+		db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), blockDbNetwork())
+		require.NoError(t, err)
+		defer func() { require.NoError(t, db.Close()) }()
+		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+		require.NoError(t, err)
+		snapshot, err := idx.GetAccumulatorSnapshot()
+		require.NoError(t, err)
+		require.Equal(t, want.Snapshot, snapshot)
+		audit, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, want.Stats, *audit)
+		stats, err := idx.GetStats()
+		require.NoError(t, err)
+		require.Equal(t, audit, stats)
+		rows, err := idx.ReapPrefixCandidates(1000, 1000)
+		require.NoError(t, err)
+		require.Equal(t, want.Candidates, rows)
+	}
+	// A maintenance invocation may request a new pruning policy and
+	// expiry rebuild together. Reject an incompatible policy before
+	// dropping any state, including the already populated expiry index.
+	for _, option := range []struct{ enable, drop string }{
+		{"--txindex", "--droptxindex"},
+		{"--addrindex", "--dropaddrindex"},
+	} {
+		require.Equal(t, want.Snapshot, runMaintenanceNode(t, append(args, option.enable)))
+		bad := append(args, "--prune=1536", "--reindex-expiry")
+		require.ErrorContains(t, requireNodeStartupError(t, bad), option.drop)
+		checkStored()
+	}
 	for _, options := range [][]string{append(args, "--reindex-expiry"), args} {
 		got := runMaintenanceNode(t, options)
 		require.Equal(t, want.Snapshot, got)
-		func() {
-			db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), blockDbNetwork())
-			require.NoError(t, err)
-			defer func() { require.NoError(t, db.Close()) }()
-			idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
-			require.NoError(t, err)
-			audit, err := idx.AuditStats()
-			require.NoError(t, err)
-			require.Equal(t, want.Stats, *audit)
-			stats, err := idx.GetStats()
-			require.NoError(t, err)
-			require.Equal(t, audit, stats)
-			rows, err := idx.ReapPrefixCandidates(1000, 1000)
-			require.NoError(t, err)
-			require.Equal(t, want.Candidates, rows)
-		}()
+		checkStored()
 	}
+}
+
+// Failed startup must not advertise readiness or leave a database lock
+// behind. Stop the node as well if a regression lets it start.
+func requireNodeStartupError(t *testing.T, args []string) error {
+	t.Helper()
+	os.Args = args
+	ready := make(chan *server)
+	done := make(chan error, 1)
+	go func() { done <- btcdMain(ready) }()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		require.Nil(t, logRotator)
+		return err
+	case s := <-ready:
+		_ = s.Stop()
+		t.Fatalf("unexpected node startup, stopped with %v", <-done)
+	case <-time.After(15 * time.Second):
+		t.Fatal("waiting for failed node startup")
+	}
+	return nil
+}
+
+// Start with a closed, indexed OBTC store. Verify that recovery never
+// resets it when a restore is incomplete, including a missing prefix
+// that looks like a pruned database.
+func TestNodeMainDatabaseRestore(t *testing.T) {
+	for _, part := range []string{"block", "metadata", "prefix", "short tail", "extra tail"} {
+		t.Run(part, func(t *testing.T) {
+			args := append(nodeMainArgs(t), "--expiryindex", "--txindex", "--addrindex")
+			want := runMaintenanceNode(t, args)
+			dir := blockDbPath(cfg.DbType)
+			file := filepath.Join(dir, "000000000.fdb")
+			data, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.NotEmpty(t, data)
+			target := file
+			if part == "metadata" {
+				target = filepath.Join(dir, "metadata")
+			}
+			saved := target + ".saved"
+			require.NoError(t, os.Rename(target, saved))
+			switch part {
+			case "short tail":
+				require.NoError(t, os.WriteFile(file, data[:len(data)-1], 0600))
+			case "extra tail":
+				require.NoError(t, os.WriteFile(file, append(data, 0), 0600))
+			case "prefix":
+				next := filepath.Join(dir, "000000001.fdb")
+				require.NoError(t, os.WriteFile(next, data, 0600))
+			}
+			if part != "extra tail" {
+				var dbErr database.Error
+				err := requireNodeStartupError(t, append(args, "--reindex-expiry"))
+				require.ErrorAs(t, err, &dbErr)
+				require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+				switch part {
+				case "prefix":
+					next := filepath.Join(dir, "000000001.fdb")
+					restored, err := os.ReadFile(next)
+					require.NoError(t, err)
+					require.Equal(t, data, restored)
+					require.NoFileExists(t, file)
+					require.NoError(t, os.Rename(next, next+".saved"))
+				case "short tail":
+					short, err := os.ReadFile(file)
+					require.NoError(t, err)
+					require.Equal(t, data[:len(data)-1], short)
+					require.NoError(t, os.Rename(file, file+".short"))
+				case "metadata":
+					require.NoDirExists(t, target)
+				default:
+					require.NoFileExists(t, target)
+				}
+				require.NoError(t, os.Rename(saved, target))
+			}
+			require.Equal(t, want, runMaintenanceNode(t, args))
+			restored, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Equal(t, data, restored)
+		})
+	}
+}
+
+func TestNodeMainBlockFileFlushFailure(t *testing.T) {
+	block := btcutil.NewBlock(generatePeerBlock(t))
+	args := append(nodeMainArgs(t), "--expiryindex")
+	genesis := runMaintenanceNode(t, args)
+	file := filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb")
+	original, err := os.ReadFile(file)
+	require.NoError(t, err)
+	var complete []byte
+	submit := func(shorten bool) error {
+		t.Helper()
+		os.Args = args
+		ready := make(chan *server)
+		done := make(chan error, 1)
+		go func() { done <- btcdMain(ready) }()
+		var node *server
+		select {
+		case node = <-ready:
+		case err := <-done:
+			t.Fatalf("exited before database handoff: %v", err)
+		case <-time.After(15 * time.Second):
+			t.Fatal("waiting for database handoff")
+		}
+		// Stop the worker and wait for database closure even if an
+		// assertion aborts the subtest before the explicit shutdown.
+		joined := false
+		defer func() {
+			if !joined {
+				_ = node.Stop()
+				<-done
+			}
+		}()
+		require.Equal(t, genesis.TipHash, node.chain.BestSnapshot().Hash)
+		orphan, err := node.syncManager.ProcessBlock(block, blockchain.BFNone)
+		require.NoError(t, err)
+		require.False(t, orphan)
+		require.Equal(t, *block.Hash(), node.chain.BestSnapshot().Hash)
+		if shorten {
+			complete, err = os.ReadFile(file)
+			require.NoError(t, err)
+			require.Greater(t, len(complete), len(original))
+			require.NoError(t, os.Truncate(file, int64(len(complete)-1)))
+		}
+		_ = node.Stop()
+		select {
+		case err := <-done:
+			joined = true
+			require.Nil(t, logRotator)
+			return err
+		case <-time.After(15 * time.Second):
+			joined = true
+			t.Fatal("waiting for database close")
+		}
+		return nil
+	}
+	err = submit(true)
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, "close block database")
+	require.NoError(t, os.WriteFile(file, complete, 0600))
+	// The failed flush must leave metadata at the previous checkpoint.
+	// Reopen reconciles its tail and the same valid block can be resubmitted.
+	require.NoError(t, submit(false))
+	tip := runMaintenanceNode(t, args)
+	require.Equal(t, *block.Hash(), tip.TipHash)
+	got, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.Equal(t, complete, got)
 }

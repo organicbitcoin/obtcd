@@ -39,6 +39,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/errutil"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/mining"
 	"github.com/btcsuite/btcd/mining/cpuminer"
@@ -329,6 +330,38 @@ func internalRPCError(errStr, context string) *btcjson.RPCError {
 	}
 	rpcsLog.Error(logStr)
 	return btcjson.NewRPCError(btcjson.ErrRPCInternal.Code, errStr)
+}
+
+// rpcBlockMissing identifies a missing record through ordinary wrappers.
+// A joined read or cleanup failure is not a definitive lookup result.
+func rpcBlockMissing(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch e := err.(type) {
+		case database.Error:
+			return e.ErrorCode == database.ErrBlockNotFound && e.Err == nil
+		case *database.Error:
+			return e != nil && e.ErrorCode == database.ErrBlockNotFound && e.Err == nil
+		}
+	}
+	return false
+}
+
+func rpcDatabaseError(err error, context string) *btcjson.RPCError {
+	rpcsLog.Errorf("%s: %v", context, err)
+	return btcjson.NewRPCError(btcjson.ErrRPCDatabase, context)
+}
+
+// A local failure takes precedence over a rule result from the same
+// operation. Only a completed rule check may return a rejection verdict.
+func rpcSubmissionError(err error, context string, rule any) *btcjson.RPCError {
+	if database.IsStorageError(err) {
+		return rpcDatabaseError(err, context)
+	}
+	if errutil.SingleCause(err) && errors.As(err, rule) {
+		return nil
+	}
+	rpcsLog.Errorf("%s: %v", context, err)
+	return btcjson.NewRPCError(btcjson.ErrRPCVerify, context)
 }
 
 // rpcDecodeHexError is a convenience function for returning a nicely formatted
@@ -1145,10 +1178,10 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		return nil
 	})
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCBlockNotFound,
-			Message: "Block not found",
+		if rpcBlockMissing(err) {
+			return nil, btcjson.NewRPCError(btcjson.ErrRPCBlockNotFound, "Block not found")
 		}
+		return nil, rpcDatabaseError(err, "Could not read block")
 	}
 	if raw {
 		return serialized, nil
@@ -2686,11 +2719,9 @@ func fetchRPCTransaction(s *rpcServer, hash *chainhash.Hash) (*btcutil.Tx, *chai
 	}
 	tx, block, err := s.cfg.TxIndex.FetchTransaction(hash)
 	if err != nil {
-		var dbErr database.Error
-		if errors.As(err, &dbErr) && dbErr.ErrorCode == database.ErrBlockNotFound {
-			return nil, nil, rpcNoTxInfoError(hash)
-		}
-		return nil, nil, internalRPCError(err.Error(), "Failed to retrieve indexed transaction")
+		// A missing index entry returns a nil transaction below. A
+		// missing block here means we could not read an indexed region.
+		return nil, nil, rpcDatabaseError(err, "Could not read indexed transaction")
 	}
 	if tx == nil {
 		return nil, nil, rpcNoTxInfoError(hash)
@@ -2811,7 +2842,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
 		entry, best, err := s.cfg.Chain.FetchUtxoEntryAtTip(out)
 		if err != nil {
-			return nil, rpcNoTxInfoError(txHash)
+			return nil, rpcDatabaseError(err, "Could not read transaction output")
 		}
 
 		// Spent or unknown outputs are represented as JSON null.
@@ -2866,6 +2897,21 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	return txOutReply, nil
 }
 
+// changeBranch serializes manual changes with mining tip reads. Unlike
+// submitblock, these commands update the chain outside the sync manager.
+func (s *rpcServer) changeBranch(hash *chainhash.Hash, apply func(*chainhash.Hash) error) error {
+	s.branchChange.Lock()
+	defer s.branchChange.Unlock()
+	if atomic.LoadInt32(&s.shutdown) != 0 {
+		return btcjson.NewRPCError(btcjson.ErrRPCVerify, "Cannot change branches during shutdown")
+	}
+	err := apply(hash)
+	if database.IsStorageError(err) {
+		return rpcDatabaseError(err, "Database failure during branch change")
+	}
+	return err
+}
+
 // handleInvalidateBlock implements the invalidateblock command.
 func handleInvalidateBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
 	c := cmd.(*btcjson.InvalidateBlockCmd)
@@ -2879,10 +2925,7 @@ func handleInvalidateBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
-	s.branchChange.Lock()
-	defer s.branchChange.Unlock()
-	err = s.cfg.Chain.InvalidateBlock(invalidateHash)
-	return nil, err
+	return nil, s.changeBranch(invalidateHash, s.cfg.Chain.InvalidateBlock)
 }
 
 // handleHelp implements the help command.
@@ -3135,10 +3178,7 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 		}
 	}
 
-	s.branchChange.Lock()
-	defer s.branchChange.Unlock()
-	err = s.cfg.Chain.ReconsiderBlock(reconsiderHash)
-	return nil, err
+	return nil, s.changeBranch(reconsiderHash, s.cfg.Chain.ReconsiderBlock)
 }
 
 // handleSearchRawTransactions implements the searchrawtransactions command.
@@ -3285,8 +3325,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 			return nil
 		})
 		if err != nil {
-			context := "Failed to load address index entries"
-			return nil, internalRPCError(err.Error(), context)
+			return nil, rpcDatabaseError(err, "Could not read address index entries")
 		}
 
 	}
@@ -3415,19 +3454,9 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	// Use 0 for the tag to represent local node.
 	acceptedTxs, err := s.cfg.TxMemPool.ProcessTransaction(tx, false, false, 0)
 	if err != nil {
-		// When the error is a rule error, it means the transaction was
-		// simply rejected as opposed to something actually going wrong,
-		// so log it as such. Otherwise, something really did go wrong,
-		// so log it as an actual error and return.
-		ruleErr, ok := err.(mempool.RuleError)
-		if !ok {
-			rpcsLog.Errorf("Failed to process transaction %v: %v",
-				tx.Hash(), err)
-
-			return nil, &btcjson.RPCError{
-				Code:    btcjson.ErrRPCTxError,
-				Message: "TX rejected: " + err.Error(),
-			}
+		var ruleErr mempool.RuleError
+		if failure := rpcSubmissionError(err, "Could not process submitted transaction", &ruleErr); failure != nil {
+			return nil, failure
 		}
 
 		rpcsLog.Debugf("Rejected transaction %v: %v", tx.Hash(), err)
@@ -3577,13 +3606,20 @@ func handleSignMessageWithPrivKey(s *rpcServer, cmd interface{}, closeChan <-cha
 	return base64.StdEncoding.EncodeToString(sig), nil
 }
 
-// handleStop implements the stop command.
-func handleStop(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
+const rpcStopReply = "btcd stopping."
+
+func (s *rpcServer) requestShutdown() {
 	select {
 	case s.requestProcessShutdown <- struct{}{}:
 	default:
 	}
-	return "btcd stopping.", nil
+}
+
+// handleStop implements the stop command over HTTP. The HTTP connection
+// already has a write grace period during shutdown.
+func handleStop(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
+	s.requestShutdown()
+	return rpcStopReply, nil
 }
 
 // handleSubmitBlock implements the submitblock command.
@@ -3612,7 +3648,11 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	// nodes.  This will in turn relay it to the network like normal.
 	isOrphan, err := s.cfg.SyncMgr.SubmitBlock(block, blockchain.BFNone)
 	if err != nil {
-		return fmt.Sprintf("rejected: %s", err.Error()), nil
+		var rule blockchain.RuleError
+		if failure := rpcSubmissionError(err, "Could not process submitted block", &rule); failure != nil {
+			return nil, failure
+		}
+		return fmt.Sprintf("rejected: %s", rule.Error()), nil
 	}
 	if isOrphan {
 		// The node accepted the submission into its orphan pool. Keep
@@ -3877,13 +3917,14 @@ func handleTestMempoolAccept(s *rpcServer, cmd interface{},
 		// Check the mempool acceptance.
 		result, err := s.cfg.TxMemPool.CheckMempoolAcceptance(tx)
 
-		// If an error is returned, this tx is not allow, hence we
-		// record the reason.
+		// Only return a per-transaction verdict if the check actually
+		// ran to completion. A failed view invalidates the batch.
 		if err != nil {
+			var rule mempool.RuleError
+			if failure := rpcSubmissionError(err, "Could not check mempool acceptance", &rule); failure != nil {
+				return nil, failure
+			}
 			item.Allowed = false
-
-			// TODO(yy): differentiate the errors and put package
-			// error in `PackageError` field.
 			item.RejectReason = err.Error()
 
 			results = append(results, item)
@@ -4171,6 +4212,8 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	}
 
 	return &btcjson.ListExpiringResult{
+		// The index checked this hash inside the read transaction above.
+		TipHash:       best.Hash.String(),
 		ExpiringUTXOs: results,
 		StartHeight:   startHeight,
 		EndHeight:     endHeight,
@@ -4540,6 +4583,11 @@ func (s *rpcServer) stopAccepting() error {
 	}
 	s.ntfnMgr.WaitForShutdown()
 	s.wg.Wait()
+	// Drain a branch change that began before shutdown. The sync
+	// manager can now write its final checkpoint without a later
+	// invalidateblock or reconsiderblock moving the chain underneath it.
+	s.branchChange.Lock()
+	s.branchChange.Unlock()
 	err = errors.Join(err, errors.Join(s.serveErrors...))
 	rpcsLog.Infof("RPC listeners stopped")
 	s.shutdownErr = err

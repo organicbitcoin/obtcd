@@ -176,11 +176,11 @@ func TestPruneRecoveryCommitFailure(t *testing.T) {
 	// deletion and an append to a new file.
 	fail := errors.New("injected block file open failure")
 	open := f.db.store.openWriteFileFunc
-	f.db.store.openWriteFileFunc = func(n uint32) (filer, error) {
+	f.db.store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
 		if n == recoveryBlocks {
 			return nil, fail
 		}
-		return open(n)
+		return open(n, minimum)
 	}
 	msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
 	msg.Header.Nonce = recoveryBlocks
@@ -414,4 +414,90 @@ func TestPruneRecoveryRolloverSyncFailure(t *testing.T) {
 	f.checkFiles(t, 0)
 	f.reopen(t)
 	f.checkCurrent(t, false)
+}
+
+func TestPruneChangedFileSet(t *testing.T) {
+	for _, mode := range []string{"prefix", "retained", "tail", "short", "all"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			first := uint32(0)
+			if mode == "retained" {
+				require.NoError(t, f.prune(nil))
+				f.reopen(t)
+				first = recoveryPruned
+			}
+			last := uint32(recoveryBlocks - 1)
+			lo, hi := first, first
+			if mode == "short" || mode == "tail" {
+				lo, hi = last, last
+			}
+			if mode == "all" {
+				hi = last
+			}
+			for i := lo; i <= hi; i++ {
+				file := blockFilePath(f.path, i)
+				require.NoError(t, os.Rename(file, file+".saved"))
+				if mode == "short" {
+					require.NoError(t, os.WriteFile(file, []byte("short"), 0600))
+				}
+			}
+			err := f.db.Update(func(tx database.Tx) error {
+				removed, err := tx.PruneBlocks(recoveryFileSize)
+				if err == nil {
+					return fmt.Errorf("accepted changed files, staged %d deletions", len(removed))
+				}
+				require.Empty(t, removed)
+				return err
+			})
+			require.True(t, database.IsCorruption(err), "%v", err)
+			for i := lo; i <= hi; i++ {
+				file := blockFilePath(f.path, i)
+				if mode == "short" {
+					require.NoError(t, os.Rename(file, file+".short"))
+				}
+				require.NoError(t, os.Rename(file+".saved", file))
+			}
+			f.checkCurrent(t, first > 0)
+			require.NoError(t, f.prune(nil))
+			f.reopen(t)
+			f.checkCurrent(t, true)
+		})
+	}
+}
+
+func TestPruneUncommittedTail(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	extra := blockFilePath(f.path, recoveryBlocks)
+	require.NoError(t, os.WriteFile(extra, []byte("partial"), 0600))
+	err := f.db.Update(func(tx database.Tx) error {
+		removed, err := tx.PruneBlocks(recoveryFileSize)
+		require.Empty(t, removed)
+		return err
+	})
+	requireRegionError(t, err, database.ErrDriverSpecific)
+	require.FileExists(t, extra)
+	f.checkFiles(t, 0)
+	f.reopen(t)
+	require.NoFileExists(t, extra)
+	f.checkCurrent(t, false)
+	require.NoError(t, f.prune(nil))
+	f.checkCurrent(t, true)
+}
+
+func TestPruneTransactionState(t *testing.T) {
+	db := cursorStore(t)
+	tx, err := db.Begin(false)
+	require.NoError(t, err)
+	_, err = tx.PruneBlocks(uint64(maxBlockFileSize))
+	requireRegionError(t, err, database.ErrTxNotWritable)
+	require.NoError(t, tx.Rollback())
+	_, err = tx.PruneBlocks(uint64(maxBlockFileSize))
+	requireRegionError(t, err, database.ErrTxClosed)
+	_, err = tx.BeenPruned()
+	requireRegionError(t, err, database.ErrTxClosed)
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		removed, err := tx.PruneBlocks(uint64(maxBlockFileSize))
+		require.Empty(t, removed)
+		return err
+	}))
 }

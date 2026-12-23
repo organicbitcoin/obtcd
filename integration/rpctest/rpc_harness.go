@@ -338,16 +338,18 @@ func (h *Harness) tearDown() error {
 	}
 
 	h.wallet.Stop()
-	if err := h.node.shutdown(); err != nil {
-		return err
+	stopErr := h.node.shutdown()
+	if stopErr != nil && h.node.cmd.ProcessState == nil {
+		// Keep an unreaped process registered for another attempt.
+		return stopErr
 	}
 
 	if err := os.RemoveAll(h.testNodeDir); err != nil {
-		return err
+		return errors.Join(stopErr, err)
 	}
 
 	delete(testInstances, h.testNodeDir)
-	return removeUnusedExecutable()
+	return errors.Join(stopErr, removeUnusedExecutable())
 }
 
 // TearDown stops the running rpc test instance. All created processes are

@@ -269,6 +269,9 @@ func (s *rpcDevnetDiagnosticsSource) LoadReapHistory(ctx context.Context, node d
 // Validate a single, unfiltered listexpiring page. Scan order uses the
 // displayed txid. The miner compares the hash bytes in wire order.
 func validateExpiryPage(result *btcjson.ListExpiringResult, start, end int32, limit int, tip diagnosticTip, ep *chaincfg.ExpiryParams) ([]blockchain.ReapPrefixCandidate, error) {
+	if result.TipHash != "" && result.TipHash != tip.hash {
+		return nil, fmt.Errorf("listexpiring page does not match the chain tip")
+	}
 	rows := result.ExpiringUTXOs
 	if ep.ListBatchLimit > 0 {
 		limit = min(limit, ep.ListBatchLimit)

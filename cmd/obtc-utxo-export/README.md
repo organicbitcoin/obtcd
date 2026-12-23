@@ -36,9 +36,23 @@ row count against that value only for a stable, complete scan. Use a
 separate output directory for each range at a given snapshot, since the
 filenames use the snapshot height and hash.
 
-The chain tip is checked before and after export. By default the command fails
-after writing the manifest if the tip changes during export. Use
-`--allow-moving-tip` only when deliberately collecting a moving-tip sample.
+The exporter checks the chain tip before and after scanning and compares
+each nonempty page's height with the starting tip. It also checks the
+index tip hash on every page, including empty pages, when the node reports
+it. In that case the manifest records `page_tip_hashes: true`. Older nodes
+omit this hash, so a temporary change at the same height may go undetected.
+The exporter rejects a mix of pages with and without tip hashes.
+
+The manifest records the first differing page as `first_changed_page`,
+starting at 1. If the tip changes,
+the command fails by default and preserves any existing snapshot or manifest
+for the starting tip. In a fresh directory it writes a diagnostic sample with
+`snapshot_stable` set to `false`. Use `--allow-moving-tip` only when deliberately
+collecting a moving-tip sample, including when replacing a previous export.
+
+The command prints the paths of completed files to standard output. If
+writing those paths fails, it exits with an error and leaves the files in
+place. Check the manifest or preview summary before reusing them.
 
 ## BTC ffldb Direct Export
 
@@ -162,5 +176,12 @@ same snapshot can be compared across repeated exports. `file_sha256` covers
 the gzip bytes. Gzip output omits the local path and timestamp. Each file
 is first written privately in its destination directory and renamed after
 a successful close. Check both the exit status and the manifest before
-using an export. Multiple output files are published individually. Review
-local paths in reports before sharing aggregate results.
+using an export. Run only one writer at a time in each output directory.
+The exporter stages the snapshot and manifest together and attempts to
+restore the prior snapshot if publishing the manifest fails. Each preview
+and its summary follow the same procedure independently. A preview failure
+leaves the completed snapshot in place. If restoration also fails, the
+error gives the location of the previous data. A crash can
+still interrupt the two renames. Verify the hashes before using either
+file after an interruption. Review local paths in reports before sharing
+aggregate results.

@@ -34,13 +34,45 @@ the new start height and `start_after` (`txid:vout`). Keep the end height
 and filter fixed. `total_results` counts this page's returned rows. The
 amount filter applies after scanning, so an empty `expiring_utxos` array
 can still have a continuation cursor. Stop when the cursor is absent.
-Restart a consistent report if its underlying tip changes. Listing order
+Each page includes `tip_hash`, the chain tip checked inside the index
+read transaction. Compare it to the expected block hash on every page,
+including empty pages, and restart the report if it changes. Older nodes
+omit the field. Comparing just the heights cannot detect a change of
+block at the same height. Listing order
 is not the canonical amount-ordered mining prefix.
 
 For a stale preview, refresh the chain and index tips before retrying.
 A planning estimate does not guarantee inclusion or exact serialized weight.
 See the [request types](../../btcjson/obtcextcmds.go),
 [response types](../../btcjson/obtcextresults.go) and [node handlers](../../rpcserver.go).
+
+## Reading storage and submission errors
+
+Check the JSON-RPC `error` field before interpreting `result`. If a read
+fails with code `-20`, check node logs and storage health. Repeat the
+query after recovery. Avoid caching the response as a missing record.
+
+| Method | Result when the read succeeds | Storage failure |
+|---|---|---|
+| `getblock` | A block, or error `-5` if its body is unavailable, including pruned history | A failed database read returns `-20` in all three verbosity modes. |
+| `gettxout` | Output details, or `null` for a spent or unknown output | A failed UTXO read returns `-20`. |
+| `getrawtransaction`, `searchrawtransactions` | Transaction data or the usual no-match response | An unreadable index or a missing block referenced by an index returns `-20`. |
+| `rescanblocks` | Matches for the requested blocks | Retry the full request after a failed read. The filter keeps its state from before the request. |
+
+For `submitblock`, `sendrawtransaction` and `testmempoolaccept`, code
+`-20` indicates a local storage failure. Other processing failures can
+return `-25`, including an interruption reported alongside a rule check.
+A failed acceptance check aborts the whole batch. A completed
+check can report individual rejections. After an interrupted submission,
+check the chain tip and mempool before deciding whether to resubmit.
+A parent can commit before processing a waiting child fails.
+
+For `invalidateblock` and `reconsiderblock`, a database error (`-20`)
+can leave a multi-block change partly complete. Check the tip after
+restoring storage, then repeat the command with the original block hash
+if the change is still needed. During shutdown the node finishes an
+active change before checkpointing. A command still waiting to begin
+returns `-25` if its connection remains open.
 
 ## Shared RPC reference
 
@@ -577,7 +609,8 @@ Example Return|`{`<br />&nbsp;&nbsp;`"bytes": 310768,`<br />&nbsp;&nbsp;`"size":
 |Method|submitblock|
 |Parameters|1. data (string, required) serialized, hex-encoded block<br />2. params (json object, optional, default=nil) this parameter is currently ignored|
 |Description|Attempts to submit a new serialized, hex-encoded block to the network.|
-|Returns (success)|Success: Nothing<br />Failure: `"rejected: reason"` (string)|
+|Returns|`null` when accepted for processing, including when queued for a missing parent. A rule rejection returns `"rejected: reason"` (string).|
+|Errors|See [storage and submission errors](#reading-storage-and-submission-errors) for local processing failures.|
 [Return to Overview](#MethodOverview)<br />
 
 ***
@@ -587,8 +620,14 @@ Example Return|`{`<br />&nbsp;&nbsp;`"bytes": 310768,`<br />&nbsp;&nbsp;`"size":
 |---|---|
 |Method|stop|
 |Parameters|None|
-|Description|Shutdown btcd.|
+|Description|Request a graceful shutdown. Wait for the process to exit successfully before reopening or copying its database.|
 |Returns|`"btcd stopping."` (string)|
+
+The reply acknowledges the request. The final database flush can still
+fail. On WebSocket connections the node allows up to two seconds for
+the reply or batch to be written. Shutdown proceeds even if the caller
+disconnects or the write times out.
+
 [Return to Overview](#MethodOverview)<br />
 
 ***

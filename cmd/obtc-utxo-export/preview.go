@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"slices"
@@ -20,7 +21,7 @@ import (
 
 // generatePreview reads each snapshot once. Both modes use the identity
 // and totals verified during that same pass.
-func generatePreview(cfg *config, params *chaincfg.Params, input string, manifest *exportManifest) error {
+func generatePreview(cfg *config, params *chaincfg.Params, input string, manifest *exportManifest, out io.Writer) error {
 	var (
 		rows     []utxoRow
 		snapshot *reapscan.Snapshot
@@ -81,7 +82,9 @@ func generatePreview(cfg *config, params *chaincfg.Params, input string, manifes
 	if err != nil {
 		return fmt.Errorf("write preview: %w", err)
 	}
-	fmt.Printf("%s=%s\npreview_summary=%s\n", label, records, summary)
+	if _, err := fmt.Fprintf(out, "%s=%s\npreview_summary=%s\n", label, records, summary); err != nil {
+		return fmt.Errorf("report preview paths: %w", err)
+	}
 	return nil
 }
 
@@ -99,12 +102,10 @@ func writePreviewFiles(rows []utxoRow, network string, params *chaincfg.Params,
 	if err != nil {
 		return err
 	}
-	if err := writer.Close(); err != nil {
-		return err
-	}
-	summary.DetailSHA256 = writer.SHA256()
-	summary.DetailFileSHA256 = writer.FileSHA256()
-	return reapscan.WriteJSON(summaryPath, summary)
+	return writer.publishWithReport(summaryPath, func() any {
+		summary.DetailSHA256, summary.DetailFileSHA256 = writer.SHA256(), writer.FileSHA256()
+		return summary
+	})
 }
 
 func previewParameters(p reap.REAPParams) reapPreviewParams {

@@ -5,11 +5,13 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/blockchain/expiryindex"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/mempool"
@@ -176,4 +178,55 @@ func TestNodeStartupRPCShutdown(t *testing.T) {
 	err = s.Stop()
 	require.ErrorIs(t, err, first)
 	require.ErrorIs(t, err, last)
+}
+
+type interruptedStartupDB struct {
+	database.DB
+	stop  chan struct{}
+	cause error
+}
+
+func (db interruptedStartupDB) View(func(database.Tx) error) error {
+	close(db.stop)
+	return db.cause
+}
+
+// A stop can race a real startup error. The process must still report
+// the failure, release the listeners and leave the DB available for retry.
+func TestNodeStartupInterruptResult(t *testing.T) {
+	failed := errors.New("startup read interrupted by I/O failure")
+	corrupt := database.Error{ErrorCode: database.ErrCorruption, Description: "missing block file"}
+	interrupted := expiryindex.ErrRebuildInterrupted
+	for _, tc := range []struct {
+		name        string
+		cause, want error
+	}{
+		{"clean", nil, nil},
+		{"wrapped", fmt.Errorf("catching up: %w", interrupted), nil},
+		{"read", failed, failed},
+		{"database", corrupt, corrupt},
+		{"read-and-stop", errors.Join(interrupted, failed), failed},
+		{"stop-and-close", fmt.Errorf("cleanup: %w", errors.Join(corrupt, interrupted)), corrupt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := startupDB(t)
+			cfg.Listeners = []string{startupAddress(t)}
+			stop := make(chan struct{})
+			wrapped := db
+			if tc.cause == nil {
+				close(stop)
+			} else {
+				wrapped = interruptedStartupDB{db, stop, tc.cause}
+			}
+			ready := make(chan *server, 1)
+			err := startNodeServer(wrapped, ready, stop)
+			require.ErrorIs(t, err, tc.want)
+			require.Empty(t, ready)
+			checkReleased(t, cfg.Listeners[0])
+			s, err := newServer(cfg.Listeners, nil, nil, db, activeNetParams.Params, nil)
+			require.NoError(t, err)
+			require.NoError(t, s.Stop())
+			s.WaitForShutdown()
+		})
+	}
 }

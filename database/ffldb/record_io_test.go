@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"syscall"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
@@ -40,8 +42,8 @@ func TestDiskFullRollback(t *testing.T) {
 			f.db.cache.maxSize = 0
 			store := f.db.store
 			open := store.openWriteFileFunc
-			store.openWriteFileFunc = func(n uint32) (filer, error) {
-				file, err := open(n)
+			store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
+				file, err := open(n, minimum)
 				if err != nil || n != recoveryBlocks {
 					return file, err
 				}
@@ -95,8 +97,8 @@ func TestFlatFileShortWrite(t *testing.T) {
 			f := newPruneRecoveryFixture(t)
 			store := f.db.store
 			open := store.openWriteFileFunc
-			store.openWriteFileFunc = func(n uint32) (filer, error) {
-				file, err := open(n)
+			store.openWriteFileFunc = func(n, minimum uint32) (filer, error) {
+				file, err := open(n, minimum)
 				if err != nil {
 					return nil, err
 				}
@@ -133,7 +135,7 @@ func TestFlatFileRollover(t *testing.T) {
 	for _, scenario := range []string{"last number", "close"} {
 		t.Run(scenario, func(t *testing.T) {
 			path := t.TempDir()
-			store, err := newBlockStore(path, chaincfg.ObtcRegTestParams.Net)
+			store, _, err := newBlockStore(path, chaincfg.ObtcRegTestParams.Net)
 			require.NoError(t, err)
 			wc := store.writeCursor
 			wc.curOffset = store.maxBlockFileSize
@@ -199,6 +201,294 @@ func TestFlatFileCloseErrors(t *testing.T) {
 			reopened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
 			require.NoError(t, err)
 			f.db = reopened.(*db)
+			f.checkCurrent(t, false)
+		})
+	}
+}
+
+func TestIndexedFileLoss(t *testing.T) {
+	for _, mode := range []string{"missing", "short", "temporary"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			path := blockFilePath(f.path, 2)
+			open := f.db.store.openFileFunc
+			temporary := errors.New("temporary read interruption")
+			if mode == "temporary" {
+				f.db.store.openFileFunc = func(n uint32) (*lockableFile, error) {
+					if n == 2 {
+						return nil, temporary
+					}
+					return open(n)
+				}
+			} else {
+				require.NoError(t, os.Rename(path, path+".saved"))
+				if mode == "short" {
+					require.NoError(t, os.WriteFile(path, []byte("short"), 0600))
+				}
+			}
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				hash := f.blocks[2].Hash()
+				hashes := []chainhash.Hash{*f.blocks[4].Hash(), *hash, *f.blocks[0].Hash()}
+				check := func(err error) {
+					t.Helper()
+					if mode == "temporary" {
+						require.ErrorIs(t, err, temporary)
+						require.False(t, database.IsStorageUnavailable(err))
+						return
+					}
+					require.True(t, database.IsCorruption(err), "%v", err)
+					if mode == "missing" {
+						require.ErrorIs(t, err, os.ErrNotExist)
+					} else {
+						require.ErrorIs(t, err, io.EOF)
+					}
+				}
+				single, err := tx.FetchBlock(hash)
+				check(err)
+				require.Nil(t, single)
+				batch, err := tx.FetchBlocks(hashes)
+				check(err)
+				require.Nil(t, batch)
+				single, err = tx.FetchBlockHeader(hash)
+				check(err)
+				require.Nil(t, single)
+				batch, err = tx.FetchBlockHeaders(hashes)
+				check(err)
+				require.Nil(t, batch)
+				return nil
+			}))
+			f.db.store.openFileFunc = open
+			if mode != "temporary" {
+				require.NoError(t, f.db.Close())
+				f.db = nil
+				if mode == "short" {
+					require.NoError(t, os.Rename(path, path+".short"))
+				}
+				require.NoError(t, os.Rename(path+".saved", path))
+				opened, err := database.Open(dbType, f.path, chaincfg.ObtcRegTestParams.Net)
+				require.NoError(t, err)
+				f.db = opened.(*db)
+			}
+			f.checkCurrent(t, false)
+		})
+	}
+}
+
+type recordReadResult struct {
+	filer
+	short bool
+	err   error
+}
+
+func (f recordReadResult) ReadAt(buf []byte, off int64) (int, error) {
+	if f.short {
+		buf = buf[:len(buf)-1]
+	}
+	n, err := f.filer.ReadAt(buf, off)
+	if err != nil {
+		return n, err
+	}
+	return n, f.err
+}
+
+func TestFlatFileReaderBoundary(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	block := f.blocks[recoveryBlocks-1]
+	wc := f.db.store.writeCursor
+	file, err := f.db.store.openWriteFileFunc(wc.curFileNum, wc.curOffset)
+	require.NoError(t, err)
+	wc.curFile.file = file
+	raw, err := block.Bytes()
+	require.NoError(t, err)
+	temporary := errors.New("temporary read failure")
+	for _, tc := range []struct {
+		name          string
+		short         bool
+		readErr, want error
+	}{
+		{"complete-with-EOF", false, io.EOF, nil},
+		{"incomplete", true, nil, io.ErrUnexpectedEOF},
+		{"incomplete-with-EOF", true, io.EOF, io.EOF},
+		{"other-error", false, temporary, temporary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wc.curFile.file = recordReadResult{file, tc.short, tc.readErr}
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				blockData, err := tx.FetchBlock(block.Hash())
+				require.ErrorIs(t, err, tc.want)
+				header, err := tx.FetchBlockHeader(block.Hash())
+				require.ErrorIs(t, err, tc.want)
+				if tc.want == nil {
+					require.Equal(t, raw, blockData)
+					require.Equal(t, raw[:blockHdrSize], header)
+				} else {
+					require.Nil(t, blockData)
+					require.Nil(t, header)
+					require.Equal(t, tc.short, database.IsCorruption(err))
+				}
+				return nil
+			}))
+		})
+	}
+	wc.curFile.file = file
+	f.checkCurrent(t, false)
+}
+
+func TestFlatFileFirstAppend(t *testing.T) {
+	for _, mode := range []string{"missing", "short", "missing-rollover", "short-rollover"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			file := blockFilePath(f.path, recoveryBlocks-1)
+			require.NoError(t, os.Rename(file, file+".saved"))
+			short := mode == "short" || mode == "short-rollover"
+			if short {
+				require.NoError(t, os.WriteFile(file, []byte("short"), 0600))
+			}
+			if mode == "missing" || mode == "short" {
+				f.db.store.maxBlockFileSize = maxBlockFileSize
+			}
+			msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+			msg.Header.Nonce = recoveryBlocks
+			extra := btcutil.NewBlock(msg)
+			write := func(tx database.Tx) error {
+				if err := tx.Metadata().Put([]byte("checkpoint"), []byte("next")); err != nil {
+					return err
+				}
+				return tx.StoreBlock(extra)
+			}
+			err := f.db.Update(write)
+			require.True(t, database.IsCorruption(err), "accepted append at lost cursor: %v", err)
+			require.NoFileExists(t, blockFilePath(f.path, recoveryBlocks))
+			if short {
+				contents, err := os.ReadFile(file)
+				require.NoError(t, err)
+				require.Equal(t, []byte("short"), contents)
+				require.NoError(t, os.Rename(file, file+".short"))
+			} else {
+				require.NoFileExists(t, file)
+			}
+			require.NoError(t, os.Rename(file+".saved", file))
+			f.checkCurrent(t, false)
+			require.NoError(t, f.db.Update(write))
+			f.reopen(t)
+			require.NoError(t, f.db.View(func(tx database.Tx) error {
+				require.Equal(t, []byte("next"), tx.Metadata().Get([]byte("checkpoint")))
+				for _, b := range []*btcutil.Block{f.blocks[recoveryBlocks-1], extra} {
+					want, err := b.Bytes()
+					require.NoError(t, err)
+					got, err := tx.FetchBlock(b.Hash())
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestFlatFileActiveWriter(t *testing.T) {
+	for _, mode := range []string{"append", "rollover", "flush", "replace"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			f.db.store.maxBlockFileSize = maxBlockFileSize
+			insert := func(n uint32) error {
+				msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+				msg.Header.Nonce = n
+				return f.db.Update(func(tx database.Tx) error { return tx.StoreBlock(btcutil.NewBlock(msg)) })
+			}
+			require.NoError(t, insert(recoveryBlocks))
+			wc := f.db.store.writeCursor
+			require.NotNil(t, wc.curFile.file)
+			fileNum, end := wc.curFileNum, wc.curOffset
+			file := blockFilePath(f.path, fileNum)
+			old, err := os.ReadFile(file)
+			require.NoError(t, err)
+			require.Len(t, old, int(end))
+			if mode == "rollover" {
+				f.db.store.maxBlockFileSize = end
+			}
+			active := wc.curFile.file
+			if mode == "replace" {
+				// Model an open handle to an older copy without relying
+				// on whether the host permits renaming an open file.
+				other, err := os.Create(file + ".saved")
+				require.NoError(t, err)
+				_, err = other.Write(old)
+				require.NoError(t, err)
+				wc.curFile.file = other
+			} else {
+				require.NoError(t, os.Truncate(file, int64(end)-1))
+			}
+			if mode == "flush" {
+				err = f.db.cache.flush()
+			} else {
+				err = insert(recoveryBlocks + 1)
+			}
+			if mode == "replace" {
+				require.NoError(t, wc.curFile.file.Close())
+				wc.curFile.file = active
+			} else {
+				require.NoError(t, os.WriteFile(file, old, 0600))
+			}
+			require.True(t, database.IsCorruption(err), "accepted changed active file: %v", err)
+			require.Equal(t, fileNum, wc.curFileNum)
+			require.Equal(t, end, wc.curOffset)
+			require.NoFileExists(t, blockFilePath(f.path, fileNum+1))
+			require.NoError(t, insert(recoveryBlocks+1))
+			f.reopen(t)
+			f.checkCurrent(t, false)
+			for _, n := range []uint32{recoveryBlocks, recoveryBlocks + 1} {
+				msg := chaincfg.ObtcRegTestParams.GenesisBlock.Copy()
+				msg.Header.Nonce = n
+				b := btcutil.NewBlock(msg)
+				want, err := b.Bytes()
+				require.NoError(t, err)
+				require.NoError(t, f.db.View(func(tx database.Tx) error {
+					got, err := tx.FetchBlock(b.Hash())
+					require.NoError(t, err)
+					require.Equal(t, want, got)
+					return nil
+				}))
+			}
+		})
+	}
+}
+
+// A failed write may leave fewer bytes than the logical write cursor.
+// Losing uncommitted bytes is harmless. Truncate must never extend an
+// already short committed prefix and make later recovery appear safe.
+func TestFlatFileRollbackPrefix(t *testing.T) {
+	for _, delta := range []int64{-1, 0, 1} {
+		t.Run(fmt.Sprintf("offset%+d", delta), func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			store := f.db.store
+			store.maxBlockFileSize = maxBlockFileSize
+			wc := store.writeCursor
+			n, start := wc.curFileNum, wc.curOffset
+			path := blockFilePath(f.path, n)
+			saved, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Len(t, saved, int(start))
+			raw, err := f.blocks[0].Bytes()
+			require.NoError(t, err)
+			_, err = store.writeBlock(raw)
+			require.NoError(t, err)
+			require.Greater(t, wc.curOffset, start)
+			require.NoError(t, os.Truncate(path, int64(start)+delta))
+			rollbackErr := store.handleRollback(n, start)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			if delta < 0 {
+				require.NoError(t, os.WriteFile(path, saved, 0600))
+				require.True(t, database.IsCorruption(rollbackErr), "rollback returned %v", rollbackErr)
+				require.Equal(t, saved[:start-1], data)
+			} else {
+				require.NoError(t, rollbackErr)
+				require.Equal(t, saved, data)
+			}
+			require.Equal(t, start, wc.curOffset)
+			require.Equal(t, n, wc.curFileNum)
+			f.reopen(t)
 			f.checkCurrent(t, false)
 		})
 	}
