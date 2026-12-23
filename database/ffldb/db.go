@@ -1084,7 +1084,7 @@ func (b *bucket) Delete(key []byte) error {
 // pendingBlock houses a block that will be written to disk when the database
 // transaction is committed.
 type pendingBlock struct {
-	hash  *chainhash.Hash
+	hash  chainhash.Hash
 	bytes []byte
 }
 
@@ -1374,9 +1374,11 @@ func (tx *transaction) StoreBlock(block *btcutil.Block) error {
 		tx.pendingBlocks = make(map[chainhash.Hash]int)
 	}
 	tx.pendingBlocks[*blockHash] = len(tx.pendingBlockData)
+	// NewBlockFromBytes can borrow a reusable input buffer. Own both
+	// the index key and the serialized record until commit or rollback.
 	tx.pendingBlockData = append(tx.pendingBlockData, pendingBlock{
-		hash:  blockHash,
-		bytes: blockBytes,
+		hash:  *blockHash,
+		bytes: bytes.Clone(blockBytes),
 	})
 	log.Tracef("Added block %s to pending blocks", blockHash)
 
@@ -1891,10 +1893,7 @@ func (tx *transaction) writePendingAndCommit() error {
 			return rollback(err)
 		}
 
-		// Add a record in the block index for the block.  The record
-		// includes the location information needed to locate the block
-		// on the filesystem as well as the block header since they are
-		// so commonly needed.
+		// Record the file location under the hash captured by StoreBlock.
 		blockRow := serializeBlockLoc(location)
 		err = tx.blockIdxBucket.Put(blockData.hash[:], blockRow)
 		if err != nil {
