@@ -1452,8 +1452,7 @@ func matchesBlockHeader(hash *chainhash.Hash, data []byte) bool {
 }
 
 // A location can refer to an intact record for a different block after
-// an incomplete restore. Verify the header against the requested key
-// whenever the read already includes it. No extra file read is needed.
+// an incomplete restore. Check the header against the requested key.
 func checkBlockIdentity(hash *chainhash.Hash, data []byte) error {
 	if !matchesBlockHeader(hash, data) {
 		return makeDbErr(database.ErrCorruption,
@@ -1479,18 +1478,11 @@ func checkBlockIdentity(hash *chainhash.Hash, data []byte) error {
 //
 // This function is part of the database.Tx interface implementation.
 func (tx *transaction) FetchBlockHeader(hash *chainhash.Hash) ([]byte, error) {
-	header, err := tx.FetchBlockRegion(&database.BlockRegion{
+	return tx.FetchBlockRegion(&database.BlockRegion{
 		Hash:   hash,
 		Offset: 0,
 		Len:    blockHdrSize,
 	})
-	if err != nil {
-		return nil, err
-	}
-	if err := checkBlockIdentity(hash, header); err != nil {
-		return nil, err
-	}
-	return header, nil
 }
 
 // FetchBlockHeaders returns the raw serialized bytes for the block headers
@@ -1515,16 +1507,7 @@ func (tx *transaction) FetchBlockHeaders(hashes []chainhash.Hash) ([][]byte, err
 		regions[i].Offset = 0
 		regions[i].Len = blockHdrSize
 	}
-	headers, err := tx.FetchBlockRegions(regions)
-	if err != nil {
-		return nil, err
-	}
-	for i := range headers {
-		if err := checkBlockIdentity(&hashes[i], headers[i]); err != nil {
-			return nil, err
-		}
-	}
-	return headers, nil
+	return tx.FetchBlockRegions(regions)
 }
 
 // FetchBlock returns the raw serialized bytes for the block identified by the
@@ -1712,14 +1695,7 @@ func (tx *transaction) FetchBlockRegion(region *database.BlockRegion) ([]byte, e
 		return nil, err
 	}
 
-	// Read the region from the appropriate disk block file.
-	regionBytes, err := tx.db.store.readBlockRegion(location, region.Offset,
-		region.Len)
-	if err != nil {
-		return nil, err
-	}
-
-	return regionBytes, nil
+	return tx.db.store.readCheckedRegion(location, region)
 }
 
 // FetchBlockRegions returns the raw serialized bytes for the given block
@@ -1803,18 +1779,25 @@ func (tx *transaction) FetchBlockRegions(regions []database.BlockRegion) ([][]by
 	}
 	sort.Sort(bulkFetchDataSorter(fetchList))
 
-	// Read all of the regions in the fetch list and set the results.
+	// The sorted batch can reuse the previous identity check for other
+	// regions of that block. Different hashes can share a location after
+	// a partial restore, so the file offset alone is insufficient.
 	for i := range fetchList {
 		fetchData := &fetchList[i]
 		ri := fetchData.replyIndex
 		region := &regions[ri]
 		location := fetchData.blockLocation
-		regionBytes, err := tx.db.store.readBlockRegion(*location,
-			region.Offset, region.Len)
+		var err error
+		if i > 0 && *fetchList[i-1].blockLocation == *location &&
+			*regions[fetchList[i-1].replyIndex].Hash == *region.Hash {
+			blockRegions[ri], err = tx.db.store.readBlockRegion(*location,
+				region.Offset, region.Len)
+		} else {
+			blockRegions[ri], err = tx.db.store.readCheckedRegion(*location, region)
+		}
 		if err != nil {
 			return nil, err
 		}
-		blockRegions[ri] = regionBytes
 	}
 
 	return blockRegions, nil
