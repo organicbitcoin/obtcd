@@ -408,6 +408,24 @@ class GoTestReport(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("Missing required tests TestB", run.stdout)
 
+    def test_overlapping_starts_cannot_hide_a_missing_result(self):
+        events = [
+            self.event("start"), self.event("run", "TestA"),
+            self.event("run", "TestA/long"), self.event("pass", "TestA/long"),
+            self.event("pass", "TestA"), self.event("pass"),
+        ]
+        for i in range(3):
+            with self.subTest(start=events[i]):
+                run, _ = self.invoke(events[:i+1] + events[i:])
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("Repeated start", run.stdout)
+        # A parallel test can pause and continue without starting twice.
+        parallel = events[:3] + [
+            self.event("pause", "TestA/long"), self.event("cont", "TestA/long"),
+        ] + events[3:]
+        run, _ = self.invoke(parallel)
+        self.assertEqual(run.returncode, 0, run.stdout)
+
     def test_running_tests_with_the_same_name_in_two_packages(self):
         events = []
         for action, name in (("start", None), ("run", "TestA"),

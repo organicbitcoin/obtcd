@@ -130,6 +130,12 @@ def main():
         package = event.get("Package")
         key = (module or ".", package, name)
         if action in ("start", "run"):
+            # A second start before the first result must not collapse
+            # into one successful run in the set below.
+            if key in running:
+                print("Repeated start for", package, name or "(package)",
+                      "in module", key[0], file=sys.stderr)
+                failed += 1
             running.add(key)
         elif action in ("pass", "fail", "skip"):
             running.discard(key)
