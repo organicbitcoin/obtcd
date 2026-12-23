@@ -898,7 +898,7 @@ func (sm *SyncManager) handleTxMsg(tmsg *txMsg) {
 
 	if err != nil {
 		var rule mempool.RuleError
-		if !errors.As(err, &rule) {
+		if database.IsStorageError(err) || !errors.As(err, &rule) {
 			// Retry only a transaction we explicitly requested. There
 			// may be no second announcement after a local read failure.
 			log.Errorf("Failed to process transaction %v: %v",

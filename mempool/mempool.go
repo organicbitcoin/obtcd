@@ -1073,7 +1073,10 @@ func (mp *TxPool) processOrphans(acceptedTx *btcutil.Tx) []*TxDesc {
 					// A rule rejection invalidates the branch. A local
 					// read failure only needs this transaction to be
 					// delivered again. Keep its descendants queued.
+					// A joined storage error also needs reporting even
+					// when another cause carries a rejection code.
 					_, rejected := extractRejectCode(err)
+					rejected = rejected && !database.IsStorageError(err)
 					if !rejected {
 						mp.recordOrphanFailure(*tx.Hash(), err)
 					}

@@ -18,18 +18,25 @@ import (
 )
 
 func TestTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"temporary", "corruption", "requested", "alternate", "headers"} {
+	for _, mode := range []string{"temporary", "corruption", "requested", "alternate", "headers", "combined", "combined fatal"} {
 		t.Run(mode, func(t *testing.T) {
 			params := &chaincfg.ObtcRegTestParams
-			requested := mode == "requested" || mode == "alternate" || mode == "headers"
+			requested := mode == "requested" || mode == "alternate" || mode == "headers" || mode == "combined"
 			if requested {
 				params = currentSyncParams()
 			}
 			funding := reorgSpend(wire.OutPoint{Index: 1}, 50000)
 			tx := reorgSpend(wire.OutPoint{Hash: *funding.Hash()}, 40000)
 			failure := errors.New("temporary UTXO read failure")
-			if mode == "corruption" {
+			terminal := mode == "corruption" || mode == "combined fatal"
+			if terminal {
 				failure = database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable UTXO"}
+			}
+			if mode == "combined" || mode == "combined fatal" {
+				if !terminal {
+					failure = database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary UTXO failure"}
+				}
+				failure = errors.Join(mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}}, failure)
 			}
 			unavailable := true
 			pool := mempool.New(&mempool.Config{
@@ -117,7 +124,7 @@ func TestTransactionStorageFailure(t *testing.T) {
 			}
 			submit()
 			require.False(t, pool.HaveTransaction(tx.Hash()))
-			if mode == "corruption" {
+			if terminal {
 				select {
 				case <-sm.StorageFailed():
 				case <-time.After(5 * time.Second):
@@ -136,7 +143,7 @@ func TestTransactionStorageFailure(t *testing.T) {
 }
 
 func TestOrphanTransactionStorageFailure(t *testing.T) {
-	for _, mode := range []string{"parent", "local", "confirmed", "already-arrived", "source-left", "fatal"} {
+	for _, mode := range []string{"parent", "local", "confirmed", "already-arrived", "source-left", "fatal", "combined", "combined fatal"} {
 		t.Run(mode, func(t *testing.T) {
 			sm, _ := inventoryLookupManager(t)
 			p, received := observeSyncPeer(t, sm.chainParams, 0, syncServices)
@@ -181,6 +188,10 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 				require.True(t, pool.IsOrphanInPool(tx.Hash()))
 			}
 			failure = errors.New("temporary child view failure")
+			if mode == "combined" {
+				failure = errors.Join(blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut},
+					database.Error{ErrorCode: database.ErrDriverSpecific, Description: "temporary child view failure"})
+			}
 			switch mode {
 			case "confirmed":
 				confirmed = true
@@ -192,9 +203,12 @@ func TestOrphanTransactionStorageFailure(t *testing.T) {
 				accepted, err := pool.ProcessTransaction(parent, false, false, 0)
 				require.NoError(t, err)
 				require.Len(t, accepted, 1)
-			case "fatal":
+			case "fatal", "combined fatal":
 				cause := database.Error{ErrorCode: database.ErrCorruption, Description: "unreadable child UTXO"}
 				failure = cause
+				if mode == "combined fatal" {
+					failure = errors.Join(cause, blockchain.RuleError{ErrorCode: blockchain.ErrMissingTxOut})
+				}
 				sm.Start()
 				done := make(chan struct{}, 1)
 				sm.QueueTx(parent, p, done)
