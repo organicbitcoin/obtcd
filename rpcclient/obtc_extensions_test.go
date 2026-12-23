@@ -166,3 +166,50 @@ func TestExpiringPageIntegrity(t *testing.T) {
 		require.Nil(t, got)
 	}
 }
+
+func TestExpiringPageHeight(t *testing.T) {
+	id := strings.Repeat("01", 32)
+	for _, tc := range []struct {
+		name      string
+		offset    int64
+		created   uint64
+		mixed     bool
+		wantError bool
+	}{
+		{"genesis", 7, 0, false, false},
+		{"created at tip", 5, 2, false, false},
+		{"expired", -1, 3, false, false},
+		{"maximum height", 7 - math.MaxInt32, 0, false, false},
+		{"before genesis", 8, 0, false, true},
+		{"beyond last height", 6 - math.MaxInt32, 0, false, true},
+		{"offset underflow", math.MinInt64, 0, false, true},
+		{"offset overflow", math.MaxInt64, 0, false, true},
+		{"created in future", 5, 3, false, true},
+		{"different rows", 5, 1, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []btcjson.ExpiringUTXOResult{
+				{TxID: id, ExpiryHeight: 7, CreateHeight: tc.created, BlocksToExpiry: tc.offset},
+			}
+			if !tc.wantError || tc.mixed {
+				row := rows[0]
+				row.Vout++
+				row.ExpiryHeight++
+				if !tc.mixed {
+					row.BlocksToExpiry++
+				}
+				rows = append(rows, row)
+			}
+			page := btcjson.ListExpiringResult{StartHeight: 7, EndHeight: 8,
+				ExpiringUTXOs: rows, TotalResults: len(rows)}
+			got, err := FutureListExpiringResult(snapshotResult(replyJSON(t, page))).Receive()
+			if tc.wantError {
+				require.Error(t, err)
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, &page, got)
+			}
+		})
+	}
+}

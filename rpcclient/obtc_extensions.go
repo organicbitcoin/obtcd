@@ -7,6 +7,7 @@ package rpcclient
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -73,6 +74,7 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 		return nil, errors.New("incomplete or inconsistent expiry page")
 	}
 	last := uint64(*page.Start)
+	var pageHeight int64
 	rows := make([]btcjson.ExpiringUTXOResult, len(page.Outputs))
 	for i, row := range page.Outputs {
 		if _, err := decodeChainHash(row.TxID); err != nil {
@@ -84,6 +86,16 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 			return nil, fmt.Errorf("incomplete or inconsistent expiry output %d", i)
 		}
 		last = *row.Expiry
+		// All rows on one page come from the same index read. Check the
+		// offset before subtracting it, including already expired outputs.
+		if *row.Remaining > int64(last) || *row.Remaining < int64(last)-math.MaxInt32 {
+			return nil, fmt.Errorf("invalid blocks to expiry for output %d", i)
+		}
+		height := int64(last) - *row.Remaining
+		if *row.Created > uint64(height) || (i != 0 && height != pageHeight) {
+			return nil, fmt.Errorf("inconsistent expiry page height at output %d", i)
+		}
+		pageHeight = height
 		rows[i] = btcjson.ExpiringUTXOResult{
 			TxID: row.TxID, Vout: *row.Vout, ExpiryHeight: *row.Expiry, CreateHeight: *row.Created,
 			BlocksToExpiry: *row.Remaining, AmountSat: *row.Amount,
