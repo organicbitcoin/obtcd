@@ -157,10 +157,19 @@ subprocess also exits with an unflushed block at height 145. Its parent
 reopens the database, replays that block and verifies the recovered state
 after a clean restart. The checkpoint tests start with a committed tip
 two blocks ahead of the UTXO set and repeat recovery with a 146-block
-gap and an explicit expiry index rebuild. Branch tests interrupt a
+gap and an explicit expiry index rebuild. Removing a spend journal or
+substituting a checkpoint from a later height must stop recovery before
+the node advances the affected checkpoint or resets a working index.
+The tests restore the missing data and repeat normal startup.
+
+Branch tests interrupt a
 two-block detach or reattach, restart the node and repeat the original
 operation. They check retained block data, UTXOs, the expiry index and
-the optional transaction, address and compact filter indexes. A pruned
+the optional transaction, address and compact filter indexes. They also
+switch branches with just the transaction index enabled, then bring the
+address and filter indexes back online. Resume checks cover the position
+of each indexed transaction, the newest address rows and the reconstructed
+compact filter at the respective resume points. A pruned
 fixture removes old block files before rebuilding the expiry index.
 The tests cover interrupted compact filter removal with and without
 the history needed for a rebuild. They also verify that a missing fork

@@ -55,6 +55,11 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestPruneInfoTipMappings --require TestChainInfoWaitingForWriter \
         --require TestAddBlockCLISmoke --require TestImportResume --require TestFindCheckpointCandidates \
         --require TestImportDetachedRecord --require TestImportResumesStoredBlock --require TestImportCompletionWaitsForFlush \
+        --require TestBlockRegionReadPlan --require TestTransactionResumeLocations --require TestAddressIndexResumePoint \
+        --require TestAddressTailSpansLevels --require TestIndexDisconnectLocations --require TestFilterResumeContents \
+        --require TestReindexSourceAtCommit --require TestNodeReindexOptionalStartupFailure \
+        --require TestTipSpendJournalRecovery --require TestNodeTipJournalRestart --require TestReplaySpendJournal \
+        --require TestRecoveryTipCoins --require TestCheckpointSameBlockSpends --require TestRecoveryCheckpointAnchor \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \
