@@ -7,8 +7,10 @@ package blockchain
 
 import (
 	"container/list"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -573,6 +575,8 @@ func (b *BlockChain) getReorganizeNodes(node *blockNode) (*list.List, *list.List
 	return detachNodes, attachNodes
 }
 
+var errPruneTip = errors.New("prune includes the new chain tip")
+
 // connectBlock handles connecting the passed node/block to the end of the main
 // (best) chain.
 //
@@ -642,15 +646,19 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 	// A prune may need to persist both the previously committed cache
 	// and this block's private view before dropping recovery data.
 	var flushed bool
-	err = b.db.Update(func(dbTx database.Tx) error {
-		// If the pruneTarget isn't 0, we should attempt to delete older blocks
-		// from the database.
-		if b.pruneTarget != 0 {
+	pruneTarget := b.pruneTarget
+	commit := func(dbTx database.Tx) error {
+		if pruneTarget != 0 {
 			// When the total block size is under the prune target, prune blocks is
 			// a no-op and the deleted hashes are nil.
-			deletedHashes, err := dbTx.PruneBlocks(b.pruneTarget)
+			deletedHashes, err := dbTx.PruneBlocks(pruneTarget)
 			if err != nil {
 				return err
+			}
+			// A stored candidate can predate newer side blocks. A
+			// successful activation needs a readable tip on restart.
+			if slices.Contains(deletedHashes, node.hash) {
+				return errPruneTip
 			}
 
 			// Only attempt to delete if we have any deleted blocks.
@@ -718,7 +726,14 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 		}
 
 		return nil
-	})
+	}
+	err = b.db.Update(commit)
+	if err == errPruneTip {
+		// The staged deletions rolled back before any index callback.
+		// Defer pruning until a later block, retaining all other errors.
+		pruneTarget = 0
+		err = b.db.Update(commit)
+	}
 	if err != nil {
 		return err
 	}

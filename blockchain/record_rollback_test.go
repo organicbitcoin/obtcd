@@ -358,3 +358,66 @@ func TestPruneRecordRollback(t *testing.T) {
 		})
 	}
 }
+
+// A stored candidate can reside in an older file than the most recent
+// side blocks. Making it the tip must not prune its own body.
+func TestPruneStoredTip(t *testing.T) {
+	const fileSize = 512
+	for _, mode := range []string{"reconsider", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			ffldb.TstRunWithMaxBlockFileSize(db.DB, fileSize, func() {
+				if mode == "retry" {
+					db.fail = "put " + string(chainStateKeyName)
+				}
+				_, _, err := chain.ProcessBlock(child, BFNone)
+				if mode == "retry" {
+					require.ErrorIs(t, err, errTestIndexAbort)
+					db.fail = ""
+				} else {
+					require.NoError(t, err)
+					require.NoError(t, chain.InvalidateBlock(child.Hash()))
+				}
+				// Store newer fork blocks at the same height as the
+				// active parent, forcing another file rollover.
+				for i := uint32(1); i <= 4; i++ {
+					msg := parent.MsgBlock().Copy()
+					msg.Header.Nonce += i
+					main, orphan, err := chain.ProcessBlock(btcutil.NewBlock(msg), BFNoPoWCheck)
+					require.NoError(t, err)
+					require.False(t, main || orphan)
+				}
+				chain.pruneTarget = fileSize
+				if mode == "retry" {
+					main, _, err := chain.ProcessBlock(child, BFNone)
+					require.NoError(t, err)
+					require.True(t, main)
+				} else {
+					require.NoError(t, chain.ReconsiderBlock(child.Hash()))
+				}
+			})
+			checkSpendRecords(t, chain, parent, child, true)
+			got, err := chain.BlockByHeight(child.Height())
+			require.NoError(t, err)
+			require.Equal(t, child.Hash(), got.Hash())
+			chain = restart()
+			checkSpendRecords(t, chain, parent, child, true)
+			// A fresh tip in the active file allows pruning to resume.
+			next, _, err := newBlock(chain, child, nil)
+			require.NoError(t, err)
+			ffldb.TstRunWithMaxBlockFileSize(db.DB, fileSize, func() {
+				chain.pruneTarget = fileSize
+				main, _, err := chain.ProcessBlock(next, BFNone)
+				require.NoError(t, err)
+				require.True(t, main)
+			})
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				have, err := tx.HasBlock(child.Hash())
+				require.False(t, have)
+				return err
+			}))
+			chain = restart()
+			require.Equal(t, *next.Hash(), chain.BestSnapshot().Hash)
+		})
+	}
+}
