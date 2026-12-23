@@ -1366,6 +1366,14 @@ func (tx *transaction) StoreBlock(block *btcutil.Block) error {
 		return makeDbErr(database.ErrDriverSpecific, str, err)
 	}
 
+	// A caller may have already reused the original read buffer before
+	// submitting this block. Reject the input before staging either key
+	// or bytes, so a corrected submission can use the same transaction.
+	if !matchesBlockHeader(blockHash, blockBytes) {
+		str := fmt.Sprintf("serialized header does not match block %s", blockHash)
+		return makeDbErr(database.ErrDriverSpecific, str, nil)
+	}
+
 	// Add the block to be stored to the list of pending blocks to store
 	// when the transaction is committed.  Also, add it to pending blocks
 	// map so it is easy to determine the block is pending based on the
@@ -1439,11 +1447,15 @@ func (tx *transaction) fetchBlockLocation(hash *chainhash.Hash) (blockLocation, 
 	return deserializeBlockLoc(row)
 }
 
+func matchesBlockHeader(hash *chainhash.Hash, data []byte) bool {
+	return len(data) >= blockHdrSize && chainhash.DoubleHashH(data[:blockHdrSize]) == *hash
+}
+
 // A location can refer to an intact record for a different block after
 // an incomplete restore. Verify the header against the requested key
 // whenever the read already includes it. No extra file read is needed.
 func checkBlockIdentity(hash *chainhash.Hash, data []byte) error {
-	if len(data) < blockHdrSize || chainhash.DoubleHashH(data[:blockHdrSize]) != *hash {
+	if !matchesBlockHeader(hash, data) {
 		return makeDbErr(database.ErrCorruption,
 			fmt.Sprintf("stored block header does not match block %s", hash), nil)
 	}

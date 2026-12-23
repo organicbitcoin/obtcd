@@ -73,3 +73,46 @@ func TestPendingBlockBufferReuse(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.View(check))
 }
+
+func TestStoreBlockAfterBufferReuse(t *testing.T) {
+	params := &chaincfg.RegressionNetParams
+	db, err := database.Create(dbType, filepath.Join(t.TempDir(), "blocks"), params.Net)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+
+	first := btcutil.NewBlock(params.GenesisBlock)
+	msg := params.GenesisBlock.Copy()
+	msg.Header.Nonce++
+	second := btcutil.NewBlock(msg)
+	original, err := first.Bytes()
+	require.NoError(t, err)
+	next, err := second.Bytes()
+	require.NoError(t, err)
+
+	// A batch reader reused the buffer before submitting the first
+	// parsed block. The parsed header and serialized record now differ.
+	buf := bytes.Clone(original)
+	pending, err := btcutil.NewBlockFromBytes(buf)
+	require.NoError(t, err)
+	copy(buf, next)
+	require.Equal(t, first.Hash(), pending.Hash())
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		err := tx.StoreBlock(pending)
+		var dbErr database.Error
+		require.ErrorAs(t, err, &dbErr)
+		require.Equal(t, database.ErrDriverSpecific, dbErr.ErrorCode)
+		for _, b := range []*btcutil.Block{first, second} {
+			present, err := tx.HasBlock(b.Hash())
+			require.NoError(t, err)
+			require.False(t, present)
+			require.NoError(t, tx.StoreBlock(b))
+		}
+		return nil
+	}))
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		got, err := tx.FetchBlocks([]chainhash.Hash{*first.Hash(), *second.Hash()})
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{original, next}, got)
+		return nil
+	}))
+}
