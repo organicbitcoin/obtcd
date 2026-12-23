@@ -7,6 +7,7 @@ package indexers
 import (
 	"bytes"
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
@@ -125,6 +126,33 @@ func (idx *CfIndex) Init() error {
 		}
 		return nil
 	})
+}
+
+// checkResumePoint checks only the last indexed block. Its filter must be
+// available for queries and the next block needs its complete header.
+func (idx *CfIndex) checkResumePoint(tx database.Tx, hash *chainhash.Hash) error {
+	for i, key := range cfIndexKeys {
+		filter, err := dbFetchFilterIdxEntry(tx, key, hash)
+		if err != nil {
+			return err
+		}
+		// Even an empty filter includes a serialized element count.
+		if len(filter) == 0 {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("missing committed filter %q at tip %s", key, hash)}
+		}
+		for _, k := range [][]byte{cfHashKeys[i], cfHeaderKeys[i]} {
+			data, err := dbFetchFilterIdxEntry(tx, k, hash)
+			if err != nil {
+				return err
+			}
+			if len(data) != chainhash.HashSize {
+				return database.Error{ErrorCode: database.ErrCorruption,
+					Description: fmt.Sprintf("invalid committed filter entry %q at tip %s (length %d)", k, hash, len(data))}
+			}
+		}
+	}
+	return nil
 }
 
 // Key returns the database key to use for the index as a byte slice. This is

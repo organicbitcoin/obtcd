@@ -134,3 +134,45 @@ func TestTxIndexResumePoint(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterIndexResumePoint(t *testing.T) {
+	for _, tc := range []struct {
+		key        []byte
+		incomplete []byte
+	}{
+		{cfIndexKeys[0], nil},
+		{cfHashKeys[0], []byte{1}},
+		{cfHeaderKeys[0], make([]byte, chainhash.HashSize+1)},
+	} {
+		t.Run(string(tc.key), func(t *testing.T) {
+			db, chain := indexResumeChain(t, 3)
+			tip := chain.BestSnapshot()
+			idx := NewCfIndex(db, &chaincfg.RegressionNetParams)
+			resume := func() error {
+				return NewManager(db, []Indexer{idx}).Init(chain, nil)
+			}
+			require.NoError(t, resume())
+			var saved []byte
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				entry, err := dbFetchFilterIdxEntry(tx, tc.key, &tip.Hash)
+				if err != nil {
+					return err
+				}
+				saved = append([]byte(nil), entry...)
+				require.NotEmpty(t, saved)
+				if tc.incomplete == nil {
+					return dbDeleteFilterIdxEntry(tx, tc.key, &tip.Hash)
+				}
+				return dbStoreFilterIdxEntry(tx, tc.key, &tip.Hash, tc.incomplete)
+			}))
+			var bad database.Error
+			require.ErrorAs(t, resume(), &bad)
+			require.Equal(t, database.ErrCorruption, bad.ErrorCode)
+			assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbStoreFilterIdxEntry(tx, tc.key, &tip.Hash, saved)
+			}))
+			require.NoError(t, resume())
+		})
+	}
+}
