@@ -91,7 +91,7 @@ def main():
     parser.add_argument("--require", action="append", default=[], metavar="TEST",
                         help="require the exact name of a test or subtest, e.g. TestRecovery/long")
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--check-modules", choices=("cover", "race"),
+    scope.add_argument("--check-modules", choices=("default", "cover", "race"),
                        help="verify every selected top-level test in every Go module")
     scope.add_argument("--check-packages", nargs="+", metavar="PACKAGE",
                        help="verify all default tests in the given packages on this host")
@@ -166,7 +166,7 @@ def main():
             print("Go module mismatch. Expected", sorted(directories),
                   "but ran", sorted(modules), file=sys.stderr)
             return 1
-        flags = ["-race"] if args.check_modules == "race" else ["-cover"]
+        flags = [] if args.check_modules == "default" else ["-" + args.check_modules]
         for directory in sorted(directories):
             tests = listed_tests(directory, ["./..."], *flags)
             if not tests:

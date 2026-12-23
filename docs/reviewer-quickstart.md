@@ -145,13 +145,17 @@ the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
 separate regtest nodes. It checks each reply, exit status, UTXO
 checkpoint and expiry index tip before any restart.
 
-The **Build Matrix** runs the default tests in the root node package,
-`./database/...`, `./mempool`, `./netsync`, `./blockchain/...`, `./mining/...`,
-`./wire`, `./btcjson` and `./rpcclient` on Linux, Windows and macOS. It also exercises
-RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`,
-`addblock`, `findcheckpoint` and the UTXO export, parameter scan, fork
-rehearsal and shadow index command tests. Each runner checks the results against
-its own Go test list. This covers native disk errors, prune recovery,
+The **Build Matrix** runs the default Go tests in every module on Linux
+and macOS without coverage or race instrumentation. Each host checks the
+results against its own Go test list. Windows runs the native node suites,
+including `./database/...`, `./mempool`, `./netsync`, `./blockchain/...`,
+`./mining/...`, `./chaincfg`, `./wire`, `./btcjson` and `./rpcclient`.
+All three hosts exercise RPC harness startup and shutdown, internal
+helpers, `btcctl`, `addblock`, `findcheckpoint` and the UTXO export,
+parameter scan, fork rehearsal and shadow index commands. Unix-specific
+operator fixtures run on Linux and macOS.
+
+The native suites cover disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
 subprocess also exits with an unflushed block at height 145. Its parent
 reopens the database, replays that block and verifies the recovered state
@@ -162,8 +166,8 @@ substituting a checkpoint from a later height must stop recovery before
 the node advances the affected checkpoint or resets a working index.
 The tests restore the missing data and repeat normal startup.
 
-Branch tests interrupt a
-two-block detach or reattach, restart the node and repeat the original
+Branch tests interrupt a two-block detach or reattach, restart the node
+and repeat the original
 operation. They check retained block data, UTXOs, the expiry index and
 the optional transaction, address and compact filter indexes. They also
 switch branches with just the transaction index enabled, then bring the

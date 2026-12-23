@@ -307,7 +307,7 @@ jobs:
           cd cmd/btcctl
           go build
 
-      - name: Test native storage, chain, mining, sync, node recovery and offline tools
+      - name: Run default tests in all modules on Linux and macOS and native node suites on Windows
         shell: bash
         run: bash scripts/check_native_storage.sh
 

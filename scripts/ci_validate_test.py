@@ -42,6 +42,11 @@ fi
 if [[ "$name $*" == "go version" ]]; then
     echo 'go version go1.24.0 test/fixture'
 fi
+if [[ "$name $*" == "python3 -u scripts/ci_go_test.py --check-modules default "* ]]; then
+    # Consume the module markers like the real reporter. Exiting early
+    # would break the runner's pipe before it reaches the next module.
+    cat
+fi
 """
 
 
@@ -56,7 +61,7 @@ class RunnerTests(unittest.TestCase):
         self.tmp.mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for name in ("make", "git", "go", "gofmt", "docker", "python3"):
+        for name in ("make", "git", "go", "gofmt", "docker", "python3", "python"):
             self.install(self.bin / name, TOOL)
         for name in SCRIPT_PATHS:
             self.install(self.scripts / name, "#!/usr/bin/env bash\nexit 0\n")
@@ -79,12 +84,13 @@ class RunnerTests(unittest.TestCase):
         path.write_text(contents, encoding="utf-8")
         path.chmod(0o700)
 
-    def invoke(self, fail="", *args):
+    def invoke(self, fail="", *args, runner_os="Linux"):
         env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "TMPDIR": str(self.tmp),
             "OBTC_GO_CACHE_ROOT": str(self.root / "cache"),
             "FAIL_AT": fail,
+            "RUNNER_OS": runner_os,
             "CALLS": str(self.calls),
         }
         self.calls.write_text("", encoding="utf-8")
@@ -129,13 +135,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
-        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient . "
-                    "./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint "
-                    "./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
-                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
-                    "./integration/rpctest ./internal/...")
-        self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
-        self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
+        command = "go test -mod=readonly -json -count=1 -timeout=20m ./..."
+        self.assertEqual(calls.count(command), 7, calls)
+        self.assertIn("scripts/ci_go_test.py --check-modules default", calls)
         for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
                      "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
@@ -179,6 +181,8 @@ class RunnerTests(unittest.TestCase):
                      "TestReindexSourceAtCommit", "TestNodeReindexOptionalStartupFailure",
                      "TestTipSpendJournalRecovery", "TestNodeTipJournalRestart", "TestReplaySpendJournal",
                      "TestRecoveryTipCoins", "TestCheckpointSameBlockSpends", "TestRecoveryCheckpointAnchor",
+                     "TestCheckpointSnapshotTip", "TestGenesisCheckpointTable", "TestDirectExportTipCoins",
+                     "TestRunConfiguredNode", "TestOBTCCandidateRules", "TestDeploymentEffectiveHeight",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
                      "TestNodeProcessRestart", "TestNodeBranchRestart", "TestNodeCheckpointRestart",
                      "TestNodeInterruptedBranchRestart", "TestNodeCheckpointReindex",
@@ -199,11 +203,30 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
 
+    def test_windows_native_packages(self):
+        run = self.invoke("", runner_os="Windows")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        calls = self.calls.read_text(encoding="utf-8")
+        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient . "
+                    "./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint "
+                    "./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
+                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
+                    "./integration/rpctest ./internal/...")
+        self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
+        self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
+        self.assertIn("python -u scripts/ci_go_test.py --check-packages", calls)
+        self.assertIn("--require TestRecoveryCheckpointAnchor", calls)
+        self.assertNotIn("--check-modules default", calls)
+
     def test_native_storage_checks_are_required(self):
-        for fail in ("go test -mod=readonly -json -count=1 -timeout=10m",
-                     "python3 -u scripts/ci_go_test.py --check-packages"):
-            with self.subTest(fail=fail):
-                run = self.invoke(fail)
+        for host, fail in (
+            ("Linux", "go test -mod=readonly -json -count=1 -timeout=20m"),
+            ("macOS", "python3 -u scripts/ci_go_test.py --check-modules default"),
+            ("Windows", "go test -mod=readonly -json -count=1 -timeout=10m"),
+            ("Windows", "python -u scripts/ci_go_test.py --check-packages"),
+        ):
+            with self.subTest(host=host, fail=fail):
+                run = self.invoke(fail, runner_os=host)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn("  - Build matrix", run.stdout)
 
@@ -433,6 +456,12 @@ func TestB(t *testing.T) {}
                 for name in ("TestA", "TestA/part", "TestB", "FuzzC", "Example")
             ]
             extra = ["Go module extra", self.event("pass", "TestB", "extra")]
+            run, summary = self.invoke(lines + extra, "--check-modules", "default", cwd=temp)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertIn("Verified 5 top-level tests", summary)
+            run, _ = self.invoke(lines, "--check-modules", "default", cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("extra", run.stdout)
             options = ("--check-modules", "cover")
             run, summary = self.invoke(lines + extra, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)

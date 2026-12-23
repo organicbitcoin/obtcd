@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
-# Run the platform's complete storage and sync suites, including the
-# host-specific file operations and disk error codes selected by Go.
+# Run the default Go build on each native host. Windows uses a package
+# list because the Unix operator fixtures require shell file descriptors.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
-python=python3
-if [[ "${RUNNER_OS:-}" == Windows ]]; then python=python; fi
 export PYTHONUTF8=1
 
-packages=(
-    ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient .
-    ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint
-    ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
-    ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
-    ./integration/rpctest ./internal/...
-)
-go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
-    "$python" -u scripts/ci_go_test.py --check-packages "${packages[@]}" \
+if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
+    python=python
+    packages=(
+        ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient .
+        ./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint
+        ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
+        ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
+        ./integration/rpctest ./internal/...
+    )
+    command=(go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}")
+    inventory=(--check-packages "${packages[@]}")
+else
+    python=python3
+    command=(bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./...)
+    inventory=(--check-modules default)
+fi
+"${command[@]}" |
+    "$python" -u scripts/ci_go_test.py "${inventory[@]}" \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
@@ -60,6 +67,8 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestReindexSourceAtCommit --require TestNodeReindexOptionalStartupFailure \
         --require TestTipSpendJournalRecovery --require TestNodeTipJournalRestart --require TestReplaySpendJournal \
         --require TestRecoveryTipCoins --require TestCheckpointSameBlockSpends --require TestRecoveryCheckpointAnchor \
+        --require TestCheckpointSnapshotTip --require TestGenesisCheckpointTable --require TestDirectExportTipCoins \
+        --require TestRunConfiguredNode --require TestOBTCCandidateRules --require TestDeploymentEffectiveHeight \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \
