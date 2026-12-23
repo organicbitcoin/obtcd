@@ -17,12 +17,22 @@ import (
 type branchUpdates map[*blockNode]blockStatus
 
 func (updates branchUpdates) store(tx database.Tx) error {
+	return updates.storeInterruptible(tx, nil)
+}
+
+func (updates branchUpdates) storeInterruptible(tx database.Tx, interrupt <-chan struct{}) error {
 	for node, status := range updates {
+		if interrupt != nil && interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
 		row := *node
 		row.status = status
 		if err := dbStoreBlockNode(tx, &row); err != nil {
 			return err
 		}
+	}
+	if interrupt != nil && interruptRequested(interrupt) {
+		return ErrInterruptRequested
 	}
 	return nil
 }

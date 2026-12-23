@@ -8,6 +8,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
 )
@@ -149,9 +150,10 @@ func TestOBTCStartupIndexRecovery(t *testing.T) {
 
 type startupStopDB struct {
 	database.DB
-	stop   chan struct{}
-	count  int
-	stopAt int
+	stop      chan struct{}
+	count     int
+	stopAt    int
+	stopOnPut int
 }
 type startupStopTx struct {
 	database.Tx
@@ -201,7 +203,22 @@ func (b startupStopBucket) ForEach(fn func([]byte, []byte) error) error {
 func (b startupStopBucket) Cursor() database.Cursor {
 	return startupStopCursor{b.startupBucket.Cursor(), b.db}
 }
+func (b startupStopBucket) Put(key, value []byte) error {
+	if err := b.startupBucket.Put(key, value); err != nil {
+		return err
+	}
+	if b.db.stopOnPut > 0 && len(key) == 4+chainhash.HashSize {
+		b.db.count++
+		if b.db.count == b.db.stopOnPut {
+			close(b.db.stop)
+		}
+	}
+	return nil
+}
 func (c startupStopCursor) Value() []byte {
+	if c.db.stopOnPut > 0 {
+		return c.Cursor.Value()
+	}
 	c.db.count++
 	if c.db.count == 3 {
 		close(c.db.stop)

@@ -1331,6 +1331,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 
 	// Attempt to load the chain state from the database.
 	var repairWork bool
+	repairs := make(branchUpdates)
 	err = b.db.View(func(dbTx database.Tx) error {
 		// Fetch the stored chain state from the database metadata.
 		// When it doesn't exist, it means the database hasn't been
@@ -1456,7 +1457,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 					"upgrading to valid for consistency",
 					iterNode.hash, iterNode.height)
 
-				b.index.SetStatusFlags(iterNode, statusValid)
+				repairs[iterNode] = iterNode.status | statusValid
 			}
 		}
 
@@ -1476,20 +1477,31 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	if interruptRequested(interrupt) {
 		return ErrInterruptRequested
 	}
-	if repairWork {
-		err := b.db.Update(func(tx database.Tx) error {
-			return dbPutBestState(tx, b.stateSnapshot, b.bestChain.Tip().workSum)
-		})
-		if err != nil {
-			return fmt.Errorf("repair legacy disconnect work: %w", err)
-		}
-		log.Infof("Repaired legacy disconnect work at height %d", b.stateSnapshot.Height)
+	if !repairWork && len(repairs) == 0 {
+		return nil
 	}
 
-	// As we might have updated the index after it was loaded, we'll
-	// attempt to flush the index to the DB. This will only result in a
-	// write if the elements are dirty, so it'll usually be a noop.
-	return b.index.flushToDB()
+	// Older shutdowns could leave both a detached child's cumulative
+	// work and missing validity flags. Publish the repair as a unit.
+	err = b.db.Update(func(tx database.Tx) error {
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
+		if repairWork {
+			if err := dbPutBestState(tx, b.stateSnapshot, b.bestChain.Tip().workSum); err != nil {
+				return err
+			}
+		}
+		return repairs.storeInterruptible(tx, interrupt)
+	})
+	if err != nil {
+		return fmt.Errorf("repair chain state at height %d: %w", b.stateSnapshot.Height, err)
+	}
+	repairs.publish(b.index)
+	if repairWork {
+		log.Infof("Repaired legacy disconnect work at height %d", b.stateSnapshot.Height)
+	}
+	return nil
 }
 
 // deserializeBlockRow parses a value in the block index bucket into a block

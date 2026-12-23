@@ -302,3 +302,75 @@ func TestStartupBestRecordConsistency(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupAtomicRecordRepair(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 5, 1)
+	child := active[len(active)-1]
+	active = active[:len(active)-1]
+	childWork := chain.bestChain.Tip().workSum
+	require.NoError(t, chain.InvalidateBlock(child.Hash()))
+
+	// Older databases can need both the detached child's work corrected
+	// and missing active status flags restored on the same startup.
+	var old []byte
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		meta := tx.Metadata()
+		headers := meta.Bucket(blockIndexBucketName)
+		for _, block := range active {
+			key := blockIndexKey(block.Hash(), uint32(block.Height()))
+			row := bytes.Clone(headers.Get(key))
+			row[blockHdrSize] &^= byte(statusValid)
+			if err := headers.Put(key, row); err != nil {
+				return err
+			}
+		}
+		state, err := deserializeBestChainState(meta.Get(chainStateKeyName))
+		if err != nil {
+			return err
+		}
+		state.workSum = childWork
+		old = serializeBestChainState(state)
+		return meta.Put(chainStateKeyName, old)
+	}))
+	unchanged := func() {
+		t.Helper()
+		require.NoError(t, chain.db.View(func(tx database.Tx) error {
+			require.Equal(t, old, tx.Metadata().Get(chainStateKeyName))
+			return nil
+		}))
+		for _, block := range active {
+			require.False(t, diskBranchStatus(t, chain, block).KnownValid())
+		}
+	}
+	for _, fault := range []string{"put " + string(chainStateKeyName), "valid status"} {
+		_, err := reloadChainIndex(chain, &recordFaultDB{DB: chain.db, fail: fault})
+		require.ErrorIs(t, err, errTestIndexAbort)
+		unchanged()
+	}
+	stop := make(chan struct{})
+	stopped, err := New(&Config{DB: stopRecoveryDB{chain.db, stop, true}, ChainParams: p, TimeSource: NewMedianTime(), Interrupt: stop, UtxoCacheMaxSize: 1 << 20})
+	require.ErrorIs(t, err, ErrInterruptRequested)
+	require.Nil(t, stopped)
+	unchanged()
+	for _, row := range []int{1, len(active)} {
+		db := &startupStopDB{DB: chain.db, stop: make(chan struct{}), stopOnPut: row}
+		stopped, err := New(&Config{DB: db, ChainParams: p, TimeSource: NewMedianTime(),
+			Interrupt: db.stop, UtxoCacheMaxSize: 1 << 20})
+		require.ErrorIs(t, err, ErrInterruptRequested)
+		require.Nil(t, stopped)
+		require.Equal(t, row, db.count)
+		unchanged()
+	}
+	reopened, err := reloadChainIndex(chain, chain.db)
+	require.NoError(t, err)
+	assertBestRecord(t, reopened)
+	for _, block := range active {
+		require.True(t, diskBranchStatus(t, reopened, block).KnownValid())
+		require.True(t, reopened.index.NodeStatus(reopened.index.LookupNode(block.Hash())).KnownValid())
+	}
+	require.True(t, diskBranchStatus(t, reopened, child).KnownInvalid())
+	_, err = reloadChainIndex(chain, abortCacheDB{chain.db})
+	require.NoError(t, err)
+}
