@@ -244,22 +244,24 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}) error
 	}
 	// A crash can happen before the very first deletion batch. Never
 	// commit a new version above a live tip or expose old rows as current.
-	if err := db.Update(func(dbTx database.Tx) error {
-		if err := createExpiryIndexBuckets(dbTx); err != nil {
-			return fmt.Errorf("failed to ensure expiry buckets: %w", err)
-		}
-		if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
-			return fmt.Errorf("failed to reset expiry index version: %w", err)
-		}
-		if err := resetExpiryIndexMetadata(dbTx); err != nil {
-			return fmt.Errorf("failed to clear expiry index buckets: %w", err)
-		}
-		return beginClearingStats(dbTx)
-	}); err != nil {
+	if err := db.Update(prepareExpiryReset); err != nil {
 		return err
 	}
 	if err := clearExpiryDataBatches(db, interrupt, defaultClearBatchSize); err != nil {
 		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
 	}
 	return nil
+}
+
+func prepareExpiryReset(dbTx database.Tx) error {
+	if err := createExpiryIndexBuckets(dbTx); err != nil {
+		return fmt.Errorf("failed to ensure expiry buckets: %w", err)
+	}
+	if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
+		return fmt.Errorf("failed to reset expiry index version: %w", err)
+	}
+	if err := resetExpiryIndexMetadata(dbTx); err != nil {
+		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
+	}
+	return beginClearingStats(dbTx)
 }

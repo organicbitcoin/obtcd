@@ -406,3 +406,55 @@ func TestIncrementalCatchUpRechecksIndex(t *testing.T) {
 		})
 	}
 }
+
+func TestShadowResetRecovery(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		version uint16
+		fail    int
+	}{
+		{"newer index", CurrentIndexVersion + 1, 0},
+		{"reset marker", CurrentIndexVersion - 1, 1},
+		{"first deletion", CurrentIndexVersion - 1, 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error { return dbPutIndexVersion(tx, test.version) }))
+			before := readExpiryRecords(t, db)
+			failure := errors.New("stopped shadow reset")
+			wrapped := &rebuildCommitFaults{DB: db, fail: map[int]error{test.fail: failure}}
+			visited := false
+			opts := ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: &chainhash.Hash{33}, BatchSize: 1}
+			source := func(visit func(ShadowUTXO) error) error {
+				visited = true
+				return visit(ShadowUTXO{OutPoint: makeOutPoint(91, 0), CreateHeight: 2, Amount: 400})
+			}
+			stats, err := BuildShadowIndexFromUTXO(wrapped, idx.params, source, opts)
+			require.False(t, visited)
+			require.Nil(t, stats)
+			if test.fail == 0 {
+				require.ErrorContains(t, err, "newer")
+				require.Equal(t, before, readExpiryRecords(t, db))
+				return
+			}
+			require.ErrorIs(t, err, failure)
+			if test.fail == 1 {
+				require.Equal(t, before, readExpiryRecords(t, db))
+			} else {
+				_, err = idx.GetStats()
+				require.ErrorIs(t, err, errIndexClearing)
+				_, tip, err := idx.IndexTip()
+				require.NoError(t, err)
+				require.EqualValues(t, -1, tip)
+			}
+			stats, err = BuildShadowIndexFromUTXO(db, idx.params, source, opts)
+			require.NoError(t, err)
+			require.True(t, visited)
+			require.EqualValues(t, 1, stats.IndexedUTXOs)
+			audit, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 1, audit.TotalUTXOs)
+			require.Equal(t, opts.ChainTipHeight, audit.TipHeight)
+		})
+	}
+}
