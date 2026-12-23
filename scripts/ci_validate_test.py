@@ -104,7 +104,7 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
-        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestHarness --require TestRPCNodeStop"
+        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop"
         self.assertIn(required_rpc, calls)
         self.assertIn("make unit-rpctest-race", calls)
         self.assertIn("make check-operator-tests", calls)
@@ -124,7 +124,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("GOARCH=arm64 go build", workflow_text)
         self.assertIn("lipo -archs", workflow_text)
         self.assertIn("run: bash scripts/check_native_storage.sh", workflow_text)
-        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson . "
+        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient . "
                     "./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
                     "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
                     "./integration/rpctest ./internal/...")
@@ -144,6 +144,12 @@ class RunnerTests(unittest.TestCase):
                      "TestFlatFileActiveWriter", "TestFlatFileRollbackPrefix",
                      "TestReconcileCursorBehindIndex", "TestReconcileLocationKey",
                      "TestRebuildStorageCapacity", "TestManagerInitResume",
+                     "TestManagerShutdownWhileWaitingForWriter", "TestManagerCommitTip", "TestIndexReadCompletion",
+                     "TestReapPrefixReadCompletion", "TestOrphanSiblingWriteRetry",
+                     "TestGetTxOutDuringConfirmation", "TestGetTxOutTipChange",
+                     "TestRawTransactionDuringConfirmation", "TestAddressHistoryDuringConfirmation",
+                     "TestTransactionQueriesDuringBranchChange", "TestAddressPageIndexFailure",
+                     "TestBatchTransactionIdentity", "TestExpiryIndexStatsReplies", "TestRawTransactionReads",
                      "TestInterruptedClearReadFailure", "TestExpirySchemaUpgradeRecovery",
                      "TestNewerExpirySchemaPreserved", "TestShadowResetRecovery", "TestNodeExpirySchemaRestart",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",

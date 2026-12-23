@@ -129,8 +129,10 @@ For a plain run, `make unit` runs each module's default tests and then
 `make unit-rpctest`. The latter discovers packages with additional test
 files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
-in the plain run. The RPC job requires a chain snapshot test and
-`TestOBTCExpiryBranchSync`. The latter compares a newly synchronized
+in the plain run. The RPC job checks chain work and pruning over live RPC, including
+the zero prune height on a new node. It follows an indexed transaction
+from the mempool through confirmation, rollback and reactivation. The
+`TestOBTCExpiryBranchSync` test compares a newly synchronized
 node with the two nodes that mined competing branches across the first
 REAP transaction. It checks every indexed output and the next REAP plan
 before and after the next block.
@@ -145,7 +147,7 @@ checkpoint and expiry index tip before any restart.
 
 The **Build Matrix** runs the default tests in the root node package,
 `./database/...`, `./mempool`, `./netsync`, `./blockchain/...`, `./mining/...`,
-`./wire` and `./btcjson` on Linux, Windows and macOS. It also exercises
+`./wire`, `./btcjson` and `./rpcclient` on Linux, Windows and macOS. It also exercises
 RPC harness startup and shutdown, `./internal/...`, `./cmd/internal/...`
 and the UTXO export, parameter scan, fork rehearsal and shadow index
 command tests. Each runner checks the results against
@@ -167,7 +169,10 @@ storage-triggered shutdown during a branch change. The final UTXO
 checkpoint must match the last committed block. An expiry index upgrade
 test reopens a database missing an older layout's reverse mapping and
 verifies that two restarts preserve the rebuilt index. It also checks
-that a node encountering a newer layout leaves it intact. Run
+that a node encountering a newer layout leaves it intact. Transaction
+queries cover branch changes and the short interval when a committed
+transaction is still present in the mempool. The Unix socket client test
+runs on Linux and macOS. Run
 `bash scripts/check_native_storage.sh` to repeat the checks on your
 host. The local workflow also cross-compiles the node and CLI for all
 target platforms.

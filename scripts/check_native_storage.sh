@@ -9,7 +9,7 @@ if [[ "${RUNNER_OS:-}" == Windows ]]; then python=python; fi
 export PYTHONUTF8=1
 
 packages=(
-    ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson .
+    ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient .
     ./cmd/internal/... ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
     ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
     ./integration/rpctest ./internal/...
@@ -30,6 +30,12 @@ go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}" |
         --require TestFlatFileActiveWriter --require TestFlatFileRollbackPrefix \
         --require TestReconcileCursorBehindIndex --require TestReconcileLocationKey \
         --require TestRebuildStorageCapacity --require TestManagerInitResume \
+        --require TestManagerShutdownWhileWaitingForWriter --require TestManagerCommitTip --require TestIndexReadCompletion \
+        --require TestReapPrefixReadCompletion --require TestOrphanSiblingWriteRetry \
+        --require TestGetTxOutDuringConfirmation --require TestGetTxOutTipChange \
+        --require TestRawTransactionDuringConfirmation --require TestAddressHistoryDuringConfirmation \
+        --require TestTransactionQueriesDuringBranchChange --require TestAddressPageIndexFailure \
+        --require TestBatchTransactionIdentity --require TestExpiryIndexStatsReplies --require TestRawTransactionReads \
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
         --require TestNewerExpirySchemaPreserved --require TestShadowResetRecovery --require TestNodeExpirySchemaRestart \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \

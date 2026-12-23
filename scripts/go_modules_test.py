@@ -69,6 +69,7 @@ class CoverageProfiles(unittest.TestCase):
 
 class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
+                    "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
                     "TestHarness", "TestRPCNodeStop")
 
     def setUp(self):
