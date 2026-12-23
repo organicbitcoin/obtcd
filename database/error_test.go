@@ -29,6 +29,23 @@ func TestIsCorruption(t *testing.T) {
 	}
 }
 
+func TestIsStorageError(t *testing.T) {
+	var absent *database.Error
+	other := errors.New("unrelated result")
+	temporary := database.Error{ErrorCode: database.ErrDriverSpecific}
+	for _, cause := range []error{temporary, &temporary, syscall.ENOSPC, syscall.EDQUOT} {
+		for _, err := range []error{errors.Join(other, cause), errors.Join(cause, other), errors.Join(absent, cause)} {
+			if !database.IsStorageError(err) {
+				t.Errorf("missing storage cause %v", cause)
+			}
+		}
+	}
+	if database.IsStorageError(errors.Join(absent, other)) ||
+		database.IsStorageUnavailable(errors.Join(other, temporary)) {
+		t.Fatal("unrelated or transient failure misclassified")
+	}
+}
+
 func TestIsStorageUnavailable(t *testing.T) {
 	var absent *database.Error
 	for _, cause := range []error{syscall.ENOSPC, syscall.EDQUOT, database.Error{ErrorCode: database.ErrCorruption}} {

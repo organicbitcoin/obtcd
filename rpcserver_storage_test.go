@@ -232,6 +232,8 @@ func TestSendRawTransactionStorageRetry(t *testing.T) {
 	}{
 		{fmt.Errorf("read output: %w", &database.Error{ErrorCode: database.ErrDriverSpecific, Description: "unavailable"}), btcjson.ErrRPCDatabase},
 		{fmt.Errorf("disk full: %w", syscall.ENOSPC), btcjson.ErrRPCDatabase},
+		{errors.Join(mempool.RuleError{Err: mempool.TxRuleError{Description: "duplicate"}},
+			database.Error{ErrorCode: database.ErrDriverSpecific, Description: "failed to close view"}), btcjson.ErrRPCDatabase},
 		{errors.New("temporary failure"), btcjson.ErrRPCVerify},
 	} {
 		db.fail = tc.cause
@@ -275,4 +277,30 @@ func TestMempoolPreviewStorageFailureAfterResult(t *testing.T) {
 	require.Nil(t, got)
 	requireQueryCode(t, err, btcjson.ErrRPCDatabase)
 	mm.AssertExpectations(t)
+}
+
+func TestSubmitBlockCombinedFailure(t *testing.T) {
+	// Processing ready descendants can report more than one result. A
+	// concurrent local failure must remain visible regardless of order.
+	rule := blockchain.RuleError{ErrorCode: blockchain.ErrDuplicateBlock, Description: "duplicate"}
+	db := database.Error{ErrorCode: database.ErrDriverSpecific, Description: "could not write index"}
+	raw, err := messageToHex(chaincfg.ObtcRegTestParams.GenesisBlock)
+	require.NoError(t, err)
+	cmd := btcjson.NewSubmitBlockCmd(raw, nil)
+	capture := &captureSubmission{}
+	s := &rpcServer{cfg: rpcserverConfig{SyncMgr: capture}}
+	for _, cause := range []error{
+		errors.Join(rule, db),
+		fmt.Errorf("process blocks: %w", errors.Join(&db, rule)),
+		errors.Join(rule, syscall.ENOSPC),
+	} {
+		capture.err = cause
+		got, err := handleSubmitBlock(s, cmd, nil)
+		requireQueryCode(t, err, btcjson.ErrRPCDatabase)
+		require.Nil(t, got)
+	}
+	capture.err = fmt.Errorf("process block: %w", rule)
+	got, err := handleSubmitBlock(s, cmd, nil)
+	require.NoError(t, err)
+	require.Equal(t, "rejected: duplicate", got)
 }

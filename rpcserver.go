@@ -350,13 +350,14 @@ func rpcDatabaseError(err error, context string) *btcjson.RPCError {
 	return btcjson.NewRPCError(btcjson.ErrRPCDatabase, context)
 }
 
-// A local processing error says nothing about whether a submission
-// satisfies the rules. Return an RPC error, not a rejection verdict.
-func rpcSubmissionError(err error, context string) *btcjson.RPCError {
-	var dbErr database.Error
-	var dbPtr *database.Error
-	if database.IsStorageUnavailable(err) || errors.As(err, &dbErr) || errors.As(err, &dbPtr) {
+// A local failure takes precedence over a rule result from the same
+// operation. Only a completed rule check may return a rejection verdict.
+func rpcSubmissionError(err error, context string, rule any) *btcjson.RPCError {
+	if database.IsStorageError(err) {
 		return rpcDatabaseError(err, context)
+	}
+	if errors.As(err, rule) {
+		return nil
 	}
 	rpcsLog.Errorf("%s: %v", context, err)
 	return btcjson.NewRPCError(btcjson.ErrRPCVerify, context)
@@ -3444,8 +3445,8 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	acceptedTxs, err := s.cfg.TxMemPool.ProcessTransaction(tx, false, false, 0)
 	if err != nil {
 		var ruleErr mempool.RuleError
-		if !errors.As(err, &ruleErr) {
-			return nil, rpcSubmissionError(err, "Could not process submitted transaction")
+		if failure := rpcSubmissionError(err, "Could not process submitted transaction", &ruleErr); failure != nil {
+			return nil, failure
 		}
 
 		rpcsLog.Debugf("Rejected transaction %v: %v", tx.Hash(), err)
@@ -3631,10 +3632,10 @@ func handleSubmitBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	isOrphan, err := s.cfg.SyncMgr.SubmitBlock(block, blockchain.BFNone)
 	if err != nil {
 		var rule blockchain.RuleError
-		if errors.As(err, &rule) {
-			return fmt.Sprintf("rejected: %s", rule.Error()), nil
+		if failure := rpcSubmissionError(err, "Could not process submitted block", &rule); failure != nil {
+			return nil, failure
 		}
-		return nil, rpcSubmissionError(err, "Could not process submitted block")
+		return fmt.Sprintf("rejected: %s", rule.Error()), nil
 	}
 	if isOrphan {
 		// The node accepted the submission into its orphan pool. Keep
@@ -3903,8 +3904,8 @@ func handleTestMempoolAccept(s *rpcServer, cmd interface{},
 		// ran to completion. A failed view invalidates the batch.
 		if err != nil {
 			var rule mempool.RuleError
-			if !errors.As(err, &rule) {
-				return nil, rpcSubmissionError(err, "Could not check mempool acceptance")
+			if failure := rpcSubmissionError(err, "Could not check mempool acceptance", &rule); failure != nil {
+				return nil, failure
 			}
 			item.Allowed = false
 			item.RejectReason = err.Error()
