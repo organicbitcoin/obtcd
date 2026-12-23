@@ -254,6 +254,13 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}) error
 }
 
 func prepareExpiryReset(dbTx database.Tx) error {
+	// All reset paths, including explicit reindex and shadow builds,
+	// must understand the layout they are about to replace.
+	if dbTx.Metadata().Bucket(bktExpiryMeta) != nil {
+		if _, err := checkedIndexVersion(dbTx); err != nil {
+			return err
+		}
+	}
 	if err := createExpiryIndexBuckets(dbTx); err != nil {
 		return fmt.Errorf("failed to ensure expiry buckets: %w", err)
 	}

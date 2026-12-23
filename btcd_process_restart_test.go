@@ -839,6 +839,7 @@ func TestNodeExpirySchemaRestart(t *testing.T) {
 		require.NoError(t, db.Update(func(tx database.Tx) error { return writeVersion(tx, future) }))
 	})
 	require.ErrorContains(t, requireNodeStartupError(t, args), "newer")
+	require.ErrorContains(t, requireNodeStartupError(t, append(slices.Clone(args), "--reindex-expiry")), "newer")
 	withRestartDB(t, func(db database.DB) {
 		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
 		require.NoError(t, err)

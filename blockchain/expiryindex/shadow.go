@@ -249,11 +249,6 @@ func resetShadowIndex(db database.DB) error {
 		if blockchain.HasChainState(tx) {
 			return fmt.Errorf("refusing to build a shadow index in a node database")
 		}
-		if tx.Metadata().Bucket(bktExpiryMeta) != nil {
-			if _, err := checkedIndexVersion(tx); err != nil {
-				return err
-			}
-		}
 		return prepareExpiryReset(tx)
 	}); err != nil {
 		return err

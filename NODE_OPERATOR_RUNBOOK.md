@@ -220,8 +220,11 @@ addresses and personal identifiers from reports.
    disabled scan RPC, an unfinished startup scan or an inconsistent chain
    database. Preserve the original. With sufficient space, test
    `--reindex-expiry` once on a stopped copy using the original network
-   and `--expiryindex`. It **resets persisted
-   index state** and rebuilds on startup. Remove the flag before the next start.
+   and `--expiryindex`. Startup checks the active chain, checkpoints and
+   UTXO recovery before it **resets persisted index state** and rebuilds.
+   If the expiry index format is newer than the running build supports,
+   use a compatible build. The flag cannot downgrade the index. Remove
+   the flag before the next start.
    Do not pair it with index-drop switches. Compare the restored root, tip
    hash and sampled pages against a healthy observer.
 5. For unexplained storage corruption or a persistent root mismatch, keep

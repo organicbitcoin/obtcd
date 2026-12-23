@@ -120,7 +120,7 @@ func TestExpiryIndexPublishedLegacyStats(t *testing.T) {
 }
 
 func TestNewerExpirySchemaPreserved(t *testing.T) {
-	for _, op := range []string{"create", "init"} {
+	for _, op := range []string{"create", "init", "reindex"} {
 		t.Run(op, func(t *testing.T) {
 			db, idx := publishedStatsFixture(t)
 			require.NoError(t, db.Update(func(tx database.Tx) error {
@@ -128,9 +128,12 @@ func TestNewerExpirySchemaPreserved(t *testing.T) {
 			}))
 			before := readExpiryRecords(t, db)
 			var err error
-			if op == "create" {
+			switch op {
+			case "create":
 				err = db.Update(idx.Create)
-			} else {
+			case "reindex":
+				err = ReindexExpiryIndex(db)
+			case "init":
 				err = idx.Init()
 				require.False(t, idx.initialized)
 			}
