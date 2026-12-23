@@ -5,6 +5,7 @@ package blockchain
 
 import (
 	"container/list"
+	"errors"
 	"fmt"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -101,6 +102,16 @@ func (b *BlockChain) branchStatuses(root *blockNode, tips []*blockNode, invalida
 	return updates
 }
 
+// flushBranchStatus keeps a validation result and any failure writing the
+// resulting block statuses. A plain RuleError must stay a plain RuleError
+// on success, while a failed write must reach the storage failure handler.
+func (b *BlockChain) flushBranchStatus(result error) error {
+	if err := b.index.flushToDB(); err != nil {
+		return errors.Join(result, fmt.Errorf("flush block status: %w", err))
+	}
+	return result
+}
+
 // activateBestBranch considers the highest-work eligible prefix of each
 // candidate branch. Keep the current tip on equal work. A branch rejected
 // by validation may have an eligible sibling or parent. Storage errors
@@ -124,9 +135,7 @@ func (b *BlockChain) activateBestBranch(tips []*blockNode) error {
 
 		detach, attach := b.getReorganizeNodes(best)
 		oldBlocks, newBlocks, spent, err := b.verifyReorganizationValidity(detach, attach)
-		if writeErr := b.index.flushToDB(); writeErr != nil {
-			return fmt.Errorf("flush reconsidered branch: %w", writeErr)
-		}
+		err = b.flushBranchStatus(err)
 		if err != nil {
 			if _, invalid := err.(RuleError); invalid && b.index.NodeStatus(best).KnownInvalid() {
 				continue

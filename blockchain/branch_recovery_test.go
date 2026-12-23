@@ -518,3 +518,75 @@ func TestForkPointReadRetry(t *testing.T) {
 		})
 	}
 }
+
+// Fail only the block status batch. The candidate itself and the active
+// chain use the normal ffldb transactions.
+type statusWriteFailure struct {
+	database.DB
+	cause error
+}
+
+func (db statusWriteFailure) Update(fn func(database.Tx) error) error {
+	return db.DB.Update(func(tx database.Tx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return db.cause
+	})
+}
+
+type indexDecision struct {
+	IndexManager
+	err error
+}
+
+func (m indexDecision) ConnectBlock(database.Tx, *btcutil.Block, []SpentTxOut) error {
+	return m.err
+}
+
+func TestBranchStatusWriteFailure(t *testing.T) {
+	for _, mode := range []string{"extend", "fork", "reconsider"} {
+		t.Run(mode, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+			parent := active[3]
+			if mode != "extend" {
+				parent = branchBlocks(t, chain, active[0], 3, 2)[2]
+			}
+			next, _, err := newBlock(chain, parent, nil)
+			require.NoError(t, err)
+			decision := RuleError{ErrorCode: ErrMissingTxOut, Description: "test index decision"}
+			if mode == "extend" {
+				chain.indexManager = indexDecision{err: decision}
+			} else {
+				probe := &reorgProbe{DB: chain.db, stop: "+5", err: errTestIndexAbort}
+				chain.db, chain.reapPrefixSource = probe, probe
+				if mode == "reconsider" {
+					_, _, err = chain.ProcessBlock(next, BFNone)
+					require.ErrorIs(t, err, errTestIndexAbort)
+				}
+				probe.err = decision
+			}
+
+			cause := database.Error{ErrorCode: database.ErrCorruption, Description: "status update failed"}
+			db := chain.index.db
+			chain.index.db = statusWriteFailure{db, cause}
+			if mode == "reconsider" {
+				err = chain.ReconsiderBlock(next.Hash())
+			} else {
+				_, _, err = chain.ProcessBlock(next, BFNone)
+			}
+			require.ErrorIs(t, err, decision)
+			require.ErrorIs(t, err, cause)
+			require.True(t, database.IsStorageUnavailable(err))
+			require.Equal(t, *active[3].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			require.Equal(t, statusDataStored, diskBranchStatus(t, chain, next))
+
+			chain.index.db = db
+			require.NoError(t, chain.index.flushToDB())
+			assertBranchStatus(t, chain, next, true)
+		})
+	}
+}

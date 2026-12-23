@@ -1240,17 +1240,6 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, flags BehaviorFlags) (bool, error) {
 	fastAdd := flags&BFFastAdd == BFFastAdd
 
-	flushIndexState := func() {
-		// Intentionally ignore errors writing updated node status to DB. If
-		// it fails to write, it's not the end of the world. If the block is
-		// valid, we flush in connectBlock and if the block is invalid, the
-		// worst that can happen is we revalidate the block after a restart.
-		if writeErr := b.index.flushToDB(); writeErr != nil {
-			log.Warnf("Error flushing block index changes to disk: %v",
-				writeErr)
-		}
-	}
-
 	// We are extending the main (best) chain with a new block.  This is the
 	// most common case.
 	parentHash := &block.MsgBlock().Header.PrevBlock
@@ -1283,12 +1272,8 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 			b.index.UnsetStatusFlags(node, statusValid)
 			b.index.SetStatusFlags(node, statusValidateFailed)
 		}
-		flushIndexState()
-		if err != nil {
-			return false, err
-		}
-
-		return true, nil
+		err = b.flushBranchStatus(err)
+		return err == nil, err
 	}
 	if fastAdd {
 		log.Warnf("fastAdd set in the side chain case? %v\n",
@@ -1333,14 +1318,8 @@ func (b *BlockChain) connectBestChain(node *blockNode, block *btcutil.Block, fla
 		}
 	}
 
-	// Either getReorganizeNodes or reorganizeChain could have made unsaved
-	// changes to the block index, so flush regardless of whether there was an
-	// error. The index would only be dirty if the block failed to connect, so
-	// we can ignore any errors writing.
-	if writeErr := b.index.flushToDB(); writeErr != nil {
-		log.Warnf("Error flushing block index changes to disk: %v", writeErr)
-	}
-
+	// Either step can change the block index, even on failure.
+	err = b.flushBranchStatus(err)
 	return err == nil, err
 }
 
