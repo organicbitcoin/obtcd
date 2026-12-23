@@ -803,6 +803,21 @@ func (mp *TxPool) CheckSpend(op wire.OutPoint) *btcutil.Tx {
 	return txR
 }
 
+// LookupOutpoint returns the main-pool transaction with the requested
+// hash and whether a main-pool transaction spends the output. Read both
+// under one lock so a parent and its spend cannot come from different
+// pool snapshots. The caller must check the output index.
+func (mp *TxPool) LookupOutpoint(op wire.OutPoint) (*btcutil.Tx, bool) {
+	mp.mtx.RLock()
+	defer mp.mtx.RUnlock()
+
+	spent := mp.outpoints[op] != nil
+	if desc := mp.pool[op.Hash]; desc != nil {
+		return desc.Tx, spent
+	}
+	return nil, spent
+}
+
 // fetchInputUtxos loads utxo details about the input transactions referenced by
 // the passed transaction.  First, it loads the details form the viewpoint of
 // the main chain, then it adjusts them based upon the contents of the

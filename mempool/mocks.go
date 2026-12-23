@@ -18,6 +18,13 @@ type MockTxMempool struct {
 // Ensure the MockTxMempool implements the TxMemPool interface.
 var _ TxMempool = (*MockTxMempool)(nil)
 
+// LookupOutpoint mocks a combined transaction and spend lookup for RPC.
+func (m *MockTxMempool) LookupOutpoint(op wire.OutPoint) (*btcutil.Tx, bool) {
+	args := m.Called(op)
+	tx, _ := args.Get(0).(*btcutil.Tx)
+	return tx, args.Bool(1)
+}
+
 // LastUpdated returns the last time a transaction was added to or removed from
 // the source pool.
 func (m *MockTxMempool) LastUpdated() time.Time {

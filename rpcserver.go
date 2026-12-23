@@ -1589,8 +1589,8 @@ func (state *gbtWorkState) templateUpdateChan(prevHash *chainhash.Hash, lastGene
 	return c
 }
 
-// Bound retries if a busy chain keeps invalidating mining work.
-const maxMiningTipAttempts = 3
+// Bound retries for RPC results assembled across chain and index reads.
+const maxRPCTipAttempts = 3
 
 // miningTip waits out any manual branch change before starting a read.
 // The chain releases its lock between blocks to deliver notifications.
@@ -1608,7 +1608,7 @@ func (s *rpcServer) miningTip() *blockchain.BestState {
 //
 // This function MUST be called with the state locked.
 func (state *gbtWorkState) updateBlockTemplate(s *rpcServer, useCoinbaseValue bool) error {
-	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
 		best := s.miningTip()
 		err := state.tryBlockTemplate(s, useCoinbaseValue)
 		if s.cfg.Chain.IsBestSnapshot(best) {
@@ -2785,31 +2785,51 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		return nil, rpcDecodeHexError(c.Txid)
 	}
 
-	// If requested and the tx is available in the mempool try to fetch it
-	// from there, otherwise attempt to fetch from the block database.
-	var bestBlockHash string
+	out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
+	includePool := c.IncludeMempool == nil || *c.IncludeMempool
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		entry, best, err := s.cfg.Chain.FetchUtxoEntryAtTip(out)
+		if err != nil {
+			return nil, rpcDatabaseError(err, "Could not read transaction output")
+		}
+		var tx *btcutil.Tx
+		if includePool {
+			var spent bool
+			tx, spent = s.cfg.TxMemPool.LookupOutpoint(out)
+			if !s.cfg.Chain.IsBestSnapshot(best) {
+				continue
+			}
+			if spent {
+				return nil, nil
+			}
+		}
+
+		return txOutResult(s, out, best, entry, tx)
+	}
+	return nil, internalRPCError("Chain tip changed while reading transaction output, retry", "")
+}
+
+// A connected output may still be in the pool while block notifications
+// are delivered. The chain entry already has its confirmation height.
+func txOutResult(s *rpcServer, out wire.OutPoint, best *blockchain.BestState,
+	entry *blockchain.UtxoEntry, tx *btcutil.Tx) (interface{}, error) {
+
 	var confirmations int64
 	var value int64
 	var pkScript []byte
 	var isCoinbase bool
 	var address string
-	includeMempool := true
-	if c.IncludeMempool != nil {
-		includeMempool = *c.IncludeMempool
-	}
-	var tx *btcutil.Tx
-	if includeMempool {
-		// A pending spend hides both confirmed and unconfirmed outputs.
-		// Only the main pool contributes new outputs. A miss (including
-		// an orphan) falls through to the chain UTXO set.
-		if s.cfg.TxMemPool.CheckSpend(wire.OutPoint{Hash: *txHash, Index: c.Vout}) != nil {
-			return nil, nil
-		}
-		tx, _ = s.cfg.TxMemPool.FetchTransaction(txHash)
-	}
-	if tx != nil {
+	if entry != nil && !entry.IsSpent() {
+		confirmations = int64(best.Height) - int64(entry.BlockHeight()) + 1
+		value = entry.Amount()
+		pkScript = entry.PkScript()
+		isCoinbase = entry.IsCoinBase()
+	} else if tx != nil {
 		mtx := tx.MsgTx()
-		if uint64(c.Vout) >= uint64(len(mtx.TxOut)) {
+		if uint64(out.Index) >= uint64(len(mtx.TxOut)) {
 			return nil, &btcjson.RPCError{
 				Code: btcjson.ErrRPCInvalidTxVout,
 				Message: "Output index number (vout) does not " +
@@ -2817,39 +2837,22 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			}
 		}
 
-		txOut := mtx.TxOut[c.Vout]
+		txOut := mtx.TxOut[out.Index]
 		if txOut == nil {
 			errStr := fmt.Sprintf("Output index: %d for txid: %s "+
-				"does not exist", c.Vout, txHash)
+				"does not exist", out.Index, out.Hash)
 			return nil, internalRPCError(errStr, "")
 		}
 		if txscript.IsUnspendable(txOut.PkScript) {
 			return nil, nil
 		}
 
-		best := s.cfg.Chain.BestSnapshot()
-		bestBlockHash = best.Hash.String()
-		confirmations = 0
 		value = txOut.Value
 		pkScript = txOut.PkScript
 		isCoinbase = blockchain.IsCoinBaseTx(mtx)
 	} else {
-		out := wire.OutPoint{Hash: *txHash, Index: c.Vout}
-		entry, best, err := s.cfg.Chain.FetchUtxoEntryAtTip(out)
-		if err != nil {
-			return nil, rpcDatabaseError(err, "Could not read transaction output")
-		}
-
 		// Spent or unknown outputs are represented as JSON null.
-		if entry == nil || entry.IsSpent() {
-			return nil, nil
-		}
-
-		bestBlockHash = best.Hash.String()
-		confirmations = int64(best.Height) - int64(entry.BlockHeight()) + 1
-		value = entry.Amount()
-		pkScript = entry.PkScript()
-		isCoinbase = entry.IsCoinBase()
+		return nil, nil
 	}
 
 	// Disassemble script into single line printable format.
@@ -2875,7 +2878,7 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 	}
 
 	txOutReply := &btcjson.GetTxOutResult{
-		BestBlock:     bestBlockHash,
+		BestBlock:     best.Hash.String(),
 		Confirmations: confirmations,
 		Value:         btcutil.Amount(value).ToBTC(),
 		ScriptPubKey: btcjson.ScriptPubKeyResult{
@@ -4316,7 +4319,7 @@ func handleGetReapPlan(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	if s.cfg.Chain == nil {
 		return reapPlanAtTip(s, nil, closeChan)
 	}
-	for attempt := 0; attempt < maxMiningTipAttempts; attempt++ {
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
 		if s.requestInterrupted(closeChan) {
 			return nil, ErrClientQuit
 		}
@@ -5358,7 +5361,10 @@ type rpcserverConfig struct {
 	DB          database.DB
 
 	// TxMemPool defines the transaction memory pool to interact with.
-	TxMemPool mempool.TxMempool
+	TxMemPool interface {
+		mempool.TxMempool
+		LookupOutpoint(wire.OutPoint) (*btcutil.Tx, bool)
+	}
 
 	// These fields allow the RPC server to interface with mining.
 	//
