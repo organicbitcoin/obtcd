@@ -1169,7 +1169,7 @@ func dbFetchUtxoStateConsistency(dbTx database.Tx) []byte {
 // createChainState initializes both the database and the chain state to the
 // genesis block.  This includes creating the necessary buckets and inserting
 // the genesis block, so it must only be called on an uninitialized database.
-func (b *BlockChain) createChainState() error {
+func (b *BlockChain) createChainState(interrupt <-chan struct{}) error {
 	// Prepare genesis state privately until its database transaction commits.
 	genesisBlock := btcutil.NewBlock(b.chainParams.GenesisBlock)
 	genesisBlock.SetHeight(0)
@@ -1188,6 +1188,9 @@ func (b *BlockChain) createChainState() error {
 	// Create the initial database chain state including creating the
 	// necessary index buckets and inserting the genesis block.
 	err := b.db.Update(func(dbTx database.Tx) error {
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
 		meta := dbTx.Metadata()
 
 		// Create the bucket that houses the block index data.
@@ -1255,8 +1258,18 @@ func (b *BlockChain) createChainState() error {
 			return err
 		}
 
-		// Store the genesis block into the database.
-		return dbStoreBlock(dbTx, genesisBlock)
+		// The empty UTXO table already represents the genesis state.
+		// Publish its first checkpoint with the block and the tip.
+		if err := dbPutUtxoStateConsistency(dbTx, &node.hash); err != nil {
+			return err
+		}
+		if err := dbStoreBlock(dbTx, genesisBlock); err != nil {
+			return err
+		}
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -1335,7 +1348,7 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 	if !initialized {
 		// At this point the database has not already been initialized, so
 		// initialize both it and the chain state to the genesis block.
-		return b.createChainState()
+		return b.createChainState(interrupt)
 	}
 
 	if !hasBlockIndex {

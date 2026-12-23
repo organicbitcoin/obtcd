@@ -240,3 +240,31 @@ func TestStartupInterruptDuringHeaderScan(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, *chain.BestSnapshot(), *fresh.BestSnapshot())
 }
+
+func TestGenesisStartupInterrupt(t *testing.T) {
+	for _, stage := range []string{"waiting for writer", "header stored"} {
+		t.Run(stage, func(t *testing.T) {
+			params := chaincfg.ObtcRegTestParams
+			db := deploymentTestDB(t, &params)
+			stop := make(chan struct{})
+			cfg := &Config{DB: stopRecoveryDB{db, stop, true}, ChainParams: &params, TimeSource: NewMedianTime(), Interrupt: stop, UtxoCacheMaxSize: 1 << 20}
+			if stage == "header stored" {
+				cfg.DB = &startupStopDB{DB: db, stop: stop, stopOnPut: 1}
+			}
+			chain, err := New(cfg)
+			require.ErrorIs(t, err, ErrInterruptRequested)
+			require.Nil(t, chain)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.False(t, HasChainState(tx))
+				exists, err := tx.HasBlock(params.GenesisHash)
+				require.False(t, exists)
+				return err
+			}))
+			cfg.DB, cfg.Interrupt = db, nil
+			chain, err = New(cfg)
+			require.NoError(t, err)
+			assertBestRecord(t, chain)
+			require.NoError(t, assertConsistencyState(chain, params.GenesisHash))
+		})
+	}
+}

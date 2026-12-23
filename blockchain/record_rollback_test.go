@@ -96,7 +96,7 @@ func TestGenesisRecordRollback(t *testing.T) {
 		failures = append(failures, "create "+string(k))
 	}
 	for _, k := range [][]byte{blockIndexBucketName, hashIndexBucketName, heightIndexBucketName,
-		utxoSetVersionKeyName, spendJournalVersionKeyName, chainStateKeyName} {
+		utxoSetVersionKeyName, spendJournalVersionKeyName, chainStateKeyName, utxoStateConsistencyKeyName} {
 		failures = append(failures, "put "+string(k))
 	}
 	for _, failure := range failures {
@@ -122,6 +122,9 @@ func TestGenesisRecordRollback(t *testing.T) {
 			db.fail = ""
 			require.NoError(t, chain.initChainState(nil))
 			assertBestRecord(t, chain)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				return VerifyUTXOCheckpoint(tx, 0, *p.GenesisHash)
+			}))
 			loaded, err := New(&Config{DB: db, ChainParams: &p,
 				TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
 			require.NoError(t, err)
