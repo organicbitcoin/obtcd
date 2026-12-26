@@ -45,8 +45,9 @@ def module_directories(root):
         manifests = [Path(p) for p in tracked.split("\0") if p]
     else:
         manifests = [p.relative_to(root) for p in root.rglob("go.mod")]
+    # Match the slash-separated module labels emitted by Bash on every OS.
     return {
-        str(p.parent) for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
+        p.parent.as_posix() for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
     }
 
 

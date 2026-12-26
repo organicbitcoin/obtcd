@@ -5,7 +5,7 @@
 """Check the Go module entry points without building or editing a checkout."""
 
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 import shutil
 import subprocess
@@ -94,6 +94,14 @@ class CoverageProfiles(unittest.TestCase):
                 with self.subTest(row=row), self.assertRaises(ValueError):
                     path.write_text("mode: atomic\n" + row)
                     statements(path, {"pkg/x.go:1.1,2.1": 1})
+
+
+class ModuleInventory(unittest.TestCase):
+    def test_windows_module_names_match_shell_markers(self):
+        with patch("ci_go_test.Path", PureWindowsPath), \
+                patch("ci_go_test.subprocess.check_output",
+                      return_value="go.mod\0btcutil/psbt/go.mod\0scripts/validation/go.mod\0"):
+            self.assertEqual(module_directories(ROOT), {".", "btcutil/psbt", "scripts/validation"})
 
 
 class ModuleCommands(unittest.TestCase):
