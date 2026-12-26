@@ -1853,6 +1853,9 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 		if err != nil {
 			return fmt.Errorf("failed to get spent txouts for height %d: %w", height, err)
 		}
+		// ConnectBlock updates its receiver before the surrounding
+		// transaction commits. Keep that tentative height private.
+		pending := *idx
 		err = idx.db.Update(func(dbTx database.Tx) error {
 			if idx.interruptRequested() {
 				return ErrRebuildInterrupted
@@ -1862,11 +1865,18 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 			if err := idx.CheckIndexTip(dbTx, *parent, height-1); err != nil {
 				return err
 			}
-			return idx.ConnectBlock(dbTx, block, stxos)
+			if err := pending.ConnectBlock(dbTx, block, stxos); err != nil {
+				return err
+			}
+			if idx.interruptRequested() {
+				return ErrRebuildInterrupted
+			}
+			return nil
 		})
 		if err != nil {
 			return fmt.Errorf("failed to connect block %d: %w", height, err)
 		}
+		idx.curTipHeight = height
 		parent = block.Hash()
 
 		// Log progress periodically
