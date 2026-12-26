@@ -115,11 +115,13 @@ on those systems.
 
 To run the inventory checks individually, use Bash, Python 3 and a Go
 toolchain that supports the race detector. The RPC tests start temporary
-nodes on loopback.
+nodes on loopback. Use the `*_test.py` convention under `scripts/` for Python
+tests. CI discovers these files, checks for the existing suites, and fails
+if any test is skipped.
 
 ```bash
 set -eo pipefail
-make check-go-modules check-ci-runner check-operator-tests
+make check-python-tests check-operator-tests
 make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 python3 scripts/ci_coverage.py
 make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race

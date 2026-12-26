@@ -238,8 +238,7 @@ EOF
     go run "${validate_file}" || return 1
 
     local target
-    for target in check-doc-links check-obtc-parameters check-obtc-parameters-tests \
-        check-go-modules check-ci-runner check-operator-tests; do
+    for target in check-doc-links check-obtc-parameters check-python-tests check-operator-tests; do
         run_cmd "Running make ${target}" make "${target}" || return 1
     done
 

@@ -98,10 +98,13 @@ class CoverageProfiles(unittest.TestCase):
 
 class ModuleInventory(unittest.TestCase):
     def test_windows_module_names_match_shell_markers(self):
-        with patch("ci_go_test.Path", PureWindowsPath), \
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("ci_go_test.Path", PureWindowsPath), \
                 patch("ci_go_test.subprocess.check_output",
                       return_value="go.mod\0btcutil/psbt/go.mod\0scripts/validation/go.mod\0"):
-            self.assertEqual(module_directories(ROOT), {".", "btcutil/psbt", "scripts/validation"})
+            root = Path(temp)
+            (root / ".git").touch()
+            self.assertEqual(module_directories(root), {".", "btcutil/psbt", "scripts/validation"})
 
 
 class ModuleCommands(unittest.TestCase):

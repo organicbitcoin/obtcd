@@ -114,9 +114,11 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("make unit-rpctest", calls.splitlines())
         self.assertIn("make unit-rpctest-race", calls.splitlines())
         self.assertIn("make check-operator-tests", calls)
+        self.assertIn("make check-python-tests", calls)
         self.assertIn("python3 scripts/ci_coverage.py", calls)
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
+        self.assertIn("run: make check-python-tests", workflow_text)
         for scenario in ("TestFullBlocks/reorg-1088",
                          "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000",
                          "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages",
@@ -384,8 +386,7 @@ class RunnerTests(unittest.TestCase):
 
 
     def test_docs_and_runner_checks_are_required(self):
-        for target in ("check-doc-links", "check-obtc-parameters", "check-obtc-parameters-tests",
-                       "check-go-modules", "check-ci-runner", "check-operator-tests"):
+        for target in ("check-doc-links", "check-obtc-parameters", "check-python-tests", "check-operator-tests"):
             with self.subTest(target=target):
                 run = self.invoke(f"make {target}")
                 self.assertIn("fixture failure", run.stdout)

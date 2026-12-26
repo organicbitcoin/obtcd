@@ -93,6 +93,10 @@ release-install:
 #? check: Run `make unit`
 check: unit
 
+#? check-python-tests: Discover script tests and require complete, skip-free results
+check-python-tests:
+	python3 scripts/run_python_tests.py
+
 #? check-go-modules: Verify that all Go modules are tested and tidied
 check-go-modules:
 	python3 scripts/go_modules_test.py
@@ -200,6 +204,7 @@ tidy-module:
 	default \
 	build \
 	check \
+	check-python-tests \
 	check-go-modules \
 	check-ci-runner \
 	check-chain-recovery \
