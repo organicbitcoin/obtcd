@@ -351,3 +351,32 @@ func TestNodeMainDatabaseProfileRetry(t *testing.T) {
 		})
 	}
 }
+
+// An operator may start the same node from a shell and then a service
+// with a different environment. Never create an unrelated chain in the
+// service's working directory when the data volume variable is missing.
+func TestNodeMainDirectoryRetry(t *testing.T) {
+	working := t.TempDir()
+	t.Chdir(working)
+	data := filepath.Join(t.TempDir(), "node state")
+	t.Setenv("OBTC_RESTART_VOLUME", data)
+	args := append(restartNodeArgs(t), "--datadir=${OBTC_RESTART_VOLUME}")
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 4)
+		require.Equal(t, filepath.Join(data, netName(&obtcRegTestParams)), cfg.DataDir)
+		want = restartExpiryState(t, s)
+	})
+	require.NoError(t, os.Unsetenv("OBTC_RESTART_VOLUME"))
+	require.ErrorContains(t, requireNodeStartupError(t, args), "OBTC_RESTART_VOLUME")
+	files, err := os.ReadDir(working)
+	require.NoError(t, err)
+	require.Empty(t, files)
+
+	t.Setenv("OBTC_RESTART_VOLUME", data)
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, want, restartExpiryState(t, s))
+		generateRestartBlocks(t, s, 1)
+		require.EqualValues(t, 5, s.chain.BestSnapshot().Height)
+	})
+}
