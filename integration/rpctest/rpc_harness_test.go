@@ -220,6 +220,9 @@ func testJoinMempools(r *Harness, t *testing.T) {
 	// Generate a coinbase spend to a new address within the main harness'
 	// mempool.
 	addr, err := r.NewAddress()
+	if err != nil {
+		t.Fatalf("new wallet address: %v", err)
+	}
 	addrScript, err := txscript.PayToAddrScript(addr)
 	if err != nil {
 		t.Fatalf("unable to generate pkscript to addr: %v", err)
@@ -452,9 +455,12 @@ func testMemWalletReorg(r *Harness, t *testing.T) {
 		t.Fatalf("unable to join node on blocks: %v", err)
 	}
 
-	// The original wallet should now have a balance of 0 BTC as its entire
-	// chain should have been decimated in favor of the main harness'
-	// chain.
+	// Matching node tips can precede the wallet's asynchronous detach
+	// and attach notifications. Wait for the wallet to see the new tip.
+	if err := harness.waitForWallet(nodeSyncTimeout); err != nil {
+		t.Fatal(err)
+	}
+	// The previous rewards are no longer on the active chain.
 	expectedBalance = btcutil.Amount(0)
 	walletBalance = harness.ConfirmedBalance()
 	if expectedBalance != walletBalance {
@@ -464,7 +470,11 @@ func testMemWalletReorg(r *Harness, t *testing.T) {
 }
 
 func testMemWalletLockedOutputs(r *Harness, t *testing.T) {
-	// Obtain the initial balance of the wallet at this point.
+	// Earlier cases submitted blocks. Wait for their wallet updates
+	// before comparing balances on either side of the reservation.
+	if err := r.waitForWallet(nodeSyncTimeout); err != nil {
+		t.Fatal(err)
+	}
 	startingBalance := r.ConfirmedBalance()
 
 	// First, create a signed transaction spending some outputs.
