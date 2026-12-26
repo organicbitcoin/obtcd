@@ -585,6 +585,42 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 	if err != nil {
 		return err
 	}
+	return checkCheckpointCoins(block, interrupt, func(op wire.OutPoint) (*UtxoEntry, error) {
+		return dbFetchUtxoEntry(tx, bucket, op)
+	})
+}
+
+// checkDetachPoint checks the same coins startup would read if the node
+// stopped at this parent. Overlay the prospective disconnects on the live
+// cache and use a read-only snapshot for misses. Do not retain provisional
+// reads in the cache if this check fails.
+func (b *BlockChain) checkDetachPoint(block *btcutil.Block, view *UtxoViewpoint) error {
+	if block.Height() == 0 {
+		// Genesis has no spendable outputs.
+		return nil
+	}
+	return b.db.View(func(tx database.Tx) error {
+		bucket, err := dbUtxoBucket(tx)
+		if err != nil {
+			return err
+		}
+		return checkCheckpointCoins(block, nil, func(op wire.OutPoint) (*UtxoEntry, error) {
+			if entry, ok := view.entries[op]; ok {
+				return entry, nil
+			}
+			if entry, ok := b.utxoCache.cachedEntries.get(op); ok {
+				return entry, nil
+			}
+			return dbFetchUtxoEntry(tx, bucket, op)
+		})
+	})
+}
+
+// checkCheckpointCoins derives the final state of the outputs touched by
+// one non-genesis block. Spent cache entries and absent rows are equivalent.
+func checkCheckpointCoins(block *btcutil.Block, interrupt <-chan struct{},
+	lookup func(wire.OutPoint) (*UtxoEntry, error)) error {
+
 	view := NewUtxoViewpoint()
 	for i, transaction := range block.Transactions() {
 		if interruptRequested(interrupt) {
@@ -600,15 +636,18 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 		for n := range transaction.MsgTx().TxOut {
 			view.entries[wire.OutPoint{Hash: *transaction.Hash(), Index: uint32(n)}] = nil
 		}
-		view.AddTxOuts(transaction, tip.height)
+		view.AddTxOuts(transaction, block.Height())
 	}
 	for op, want := range view.entries {
 		if interruptRequested(interrupt) {
 			return ErrInterruptRequested
 		}
-		got, err := dbFetchUtxoEntry(tx, bucket, op)
+		got, err := lookup(op)
 		if err != nil {
 			return err
+		}
+		if got != nil && got.IsSpent() {
+			got = nil
 		}
 		if got == nil && want == nil {
 			continue
@@ -616,7 +655,7 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 		if got == nil || want == nil || got.Amount() != want.Amount() ||
 			got.BlockHeight() != want.BlockHeight() || got.IsCoinBase() != want.IsCoinBase() ||
 			!bytes.Equal(got.PkScript(), want.PkScript()) {
-			return corruptBlockIndex("UTXO %s disagrees with checkpoint block %s at height %d", op, tip.hash, tip.height)
+			return corruptBlockIndex("UTXO %s disagrees with checkpoint block %s at height %d", op, block.Hash(), block.Height())
 		}
 	}
 	return nil

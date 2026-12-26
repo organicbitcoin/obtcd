@@ -1139,6 +1139,12 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 			return nil, err
 		}
 
+		if e != detachNodes.Front() {
+			if err := b.checkDetachPoint(block, view); err != nil {
+				return nil, err
+			}
+		}
+
 		// Load all of the utxos referenced by the block that aren't
 		// already in the view.
 		err = view.fetchInputUtxos(b.utxoCache, block)
@@ -1167,6 +1173,9 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		var err error
 		forkBlock, _, err = fetchBlockWithJournal(b.db, fork)
 		if err != nil {
+			return nil, err
+		}
+		if err := b.checkDetachPoint(forkBlock, view); err != nil {
 			return nil, err
 		}
 	}

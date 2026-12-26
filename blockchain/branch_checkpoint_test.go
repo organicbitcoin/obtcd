@@ -147,3 +147,65 @@ func TestDetachWritesRestoredOutputOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, coin)
 }
+
+func TestDetachRecoveryCoins(t *testing.T) {
+	for _, fault := range []string{"restored amount", "restored height", "missing intermediate reward", "missing fork reward"} {
+		t.Run(fault, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			_, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			blocks := branchBlocks(t, chain, child, 3, 1)
+			tip := blocks[2]
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			target, checkpoint := child, parent
+			var restore func(database.Tx) error
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				switch fault {
+				case "restored amount", "restored height":
+					journal, err := activeSpendJournal(tx, child)
+					require.NoError(t, err)
+					require.Len(t, journal, 1)
+					original := journal[0]
+					restore = func(tx database.Tx) error {
+						return dbPutSpendJournalEntry(tx, child.Hash(), []SpentTxOut{original})
+					}
+					if fault == "restored amount" {
+						journal[0].Amount--
+					} else {
+						journal[0].Height++
+					}
+					return dbPutSpendJournalEntry(tx, child.Hash(), journal)
+				default:
+					checkpoint = blocks[0]
+					if fault == "missing fork reward" {
+						target = blocks[1]
+					}
+					reward := checkpoint.Transactions()[0]
+					op := wire.OutPoint{Hash: *reward.Hash()}
+					restore = func(tx database.Tx) error {
+						bucket := tx.Metadata().Bucket(utxoSetBucketName)
+						return dbPutUtxoEntry(bucket, op, NewUtxoEntry(reward.MsgTx().TxOut[0], checkpoint.Height(), true))
+					}
+					return dbDeleteUtxoEntry(tx.Metadata().Bucket(utxoSetBucketName), op)
+				}
+			}))
+			chain = restart()
+			var events []NotificationType
+			chain.Subscribe(func(n *Notification) { events = append(events, n.Type) })
+			err = chain.InvalidateBlock(target.Hash())
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.ErrorContains(t, err, checkpoint.Hash().String())
+			require.Empty(t, events)
+			assertBranchStatus(t, chain, target, false)
+			require.NoError(t, assertConsistencyState(chain, tip.Hash()))
+			require.Equal(t, *tip.Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			require.NoError(t, db.Update(restore))
+			require.NoError(t, chain.InvalidateBlock(target.Hash()))
+			chain = restart()
+			require.Equal(t, target.MsgBlock().Header.PrevBlock, chain.BestSnapshot().Hash)
+			require.NoError(t, chain.ReconsiderBlock(target.Hash()))
+			require.Equal(t, *tip.Hash(), restart().BestSnapshot().Hash)
+		})
+	}
+}
