@@ -277,6 +277,14 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
         self.assertNotIn("--require TestRetryReplace", calls)
+        self.assertNotIn("--require TestPeerSnapshotOpenReader", calls)
+        for scenario in ("TestPeerSnapshotConcurrentSave", "TestCreateRetry", "TestNodeLogBlockRestart",
+                         "TestFirstRunConfigPublication", "TestClientConfigPublication", "TestNodeConfigSampleRetry",
+                         "TestNodeLogDataRetry/metadata", "TestExpiringScanCompletion/empty"):
+            self.assertIn("--require " + scenario, calls)
+        for mode in ("cover", "race"):
+            for text in (workflow_text, calls):
+                self.assertIn(f"--check-modules {mode} --compact", text)
 
     def test_windows_native_packages(self):
         run = self.invoke("", runner_os="Windows")
@@ -286,6 +294,8 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("python -u scripts/ci_go_test.py --check-modules default --require ", calls)
         self.assertIn("--require TestActionWaitForInheritedPipe", calls)
         self.assertIn("--require TestRetryReplace", calls)
+        self.assertIn("--require TestPeerSnapshotOpenReader", calls)
+        self.assertIn("--compact --require TestPeerSnapshotConcurrentSave", calls)
         self.assertIn("--require TestPublishConcurrentWriters", calls)
         self.assertIn("--require TestNodeMainPeerProfileRetry", calls)
         self.assertIn("--require TestExpiryClearMissingBucket", calls)

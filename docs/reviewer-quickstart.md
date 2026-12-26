@@ -139,6 +139,11 @@ each package. To repeat a failure, run
 `OBTC_TEST_SHUFFLE=<seed> make check-go-workspace` using the seed from
 the failing package.
 
+For native, coverage, race, recovery and workspace jobs, `--compact`
+keeps package progress and shuffle seeds visible while buffering the full
+Go output. A failure, skip or incomplete report replays the output for
+diagnosis. This keeps slow console writes out of timed shutdown tests.
+
 The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,
 skips (including subtests) and unfinished runs fail the job. Every start

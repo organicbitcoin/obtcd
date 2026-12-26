@@ -8,7 +8,7 @@ export PYTHONUTF8=1
 
 if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
     python=python
-    required=(--require TestRetryReplace)
+    required=(--require TestRetryReplace --require TestPeerSnapshotOpenReader)
 else
     python=python3
     required=(--require TestQuickWrapperBuildAndExit --require TestDevnetManifestPublication
@@ -16,6 +16,9 @@ else
 fi
 bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -count=1 -timeout=20m ./... |
     "$python" -u scripts/ci_go_test.py --check-modules default "${required[@]}" \
+        --compact --require TestPeerSnapshotConcurrentSave --require TestCreateRetry \
+        --require TestFirstRunConfigPublication --require TestClientConfigPublication --require TestNodeConfigSampleRetry \
+        --require TestNodeLogDataRetry/metadata --require TestNodeLogBlockRestart --require TestExpiringScanCompletion/empty \
         --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus --require TestOfflineDirectoryIsLiteral \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \

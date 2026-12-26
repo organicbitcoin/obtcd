@@ -47,7 +47,7 @@ jobs:
 
       - name: Test all modules with coverage
         shell: bash
-        run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
+        run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover --compact
 
       - name: Verify profiles and report statement coverage
         run: python3 scripts/ci_coverage.py
@@ -118,7 +118,7 @@ jobs:
 
       - name: Test all modules with the race detector
         shell: bash
-        run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
+        run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race --compact
 
   test-workspace:
     name: Local Go modules
@@ -163,7 +163,7 @@ jobs:
               --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
               --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
               --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
-              --require TestNodeRefundHistoryRestart/rounds-70
+              --require TestNodeRefundHistoryRestart/rounds-70 --compact
 
       - name: Check expiry benchmark fixtures and repeated block connections
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
