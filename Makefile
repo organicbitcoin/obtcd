@@ -159,7 +159,13 @@ RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
 	TestOperatorRunbookRPCExamples/getexpiryindexstats TestOperatorRunbookRPCExamples/getreapplan \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
 	TestOBTCMempoolCounters/empty_address_page \
-	TestHarness TestRPCNodeStop TestWalletReorgNotifications TestWalletPaymentRecovery \
+	TestHarness TestRpcServer TestRPCNodeStop TestWalletReorgNotifications TestWalletPaymentRecovery \
+	TestRpcServer/network_default TestRpcServer/network_window TestRpcServer/network_height \
+	TestRpcServer/best_block TestRpcServer/block_count TestRpcServer/block_hash \
+	TestRpcServer/batch_blocks TestHarness/send_outputs TestHarness/connect_node \
+	TestHarness/active_harnesses TestHarness/join_blocks TestHarness/join_mempools \
+	TestHarness/submit_block TestHarness/custom_coinbase TestHarness/wallet_reorg \
+	TestHarness/wallet_locks \
 	TestWaitForWalletReplacement TestWalletSyncSnapshot/growth \
 	TestWalletSyncSnapshot/empty_extension \
 	TestOBTCListExpiringOrderingAndCursorContract \

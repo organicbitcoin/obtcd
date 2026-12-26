@@ -110,11 +110,17 @@ class ModuleInventory(unittest.TestCase):
 class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync", "TestExpiryValidatorCLI",
                     "TestOperatorRunbookRPCExamples", "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
-                    "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
+                    "TestHarness", "TestRpcServer", "TestRPCNodeStop", "TestWalletSyncSnapshot",
                     "TestWalletReorgNotifications", "TestWalletPaymentRecovery", "TestWaitForWalletReplacement",
                     "TestOBTCListExpiringOrderingAndCursorContract")
     tagged_subtests = ("TestOBTCExpiryBranchSync/same_height", "TestOBTCMempoolCounters/empty_address_page",
                        "TestOperatorRunbookRPCExamples/getexpiryindexstats", "TestOperatorRunbookRPCExamples/getreapplan",
+                       "TestRpcServer/network_default", "TestRpcServer/network_window", "TestRpcServer/network_height",
+                       "TestRpcServer/best_block", "TestRpcServer/block_count", "TestRpcServer/block_hash",
+                       "TestRpcServer/batch_blocks", "TestHarness/send_outputs", "TestHarness/connect_node",
+                       "TestHarness/active_harnesses", "TestHarness/join_blocks", "TestHarness/join_mempools",
+                       "TestHarness/submit_block", "TestHarness/custom_coinbase", "TestHarness/wallet_reorg",
+                       "TestHarness/wallet_locks",
                        "TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
                        "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 
