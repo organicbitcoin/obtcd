@@ -149,13 +149,15 @@ obtc_reg_ctl getblockchaininfo
 obtc_reg_ctl getconnectioncount
 obtc_reg_ctl getblockcount
 obtc_reg_ctl generate 144
+obtc_reg_ctl getbestblockhash
 obtc_reg_ctl getexpiryindexstats
 obtc_reg_ctl getreapplan
+obtc_reg_ctl getblocktemplate
 obtc_reg_ctl stop
 ```
 
-The two responses in order, with unrelated logs and identifiers omitted,
-were
+The following excerpts show the expiry statistics and REAP plan.
+The generated block hashes vary between runs.
 
 ```json
 {
@@ -177,11 +179,16 @@ were
 }
 ```
 
-`tip_height` describes the indexed block. Compare `tip_hash` (omitted
-from this example) to the best block hash before using the counts. They
-represent live outputs and distinct expiry keys. The network fields give the enable and scan start
-heights, maximum page size and expiry window. An enabled, active plan
-previews the **next** height. Here one input reaches expiry. The tax and
+Compare the live index's `tip_hash`, the plan's `parent_hash` and the
+template's `previousblockhash` with `getbestblockhash`. All three should
+match at height 144 in this isolated run. The two excerpts omit these
+variable hashes. Older nodes may omit the index or plan hash. On a
+moving chain, repeat the reads at a common tip before comparing totals.
+
+The index counts live outputs and distinct expiry heights. The network
+fields give the enable and scan start heights, maximum page size and
+expiry window. The active plan and template both describe the **next**
+height, 145. Here one input reaches expiry. The tax and
 refund total 5,000,000,000 satoshis. Weight is in weight units.
 `marker_hash` identifies the selected inputs and can differ on another run.
 Zero picks can be normal when no output qualifies.

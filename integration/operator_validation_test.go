@@ -280,6 +280,21 @@ func TestOperatorRunbookRPCExamples(t *testing.T) {
 
 	require.Equal(t, "144", call("getblockcount"))
 	require.Equal(t, "0", call("getconnectioncount"))
+	require.Contains(t, section, "obtc_reg_ctl getbestblockhash\n")
+	require.Contains(t, section, "obtc_reg_ctl getblocktemplate\n")
+	parent := call("getbestblockhash")
+	tip, height, err := h.Client.GetBestBlock()
+	require.NoError(t, err)
+	require.Equal(t, tip.String(), parent)
+	require.EqualValues(t, 144, height)
+	var template struct {
+		Parent string `json:"previousblockhash"`
+		Height int32  `json:"height"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(call("getblocktemplate")), &template))
+	require.Equal(t, parent, template.Parent)
+	require.Equal(t, height+1, template.Height)
+
 	for i, method := range []string{"getexpiryindexstats", "getreapplan"} {
 		t.Run(method, func(t *testing.T) {
 			require.Contains(t, section, "obtc_reg_ctl "+method+"\n")
@@ -298,6 +313,11 @@ func TestOperatorRunbookRPCExamples(t *testing.T) {
 					require.Len(t, data, 32)
 				}
 				delete(want, "marker_hash")
+				require.Equal(t, parent, got["parent_hash"])
+				require.EqualValues(t, template.Height, got["height"])
+			} else {
+				require.Equal(t, parent, got["tip_hash"])
+				require.EqualValues(t, height, got["tip_height"])
 			}
 			require.Subset(t, got, want)
 		})

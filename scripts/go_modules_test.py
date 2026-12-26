@@ -109,11 +109,12 @@ class ModuleInventory(unittest.TestCase):
 
 class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync", "TestExpiryValidatorCLI",
-                    "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
+                    "TestOperatorRunbookRPCExamples", "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
                     "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
                     "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
                     "TestOBTCListExpiringOrderingAndCursorContract")
     tagged_subtests = ("TestOBTCExpiryBranchSync/same_height", "TestOBTCMempoolCounters/empty_address_page",
+                       "TestOperatorRunbookRPCExamples/getexpiryindexstats", "TestOperatorRunbookRPCExamples/getreapplan",
                        "TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
                        "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 

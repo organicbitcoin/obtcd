@@ -152,6 +152,7 @@ unit:
 # Share the required integration scenarios between native and race builds.
 RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
 	TestOBTCExpiryBranchSync/same_height TestExpiryValidatorCLI \
+	TestOperatorRunbookRPCExamples/getexpiryindexstats TestOperatorRunbookRPCExamples/getreapplan \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
 	TestOBTCMempoolCounters/empty_address_page \
 	TestHarness TestRPCNodeStop TestWalletReorgNotifications \
