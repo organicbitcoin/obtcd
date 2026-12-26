@@ -1,5 +1,8 @@
 module github.com/btcsuite/btcd
 
+// Build the node with the block and transaction caches from this checkout.
+replace github.com/btcsuite/btcd/btcutil => ./btcutil
+
 require (
 	github.com/btcsuite/btcd/btcec/v2 v2.3.5
 	github.com/btcsuite/btcd/btcutil v1.1.5
