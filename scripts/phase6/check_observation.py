@@ -45,6 +45,10 @@ def check_node(node, network, commit, activation):
             node["expiry_tip_hash"] == index["tip_hash"] == tip,
             "expiry stats or commitment do not match the sampled block")
     require(re.fullmatch("[0-9a-f]{64}", index["root"]), "invalid expiry root")
+    require(index["enable_at_height"] == activation and
+            index["active"] is (height >= activation) and
+            index["active_at_next_height"] is (height + 1 >= activation),
+            "expiry commitment disagrees with activation height")
     utxos, keys = node["expiry_total_utxos"], node["expiry_total_keys"]
     require(number(utxos) and number(keys) and
             (0 < keys <= utxos or utxos == keys == 0), "invalid expiry counts")
@@ -52,7 +56,17 @@ def check_node(node, network, commit, activation):
             node["reap_parent_hash"] == tip, "REAP plan does not match the sampled block")
     require(node["reap_active"] is (height + 1 >= activation),
             "REAP status disagrees with next block height")
-    return height, tip, index["root"], utxos, keys
+    # Two previews can refer to the same parent but select different outputs.
+    picked, tax, refund, weight = (node["reap_" + key] for key in
+                                    ("picked", "tax_total", "refund_total", "est_weight"))
+    marker = node["reap_marker_hash"]
+    require(all(number(n) for n in (picked, tax, refund, weight)), "invalid REAP totals")
+    if picked:
+        require(node["reap_active"] and picked <= utxos and weight > 0 and
+                re.fullmatch("[0-9a-f]{64}", marker), "invalid REAP selection")
+    else:
+        require(tax == refund == weight == 0 and marker == "", "nonempty idle REAP plan")
+    return height, tip, index["root"], utxos, keys, picked, tax, refund, weight, marker
 
 
 def check_sample(path, run_id, network, commit):
@@ -80,7 +94,7 @@ def check_sample(path, run_id, network, commit):
         require(start <= when <= end, "node capture outside the snapshot")
         captures[name] = when
         states.add(check_node(node, network, commit, activation))
-    require(len(states) == 1, "nodes disagree on height, block or expiry state")
+    require(len(states) == 1, "nodes disagree on height, block, expiry state or REAP plan")
     return captures, states.pop()[0], activation
 
 

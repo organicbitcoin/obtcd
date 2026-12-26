@@ -25,10 +25,10 @@ case "${!#}" in
         fi
         ;;
     getreapplan)
-        printf '{"enabled":true,"active":false,"height":101,"parent_hash":"%064d","picked":0,"tax_total":0,"est_weight":0}\n' 42
+        printf '{"enabled":true,"active":false,"height":101,"parent_hash":"%064d","picked":0,"tax_total":0,"refund_total":0,"est_weight":0}\n' 42
         ;;
     getexpirycommitment)
-        printf '{"enabled":true,"tip_hash":"%064d","tip_height":100,"root":"%064d"}\n' 42 17
+        printf '{"enabled":true,"tip_hash":"%064d","tip_height":100,"root":"%064d","enable_at_height":956566,"active":false,"active_at_next_height":false}\n' 42 17
         ;;
     *) echo "unexpected method: ${!#}" >&2; exit 1 ;;
 esac

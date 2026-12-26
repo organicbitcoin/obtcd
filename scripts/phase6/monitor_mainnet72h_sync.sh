@@ -387,7 +387,9 @@ for node in "${NODES[@]}"; do
           expiry_tip_hash:$expiry[0].tip_hash,
           expiry_total_keys:$expiry[0].total_expiry_keys,
           expiry_commitment:$commitment[0],
-          reap_parent_hash:$reap[0].parent_hash
+          reap_parent_hash:$reap[0].parent_hash,
+          reap_refund_total:$reap[0].refund_total,
+          reap_marker_hash:($reap[0].marker_hash // "")
         } end)' >"${node_status}"
     node_json_files+=("${node_status}")
 done

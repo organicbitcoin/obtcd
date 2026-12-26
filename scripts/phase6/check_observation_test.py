@@ -33,9 +33,13 @@ class ObservationWindow(unittest.TestCase):
                 "expiry_tip_height": height, "expiry_tip_hash": tip,
                 "expiry_total_utxos": 5, "expiry_total_keys": 2,
                 "expiry_commitment": {"enabled": True, "root": "d" * 64,
-                                      "tip_hash": tip, "tip_height": height},
+                                      "tip_hash": tip, "tip_height": height,
+                                      "enable_at_height": 104, "active": height >= 104,
+                                      "active_at_next_height": height + 1 >= 104},
                 "reap_enabled": True, "reap_active": height + 1 >= 104,
                 "reap_height": height + 1, "reap_parent_hash": tip,
+                "reap_picked": 0, "reap_tax_total": 0, "reap_refund_total": 0,
+                "reap_est_weight": 0, "reap_marker_hash": "",
             }
             nodes = [dict(node, name=name, rpcserver=f"{name}:39528")
                      for name in ("miner", "validator")]
@@ -103,6 +107,24 @@ class ObservationWindow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nodes disagree"):
             self.check()
 
+    def test_matching_parent_different_selections(self):
+        path = self.samples[-1]
+        report = json.loads(path.read_text())
+        for node in report["nodes"]:
+            node.update(reap_picked=1, reap_tax_total=300, reap_refund_total=700,
+                        reap_est_weight=800, reap_marker_hash="b" * 64)
+        path.write_text(json.dumps(report))
+        self.check()
+        for key, value in (("reap_marker_hash", "e" * 64), ("reap_refund_total", 699),
+                           ("reap_tax_total", 299), ("reap_est_weight", 810),
+                           ("reap_picked", 2)):
+            with self.subTest(key=key):
+                report["nodes"][1] = dict(report["nodes"][0], name="validator",
+                                          rpcserver="validator:39528", **{key: value})
+                path.write_text(json.dumps(report))
+                with self.assertRaisesRegex(ValueError, "nodes disagree"):
+                    self.check()
+
     def test_incomplete_or_inconsistent_sample(self):
         path = self.samples[2]
         original = path.read_text()
@@ -122,6 +144,12 @@ class ObservationWindow(unittest.TestCase):
             (["nodes", 0, "expiry_total_keys"], 4),
             (["nodes", 0, "expiry_commitment", "tip_height"], 99),
             (["nodes", 0, "expiry_commitment", "root"], "e" * 64),
+            (["nodes", 0, "expiry_commitment", "enable_at_height"], 99),
+            (["nodes", 0, "expiry_commitment", "active"], True),
+            (["nodes", 0, "expiry_commitment", "active_at_next_height"], True),
+            (["nodes", 0, "reap_est_weight"], 8),
+            (["nodes", 0, "reap_tax_total"], -1),
+            (["nodes", 0, "reap_picked"], True),
             (["nodes", 0, "reap_active"], True),
             (["nodes", 0, "reap_parent_hash"], "f" * 64),
         ):
