@@ -121,7 +121,8 @@ func TestJoinChainAndMempool(t *testing.T) {
 	require.NoError(t, JoinNodesContext(ctx, []*Harness{first, catchingUp}, Blocks))
 	require.EqualValues(t, 2, attempts.Load())
 
-	first.wallet = &memWallet{currentHeight: 3}
+	target := chainhash.Hash{1}
+	first.wallet = &memWallet{currentHeight: 3, reorgJournal: map[int32]*undoEntry{2: {blockHash: &target}}}
 	require.NoError(t, first.waitForWallet(time.Second))
 	first.wallet.currentHeight = 1
 	require.ErrorIs(t, first.waitForWallet(25*time.Millisecond), context.DeadlineExceeded)
@@ -173,4 +174,21 @@ func TestNodeSyncLateReply(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.NoError(t, JoinNodes(nodes, Mempools))
 	require.EqualValues(t, 2, calls.Load())
+}
+
+func TestWaitForWalletReplacement(t *testing.T) {
+	old, next := chainhash.Hash{1}, chainhash.Hash{2}
+	var calls atomic.Int32
+	h := syncHarness(t, func(r *btcjson.Request) (any, *btcjson.RPCError) {
+		tip := next
+		if calls.Add(1) == 1 {
+			tip = old
+		}
+		return btcjson.GetBestBlockResult{Hash: tip.String(), Height: 1}, nil
+	})
+	h.wallet = &memWallet{currentHeight: 1, reorgJournal: map[int32]*undoEntry{1: {blockHash: &next}}}
+	require.NoError(t, h.waitForWallet(5*time.Second))
+	require.EqualValues(t, 2, calls.Load(), "the first sample was from the detached branch")
+	h.wallet.reorgJournal[1].blockHash = &old
+	require.ErrorIs(t, h.waitForWallet(25*time.Millisecond), context.DeadlineExceeded)
 }

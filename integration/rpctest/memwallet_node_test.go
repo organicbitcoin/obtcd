@@ -30,6 +30,10 @@ func TestWalletReorgNotifications(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return h.wallet.SyncedHeight() == want
 		}, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, h.waitForWallet(5*time.Second))
+		tip, err := h.Client.GetBestBlockHash()
+		require.NoError(t, err)
+		require.True(t, h.wallet.syncedThrough(want, tip))
 	}
 
 	waitForTip(143)

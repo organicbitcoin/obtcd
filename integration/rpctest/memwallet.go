@@ -252,6 +252,15 @@ func (m *memWallet) SyncedHeight() int32 {
 	return m.currentHeight
 }
 
+// syncedThrough checks the sampled branch even if more notifications
+// arrived between the best-block reply and the wallet read.
+func (m *memWallet) syncedThrough(height int32, hash *chainhash.Hash) bool {
+	m.RLock()
+	defer m.RUnlock()
+	known := m.blockHashAt(height)
+	return height <= m.currentHeight && known != nil && *known == *hash
+}
+
 // SetRPCClient saves the passed rpc connection to btcd as the wallet's
 // personal rpc connection.
 func (m *memWallet) SetRPCClient(rpcClient *rpcclient.Client) {
