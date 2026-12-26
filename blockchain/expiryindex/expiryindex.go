@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -649,13 +650,9 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 	}
 	var stats persistedIndexStats
 	if updateStats {
-		var initialized bool
-		stats, initialized, err = dbGetIndexStats(dbTx)
+		stats, err = statsForUpdate(dbTx)
 		if err != nil {
-			return fmt.Errorf("failed to load index stats: %w", err)
-		}
-		if !initialized {
-			return fmt.Errorf("persisted expiry index stats are not initialized")
+			return err
 		}
 	}
 	if existing := outpointBucket.Get(encodedOutpoint); existing != nil {
@@ -705,13 +702,13 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		}
 		stats.totalUTXOs--
 		if !expiryPrefixExists(expiryBucket, oldExpiryKey) {
-			if stats.totalExpiryKeys == 0 {
-				return fmt.Errorf("inconsistent index stats: cannot replace expiry key from zero count")
-			}
 			stats.totalExpiryKeys--
 		}
 	}
 
+	if stats.totalUTXOs == math.MaxUint64 {
+		return database.Error{ErrorCode: database.ErrCorruption, Description: "expiry index output counter overflow"}
+	}
 	// New outputs and replacements must own all four rows. Bulk rebuilds
 	// start with empty buckets and check for duplicate outpoints above.
 	if updateStats && (reapOutpointBucket.Get(encodedOutpoint) != nil ||
@@ -854,12 +851,9 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 		return fmt.Errorf("inconsistent index: REAP strict composite key %x not found", reapKey)
 	}
 
-	stats, initialized, err := dbGetIndexStats(dbTx)
+	stats, err := statsForUpdate(dbTx)
 	if err != nil {
-		return fmt.Errorf("failed to load index stats: %w", err)
-	}
-	if !initialized {
-		return fmt.Errorf("persisted expiry index stats are not initialized")
+		return err
 	}
 	if stats.totalUTXOs == 0 {
 		return fmt.Errorf("inconsistent index stats: cannot remove UTXO from zero count")
@@ -880,9 +874,6 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 
 	stats.totalUTXOs--
 	if !expiryPrefixExists(expiryBucket, expiryKey) {
-		if stats.totalExpiryKeys == 0 {
-			return fmt.Errorf("inconsistent index stats: cannot remove expiry key from zero count")
-		}
 		stats.totalExpiryKeys--
 	}
 	if err := dbPutIndexStats(dbTx, stats); err != nil {

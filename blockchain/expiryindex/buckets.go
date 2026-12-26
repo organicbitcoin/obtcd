@@ -195,9 +195,28 @@ func decodeStatsCounter(name string, encoded []byte) (uint64, error) {
 	return binary.LittleEndian.Uint64(encoded), nil
 }
 
+// A missing counter pair needs migration. A nonempty set always uses
+// at least one expiry key, including while a batch is being rebuilt.
+func statsForUpdate(tx database.Tx) (persistedIndexStats, error) {
+	stats, found, err := dbGetIndexStats(tx)
+	if err != nil {
+		return stats, fmt.Errorf("failed to load index stats: %w", err)
+	}
+	if !found {
+		return stats, fmt.Errorf("persisted expiry index stats are not initialized")
+	}
+	if stats.totalUTXOs != 0 && stats.totalExpiryKeys == 0 {
+		return stats, database.Error{ErrorCode: database.ErrCorruption, Description: "expiry index has outputs but no expiry keys"}
+	}
+	return stats, nil
+}
+
 // dbPutIndexStats stores both counters in the same database transaction as
 // the index mutation they describe.
 func dbPutIndexStats(dbTx database.Tx, stats persistedIndexStats) error {
+	if stats.totalUTXOs != 0 && stats.totalExpiryKeys == 0 {
+		return fmt.Errorf("cannot store expiry index outputs without expiry keys")
+	}
 	if stats.totalExpiryKeys > stats.totalUTXOs {
 		return fmt.Errorf("invalid expiry index stats: expiry keys %d exceed UTXOs %d",
 			stats.totalExpiryKeys, stats.totalUTXOs)

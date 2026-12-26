@@ -5,6 +5,7 @@
 package expiryindex
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 func newStatsTestIndex(t *testing.T) (database.DB, *ExpiryIndex, func()) {
@@ -309,5 +311,53 @@ func TestCreatePreservesExistingPersistedStats(t *testing.T) {
 	}
 	if stats.TotalUTXOs != 1 || stats.TotalExpiryKeys != 1 {
 		t.Fatalf("repeat create reset stats: %+v", stats)
+	}
+}
+
+func TestExpiryCounterUpdateBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		outputs, keys uint64
+	}{
+		{"outputs without keys", 1, 0},
+		{"overflow", math.MaxUint64, math.MaxUint64},
+		{"last key with remaining outputs", 2, 1},
+		{"missing pair", 0, 0},
+		{"zero count", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			op, next := makeOutPoint(1, 0), makeOutPoint(2, 0)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &op, 100, 10); err != nil {
+					return err
+				}
+				if tc.name == "missing pair" {
+					return removePersistedStats(tx)
+				}
+				if err := dbPutIndexMeta(tx, keyStatsTotalUTXOs, encodeStatsCounter(tc.outputs)); err != nil {
+					return err
+				}
+				return dbPutIndexMeta(tx, keyStatsTotalExpiryKeys, encodeStatsCounter(tc.keys))
+			}))
+			before := readExpiryRecords(t, db)
+			apply := func(tx database.Tx) error {
+				switch tc.name {
+				case "overflow", "outputs without keys":
+					return putTxOutMapping(tx, &next, 101, 20)
+				default:
+					return idx.disconnectTxOut(tx, &op)
+				}
+			}
+			require.Error(t, db.Update(apply))
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 1, totalExpiryKeys: 1})
+			}))
+			require.NoError(t, db.Update(apply))
+			_, err := idx.AuditStats()
+			require.NoError(t, err)
+		})
 	}
 }
