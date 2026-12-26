@@ -553,3 +553,32 @@ func TestReindexSourceAtCommit(t *testing.T) {
 		})
 	}
 }
+
+func TestFastRebuildSourceAtReset(t *testing.T) {
+	for _, tc := range []struct{ name, bucket string }{
+		{"checkpoint", ""}, {"reverse", "hashidx"}, {"forward", "heightidx"},
+		{"UTXO table", "output"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx := snapshotIndex(t)
+			chain, err := blockchain.New(&blockchain.Config{
+				DB: db, ChainParams: idx.params, TimeSource: blockchain.NewMedianTime(), UtxoCacheMaxSize: 8 << 20,
+			})
+			require.NoError(t, err)
+			idx.SetChainAccessor(blockchain.NewExpiryChainAccessor(chain))
+			require.NoError(t, idx.Init())
+			before := readExpiryRecords(t, db)
+
+			// A restored checkpoint changed after selecting the source but
+			// before the writer could invalidate the last working index.
+			store := &checkpointChange{DB: db, change: true, remove: tc.bucket}
+			idx.db = store
+			err = idx.tryFastRebuildOrFallback(0)
+			require.ErrorIs(t, err, errRebuildSnapshot)
+			require.False(t, store.change)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, idx.tryFastRebuildOrFallback(0))
+			require.Equal(t, before, readExpiryRecords(t, db))
+		})
+	}
+}

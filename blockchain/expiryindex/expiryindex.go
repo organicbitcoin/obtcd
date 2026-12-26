@@ -1579,24 +1579,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 
 	log.Infof("ExpiryIndex: Starting fast rebuild from UTXO set")
 
-	// Refuse a stale node checkpoint before clearing a usable index.
-	// Iteration and finalization repeat the check under their own locks.
 	snapshot, pinned := idx.chain.(snapshotChainAccessor)
-	if pinned {
-		hash, err := idx.rebuildTip(chainTipHeight)
-		if err != nil {
-			return rebuildFailure(errRebuildSnapshot, err)
-		}
-		err = idx.db.View(func(tx database.Tx) error {
-			if !blockchain.HasChainState(tx) {
-				return nil
-			}
-			return blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, hash)
-		})
-		if err != nil {
-			return rebuildFailure(errRebuildSnapshot, err)
-		}
-	}
 
 	resetToEmpty := func(logPrefix string, cause error) error {
 		log.Warnf("%s: %v", logPrefix, cause)
@@ -1616,8 +1599,30 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// If repopulation fails partway through, we re-clear the index so that
 	// the next startup triggers a clean full rebuild rather than leaving a
 	// partially-populated index that looks valid.
-	err := clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+	var err error
+	if pinned {
+		// Check the node checkpoint in the same writer that invalidates
+		// the index. A read before waiting for that writer can go stale.
+		hash, tipErr := idx.rebuildTip(chainTipHeight)
+		if tipErr != nil {
+			return rebuildFailure(errRebuildSnapshot, tipErr)
+		}
+		err = resetExpiryIndexForRebuild(idx.db, idx.interrupt, func(tx database.Tx) error {
+			if !blockchain.HasChainState(tx) {
+				return nil
+			}
+			if err := blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, hash); err != nil {
+				return rebuildFailure(errRebuildSnapshot, err)
+			}
+			return nil
+		})
+	} else {
+		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+	}
 	if err != nil {
+		if errors.Is(err, errRebuildSnapshot) {
+			return err
+		}
 		return rebuildFailure(errRebuildReset, err)
 	}
 	idx.curTipHeight = -1
