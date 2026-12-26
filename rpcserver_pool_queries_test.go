@@ -177,3 +177,16 @@ func TestPoolRPCOrphanPromotion(t *testing.T) {
 	_, err = handleGetRawTransaction(s, btcjson.NewGetRawTransactionCmd("zz", nil), nil)
 	requireQueryCode(t, err, btcjson.ErrRPCDecodeHexString)
 }
+
+func TestMempoolInfoSnapshot(t *testing.T) {
+	// No descriptor list is needed even when the total exceeds 32 bits.
+	pool := &mempool.MockTxMempool{}
+	const size = int64(1<<32 + 42)
+	pool.On("CountAndSize").Return(5000000, size).Once()
+	s := &rpcServer{}
+	s.cfg.TxMemPool = pool
+	got, err := handleGetMempoolInfo(s, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, &btcjson.GetMempoolInfoResult{Size: 5000000, Bytes: size}, got)
+	pool.AssertExpectations(t)
+}
