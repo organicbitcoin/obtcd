@@ -132,12 +132,9 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 					return err
 				}
 			} else {
-				height, err := checkedTipHeight(dbTx)
-				if err != nil {
-					return err
-				}
-				if height != -1 {
-					return fmt.Errorf("expiry index republished at height %d during clear", height)
+				meta := dbTx.Metadata().Bucket(bktExpiryMeta)
+				if !hasResetTip(meta) || meta.Get(keyStatsClearing) != nil {
+					return fmt.Errorf("expiry index reset changed before first clear batch")
 				}
 			}
 			var err error

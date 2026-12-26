@@ -264,6 +264,18 @@ func dbPutIndexStats(dbTx database.Tx, stats persistedIndexStats) error {
 	return nil
 }
 
+// A reset writes both fields explicitly. Missing metadata can have
+// the same defaults in an ordinary read but cannot confirm a reset.
+func hasResetTip(meta database.Bucket) bool {
+	if meta == nil {
+		return false
+	}
+	height := meta.Get(keyTipHeightIndexed)
+	var zero chainhash.Hash
+	return len(height) == 4 && binary.LittleEndian.Uint32(height) == math.MaxUint32 &&
+		bytes.Equal(meta.Get(keyAccumulatorTipHash), zero[:])
+}
+
 // dbGetIndexStats returns initialized=false only when both counters are
 // absent, which identifies a database created before persisted statistics
 // were introduced.  A partially present pair is treated as corruption.
@@ -278,12 +290,8 @@ func dbGetIndexStats(dbTx database.Tx) (persistedIndexStats, bool, error) {
 	if clearing := meta.Get(keyStatsClearing); clearing != nil {
 		// Startup interprets this marker as a request to resume deleting
 		// rows. Require the exact reset state written with the marker.
-		height := meta.Get(keyTipHeightIndexed)
-		var zero chainhash.Hash
 		if len(clearing) != 1 || clearing[0] != 1 ||
-			encodedUTXOs != nil || encodedExpiryKeys != nil ||
-			len(height) != 4 || binary.LittleEndian.Uint32(height) != math.MaxUint32 ||
-			!bytes.Equal(meta.Get(keyAccumulatorTipHash), zero[:]) {
+			encodedUTXOs != nil || encodedExpiryKeys != nil || !hasResetTip(meta) {
 			return stats, false, database.Error{ErrorCode: database.ErrCorruption,
 				Description: "inconsistent expiry index clear marker"}
 		}
