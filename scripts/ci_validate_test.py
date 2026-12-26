@@ -733,6 +733,22 @@ func TestB(t *testing.T) {}
             run, summary = self.invoke(events.stdout.splitlines(), *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 2 top-level tests", summary)
+            # A failed module must make the run fail without hiding the
+            # results from a later, independent module.
+            case = root / "only_test.go"
+            case.write_text(case.read_text().replace("t *testing.T) {}", "t *testing.T) { t.Fail() }"))
+            failed = subprocess.run(
+                ["python3", str(ROOT / "scripts" / "ci_go_test.py"), "--run-tag", "rpctest"],
+                cwd=temp, env=dict(os.environ, GOWORK="off"), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Go module child", failed.stdout)
+            run, summary = self.invoke(failed.stdout.splitlines(), *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("Failed sample.TestNode", run.stdout)
+            self.assertNotIn("Missing test result", run.stdout)
+            self.assertIn("Passed 1 top-level", summary)
             run, _ = self.invoke([], "--run-tag", "absent", cwd=temp)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("No test packages", run.stdout)

@@ -54,18 +54,21 @@ def module_directories(root):
 def run_tagged(tag):
     """Run node harness packages serially and stream a module-labelled report."""
     found = False
+    status = 0
     for module, packages in tagged_packages(tag):
         found = True
         print("Go module", module, flush=True)
         command = ["go", "test", "-mod=readonly", "-p", "1", "-tags=" + tag,
                    "-count=1", "-timeout=20m", "-json", *packages]
         result = subprocess.run(command, cwd=module)
-        if result.returncode:
-            return result.returncode
+        if result.returncode < 0:
+            return 128 - result.returncode
+        if result.returncode and not status:
+            status = result.returncode
     if not found:
         print("No test packages found for tag", tag, file=sys.stderr)
         return 1
-    return 0
+    return status
 
 
 def listed_tests(module, packages, *flags):
