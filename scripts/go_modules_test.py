@@ -100,8 +100,10 @@ class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
                     "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
                     "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
-                    "TestWalletReorgNotifications", "TestWaitForWalletReplacement")
-    tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension")
+                    "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
+                    "TestOBTCListExpiringOrderingAndCursorContract")
+    tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
+                       "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="module checks ")

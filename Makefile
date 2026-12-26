@@ -138,7 +138,9 @@ RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
 	TestHarness TestRPCNodeStop TestWalletReorgNotifications \
 	TestWaitForWalletReplacement TestWalletSyncSnapshot/growth \
-	TestWalletSyncSnapshot/empty_extension
+	TestWalletSyncSnapshot/empty_extension \
+	TestOBTCListExpiringOrderingAndCursorContract \
+	TestOBTCListExpiringOrderingAndCursorContract/multiple_heights
 
 #? unit-rpctest: Run and verify all packages with additional rpctest files
 unit-rpctest:
