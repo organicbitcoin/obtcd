@@ -87,3 +87,47 @@ func checkHistoryRetry(t *testing.T, db database.DB, chain *blockchain.BlockChai
 		}
 	}
 }
+
+// Index creation is one transaction. If shutdown arrives as a tip is
+// written, do not start another index or commit an unfinished set.
+func TestManagerInitialTipInterrupt(t *testing.T) {
+	for _, at := range []int{1, 2} {
+		t.Run(fmt.Sprint(at), func(t *testing.T) {
+			db, chain := indexResumeChain(t, 1)
+			stop := make(chan struct{})
+			var events []string
+			hook := func(event string) error { events = append(events, event); return nil }
+			a, b := &resumeIndex{name: "a", hook: hook}, &resumeIndex{name: "b", hook: hook}
+			manager := NewManager(db, []Indexer{a, b})
+			writes := 0
+			err := db.Update(func(tx database.Tx) error {
+				if _, err := tx.Metadata().CreateBucket(indexTipsBucketName); err != nil {
+					return err
+				}
+				indexTx := indexWriteTx{Tx: tx, write: func(bucket string) error {
+					if bucket == string(indexTipsBucketName) {
+						writes++
+						if writes == at {
+							close(stop)
+						}
+					}
+					return nil
+				}}
+				return manager.maybeCreateIndexes(indexTx, stop)
+			})
+			require.ErrorIs(t, err, errInterruptRequested)
+			require.Equal(t, []string{"a create", "b create"}[:at], events)
+			require.Equal(t, at, writes)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.Nil(t, tx.Metadata().Bucket(indexTipsBucketName))
+				require.Nil(t, tx.Metadata().Bucket(a.Key()))
+				require.Nil(t, tx.Metadata().Bucket(b.Key()))
+				return nil
+			}))
+			require.NoError(t, manager.Init(chain, nil))
+			tip := chain.BestSnapshot()
+			assertIndexerTip(t, db, a, &tip.Hash, tip.Height)
+			assertIndexerTip(t, db, b, &tip.Hash, tip.Height)
+		})
+	}
+}
