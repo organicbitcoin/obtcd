@@ -21,14 +21,19 @@ import (
 // of the next table is unavailable while the fixture is out of space.
 type metadataSpace struct {
 	storage.Storage
-	full atomic.Bool
+	full   atomic.Bool
+	tables atomic.Uint64
 }
 
 func (s *metadataSpace) Create(fd storage.FileDesc) (storage.Writer, error) {
 	if fd.Type == storage.TypeTable && s.full.Load() {
 		return nil, syscall.ENOSPC
 	}
-	return s.Storage.Create(fd)
+	writer, err := s.Storage.Create(fd)
+	if err == nil && fd.Type == storage.TypeTable {
+		s.tables.Add(1)
+	}
+	return writer, err
 }
 
 func TestCacheMetadataWriteErrors(t *testing.T) {

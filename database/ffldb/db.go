@@ -2372,14 +2372,17 @@ func initDB(ldb *leveldb.DB) error {
 	batch.Put(blockIdxBucketKey, blockIdxBucketID[:])
 	batch.Put(curBucketIDKeyName, blockIdxBucketID[:])
 
-	// Write everything as a single batch.
-	if err := ldb.Write(batch, nil); err != nil {
-		str := fmt.Sprintf("failed to initialize metadata database: %v",
-			err)
-		return convertErr(str, err)
-	}
-
-	return nil
+	// Use the same transaction path as subsequent metadata writes. A
+	// plain Write leaves the initial rows in LevelDB's memory table.
+	// Opening the first transaction then has to flush those rows before
+	// returning a handle. If that flush fails, the writer can remain
+	// blocked with no transaction for the caller to discard.
+	return updateLevelDB(ldb, func(tx *leveldb.Transaction) error {
+		if err := tx.Write(batch, nil); err != nil {
+			return convertErr("failed to initialize metadata database", err)
+		}
+		return nil
+	})
 }
 
 // openDB opens the database at the provided path.  database.ErrDbDoesNotExist
