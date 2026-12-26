@@ -11,7 +11,12 @@ if ! git cat-file -e "$mc1^{commit}" 2>/dev/null; then
 fi
 
 export GOWORK=off
-export GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)"
+# This check must execute both sets of binaries on the current host even
+# when the caller normally stages cross-compiled releases.
+export CGO_ENABLED_VALUE=0
+GOOS=$(go env GOHOSTOS)
+GOARCH=$(go env GOHOSTARCH)
+export GOOS GOARCH
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/obtc-upgrade.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 scratch=$(cd "$scratch" && pwd -P)
@@ -22,6 +27,7 @@ head=$(git rev-parse HEAD)
 build() {
     local source=$1 version=$2 commit=$3
     bash "$source/scripts/phase6/build_release_artifacts.sh" \
+        --goos "$GOOS" --goarch "$GOARCH" \
         --version "$version" --commit "$commit" --out "$scratch/build"
     (cd "$scratch/build/$version-${commit:0:12}-$GOOS-$GOARCH" && shasum -a 256 -c SHA256SUMS)
 }
