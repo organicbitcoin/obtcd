@@ -110,6 +110,8 @@ func TestExpiryIndexAvailabilityAndJSON(t *testing.T) {
 	}{
 		{"disabled", map[string]bool{"disabled": true}, true, true, 0},
 		{"initializing", btcjson.ExpiryIndexStatsResult{TipHeight: -1}, true, false, -1},
+		{"unpublished batch", btcjson.ExpiryIndexStatsResult{TipHeight: -1, TotalUTXOs: 3, TotalExpiryKeys: 1}, false, false, 0},
+		{"disabled with counts", btcjson.ExpiryIndexStatsResult{Disabled: true, TotalUTXOs: 3, TotalExpiryKeys: 1}, false, false, 0},
 		{"missing height", map[string]any{"total_utxos": 0, "total_expiry_keys": 0}, false, false, 0},
 		{"negative keys", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalExpiryKeys: -1}, false, false, 0},
 		{"outputs without keys", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 2}, false, false, 0},

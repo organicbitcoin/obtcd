@@ -471,16 +471,16 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *statusSnapshot) {
 	// An index being initialized can have a tip of -1. Counters are
 	// always present for an enabled index, including when both are zero.
-	stats := btcjson.ExpiryIndexStatsResult{TipHeight: -2, TotalUTXOs: -1, TotalExpiryKeys: -1}
+	var stats btcjson.ExpiryIndexStatsResult
 	if err := c.readFeature(ctx, "getexpiryindexstats", &stats); err != nil {
 		snapshot.ExpiryIndex.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpiryindexstats failed")
-	} else if stats.Disabled {
-		snapshot.ExpiryIndex.Available = true
-		snapshot.ExpiryIndex.Disabled = true
 	} else if stats.TipHeight < -1 || !stats.ValidCounts() {
 		snapshot.ExpiryIndex.Error = "missing or invalid expiry index counters"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
+	} else if stats.Disabled {
+		snapshot.ExpiryIndex.Available = true
+		snapshot.ExpiryIndex.Disabled = true
 	} else if stats.TipHash != "" && (stats.TipHeight < 0 ||
 		stats.TipHeight == snapshot.Chain.Blocks && !strings.EqualFold(stats.TipHash, snapshot.Chain.BestBlockHash)) {
 		snapshot.ExpiryIndex.Error = "expiry index block does not match the chain tip"

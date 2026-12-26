@@ -83,12 +83,14 @@ type ExpiryIndexStatsResult struct {
 }
 
 // ValidCounts reports whether each live output could belong to exactly
-// one expiry height. Multiple outputs can share the same height.
+// one expiry height. Multiple outputs can share the same height. A
+// disabled or unpublished index has no live output counts.
 func (s ExpiryIndexStatsResult) ValidCounts() bool {
 	if s.TotalUTXOs == 0 {
 		return s.TotalExpiryKeys == 0
 	}
-	return s.TotalExpiryKeys > 0 && s.TotalExpiryKeys <= s.TotalUTXOs
+	return !s.Disabled && s.TipHeight >= 0 &&
+		s.TotalExpiryKeys > 0 && s.TotalExpiryKeys <= s.TotalUTXOs
 }
 
 // ExpiryParamsResult contains network-specific expiry parameters.

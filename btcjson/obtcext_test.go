@@ -522,3 +522,11 @@ func TestGetExpiryCommitmentResult(t *testing.T) {
 		}
 	})
 }
+
+func TestPublishedExpiryCounts(t *testing.T) {
+	for _, s := range []ExpiryIndexStatsResult{{Disabled: true}, {TipHeight: -1}, {TipHeight: 0}} {
+		require.True(t, s.ValidCounts())
+		s.TotalUTXOs, s.TotalExpiryKeys = 3, 1
+		require.Equal(t, !s.Disabled && s.TipHeight >= 0, s.ValidCounts())
+	}
+}
