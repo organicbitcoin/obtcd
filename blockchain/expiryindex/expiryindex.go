@@ -1654,17 +1654,27 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		}
 
 		if err := idx.db.Update(func(dbTx database.Tx) error {
+			// The writer may have been busy when shutdown began.
 			for i := range batch {
+				if idx.interruptRequested() {
+					return ErrRebuildInterrupted
+				}
 				entry := batch[i]
 				if err := putTxOutMappingWithoutStats(dbTx, &entry.outpoint, entry.expiryKey,
 					entry.amount); err != nil {
 					return fmt.Errorf("failed to add UTXO %v: %w", entry.outpoint, err)
 				}
 			}
-			return dbPutIndexStats(dbTx, persistedIndexStats{
+			if err := dbPutIndexStats(dbTx, persistedIndexStats{
 				totalUTXOs:      uint64(processed),
 				totalExpiryKeys: uint64(len(expiryKeys)),
-			})
+			}); err != nil {
+				return err
+			}
+			if idx.interruptRequested() {
+				return ErrRebuildInterrupted
+			}
+			return nil
 		}); err != nil {
 			return err
 		}
@@ -1783,7 +1793,14 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			return fmt.Errorf("failed to update tip height: %w", err)
 		}
 		if idx.params.Net == wire.ObtcMainNet {
-			return dbPutBIP30Stage(dbTx, chainTipHeight)
+			if err := dbPutBIP30Stage(dbTx, chainTipHeight); err != nil {
+				return err
+			}
+		}
+		// A stop during checkpoint verification or the final metadata
+		// writes must not publish the in-progress snapshot.
+		if idx.interruptRequested() {
+			return ErrRebuildInterrupted
 		}
 		return nil
 	})
