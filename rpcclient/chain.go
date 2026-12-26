@@ -403,6 +403,13 @@ func (r FutureGetChainTxStatsResult) Receive() (*btcjson.GetChainTxStatsResult, 
 	if err != nil {
 		return nil, err
 	}
+	if stats.TxCount < 0 || stats.WindowBlockCount < 0 || stats.WindowFinalBlockHeight < 0 ||
+		stats.WindowTxCount < 0 || int64(stats.WindowTxCount) > stats.TxCount {
+		return nil, errors.New("inconsistent chain transaction statistics")
+	}
+	if want := reply.requestedCount; want != nil && int64(stats.WindowBlockCount) != *want {
+		return nil, fmt.Errorf("received statistics for a %d-block window, requested %d", stats.WindowBlockCount, *want)
+	}
 	if stats.WindowFinalBlockHash != "" {
 		if err := checkBlockResultHash(stats.WindowFinalBlockHash, reply.requestedHash); err != nil {
 			return nil, err

@@ -738,6 +738,10 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 			req.selection = append([]string{}, (*query.Stats)...)
 		}
 	case *btcjson.GetChainTxStatsCmd:
+		if query.NBlocks != nil {
+			count := int64(*query.NBlocks)
+			req.requestedCount = &count
+		}
 		if query.BlockHash != nil {
 			req.requestedHash = *query.BlockHash
 		}

@@ -6,6 +6,7 @@ package rpcclient
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -204,4 +205,46 @@ func TestBlockStatHeights(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidParam)
 		require.Nil(t, stats)
 	}
+}
+
+func TestStatisticsWindowCounts(t *testing.T) {
+	for _, raw := range []string{
+		`{"time":2,"txcount":-1,"window_block_count":0}`,
+		`{"time":2,"txcount":12,"window_block_count":-1}`,
+		`{"time":2,"txcount":12,"window_block_count":1,"window_tx_count":-1}`,
+		`{"time":2,"txcount":12,"window_block_count":1,"window_tx_count":13}`,
+		`{"time":2,"txcount":12,"window_block_count":1,"window_final_block_height":-1}`,
+	} {
+		stats, err := FutureGetChainTxStatsResult(snapshotResult(raw)).Receive()
+		require.Error(t, err, raw)
+		require.Nil(t, stats)
+	}
+
+	// Independent futures share a transport and can complete out of order.
+	// An unspecified window uses the backend's default.
+	c := newPostClient(t, true, func(req *http.Request) (*http.Response, error) {
+		return postResponse(`[
+			{"id":4,"result":{"time":2,"txcount":8,"window_block_count":5}},
+			{"id":2,"result":{"time":2,"txcount":7,"window_block_count":2}},
+			{"id":3,"result":{"height":2}},
+			{"id":1,"result":{"time":2,"txcount":7,"window_block_count":2}}
+		]`), nil
+	})
+	zero := c.GetChainTxStatsNBlocksAsync(0)
+	at := c.GetChainTxStatsNBlocksBlockHashAsync(2, chainhash.Hash{8})
+	block := c.GetBlockStatsAsync(3, &[]string{"height"})
+	all := c.GetChainTxStatsAsync()
+	require.NoError(t, c.Send())
+	a, err := all.Receive()
+	require.NoError(t, err)
+	require.EqualValues(t, 5, a.WindowBlockCount)
+	w, err := at.Receive()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, w.WindowBlockCount)
+	b, err := block.Receive()
+	require.ErrorContains(t, err, "height")
+	require.Nil(t, b)
+	z, err := zero.Receive()
+	require.ErrorContains(t, err, "window")
+	require.Nil(t, z)
 }
