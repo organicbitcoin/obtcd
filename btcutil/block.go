@@ -113,8 +113,8 @@ func (b *Block) Hash() *chainhash.Hash {
 // properties such as caching the hash so subsequent calls are more efficient.
 func (b *Block) Tx(txNum int) (*Tx, error) {
 	// Ensure the requested transaction is in range.
-	numTx := uint64(len(b.msgBlock.Transactions))
-	if txNum < 0 || uint64(txNum) >= numTx {
+	numTx := len(b.msgBlock.Transactions)
+	if txNum < 0 || txNum >= numTx {
 		str := fmt.Sprintf("transaction index %d is out of range - max %d",
 			txNum, numTx-1)
 		return nil, OutOfRangeError(str)

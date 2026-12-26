@@ -122,3 +122,22 @@ func TestBlockEncodingCaches(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyBlockTransactionLookup(t *testing.T) {
+	b := btcutil.NewBlock(new(wire.MsgBlock))
+	if _, err := b.Bytes(); err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{0, -1, 1} {
+		want := btcutil.OutOfRangeError(fmt.Sprintf("transaction index %d is out of range - max -1", i))
+		if tx, err := b.Tx(i); tx != nil || err != want {
+			t.Fatalf("Tx(%d) returned %v, %v", i, tx, err)
+		}
+		if id, err := b.TxHash(i); id != nil || err != want {
+			t.Fatalf("TxHash(%d) returned %v, %v", i, id, err)
+		}
+	}
+	if len(b.Transactions()) != 0 {
+		t.Fatal("lookup populated an empty block")
+	}
+}
