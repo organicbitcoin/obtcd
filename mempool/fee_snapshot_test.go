@@ -47,8 +47,7 @@ func TestFeeSnapshotCompatibility(t *testing.T) {
 	require.EqualValues(t, mining.UnminedHeight, ef.observed[pending].mined)
 }
 
-// Shutdown serializes pending transactions along with all mined samples.
-func BenchmarkFeeSnapshot(b *testing.B) {
+func pendingFeeSnapshot() *FeeEstimator {
 	ef := NewFeeEstimator(2, 3)
 	ef.Reset(feeWindowBlock(500, 1))
 	for i := uint32(1); i <= 4096; i++ {
@@ -58,6 +57,12 @@ func BenchmarkFeeSnapshot(b *testing.B) {
 			hash: hash, feeRate: 1.25, observed: 500, mined: mining.UnminedHeight,
 		}
 	}
+	return ef
+}
+
+// Shutdown serializes pending transactions along with all mined samples.
+func BenchmarkFeeSnapshot(b *testing.B) {
+	ef := pendingFeeSnapshot()
 	state := ef.Save()
 	b.ReportAllocs()
 	b.SetBytes(int64(len(state)))
@@ -79,4 +84,27 @@ func TestFeeObservationOrder(t *testing.T) {
 		// Lower-order bytes should not influence the next comparison.
 		a, b = b, a
 	}
+}
+
+func BenchmarkFeeRestore(b *testing.B) {
+	state := pendingFeeSnapshot().Save()
+	b.ReportAllocs()
+	b.SetBytes(int64(len(state)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := RestoreFeeEstimator(state); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// A restored estimator outlives the read transaction that supplied its
+// snapshot. Reusing the database buffer must not change later saves.
+func TestFeeRestoreOwnsObservations(t *testing.T) {
+	state := pendingFeeSnapshot().Save()
+	expected := bytes.Clone(state)
+	ef, err := RestoreFeeEstimator(state)
+	require.NoError(t, err)
+	clear(state)
+	require.Equal(t, FeeEstimatorState(expected), ef.Save())
 }

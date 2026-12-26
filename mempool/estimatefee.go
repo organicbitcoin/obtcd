@@ -630,7 +630,7 @@ const estimateFeeSaveVersion = 1
 
 // readFeeSamples reads the observation references used by both the
 // confirmation bins and the rollback history.
-func readFeeSamples(r *bytes.Reader, observed []*observedTransaction) ([]*observedTransaction, error) {
+func readFeeSamples(r *bytes.Buffer, observed []*observedTransaction) ([]*observedTransaction, error) {
 	var count uint32
 	if err := binary.Read(r, binary.BigEndian, &count); err != nil {
 		return nil, err
@@ -644,10 +644,7 @@ func readFeeSamples(r *bytes.Reader, observed []*observedTransaction) ([]*observ
 
 	samples := make([]*observedTransaction, count)
 	for i := range samples {
-		var index uint32
-		if err := binary.Read(r, binary.BigEndian, &index); err != nil {
-			return nil, err
-		}
+		index := binary.BigEndian.Uint32(r.Next(4))
 		if uint64(index) >= uint64(len(observed)) || observed[index] == nil {
 			return nil, fmt.Errorf("invalid or duplicate fee observation reference %d", index)
 		}
@@ -760,7 +757,7 @@ func (ef *FeeEstimator) Save() FeeEstimatorState {
 // RestoreFeeEstimator takes a FeeEstimatorState that was previously
 // returned by Save and restores it to a FeeEstimator
 func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
-	r := bytes.NewReader([]byte(data))
+	r := bytes.NewBuffer(data)
 
 	// Check version
 	var version uint32
@@ -772,10 +769,7 @@ func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
 		return nil, fmt.Errorf("Incorrect version: expected %d found %d", estimateFeeSaveVersion, version)
 	}
 
-	ef := &FeeEstimator{
-		observed:   make(map[chainhash.Hash]*observedTransaction),
-		needsPrune: true,
-	}
+	ef := &FeeEstimator{needsPrune: true}
 
 	// Read basic parameters.
 	var numObserved uint32
@@ -792,13 +786,18 @@ func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
 	if uint64(numObserved) > uint64(r.Len()/feeObservationSize) {
 		return nil, io.ErrUnexpectedEOF
 	}
+	ef.observed = make(map[chainhash.Hash]*observedTransaction, numObserved)
 	observed := make([]*observedTransaction, numObserved)
 	for i := range observed {
+		// The size check above guarantees a complete fixed-width record.
+		// Copy the ID since the caller may reuse the snapshot buffer.
+		record := r.Next(feeObservationSize)
 		ot := new(observedTransaction)
-		err := readFeeFields(r, &ot.hash, &ot.feeRate, &ot.observed, &ot.mined)
-		if err != nil {
-			return nil, fmt.Errorf("read fee observation %d: %w", i, err)
-		}
+		copy(ot.hash[:], record[:chainhash.HashSize])
+		fields := record[chainhash.HashSize:]
+		ot.feeRate = SatoshiPerByte(math.Float64frombits(binary.BigEndian.Uint64(fields)))
+		ot.observed = int32(binary.BigEndian.Uint32(fields[8:]))
+		ot.mined = int32(binary.BigEndian.Uint32(fields[12:]))
 		if _, exists := ef.observed[ot.hash]; exists {
 			return nil, fmt.Errorf("duplicate fee observation %d", i)
 		}
