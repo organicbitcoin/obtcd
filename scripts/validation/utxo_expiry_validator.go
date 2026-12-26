@@ -368,7 +368,7 @@ func testBasicQuery(ctx *testContext) (map[string]interface{}, error) {
 	startHeight, endHeight := resolveRange(ctx)
 	maxResults := ctx.config.MaxResults
 
-	result, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
+	result, err := ctx.expiringPage(&startHeight, &endHeight, &maxResults, nil)
 	if err != nil {
 		return nil, fmt.Errorf("listexpiring query failed: %w", err)
 	}
@@ -423,7 +423,7 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 	startHeight, endHeight := resolveRange(ctx)
 	maxResults := 1
 
-	result, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
+	result, err := ctx.expiringPage(&startHeight, &endHeight, &maxResults, nil)
 	if err != nil {
 		return nil, fmt.Errorf("pagination initial query failed: %w", err)
 	}
@@ -442,7 +442,7 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 	}
 	nextStart := *result.NextHeight
 	maxNext := ctx.config.MaxResults
-	nextResult, err := callExpiringPage(ctx.client, &nextStart, &endHeight, &maxNext, result.NextOutpoint)
+	nextResult, err := ctx.expiringPage(&nextStart, &endHeight, &maxNext, result.NextOutpoint)
 	if err != nil {
 		return details, fmt.Errorf("pagination follow-up query failed: %w", err)
 	}
@@ -468,7 +468,7 @@ func testPagination(ctx *testContext) (map[string]interface{}, error) {
 }
 
 func testEdgeCases(ctx *testContext) (map[string]interface{}, error) {
-	page, err := callListExpiring(ctx.client, nil, nil, nil)
+	page, err := ctx.expiringPage(nil, nil, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("listexpiring default parameters failed: %w", err)
 	}
@@ -480,10 +480,7 @@ func testEdgeCases(ctx *testContext) (map[string]interface{}, error) {
 
 	// A tip can advance while validation runs. Anchor the probe on the
 	// default page and check the window before addition or conversion.
-	var window uint64
-	if ctx.expiryStats != nil && ctx.expiryStats.NetworkParams != nil {
-		window = ctx.expiryStats.NetworkParams.WindowBlocks
-	}
+	window := ctx.expiryWindow()
 	offset := uint64(1000000)
 	if window > 0 {
 		offset = min(window, math.MaxInt32) + 100
@@ -495,7 +492,7 @@ func testEdgeCases(ctx *testContext) (map[string]interface{}, error) {
 
 	future := page.StartHeight + int32(offset)
 	maxResults := ctx.config.MaxResults
-	result, err := callListExpiring(ctx.client, &future, &future, &maxResults)
+	result, err := ctx.expiringPage(&future, &future, &maxResults, nil)
 	if err != nil {
 		return details, fmt.Errorf("listexpiring future range failed: %w", err)
 	}
@@ -503,11 +500,6 @@ func testEdgeCases(ctx *testContext) (map[string]interface{}, error) {
 	details["future_end"] = future
 	details["future_results"] = result.TotalResults
 	if result.TotalResults > 0 {
-		// All rows on this page share one tip. Blocks may have arrived
-		// between the default and future calls.
-		if window > 0 && *result.ExpiringUTXOs[0].BlocksToExpiry > int64(window) {
-			return details, errors.New("future output exceeds the expiry window")
-		}
 		details["note"] = "future range returned non-empty results"
 	}
 	return details, nil
@@ -524,7 +516,7 @@ func testStress(ctx *testContext) (map[string]interface{}, error) {
 	for i := 0; i < iterations; i++ {
 		startHeight, endHeight := stressRange(ctx, int32(i))
 		start := time.Now()
-		_, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
+		_, err := ctx.expiringPage(&startHeight, &endHeight, &maxResults, nil)
 		dur := time.Since(start)
 		totalDuration += dur
 		if err != nil {
@@ -581,7 +573,7 @@ func benchmarkRange(ctx *testContext, window int32, runs int, maxResults int) (t
 	for i := 0; i < runs; i++ {
 		startHeight, endHeight := benchmarkWindow(ctx, window, int32(i))
 		start := time.Now()
-		_, err := callListExpiring(ctx.client, &startHeight, &endHeight, &maxResults)
+		_, err := ctx.expiringPage(&startHeight, &endHeight, &maxResults, nil)
 		dur := time.Since(start)
 		if err != nil {
 			return 0, err
@@ -664,7 +656,7 @@ func (r expiryRow) tipHeight() int64 {
 	return int64(*r.ExpiryHeight) - *r.BlocksToExpiry
 }
 
-func (p *expiryPage) checkRows() error {
+func (p *expiryPage) checkRows(window uint64) error {
 	if p.TipHash != "" && (len(p.TipHash) != 64 || strings.Trim(p.TipHash, "0123456789abcdef") != "") {
 		return errors.New("invalid listexpiring tip hash")
 	}
@@ -685,6 +677,9 @@ func (p *expiryPage) checkRows() error {
 		if h < p.StartHeight || h > p.EndHeight || *row.CreateHeight < 0 || *row.CreateHeight > h {
 			return fmt.Errorf("invalid heights at listexpiring row %d", i)
 		}
+		if window > 0 && uint64(h-*row.CreateHeight) != window {
+			return fmt.Errorf("inconsistent expiry window at listexpiring row %d", i)
+		}
 		// All rows on a page are measured at one tip, even if a block
 		// arrives between RPCs. Past expiries have negative offsets.
 		remaining := *row.BlocksToExpiry
@@ -703,10 +698,6 @@ func (p *expiryPage) checkRows() error {
 	return nil
 }
 
-func callListExpiring(client *rpcclient.Client, start *int32, end *int32, max *int) (*expiryPage, error) {
-	return callExpiringPage(client, start, end, max, nil)
-}
-
 // Order by expiry height, displayed transaction ID, then numeric output
 // index. Comparing the complete "txid:vout" string misorders 9 and 10.
 func beforeOutput(a, b expiryRow) bool {
@@ -719,7 +710,16 @@ func beforeOutput(a, b expiryRow) bool {
 	return *a.Vout < *b.Vout
 }
 
-func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cursor *string) (*expiryPage, error) {
+// Older nodes may omit network parameters. A reported window applies
+// to each row on every page, even if the chain advances during the run.
+func (ctx *testContext) expiryWindow() uint64 {
+	if ctx.expiryStats == nil || ctx.expiryStats.NetworkParams == nil {
+		return 0
+	}
+	return ctx.expiryStats.NetworkParams.WindowBlocks
+}
+
+func (ctx *testContext) expiringPage(start, end *int32, max *int, cursor *string) (*expiryPage, error) {
 	params := buildListExpiringParams(start, end, max)
 	if cursor != nil {
 		if len(params) != 3 {
@@ -727,7 +727,7 @@ func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cur
 		}
 		params = append(params, mustMarshal(*cursor))
 	}
-	result, err := client.RawRequest("listexpiring", params)
+	result, err := ctx.client.RawRequest("listexpiring", params)
 	if err != nil {
 		return nil, err
 	}
@@ -741,7 +741,7 @@ func callExpiringPage(client *rpcclient.Client, start, end *int32, max *int, cur
 		list.TotalResults != len(list.ExpiringUTXOs) || (max != nil && list.TotalResults > *max) {
 		return nil, errors.New("inconsistent listexpiring range or result count")
 	}
-	if err := list.checkRows(); err != nil {
+	if err := list.checkRows(ctx.expiryWindow()); err != nil {
 		return nil, err
 	}
 	// The validator never filters by amount. A continuation always
