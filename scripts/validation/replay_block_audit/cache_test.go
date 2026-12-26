@@ -9,12 +9,24 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestOfflineDirectoryIsLiteral(t *testing.T) {
-	cfg := &config{Offline: true, BlockCacheDir: filepath.Join(t.TempDir(), "cache[dev]*")}
+	// Brackets are glob metacharacters on every host. Windows disallows
+	// a literal asterisk, so exercise that additional case on Unix.
+	name := "cache[dev]"
+	if runtime.GOOS != "windows" {
+		name += "*"
+	}
+	root := t.TempDir()
+	cfg := &config{Offline: true, BlockCacheDir: filepath.Join(root, name)}
+	// Glob expansion would select this sibling instead of the requested
+	// directory. Its block must not contribute to the reported tip.
+	other := &config{Offline: true, BlockCacheDir: filepath.Join(root, "cached")}
+	storeBlock(t, other, 1, emptyBlock(*testNet.GenesisHash))
 	storeBlock(t, cfg, 0, testNet.GenesisBlock)
 	tip, err := indexOfflineCache(cfg, testNet)
 	if err != nil || tip != 0 {
