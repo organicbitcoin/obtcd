@@ -236,6 +236,18 @@ go test -count=3 -race ./database/ffldb -run '^TestCache(Metadata|BlockWriteRetr
 go test -count=3 -race ./blockchain -run '^Test(UtxoCache(StaleFlush|FlushBase)|UtxoRecoveryTarget)$'
 ```
 
+The native jobs require a scheduled stop that fails to flush UTXOs
+and another that fails to save the fee estimator. Both cases restart
+the node, compare the selected branch and expiry counts, and mine the
+next block. The branch tests also restore older side-chain flags and
+interrupt a combined repair after each record. To run these cases with
+the race detector, use
+
+```bash
+go test -count=3 -race . -run '^TestScheduledShutdownWriteRecovery$'
+go test -count=3 -race ./blockchain -run '^Test(RestoredBranchSelection|StartupAtomicRecordRepair|BranchStatusWriteFailure)$'
+```
+
 Branch tests interrupt a two-block detach or reattach, restart the node
 and repeat the original operation. They check retained block data, UTXOs,
 the expiry index and the optional transaction, address and compact filter

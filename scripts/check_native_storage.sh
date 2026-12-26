@@ -27,6 +27,13 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestSolveBlockFinalNonce/cross_signed_boundary --require TestSolveBlockFinalNonce/offset_wraps \
         --require TestCacheRangeAcrossFlush --require TestCursorDeleteAcrossLayers/gfedcba \
         --require TestNodeMainProfileDirectoryRetry/network --require TestNodeMainDatabaseProfileRetry/linked_block \
+        --require TestRestoredBranchSelection/ancestor --require TestRestoredBranchSelection/live_parent \
+        --require TestBranchStatusWriteFailure/reconsider --require TestScheduledShutdownWriteRecovery/UTXO_flush \
+        --require TestScheduledShutdownWriteRecovery/fee_estimator --require TestFeeWindowColdRestart \
+        --require TestPublishedStatsRetry/outputs_without_keys --require TestLegacyStatsMappingAudit/short_expiry/Init \
+        --require TestHashRateIntervals --require TestGBTGenerationClockRollback \
+        --require TestGBTLongPollAfterDeadline/clock_stepped_back --require TestGBTLongPollClockRecovery \
+        --require TestGBTLongPollReadRetry/value_true --require TestGBTLongPollReadRetry/value_false \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
         --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
         --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \
