@@ -244,10 +244,15 @@ that height offline, process the first expiring coinbase at 145 and
 stay in agreement with the old observer. At 2,016 a new node syncs from
 scratch. Another rebuilds the expiry index. The test compares their
 monitor samples, restores the old binary with its matching height-144
-backup, lets it catch up and verifies one further block. Use
-`OBTC_UPGRADE_HEIGHT=432 make check-release-upgrade` for a shorter check.
-The height setting must exceed 288. These local samples do not count
-towards a public observation window.
+backup, lets it catch up and verifies one further block.
+
+The second upgrade uses a copy of that old database at height 2,017,
+after several expiry periods. The new node mines 144 blocks. The old
+node reopens the untouched copy, catches up and mines another block.
+The restarted candidate and three running nodes must agree at 2,162.
+Use `OBTC_UPGRADE_HEIGHT=432 make check-release-upgrade` for a shorter
+check. The height setting must exceed 288. These local samples do not
+count towards a public observation window.
 
 To exercise a branch switch across the earlier commitment activation,
 run the following test. It checks which parent state each coinbase

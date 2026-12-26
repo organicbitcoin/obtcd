@@ -245,6 +245,31 @@ def check_activation(root, options):
             previous = height
 
 
+def check_late_upgrade(root, options, observer, fresh, restored, before):
+    """Upgrade an MC1 database that already processed several expiry periods."""
+    # The first upgrade was before the first REAP spend. Keep a second
+    # closed MC1 database intact and only upgrade its copy this time.
+    height = before["height"]
+    target = root / "late" / "target"
+    shutil.copytree(restored / "data", target / "data")
+    with running(target, options, "new", height=height) as upgraded:
+        check("Reopened existing expiry history", height, upgraded, expected=before)
+        upgraded.join(observer)
+        upgraded.mine(WINDOW)
+        height += WINDOW
+        after = check("After another expiry period", height, upgraded, fresh, observer)
+
+    with running(restored, options, "old", height=before["height"]) as old:
+        check("Reopened late backup", before["height"], old, expected=before)
+        old.join(observer)
+        check("Late rollback caught up", height, old, expected=after)
+        old.mine(1)
+        with running(target, options, "new", height=height) as restarted:
+            check("Offline candidate restart", height, restarted, expected=after)
+            restarted.join(observer)
+            check("Old miner extended chain", height + 1, old, observer, fresh, restarted)
+
+
 def exercise(root, options):
     if options.monitor_commit:
         check_activation(root / "activation", options)
@@ -288,7 +313,9 @@ def exercise(root, options):
                 old.join(observer)
                 check("Caught up", options.height, old, expected=last)
                 fresh.mine(1)
-                check("After rollback", options.height + 1, fresh, observer, old)
+                mature = check("After rollback", options.height + 1, fresh, observer, old)
+
+            check_late_upgrade(root, options, observer, fresh, restored, mature)
 
 
 def main():
