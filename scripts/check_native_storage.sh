@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Windows runs the entire root module with Git Bash. Linux and macOS
-# include nested modules with POSIX-only validation wrapper fixtures.
+# Include every Go module on each host. Go selects the platform-specific
+# fixtures and the inventory check rejects skipped or omitted tests.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
@@ -8,15 +8,15 @@ export PYTHONUTF8=1
 
 if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
     python=python
-    command=(go test -mod=readonly -json -count=1 -timeout=20m ./...)
-    inventory=(--check-packages ./... --require TestRetryReplace)
+    required=(--require TestRetryReplace)
 else
     python=python3
-    command=(bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./...)
-    inventory=(--check-modules default)
+    required=(--require TestQuickWrapperBuildAndExit --require TestDevnetManifestPublication
+              --require TestSmokeSharedExpiryHeight)
 fi
-"${command[@]}" |
-    "$python" -u scripts/ci_go_test.py "${inventory[@]}" \
+bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./... |
+    "$python" -u scripts/ci_go_test.py --check-modules default "${required[@]}" \
+        --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \

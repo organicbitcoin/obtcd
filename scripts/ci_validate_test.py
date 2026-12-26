@@ -42,7 +42,7 @@ fi
 if [[ "$name $*" == "go version" ]]; then
     echo 'go version go1.24.0 test/fixture'
 fi
-if [[ "$name $*" == "python3 -u scripts/ci_go_test.py --check-modules default "* ]]; then
+if [[ "$*" == "-u scripts/ci_go_test.py --check-modules default "* ]]; then
     # Consume the module markers like the real reporter. Exiting early
     # would break the runner's pipe before it reaches the next module.
     cat
@@ -139,7 +139,9 @@ class RunnerTests(unittest.TestCase):
         command = "go test -mod=readonly -json -count=1 -timeout=20m ./..."
         self.assertEqual(calls.count(command), 7, calls)
         self.assertIn("scripts/ci_go_test.py --check-modules default", calls)
-        for name in ("TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
+        for name in ("TestQuickWrapperBuildAndExit", "TestDevnetManifestPublication", "TestSmokeSharedExpiryHeight",
+                     "TestPublishReportReplacesCompleteFile", "TestGenesisSuccessStatus",
+                     "TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
                      "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
                      "TestInventoryHandoffStorageFailure", "TestOrphanTransactionStorageFailure",
@@ -244,22 +246,25 @@ class RunnerTests(unittest.TestCase):
         run = self.invoke("", runner_os="Windows")
         self.assertEqual(run.returncode, 0, run.stdout)
         calls = self.calls.read_text(encoding="utf-8")
-        self.assertIn("go test -mod=readonly -json -count=1 -timeout=20m ./...", calls.splitlines())
-        self.assertIn("python -u scripts/ci_go_test.py --check-packages ./... --require ", calls)
+        self.assertEqual(calls.splitlines().count("go test -mod=readonly -json -count=1 -timeout=20m ./..."), 7)
+        self.assertIn("python -u scripts/ci_go_test.py --check-modules default --require ", calls)
         self.assertIn("--require TestActionWaitForInheritedPipe", calls)
         self.assertIn("--require TestRetryReplace", calls)
         self.assertIn("--require TestPublishConcurrentWriters", calls)
         self.assertIn("--require TestNodeMainPeerProfileRetry", calls)
         self.assertIn("--require TestExpiryClearMissingBucket", calls)
         self.assertIn("--require TestRecoveryCheckpointAnchor", calls)
-        self.assertNotIn("--check-modules default", calls)
+        self.assertIn("--require TestPublishReportReplacesCompleteFile", calls)
+        self.assertIn("--require TestGenesisSuccessStatus", calls)
+        self.assertNotIn("--require TestQuickWrapperBuildAndExit", calls)
 
     def test_native_storage_checks_are_required(self):
         for host, fail in (
             ("Linux", "go test -mod=readonly -json -count=1 -timeout=20m"),
             ("macOS", "python3 -u scripts/ci_go_test.py --check-modules default"),
             ("Windows", "go test -mod=readonly -json -count=1 -timeout=20m"),
-            ("Windows", "python -u scripts/ci_go_test.py --check-packages"),
+            ("Windows", "python -u scripts/ci_go_test.py --check-modules default"),
+            ("Windows", str(self.root / "btcutil/psbt")),
         ):
             with self.subTest(host=host, fail=fail):
                 run = self.invoke(fail, runner_os=host)

@@ -312,7 +312,7 @@ jobs:
           cd cmd/btcctl
           go build
 
-      - name: Run default tests in all modules on Linux and macOS and the entire root module on Windows
+      - name: Run and verify default tests in all Go modules
         shell: bash
         run: bash scripts/check_native_storage.sh
 

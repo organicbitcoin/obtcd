@@ -170,14 +170,13 @@ the same list of mandatory scenarios in the Makefile. They also check
 that the test wallet follows the active block hash and balance when a
 branch crosses the first REAP, disconnects, and becomes active again.
 
-The **Build Matrix** runs the default Go tests in every module on Linux
-and macOS without coverage or race instrumentation. Each host checks the
-results against its own Go test list. Windows runs every default
-test in the root module with Git Bash, including the status dashboard,
-node integration tests and command-line tools. The native job uses
-`./...` so new root packages enter the inventory automatically. The
-nested validation module includes POSIX shell fixtures that run on
-Linux and macOS.
+The **Build Matrix** runs the default Go tests in all seven modules on
+Linux, macOS and Windows without coverage or race instrumentation.
+Each host checks its results against its own Go test list. Git Bash
+runs the same module loop on Windows. The validation tools and replay
+audit run on all three hosts. Linux and macOS also require the POSIX
+wrapper, devnet manifest and smoke tests, which use Unix file modes
+and shell paths.
 
 These focused checks cover restarts, expiry rebuilds and RPC exports.
 
