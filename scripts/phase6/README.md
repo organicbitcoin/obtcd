@@ -248,6 +248,13 @@ scripts/phase6/build_release_artifacts.sh \
   --goarch amd64
 ```
 
+The output path is relative to the calling directory unless absolute.
+The current packager disables Go workspaces, uses read-only module
+resolution and checks the embedded `btcutil` replacement in each binary.
+It stages the three binaries and verifies the manifest checksums before
+updating the output directory. A failed build leaves the previous
+programs in place. Check `SHA256SUMS` before using any output.
+
 The `OBTC release artifacts` GitHub Actions workflow can run the same build
 manually and uploads the generated directory after `SHA256SUMS` verification.
 Use it to stage operator artifacts before attaching the final release evidence.
@@ -271,8 +278,9 @@ independence of the sites.
 For example, on an approved private rehearsal, set the two endpoint and
 commit variables from the deployment records. Set `BTCCTL_CONFIG` to the
 existing local CLI configuration. Keep the same run ID and output root
-for each invocation. Set `--activation-height` to the appropriate height
-when switching to another network.
+for each invocation. The monitor selects the network's preview activation
+height and compares it with the **next** block height. Only override
+`--activation-height` for a rehearsal using different parameters.
 
 ```bash
 scripts/phase6/monitor_mainnet72h_sync.sh \
@@ -294,8 +302,8 @@ python3 scripts/phase6/check_observation.py "$OUT_DIR/$RUN_ID" \
 The check reads `automation/*/summary.json`. It requires at least two
 distinct nodes, a shared observation span of 72 hours and gaps no longer
 than 12 hours on each node. It checks matching heights, block hashes,
-expiry counts and roots, and verifies the next REAP plan refers to the
-same block. An incomplete snapshot, a monitor alert or a build change
+expiry counts, roots and activation flags. It compares the next REAP
+plan's parent, selection marker, input count, amounts and weight. An incomplete snapshot, a monitor alert or a build change
 interrupts this check. A block can arrive during sampling. Preserve and
 explain the interruption, repeat the comparison and collect a fresh
 continuous window under a new run ID.
