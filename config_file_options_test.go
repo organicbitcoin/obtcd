@@ -248,3 +248,33 @@ func TestFirstRunConfigPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 }
+
+func TestNodeConfigSampleRetry(t *testing.T) {
+	p := legacyFixture(t)
+	prevArgs, prevLog, prevNet := os.Args, logRotator, activeNetParams
+	logRotator = nil
+	defer func() {
+		require.NoError(t, closeLogRotator())
+		os.Args, logRotator, activeNetParams = prevArgs, prevLog, prevNet
+	}()
+	for _, logger := range subsystemLoggers {
+		defer logger.SetLevel(logger.Level())
+	}
+	sample := filepath.Join(p.root, sampleConfigFilename)
+	require.NoError(t, os.Mkdir(sample, 0700))
+	logs := filepath.Join(p.root, "logs")
+	os.Args = []string{filepath.Join(p.root, "obtcd"), "--norpc", "--nodnsseed",
+		"--obtcregtest", "--logdir=" + logs}
+	_, _, err := loadConfig()
+	require.ErrorContains(t, err, sampleConfigFilename)
+	require.NoFileExists(t, defaultConfigFile)
+	require.NoDirExists(t, logs)
+	require.Same(t, prevNet, activeNetParams)
+
+	require.NoError(t, os.Remove(sample))
+	legacyFile(t, sample, "maxpeers=3\n")
+	c, _, err := loadConfig()
+	require.NoError(t, err)
+	require.Equal(t, 3, c.MaxPeers)
+	checkLegacyFile(t, defaultConfigFile, "maxpeers=3\n")
+}

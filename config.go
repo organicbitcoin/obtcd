@@ -604,13 +604,18 @@ func loadConfig() (*config, []string, error) {
 	if !(preCfg.RegressionTest || preCfg.SimNet || preCfg.SigNet) ||
 		preCfg.ConfigFile != defaultConfigFile {
 
+		var missingSample bool
 		info, statErr := os.Stat(preCfg.ConfigFile)
 		switch {
 		case os.IsNotExist(statErr):
 			err := createDefaultConfigFile(preCfg.ConfigFile)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error creating a "+
-					"default config file: %v\n", err)
+			// A second startup may have published the file first.
+			// Only an absent sample permits running without a file.
+			missingSample = errors.Is(err, errConfigSampleMissing)
+			if err != nil && !missingSample && !errors.Is(err, os.ErrExist) {
+				err = fmt.Errorf("create configuration %q: %w", preCfg.ConfigFile, err)
+				fmt.Fprintln(os.Stderr, err)
+				return nil, nil, err
 			}
 		case statErr != nil:
 			fmt.Fprintln(os.Stderr, statErr)
@@ -627,7 +632,7 @@ func loadConfig() (*config, []string, error) {
 			// file when the sample is unavailable. Never ignore a failed
 			// read of an existing file or a separate configuration path.
 			if preCfg.ConfigFile != defaultConfigFile ||
-				!os.IsNotExist(statErr) || !os.IsNotExist(err) {
+				!missingSample || !os.IsNotExist(err) {
 				fmt.Fprintf(os.Stderr, "Error parsing config "+
 					"file: %v\n", err)
 				fmt.Fprintln(os.Stderr, usageMessage)
@@ -1401,7 +1406,9 @@ func loadConfig() (*config, []string, error) {
 	return &cfg, remainingArgs, nil
 }
 
-// createDefaultConfig copies the file sample-btcd.conf to the given destination path,
+var errConfigSampleMissing = errors.New("configuration sample is not installed")
+
+// createDefaultConfigFile copies sample-btcd.conf to the given destination path,
 // and populates it with some randomly generated RPC username and password.
 func createDefaultConfigFile(destinationPath string) error {
 	// We assume sample config file path is same as binary
@@ -1426,6 +1433,9 @@ func createDefaultConfigFile(destinationPath string) error {
 	generatedRPCPass := base64.StdEncoding.EncodeToString(randomBytes)
 
 	src, err := os.Open(sampleConfigPath)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("%w: %w", errConfigSampleMissing, err)
+	}
 	if err != nil {
 		return err
 	}
