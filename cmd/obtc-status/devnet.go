@@ -26,6 +26,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -319,7 +320,7 @@ func walkRecentBlocks(ctx context.Context, caller rpcCaller, params *chaincfg.Pa
 	return nil
 }
 
-func checkedBlockHash(value string) (string, error) {
+func checkedHash(value string) (string, error) {
 	if len(value) != chainhash.MaxHashStringSize {
 		return "", fmt.Errorf("expected a full block hash")
 	}
@@ -338,7 +339,7 @@ type blockRef struct {
 func resolveBlock(ctx context.Context, caller rpcCaller, height, hash string) (blockRef, error) {
 	ref := blockRef{height: -1}
 	if hash = strings.TrimSpace(hash); hash != "" {
-		id, err := checkedBlockHash(hash)
+		id, err := rpcwire.RequiredBlockHash(hash)
 		ref.hash = id
 		return ref, err
 	}
@@ -356,7 +357,7 @@ func resolveBlock(ctx context.Context, caller rpcCaller, height, hash string) (b
 	if err := callStatusRPC(ctx, caller, method, params, &blockHash); err != nil {
 		return ref, err
 	}
-	id, err := checkedBlockHash(blockHash)
+	id, err := rpcwire.RequiredBlockHash(blockHash)
 	ref.hash = id
 	return ref, err
 }
@@ -398,7 +399,7 @@ func fetchVerboseBlock(ctx context.Context, caller rpcCaller, ref blockRef) (jso
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, "", fmt.Errorf("decode verbose block: %w", err)
 	}
-	if hash, err := checkedBlockHash(meta.Hash); err != nil || hash != ref.hash {
+	if hash, err := rpcwire.RequiredBlockHash(meta.Hash); err != nil || hash != ref.hash {
 		return nil, "", fmt.Errorf("block does not match requested hash %s", ref.hash)
 	}
 	if meta.Height == nil || *meta.Height < 0 || (ref.height >= 0 && int64(*meta.Height) != ref.height) {
@@ -407,7 +408,7 @@ func fetchVerboseBlock(ctx context.Context, caller rpcCaller, ref blockRef) (jso
 	parent := meta.PreviousHash
 	if *meta.Height > 0 || parent != "" {
 		var err error
-		parent, err = checkedBlockHash(parent)
+		parent, err = checkedHash(parent)
 		if err != nil {
 			return nil, "", fmt.Errorf("invalid parent of %s: %w", ref.hash, err)
 		}

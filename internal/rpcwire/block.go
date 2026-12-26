@@ -21,6 +21,12 @@ func OptionalBlockHash(raw json.RawMessage) (string, error) {
 	if err := json.Unmarshal(raw, &text); err != nil {
 		return "", err
 	}
+	return RequiredBlockHash(text)
+}
+
+// RequiredBlockHash normalizes a block identifier. A zero previous hash
+// marks the start of the chain and cannot identify the current block.
+func RequiredBlockHash(text string) (string, error) {
 	if len(text) != chainhash.MaxHashStringSize {
 		return "", errors.New("expected a full block hash")
 	}

@@ -96,7 +96,7 @@ func TestDevnetBlockQueryBoundaries(t *testing.T) {
 	beforeH, beforeB := f.count("getblockhash"), f.count("getblock")
 	for _, tc := range []struct{ height, hash string }{
 		{"-1", ""}, {"2147483648", ""}, {"1.2", ""}, {"x", ""}, {"", "01"},
-		{"", strings.Repeat("x", 64)}, {"", strings.Repeat("1", 65)},
+		{"", strings.Repeat("0", 64)}, {"", strings.Repeat("x", 64)}, {"", strings.Repeat("1", 65)},
 	} {
 		got, err := fetcher.FetchBlock(context.Background(), node, tc.height, tc.hash, devnetBlockViewModeRaw)
 		if err == nil || got != nil {
@@ -110,7 +110,7 @@ func TestDevnetBlockQueryBoundaries(t *testing.T) {
 
 func TestDevnetBlockRejectsIncompleteHashResults(t *testing.T) {
 	for _, lookup := range []string{"getblockhash", "getbestblockhash"} {
-		for _, invalid := range []string{"", "00", strings.Repeat("z", 64)} {
+		for _, invalid := range []string{"", "00", strings.Repeat("0", 64), strings.Repeat("z", 64)} {
 			src, node, f := diagnosticsFixture(t, 1)
 			f.change(func() {
 				f.intercept = func(method string, _ int, v any) any {

@@ -25,6 +25,7 @@ func TestStatusGenesisAndIncompleteFields(t *testing.T) {
 		value  any
 	}{
 		{"genesis", "", "", nil},
+		{"zero block id", "getblockchaininfo", "bestblockhash", strings.Repeat("0", 64)},
 		{"height omitted", "getblockchaininfo", "blocks", "omit"},
 		{"height null", "getblockchaininfo", "blocks", nil},
 		{"invalid headers", "getblockchaininfo", "headers", -2},

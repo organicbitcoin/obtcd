@@ -276,7 +276,7 @@ func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*stat
 	if info.Blocks < 0 || info.Headers < -1 {
 		return nil, fmt.Errorf("missing or invalid chain height")
 	}
-	hash, err := checkedBlockHash(info.BestBlockHash)
+	hash, err := rpcwire.RequiredBlockHash(info.BestBlockHash)
 	if err != nil {
 		return nil, fmt.Errorf("invalid chain tip: %w", err)
 	}
@@ -446,7 +446,7 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 	case *btcjson.GetExpiryCommitmentResult:
 		if v.Enabled {
 			required = append(required, "active", "active_at_next_height", "tip_height", "enable_at_height")
-			if _, err := checkedBlockHash(v.Root); err != nil {
+			if _, err := checkedHash(v.Root); err != nil {
 				return fmt.Errorf("%s: invalid commitment root", method)
 			}
 		}

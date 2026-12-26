@@ -29,6 +29,7 @@ func TestChainTipsReplaceSnapshot(t *testing.T) {
 		"null", "[]", "{}", "[null]",
 		strings.Replace(string(data), id, strings.ToLower(other), 1),
 		strings.Replace(string(data), id, strings.Repeat("x", 64), 1),
+		strings.Replace(string(data), other, strings.Repeat("0", 64), 1),
 		strings.Replace(string(data), "valid-fork", "", 1),
 		strings.Replace(string(data), `"branchlen":2`, `"branchlen":0`, 1),
 	} {

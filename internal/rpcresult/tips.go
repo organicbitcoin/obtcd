@@ -9,7 +9,7 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 )
 
 // ChainTips is a single getchaintips snapshot, including the active tip.
@@ -29,21 +29,20 @@ func (tips *ChainTips) UnmarshalJSON(data []byte) error {
 	}
 
 	result := make(ChainTips, len(rows))
-	seen := make(map[chainhash.Hash]struct{}, len(rows))
+	seen := make(map[string]struct{}, len(rows))
 	active := 0
 	for i, row := range rows {
-		if row.Height == nil || row.BranchLen == nil || row.Status == "" ||
-			len(row.Hash) != chainhash.MaxHashStringSize {
+		if row.Height == nil || row.BranchLen == nil || row.Status == "" {
 			return fmt.Errorf("incomplete chain tip %d", i)
 		}
-		hash, err := chainhash.NewHashFromStr(row.Hash)
+		hash, err := rpcwire.RequiredBlockHash(row.Hash)
 		if err != nil {
 			return fmt.Errorf("chain tip %d: %w", i, err)
 		}
-		if _, ok := seen[*hash]; ok {
+		if _, ok := seen[hash]; ok {
 			return fmt.Errorf("duplicate chain tip %d", i)
 		}
-		seen[*hash] = struct{}{}
+		seen[hash] = struct{}{}
 		// Branch length measures the distance back to the active chain.
 		if *row.BranchLen < 0 || *row.BranchLen > *row.Height ||
 			(row.Status == "active") != (*row.BranchLen == 0) {
