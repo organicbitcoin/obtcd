@@ -1326,3 +1326,54 @@ func TestNodeTipJournalRestart(t *testing.T) {
 		require.Equal(t, want, restartExpiryState(t, s))
 	})
 }
+
+// A restored operator database may have a complete tip but lack undo
+// records at the requested rollback point. Preserve every live index.
+func TestNodeDetachRecoveryRestart(t *testing.T) {
+	args := restartNodeArgs(t)
+	var fork, first, last *btcutil.Block
+	var base expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		fork = generateRestartBlocks(t, s, 145)
+		base = restartExpiryState(t, s)
+		first = generateRestartBlocks(t, s, 1)
+		last = generateRestartBlocks(t, s, 2)
+	})
+	before := readRestartLedger(t)
+	var journal []byte
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			bucket := tx.Metadata().Bucket([]byte("spendjournal"))
+			journal = slices.Clone(bucket.Get(fork.Hash()[:]))
+			require.NotEmpty(t, journal)
+			return bucket.Delete(fork.Hash()[:])
+		}))
+	})
+	withRestartNode(t, args, func(s *server) {
+		err := s.chain.InvalidateBlock(first.Hash())
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, fork.Hash().String())
+		require.Equal(t, before.Expiry, restartExpiryState(t, s))
+		for _, block := range []*btcutil.Block{fork, first, last} {
+			checkRestartIndexes(t, s, block, blockActive)
+		}
+	})
+	require.Equal(t, before, readRestartLedger(t))
+	withRestartDB(t, func(db database.DB) {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Bucket([]byte("spendjournal")).Put(fork.Hash()[:], journal)
+		}))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.NoError(t, s.chain.InvalidateBlock(first.Hash()))
+		require.Equal(t, base, restartExpiryState(t, s))
+	})
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, base, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, fork, blockActive)
+		checkRestartIndexes(t, s, first, blockDetached)
+		checkRestartIndexes(t, s, last, blockDetached)
+		require.NoError(t, s.chain.ReconsiderBlock(first.Hash()))
+	})
+	require.Equal(t, before, readRestartLedger(t))
+}
