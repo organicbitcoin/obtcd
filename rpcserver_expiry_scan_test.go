@@ -412,3 +412,29 @@ func TestExpiryRPCStatsReportedTip(t *testing.T) {
 	}))
 	require.Equal(t, before, get())
 }
+
+// An interrupted rebuild can have complete counter pairs while neither
+// its hash nor its height has been published. Offline inspection remains
+// available, but a client must not see the partial count as a snapshot.
+func TestExpiryRPCUnpublishedStats(t *testing.T) {
+	s := newPreviewRPC(t, 3, 1)
+	get := func() (interface{}, error) {
+		return handleGetExpiryIndexStats(s, &btcjson.GetExpiryIndexStatsCmd{}, nil)
+	}
+	before, err := get()
+	require.NoError(t, err)
+	restoreHeight := changeExpiryTip(t, s, "tip-height", binary.LittleEndian.AppendUint32(nil, math.MaxUint32))
+	restoreHash := changeExpiryTip(t, s, "accumulator-tip-hash", make([]byte, 32))
+	got, err := get()
+	requireQueryCode(t, err, btcjson.ErrRPCInternal.Code)
+	require.Nil(t, got)
+	partial, err := s.cfg.ExpiryIndex.GetStats()
+	require.NoError(t, err)
+	require.EqualValues(t, -1, partial.TipHeight)
+	require.Positive(t, partial.TotalUTXOs)
+	restoreHash()
+	restoreHeight()
+	after, err := get()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}

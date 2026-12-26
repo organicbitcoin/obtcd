@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
 
 type persistedState struct {
@@ -103,7 +105,7 @@ func (km *keyManager) save(path string) error {
 		err = f.Sync()
 	}
 	if err = errors.Join(err, f.Close()); err == nil {
-		err = os.Rename(f.Name(), path)
+		err = pathutil.ReplaceFile(f.Name(), path)
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(f.Name()))

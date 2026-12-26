@@ -34,6 +34,11 @@ if [[ "$name" == git ]]; then
     printf '%s\\n' "$PWD"
     exit 0
 fi
+if [[ "$*" == "-u scripts/ci_go_test.py "* ]]; then
+    # Drain the producer before logging the long list of required tests.
+    # Otherwise its writes can interleave with a module's command line.
+    cat
+fi
 printf '%s %s\\n' "$name" "$*" >> "$CALLS"
 if [[ -n "$FAIL_AT" && ( "$name $*" == "$FAIL_AT"* || "$PWD" == "$FAIL_AT" ) ]]; then
     echo "fixture failure at $name" >&2
@@ -41,11 +46,6 @@ if [[ -n "$FAIL_AT" && ( "$name $*" == "$FAIL_AT"* || "$PWD" == "$FAIL_AT" ) ]];
 fi
 if [[ "$name $*" == "go version" ]]; then
     echo 'go version go1.24.0 test/fixture'
-fi
-if [[ "$*" == "-u scripts/ci_go_test.py --check-modules default "* ]]; then
-    # Consume the module markers like the real reporter. Exiting early
-    # would break the runner's pipe before it reaches the next module.
-    cat
 fi
 """
 
@@ -119,6 +119,11 @@ class RunnerTests(unittest.TestCase):
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: make check-python-tests", workflow_text)
+        self.assertIn("run: make check-go-workspace", workflow_text)
+        self.assertIn("make check-go-workspace", calls.splitlines())
+        self.assertIn("make check-local-rpctest", calls.splitlines())
+        self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
+                      "        run: make check-local-rpctest", workflow_text)
         for text in (calls, workflow_text):
             self.assertIn("go test -mod=readonly -json -count=1 ./chaincfg ./wire", text)
             self.assertIn("--check-packages ./chaincfg ./wire", text)
@@ -225,7 +230,7 @@ class RunnerTests(unittest.TestCase):
                      "TestGetTxOutSameBlockSpend", "TestProcessBlockFinalMembership",
                      "TestBlockLocationIdentity", "TestPendingBlockBufferReuse", "TestStoreBlockAfterBufferReuse",
                      "TestGetTxOutInterruptedRead", "TestGetBlockInterruptedRead", "TestAddressQueryStopsBetweenParents",
-                     "TestVerifyChainTipChange", "TestRPCBlockLookupIdentity", "TestNodeFeeWindowRestart", "TestFeeWindowTip",
+                     "TestVerifyChainTipChange", "TestRPCBlockLookupIdentity", "TestNodeFeeWindowRestart", "TestNodePaidFeeRestart", "TestFeeWindowTip",
                      "TestOfflineForkMappings", "TestRebuildRechecksNodeSnapshotOnPublish",
                      "TestPruneInfoTipMappings", "TestChainInfoWaitingForWriter",
                      "TestAddBlockCLISmoke", "TestImportResume", "TestFindCheckpointCandidates",
@@ -275,6 +280,30 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
         self.assertNotIn("--require TestRetryReplace", calls)
+        self.assertNotIn("--require TestPeerSnapshotOpenReader", calls)
+        for scenario in ("TestPeerSnapshotConcurrentSave", "TestCreateRetry", "TestNodeLogBlockRestart",
+                         "TestFirstRunConfigPublication", "TestClientConfigPublication", "TestNodeConfigSampleRetry",
+                         "TestNodeLogDataRetry/metadata", "TestExpiringScanCompletion/empty",
+                         "TestNodePeerConfigRetry/linked_path", "TestNodeRegressionConfigRetry/directory_link", "TestNodeAlternateDatabaseNotice",
+                         "TestRecoveryCheckpointAppears", "TestInitialCheckpointWriteInterrupt/waiting_for_writer",
+                         "TestDiagnosticGenesisOutput", "TestDiagnosticReplyCancellation", "TestDevnetBlockTipHeight",
+                         "TestDevnetBlockGenesisBoundary/raw/history", "TestLabWalletExpiryRows", "TestLabWalletExpiryWindow",
+                         "TestExpiringAmountTipRestore", "TestBlockRegionIncompleteHeader",
+                         "TestNodeConfigFromPath", "TestFlatFileReaderHandoff/prune=true", "TestFlatFileReaderCapacity",
+                         "TestFlatFileReaderReopen/different_block", "TestFlatFileReaderReopen/region", "TestBlockRegionBatchSnapshot",
+                         "TestNodeExplicitDefaultPath", "TestConfigFileReadFailure/file_as_parent",
+                         "TestManagerColdRetry", "TestManagerOfflineStorageRetry", "TestManagerInitialTipInterrupt",
+                         "TestManagerCreationWriteRetry", "TestManagerShutdownBeforeCreation", "TestManagerRequiresTipBeforeChangingRows",
+                         "TestRecoveryAnchorInterrupt", "TestUtxoReplayReadRetry/spent_input", "TestUtxoReadBatchInterrupt", "TestUtxoReplayInputInterrupt",
+                         "TestPoolSizeTransitions", "TestPoolSizeWitnessRemoval", "TestPoolSizeConcurrentSnapshot", "TestMempoolInfoSnapshot",
+                         "TestStatusSnapshotCancellation", "TestStatusPeerCounts", "TestStatusGenesisHeaderTime", "TestStatusForkSummary", "TestChainTipsReplaceSnapshot",
+                         "TestFeeSnapshotCompatibility", "TestFeeRestoreOwnsObservations", "TestFeeRollbackReleasesSamples",
+                         "TestExpiryRPCUnpublishedStats", "TestEmptyAmountPageRequiresMappings", "TestPublishedMappingPresence",
+                         "TestMemWalletPaymentResult", "TestMemWalletChangeFee", "TestBlockSparseAccess", "TestBlockEncodingCaches"):
+            self.assertIn("--require " + scenario, calls)
+        for mode in ("cover", "race"):
+            for text in (workflow_text, calls):
+                self.assertIn(f"--check-modules {mode} --compact", text)
 
     def test_windows_native_packages(self):
         run = self.invoke("", runner_os="Windows")
@@ -283,7 +312,15 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(calls.splitlines().count("go test -mod=readonly -json -count=1 -timeout=20m ./..."), 7)
         self.assertIn("python -u scripts/ci_go_test.py --check-modules default --require ", calls)
         self.assertIn("--require TestActionWaitForInheritedPipe", calls)
+        self.assertIn("--require TestNodeConfigFromPath", calls)
+        self.assertIn("--require TestFlatFileReaderReopen/different_block", calls)
+        self.assertIn("--require TestBlockRegionBatchSnapshot", calls)
         self.assertIn("--require TestRetryReplace", calls)
+        self.assertIn("--require TestUtxoReplayInputInterrupt", calls)
+        self.assertIn("--require TestPoolSizeConcurrentSnapshot", calls)
+        self.assertIn("--require TestStatusForkSummary", calls)
+        self.assertIn("--require TestPeerSnapshotOpenReader", calls)
+        self.assertIn("--compact --require TestPeerSnapshotConcurrentSave", calls)
         self.assertIn("--require TestPublishConcurrentWriters", calls)
         self.assertIn("--require TestNodeMainPeerProfileRetry", calls)
         self.assertIn("--require TestExpiryClearMissingBucket", calls)
@@ -307,7 +344,11 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("  - Build matrix", run.stdout)
                 if fail == str(self.root / "btcutil/psbt"):
                     command = "go test -mod=readonly -json -count=1 -timeout=20m ./..."
-                    self.assertEqual(self.calls.read_text().splitlines().count(command), 7)
+                    calls = self.calls.read_text().splitlines()
+                    self.assertEqual(calls.count(command), 7, calls)
+                    reporter = next(i for i, line in enumerate(calls)
+                                    if line.startswith("python -u scripts/ci_go_test.py --check-modules default"))
+                    self.assertEqual(calls[:reporter].count(command), 7)
 
     def test_independent_matrix_checks(self):
         for failure in ("go test -mod=readonly -json -count=1 -timeout=20m", f"go build -o {self.tmp}"):
@@ -320,6 +361,7 @@ class RunnerTests(unittest.TestCase):
         text = (self.root / ".github/workflows/main.yml").read_text()
         job = text.split("  build-matrix:\n", 1)[1]
         self.assertIn("id: setup", job)
+        self.assertIn("    timeout-minutes: 45\n", job.split("    steps:", 1)[0])
         self.assertIn("fail-fast: false", job)
         independent = "if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
         self.assertIn(independent + "        run: |\n          cd cmd/btcctl", job)
@@ -331,6 +373,8 @@ class RunnerTests(unittest.TestCase):
             ("make unit-cover", "Unit coverage"),
             ("python3 scripts/ci_coverage.py", "Unit coverage"),
             ("make unit-race", "Unit race"),
+            ("make check-go-workspace", "Local Go modules"),
+            ("make check-local-rpctest", "Local Go modules"),
             ("make check-chain-recovery", "Chain recovery"),
             ("make check-expiry-benchmarks", "Chain recovery"),
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
@@ -355,6 +399,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_independent_recovery_and_tool_checks(self):
         for command, expected in (
+            ("make check-go-workspace", ("make check-local-rpctest",)),
             ("make check-chain-recovery", ("make check-expiry-benchmarks",)),
             ("go test -mod=readonly -json -count=1 ./chaincfg ./wire",
              ("make check-doc-links", "make check-obtc-parameters", "make check-python-tests",
@@ -454,6 +499,23 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(name, run.stdout)
                 self.assertIn("  - OBTC smoke", run.stdout)
 
+    def test_syntax_discovers_nested_scripts_without_running_them(self):
+        names = ["new tool/check with spaces.sh", "another/nested/test_example.sh"]
+        sentinel = self.root / "ran-extra-script"
+        for name in names:
+            self.install(self.scripts / name, 'touch ran-extra-script\n')
+        run = self.invoke()
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertFalse(sentinel.exists())
+        for name in names:
+            self.assertIn(f"Checking scripts/{name}", run.stdout)
+            self.install(self.scripts / name, "if then\n")
+        run = self.invoke()
+        self.assertNotEqual(run.returncode, 0)
+        for name in names:
+            self.assertIn(f"Checking scripts/{name}", run.stdout)
+        self.assertIn("  - OBTC smoke", run.stdout)
+
     def test_script_modes_are_not_rewritten(self):
         path = self.scripts / "validation/testnet_smoke.sh"
         path.chmod(0o600)
@@ -541,6 +603,39 @@ class GoTestReport(unittest.TestCase):
         run, _ = self.invoke([self.package_run(test)])
         self.assertEqual(run.returncode, 0, run.stdout)
 
+    def test_compact_progress_and_failure_replay(self):
+        def output(text):
+            return json.dumps({"Action": "output", "Package": "example", "Output": text + "\n"})
+
+        # Exceed the in-memory spool limit. A healthy run only needs the
+        # seed, per-package result and verified test count in the console.
+        lines = ["Go module .", self.event("start"), output("-test.shuffle 37"),
+                 output("begin diagnostic"), output("x" * (1 << 20)), output("end diagnostic"),
+                 self.completed("pass", "TestA")]
+        complete = lines + [self.event("pass")]
+        normal, summary = self.invoke(complete)
+        compact, compact_summary = self.invoke(complete, "--compact")
+        self.assertEqual(normal.returncode, 0)
+        self.assertEqual(compact.returncode, 0)
+        self.assertEqual(summary, compact_summary)
+        self.assertIn("begin diagnostic", normal.stdout)
+        self.assertNotIn("diagnostic", compact.stdout)
+        self.assertIn("example -test.shuffle 37", compact.stdout)
+        self.assertIn("pass example", compact.stdout)
+
+        for reason, events, flags in (
+            ("test", lines + [self.completed("fail", "TestB"), self.event("fail")], []),
+            ("skip", lines + [self.completed("skip", "TestB"), self.event("pass")], []),
+            ("missing", complete, ["--require", "TestB"]),
+            ("truncated", lines, []),
+        ):
+            with self.subTest(reason=reason):
+                result, summary = self.invoke(events, "--compact", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Go test run failed", summary)
+                self.assertEqual(result.stdout.count("begin diagnostic"), 1)
+                self.assertEqual(result.stdout.count("end diagnostic"), 1)
+
     def test_module_progress_and_package_without_tests(self):
         lines = [
             "Go module .", self.completed("skip", package="empty"),
@@ -584,6 +679,18 @@ class GoTestReport(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0)
                 self.assertNotIn("Traceback", run.stdout)
                 self.assertIn("Invalid Go test event on line 2", run.stdout)
+                self.assertIn("Passed 1 top-level", summary)
+                self.assertIn("Go test run failed", summary)
+
+    def test_indented_events_preserve_failures_and_later_results(self):
+        normal = self.package_run(self.completed("pass", "TestLater"))
+        indented = ["  " + line for line in normal.splitlines()]
+        run, _ = self.invoke(indented, "--require", "TestLater")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        for event in (self.event("build-fail"), '{"Action":"fail"', '{}'):
+            with self.subTest(event=event):
+                run, summary = self.invoke(["  " + event, normal], "--compact")
+                self.assertNotEqual(run.returncode, 0)
                 self.assertIn("Passed 1 top-level", summary)
                 self.assertIn("Go test run failed", summary)
 
@@ -800,6 +907,32 @@ func TestB(t *testing.T) {}
             self.assertIn("Passed 1 top-level", summary)
             self.assertIn("Go test run failed", summary)
 
+    def test_inventory_includes_packages_without_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "main_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestA(t *testing.T) {}\n'
+            )
+            (root / "helper").mkdir()
+            (root / "helper" / "doc.go").write_text("package helper\n")
+            run = self.package_run(self.completed("pass", "TestA", "sample"), package="sample")
+            helper = self.completed("skip", package="sample/helper")
+            options = ("--check-modules", "default")
+            result, summary = self.invoke(["Go module .", run, helper], *options, cwd=temp)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Verified 1 top-level tests", summary)
+            for reason, changes in (
+                ("omitted", []),
+                ("duplicate", [helper, helper]),
+                ("unexpected", [helper, self.completed("skip", package="sample/other")]),
+            ):
+                with self.subTest(reason=reason):
+                    result, summary = self.invoke(["Go module .", run, *changes], *options, cwd=temp)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("package result for sample/", result.stdout)
+                    self.assertIn("Go test run failed", summary)
+
     def test_native_package_inventory(self):
         with tempfile.TemporaryDirectory(prefix="native tests ") as temp:
             root = Path(temp)
@@ -970,20 +1103,21 @@ func TestB(t *testing.T) {}
                 test_name = "TestRead" if tag else "TestDefault"
                 path.write_text(constraint + f'package {package}\nimport "testing"\n'
                                 f'func {test_name}(t *testing.T) {{}}\n')
-            passed = [self.package_run(self.completed("pass", name, pkg), package=pkg)
-                      for name, pkg in (("TestDefault", "example/a"), ("TestRead", "example/a"),
-                                        ("TestRead", "example/b"))]
+            default = self.completed("pass", "TestDefault", "example/a")
+            tagged = self.completed("pass", "TestRead", "example/a")
+            passed = [self.package_run(default, tagged, package="example/a"),
+                      self.package_run(self.completed("pass", "TestRead", "example/b"), package="example/b")]
             options = ("--check-tag", "rpctest")
             run, _ = self.invoke(passed, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             for extra in ([], [self.completed("pass", package="example/b")],
                           [self.completed("pass", "TestRead/sub", "example/b")]):
-                run, _ = self.invoke(passed[:2] + extra, *options, cwd=temp)
+                run, _ = self.invoke(passed[:1] + extra, *options, cwd=temp)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn("example/b", run.stdout)
             # Running a default test in a tagged package cannot substitute
             # for the additional test selected by that tag.
-            run, _ = self.invoke(passed[::2], *options, cwd=temp)
+            run, _ = self.invoke([self.package_run(default, package="example/a"), passed[1]], *options, cwd=temp)
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("example/a.TestRead", run.stdout)
             run, _ = self.invoke(passed, "--check-tag", "absent", cwd=temp)

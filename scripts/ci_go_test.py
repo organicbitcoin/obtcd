@@ -10,8 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def test_files(module, tag):
@@ -77,6 +79,21 @@ def run_tagged(tag):
     return status
 
 
+def parse_event(line):
+    """Apply the same field checks during discovery and execution."""
+    event = json.loads(line)
+    if not isinstance(event, dict) or not event.get("Action") or any(
+        not isinstance(event[field], str)
+        for field in ("Action", "Output", "Package", "Test") if field in event
+    ):
+        raise ValueError("missing action or invalid event fields")
+    # Build output can use ImportPath instead. Test lifecycle
+    # events need a package to identify the run they belong to.
+    if event["Action"] in ("start", "run", "pass", "fail", "skip") and not event.get("Package"):
+        raise ValueError("missing test package")
+    return event
+
+
 def listed_tests(module, packages, *flags):
     """Let Go select runnable tests, fuzz targets and examples with output."""
     cmd = ["go", "test", "-mod=readonly", "-json", "-list", "^(Test|Fuzz|Example)",
@@ -88,18 +105,25 @@ def listed_tests(module, packages, *flags):
         print(result.stdout, file=sys.stderr)
         result.check_returncode()
     found = Counter()
+    selected = set()
     for line in result.stdout.splitlines():
-        event = json.loads(line)
+        event = parse_event(line)
+        if event["Action"] == "start":
+            selected.add((module, event["Package"]))
         name = event.get("Output", "").strip()
         if event.get("Action") == "output" and re.fullmatch(r"(?:Test|Fuzz|Example)\w*", name):
+            if not event.get("Package"):
+                raise ValueError(f"missing package for listed test {name}")
             found[(module, event["Package"], name)] += 1
-    return found
+    return found, selected
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require", action="append", default=[], metavar="TEST",
                         help="require the exact name of a test or subtest, e.g. TestRecovery/long")
+    parser.add_argument("--compact", action="store_true",
+                        help="report package progress and replay full Go output on failure")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--check-modules", choices=("default", "cover", "race"),
                        help="verify every selected top-level test in every Go module")
@@ -111,11 +135,22 @@ def main():
                        help="emit go test -json for all packages that gain tests under TAG")
     args = parser.parse_args()
     if args.run_tag:
-        if args.require:
-            parser.error("--require belongs on the report checker")
+        if args.require or args.compact:
+            parser.error("--require and --compact belong on the report checker")
         return run_tagged(args.run_tag)
+    # A busy Actions console can block a test binary writing a shutdown
+    # diagnostic. Drain the pipe to a bounded-memory spool and replay it
+    # after verification on any failure, including missing test results.
+    if args.compact:
+        with tempfile.SpooledTemporaryFile(max_size=1 << 20, mode="w+", encoding="utf-8") as log:
+            return check_report(args, log)
+    return check_report(args, sys.stdout)
+
+
+def check_report(args, log):
     missing = set(args.require)
     observed = Counter()
+    package_results = Counter()
     tested_packages = set()
     running = set()
     passed = subtests = skipped = failed = 0
@@ -123,10 +158,11 @@ def main():
     module = None
     for number, line in enumerate(sys.stdin, 1):
         # Keep make diagnostics and the per-module markers in the job log.
-        if not line.startswith("{"):
+        content = line.lstrip()
+        if not content.startswith("{"):
             sys.stdout.write(line)
-            if line.startswith("Go module "):
-                module = line.strip().removeprefix("Go module ")
+            if content.startswith("Go module "):
+                module = content.strip().removeprefix("Go module ")
                 if module in modules:
                     print("Repeated Go module", module, file=sys.stderr)
                     failed += 1
@@ -136,25 +172,21 @@ def main():
         # Drain the entire pipe even after a truncated record. Exiting early
         # can stop the upstream go test process and hide later modules.
         try:
-            event = json.loads(line)
-            if not event.get("Action") or any(
-                not isinstance(event[field], str)
-                for field in ("Action", "Output", "Package", "Test") if field in event
-            ):
-                raise ValueError("missing action or invalid event fields")
-            # Build output can use ImportPath instead. Test lifecycle
-            # events need a package to identify the run they belong to.
-            if event["Action"] in ("start", "run", "pass", "fail", "skip") and not event.get("Package"):
-                raise ValueError("missing test package")
+            event = parse_event(line)
         except ValueError as err:
             print(f"Invalid Go test event on line {number}: {err}", file=sys.stderr)
             failed += 1
             continue
-        if "Output" in event:
-            sys.stdout.write(event["Output"])
         action = event.get("Action")
         name = event.get("Test")
         package = event.get("Package")
+        if "Output" in event:
+            log.write(event["Output"])
+            if args.compact and not name and event["Output"].startswith("-test.shuffle "):
+                print(package, event["Output"].strip())
+        if args.compact and not name and action in ("pass", "fail", "skip"):
+            status = "no test files" if action == "skip" else action
+            print(f"{status} {package} {event.get('Elapsed', 0)}s")
         key = (module or ".", package, name)
         package_key = (key[0], package, None)
         if name and action in ("run", "pass", "fail", "skip"):
@@ -190,6 +222,8 @@ def main():
             if not name and any(item[:2] == key[:2] for item in running):
                 print(f"Package ended with unfinished tests: {package} in module {key[0]}", file=sys.stderr)
                 failed += 1
+        if not name and action in ("pass", "fail", "skip"):
+            package_results[key[:2]] += 1
         if action in ("fail", "build-fail"):
             failed += 1
         # The Go tool also reports a skip for packages with no test files.
@@ -217,12 +251,13 @@ def main():
     report = f"Passed {passed} top-level tests and {subtests} subtests. Skipped {skipped}."
     empty = [name for name, count in modules.items() if not count]
     expected = Counter()
+    expected_packages = set()
     unlisted = set()
 
     def include_tests(directory, packages, *flags):
         try:
-            tests = listed_tests(directory, packages, *flags)
-        except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+            tests, selected = listed_tests(directory, packages, *flags)
+        except (subprocess.CalledProcessError, ValueError) as error:
             print(f"Cannot list tests in module {directory}: {error}", file=sys.stderr)
             unlisted.add(directory)
             return
@@ -230,6 +265,7 @@ def main():
             print("No tests listed for", *packages, "in module", directory, file=sys.stderr)
             empty.append(directory)
         expected.update(tests)
+        expected_packages.update(selected)
 
     if args.check_modules:
         directories = module_directories(Path.cwd())
@@ -257,6 +293,19 @@ def main():
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
     verifying = args.check_modules or args.check_tag or args.check_packages
+    # Even packages without tests must be built once. Go can report
+    # either a package skip or a pass with zero coverage for those.
+    if verifying:
+        for directory, package in sorted(expected_packages - package_results.keys()):
+            print(f"Missing package result for {package} in module {directory}", file=sys.stderr)
+            failed += 1
+        for (directory, package), count in sorted(package_results.items()):
+            if directory in unlisted:
+                continue
+            if (directory, package) not in expected_packages or count != 1:
+                print(f"Unexpected or repeated package result for {package} in module {directory}",
+                      file=sys.stderr)
+                failed += 1
     unexpected = observed - expected if verifying else Counter()
     for directory, package, name in sorted(unexpected):
         if directory in unlisted:
@@ -264,9 +313,13 @@ def main():
         print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
     incomplete = failed or skipped or missing or omitted or unexpected or empty or running or unlisted or not passed
     if incomplete:
+        if args.compact:
+            log.seek(0)
+            shutil.copyfileobj(log, sys.stdout)
         report += " Go test run failed. See the job log for details."
     elif expected:
-        report += f" Verified {sum(expected.values())} top-level tests against go test -list."
+        report += (f" Verified {sum(expected.values())} top-level tests against go test -list."
+                   f" Checked {len(expected_packages)} packages.")
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:

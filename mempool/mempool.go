@@ -204,6 +204,7 @@ type TxPool struct {
 	mtx                sync.RWMutex
 	cfg                Config
 	pool               map[chainhash.Hash]*TxDesc
+	poolBytes          int64 // Serialized bytes in pool, including witness data.
 	orphans            map[chainhash.Hash]*orphanTx
 	orphansByPrev      map[wire.OutPoint]map[chainhash.Hash]*btcutil.Tx
 	orphanFailures     []OrphanFailure
@@ -520,6 +521,7 @@ func (mp *TxPool) removeTransaction(tx *btcutil.Tx, removeRedeemers bool) {
 		for _, txIn := range txDesc.Tx.MsgTx().TxIn {
 			delete(mp.outpoints, txIn.PreviousOutPoint)
 		}
+		mp.poolBytes -= int64(txDesc.Tx.MsgTx().SerializeSize())
 		delete(mp.pool, *txHash)
 		mp.markUpdated()
 	}
@@ -578,6 +580,7 @@ func (mp *TxPool) addTransaction(utxoView *blockchain.UtxoViewpoint, tx *btcutil
 	}
 
 	mp.pool[*tx.Hash()] = txD
+	mp.poolBytes += int64(tx.MsgTx().SerializeSize())
 	for _, txIn := range tx.MsgTx().TxIn {
 		mp.outpoints[txIn.PreviousOutPoint] = tx
 	}
@@ -1260,6 +1263,16 @@ func (mp *TxPool) Count() int {
 	mp.mtx.RUnlock()
 
 	return count
+}
+
+// CountAndSize returns the number of main pool transactions and their
+// serialized size in bytes from a single snapshot. Orphans are excluded.
+//
+// This function is safe for concurrent access.
+func (mp *TxPool) CountAndSize() (int, int64) {
+	mp.mtx.RLock()
+	defer mp.mtx.RUnlock()
+	return len(mp.pool), mp.poolBytes
 }
 
 // TxHashes returns a slice of hashes for all the transactions in the memory

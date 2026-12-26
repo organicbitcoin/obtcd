@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 
 	"github.com/btcsuite/btcd/cmd/internal/outputfile"
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
 
 // A snapshot becomes visible only after we finish the gzip stream.
@@ -70,7 +71,7 @@ func (w *jsonlGzipWriter) Abort() {
 }
 
 func (w *jsonlGzipWriter) Close() error {
-	return w.finish(func(temp string) error { return os.Rename(temp, w.path) })
+	return w.finish(func(temp string) error { return pathutil.ReplaceFile(temp, w.path) })
 }
 
 func (w *jsonlGzipWriter) finish(publish func(string) error) error {

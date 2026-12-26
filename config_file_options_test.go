@@ -5,9 +5,13 @@
 package main
 
 import (
+	"context"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -126,7 +130,7 @@ func TestNodeInfoCommands(t *testing.T) {
 }
 
 func TestNodeConfigFirstRun(t *testing.T) {
-	for _, tc := range []string{"optional default", "explicit path", "unavailable home"} {
+	for _, tc := range []string{"optional default", "explicit path", "explicit default", "unavailable home"} {
 		t.Run(tc, func(t *testing.T) {
 			p := legacyFixture(t)
 			prevArgs, prevLog, prevNet := os.Args, logRotator, activeNetParams
@@ -142,6 +146,9 @@ func TestNodeConfigFirstRun(t *testing.T) {
 			os.Args = []string{filepath.Join(p.root, "bin", "obtcd"), "--norpc", "--nodnsseed", "--obtcregtest", "--logdir=" + filepath.Join(p.root, "logs")}
 			custom := filepath.Join(p.root, "operator.conf")
 			switch tc {
+			case "explicit default":
+				custom = defaultConfigFile
+				os.Args = append(os.Args, "-C", custom)
 			case "explicit path":
 				os.Args = append(os.Args, "--configfile="+custom)
 			case "unavailable home":
@@ -155,7 +162,7 @@ func TestNodeConfigFirstRun(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, c.ObtcRegTest)
 				require.NoFileExists(t, defaultConfigFile)
-			case "explicit path":
+			case "explicit path", "explicit default":
 				require.ErrorContains(t, err, custom)
 				require.Nil(t, c)
 			case "unavailable home":
@@ -221,4 +228,111 @@ func TestNodeDirectoryLiteralBase(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got)
 	}
+}
+
+// A failed first run must leave the destination available for a retry.
+// Another startup may create the configuration while the sample is read.
+func TestFirstRunConfigPublication(t *testing.T) {
+	dir := t.TempDir()
+	previous := os.Args
+	t.Cleanup(func() { os.Args = previous })
+	os.Args = []string{filepath.Join(dir, "obtcd")}
+	sample := filepath.Join(dir, sampleConfigFilename)
+	dst := filepath.Join(dir, "home", "node.conf")
+	require.NoError(t, os.Mkdir(sample, 0700))
+	require.Error(t, createDefaultConfigFile(dst))
+	require.NoFileExists(t, dst)
+	require.NoError(t, os.Remove(sample))
+
+	original := "maxpeers=3\nlogdir=operator-logs"
+	require.NoError(t, os.WriteFile(sample, []byte(original), 0600))
+	require.NoError(t, createDefaultConfigFile(dst))
+	checkLegacyFile(t, dst, original)
+	require.NoError(t, os.WriteFile(sample, []byte("maxpeers=8\n"), 0600))
+	require.ErrorIs(t, createDefaultConfigFile(dst), os.ErrExist)
+	checkLegacyFile(t, dst, original)
+	files, err := os.ReadDir(filepath.Dir(dst))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+}
+
+func TestNodeConfigSampleRetry(t *testing.T) {
+	p := legacyFixture(t)
+	prevArgs, prevLog, prevNet := os.Args, logRotator, activeNetParams
+	logRotator = nil
+	defer func() {
+		require.NoError(t, closeLogRotator())
+		os.Args, logRotator, activeNetParams = prevArgs, prevLog, prevNet
+	}()
+	for _, logger := range subsystemLoggers {
+		defer logger.SetLevel(logger.Level())
+	}
+	sample := filepath.Join(p.root, sampleConfigFilename)
+	require.NoError(t, os.Mkdir(sample, 0700))
+	logs := filepath.Join(p.root, "logs")
+	os.Args = []string{filepath.Join(p.root, "obtcd"), "--norpc", "--nodnsseed",
+		"--obtcregtest", "--logdir=" + logs}
+	_, _, err := loadConfig()
+	require.ErrorContains(t, err, sampleConfigFilename)
+	require.NoFileExists(t, defaultConfigFile)
+	require.NoDirExists(t, logs)
+	require.Same(t, prevNet, activeNetParams)
+
+	require.NoError(t, os.Remove(sample))
+	legacyFile(t, sample, "maxpeers=3\n")
+	c, _, err := loadConfig()
+	require.NoError(t, err)
+	require.Equal(t, 3, c.MaxPeers)
+	checkLegacyFile(t, defaultConfigFile, "maxpeers=3\n")
+}
+
+// Explicitly selecting the usual config path must work even when a test
+// network normally skips loading the operator's default file.
+func TestNodeExplicitDefaultPath(t *testing.T) {
+	legacyFixture(t)
+	legacyFile(t, defaultConfigFile, "maxpeers=37\n")
+	for _, flag := range []string{"--regtest", "--simnet", "--signet", "--obtcregtest"} {
+		t.Run(flag, func(t *testing.T) {
+			c, _, err := startupConfig(t, "", flag, "--configfile="+defaultConfigFile)
+			require.NoError(t, err)
+			require.Equal(t, defaultConfigFile, c.ConfigFile)
+			require.Equal(t, 37, c.MaxPeers)
+		})
+	}
+}
+
+// A service can start the node through PATH from an unrelated directory.
+// The sample installed with the executable must be the one that is used.
+func TestNodeConfigFromPath(t *testing.T) {
+	if len(os.Args) == 4 && os.Args[2] == "--" && os.Args[3] == "first-run" {
+		require.Equal(t, filepath.Base(os.Args[0]), os.Args[0])
+		require.NoError(t, createDefaultConfigFile("node.conf"))
+		return
+	}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	bin, work := t.TempDir(), t.TempDir()
+	name := filepath.Base(executable)
+	installed := filepath.Join(bin, name)
+	in, err := os.Open(executable)
+	require.NoError(t, err)
+	defer in.Close()
+	out, err := os.OpenFile(installed, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	require.NoError(t, err)
+	_, err = io.Copy(out, in)
+	require.NoError(t, out.Close())
+	require.NoError(t, err)
+
+	const bundled = "maxpeers=31\n"
+	legacyFile(t, filepath.Join(bin, sampleConfigFilename), bundled)
+	legacyFile(t, filepath.Join(work, sampleConfigFilename), "maxpeers=9\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, "-test.run=^TestNodeConfigFromPath$", "--", "first-run")
+	cmd.Dir = work
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	checkLegacyFile(t, filepath.Join(work, "node.conf"), bundled)
+	checkLegacyFile(t, filepath.Join(work, sampleConfigFilename), "maxpeers=9\n")
 }

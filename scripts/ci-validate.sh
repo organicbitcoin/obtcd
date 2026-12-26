@@ -43,7 +43,7 @@ Usage:
   scripts/ci-validate.sh [--quick|--full] [--release] [--docker-only] [--help]
 
 Options:
-  --quick        Run the default profile (build, coverage, race, recovery, OBTC smoke, rpctest, quality and build matrix).
+  --quick        Run the default profile (build, coverage, race, workspace, recovery, OBTC smoke, rpctest, quality and build matrix).
   --full         Run the full main workflow simulation (default).
   --release      Include the release/tag workflow local simulation.
   --docker-only  Run only the release/tag workflow local simulation.
@@ -132,6 +132,9 @@ fi
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/obtc-ci.XXXXXX")"
 go_cache_root="${OBTC_GO_CACHE_ROOT:-${TMPDIR:-/tmp}/obtc-go-cache}"
 
+# Match the independent module builds even inside a contributor's workspace.
+# The workspace job creates and selects its own go.work.
+export GOWORK=off
 export GOCACHE="${GOCACHE:-${go_cache_root}/build}"
 export GOTMPDIR="${GOTMPDIR:-${go_cache_root}/tmp}"
 
@@ -167,7 +170,7 @@ job_build() {
 job_unit_cover() {
     print_status "Running make unit-cover"
     make unit-cover GOTEST='go test -json' |
-        python3 -u scripts/ci_go_test.py --check-modules cover || return 1
+        python3 -u scripts/ci_go_test.py --check-modules cover --compact || return 1
     python3 scripts/ci_coverage.py || return 1
     print_warn "Coveralls upload is a GitHub-hosted step; local runner only produces coverage artifacts."
 }
@@ -175,7 +178,14 @@ job_unit_cover() {
 job_unit_race() {
     print_status "Running make unit-race"
     make unit-race GOTEST='go test -json' |
-        python3 -u scripts/ci_go_test.py --check-modules race || return 1
+        python3 -u scripts/ci_go_test.py --check-modules race --compact || return 1
+}
+
+job_workspace() {
+    local result=0
+    run_cmd "Testing the local modules together" make check-go-workspace || result=1
+    run_cmd "Testing RPC integration with local modules" make check-local-rpctest || result=1
+    return "${result}"
 }
 
 job_recovery() {
@@ -187,7 +197,7 @@ job_recovery() {
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
-            --require TestNodeRefundHistoryRestart/rounds-70 || result=1
+            --require TestNodeRefundHistoryRestart/rounds-70 --compact || result=1
     run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || result=1
     return "${result}"
 }
@@ -316,6 +326,7 @@ main() {
         run_job "Build" job_build
         run_job "Unit coverage" job_unit_cover
         run_job "Unit race" job_unit_race
+        run_job "Local Go modules" job_workspace
         run_job "Chain recovery" job_recovery
         run_job "OBTC smoke" job_obtc_tests
         run_job "RPC integration (rpctest)" job_rpctest

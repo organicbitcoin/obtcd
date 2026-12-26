@@ -203,18 +203,23 @@ func TestReplayFlushInterrupt(t *testing.T) {
 }
 
 func TestInitialCheckpointWriteInterrupt(t *testing.T) {
-	db := syntheticUTXODatabase(t, 0)
-	driver := &replayFlushDB{DB: db, stop: make(chan struct{}), at: 1}
-	tip := &blockNode{hash: chainhash.Hash{0x71}}
-	chain := &BlockChain{utxoCache: newUtxoCache(driver, 1<<20)}
-	require.ErrorIs(t, chain.InitConsistentState(tip, driver.stop), ErrInterruptRequested)
-	require.Zero(t, chain.utxoCache.lastFlushHash)
-	require.Zero(t, chain.utxoCache.lastFlushTime)
-	require.NoError(t, db.View(func(tx database.Tx) error {
-		require.Nil(t, dbFetchUtxoStateConsistency(tx))
-		return nil
-	}))
-	chain.utxoCache.db = db
-	require.NoError(t, chain.InitConsistentState(tip, nil))
-	require.Equal(t, tip.hash, chain.utxoCache.lastFlushHash)
+	for at, name := range []string{"waiting for writer", "staging marker"} {
+		t.Run(name, func(t *testing.T) {
+			db := syntheticUTXODatabase(t, 0)
+			driver := &replayFlushDB{DB: db, stop: make(chan struct{}), at: at}
+			tip := &blockNode{hash: chainhash.Hash{0x71}}
+			chain := &BlockChain{utxoCache: newUtxoCache(driver, 1<<20)}
+			require.ErrorIs(t, chain.InitConsistentState(tip, driver.stop), ErrInterruptRequested)
+			require.Equal(t, at, driver.puts)
+			require.Zero(t, chain.utxoCache.lastFlushHash)
+			require.Zero(t, chain.utxoCache.lastFlushTime)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.Nil(t, dbFetchUtxoStateConsistency(tx))
+				return nil
+			}))
+			chain.utxoCache.db = db
+			require.NoError(t, chain.InitConsistentState(tip, nil))
+			require.Equal(t, tip.hash, chain.utxoCache.lastFlushHash)
+		})
+	}
 }

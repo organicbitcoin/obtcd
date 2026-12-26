@@ -23,7 +23,7 @@ func statusFixture(hash string) *fakeRPCCaller {
 			"getblockheader":      btcjson.GetBlockHeaderVerboseResult{Hash: hash, Height: 144, Time: 2000},
 			"getchaintips":        []*btcjson.GetChainTipsResult{{Height: 144, Status: "active", Hash: hash}},
 			"getpeerinfo":         []btcjson.GetPeerInfoResult{},
-			"getmempoolinfo":      btcjson.GetMempoolInfoResult{Size: 1},
+			"getmempoolinfo":      btcjson.GetMempoolInfoResult{Size: 1, Bytes: 190},
 			"getexpiryindexstats": btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 123, TotalExpiryKeys: 24},
 			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: 144, TipHash: hash},
 			"getreapplan":         btcjson.GetReapPlanResult{Enabled: true, Height: 145},
@@ -77,7 +77,7 @@ func TestStatusSnapshotReorg(t *testing.T) {
 					hash = strings.Repeat("a", 64)
 				}
 				f.results = statusFixture(hash).results
-				f.results["getmempoolinfo"] = btcjson.GetMempoolInfoResult{Size: 27}
+				f.results["getmempoolinfo"] = btcjson.GetMempoolInfoResult{Size: 27, Bytes: 5130}
 			}}
 			c := statusCollector{rpc: hook}
 			got, err := c.Snapshot(context.Background())
@@ -438,4 +438,99 @@ func TestStatusEmptyPageIdentity(t *testing.T) {
 	got, err := get()
 	require.NoError(t, err)
 	require.Equal(t, labTipID, got.TipHash)
+}
+
+// A reply may be completely decoded as a request deadline expires.
+// Cancel after a successful RPC call so the transport itself cannot hide
+// work the collector performs after cancellation.
+type cancelStatusReply struct {
+	rpcCaller
+	at     int
+	cancel context.CancelFunc
+	calls  []string
+}
+
+func (c *cancelStatusReply) Call(ctx context.Context, method string, params []any, result any) error {
+	c.calls = append(c.calls, method)
+	err := c.rpcCaller.Call(ctx, method, params, result)
+	if len(c.calls) == c.at {
+		c.cancel()
+	}
+	return err
+}
+
+func TestStatusSnapshotCancellation(t *testing.T) {
+	steps := []string{"getblockchaininfo", "getpeerinfo", "getmempoolinfo", "getchaintips",
+		"getblockheader", "getexpiryindexstats", "getexpirycommitment", "getreapplan", "getblockchaininfo"}
+	for at := 0; at <= len(steps); at++ {
+		name := "before start"
+		if at > 0 {
+			name = steps[at-1]
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if at == 0 {
+				cancel()
+			}
+			rpc := &cancelStatusReply{rpcCaller: statusFixture(labTipID), at: at, cancel: cancel}
+			c := statusCollector{rpc: rpc}
+			got, err := c.Snapshot(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, got)
+			require.Len(t, rpc.calls, at)
+			for i, method := range rpc.calls {
+				require.Equal(t, steps[i], method)
+			}
+			next, err := c.Snapshot(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, labTipID, next.Chain.BestBlockHash)
+		})
+	}
+}
+
+func TestStatusForkSummary(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	fork := &btcjson.GetChainTipsResult{
+		Height: 145, Hash: strings.Repeat("b", 64), BranchLen: 2, Status: "valid-fork",
+	}
+	for _, test := range []string{"valid", "missing status", "short hash", "duplicate fork", "duplicate active hash", "zero branch", "branch past genesis"} {
+		t.Run(test, func(t *testing.T) {
+			f := statusFixture(hash)
+			active := f.results["getchaintips"].([]*btcjson.GetChainTipsResult)[0]
+			row := *fork
+			tips := []*btcjson.GetChainTipsResult{&row, active}
+			switch test {
+			case "missing status":
+				row.Status = ""
+			case "short hash":
+				row.Hash = "bb"
+			case "duplicate fork":
+				duplicate := row
+				duplicate.Hash = strings.ToUpper(row.Hash)
+				tips = append(tips, &duplicate)
+			case "duplicate active hash":
+				row.Hash = strings.ToUpper(hash)
+			case "zero branch":
+				row.BranchLen = 0
+			case "branch past genesis":
+				row.BranchLen = row.Height + 1
+			}
+			f.results["getchaintips"] = tips
+			c := &statusCollector{rpc: f}
+			got, err := c.Snapshot(context.Background())
+			if test == "valid" {
+				require.NoError(t, err)
+				require.Equal(t, hash, got.Tips.ActiveHash)
+				require.EqualValues(t, 1, got.Tips.ForkCount)
+				return
+			}
+			require.Error(t, err)
+			require.Nil(t, got)
+			s := &statusServer{collector: c, timeout: time.Second}
+			rec := httptest.NewRecorder()
+			s.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		})
+	}
 }

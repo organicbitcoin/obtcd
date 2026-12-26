@@ -13,13 +13,26 @@ help_scripts=(
     scripts/validation/demo.sh
 )
 
-# bash -n takes a single script. Further arguments become $1, $2, etc.
-for script in scripts/devnet-up.sh scripts/ci-validate.sh scripts/check_native_storage.sh "${help_scripts[@]}" \
+# Require the noninteractive entrypoints used by the local tooling.
+for script in scripts/ci-validate.sh scripts/check_native_storage.sh \
     scripts/validation/run_tool.sh scripts/validation/devnet_replay_audit.sh \
     scripts/validation/devnet_sim_smoke.sh; do
-    echo "Checking $script"
-    bash -n "$script"
+    if [[ ! -f "$script" ]]; then
+        echo "Missing $script" >&2
+        exit 1
+    fi
 done
+
+# Parse each script independently. Newly added scripts need no permission
+# to execute and are never run as part of the syntax check.
+find scripts -type f -name '*.sh' -print0 | (
+    result=0
+    while IFS= read -r -d '' script; do
+        echo "Checking $script"
+        bash -n "$script" || result=1
+    done
+    exit "$result"
+)
 
 ./scripts/devnet-up.sh help >/dev/null
 for script in "${help_scripts[@]}"; do

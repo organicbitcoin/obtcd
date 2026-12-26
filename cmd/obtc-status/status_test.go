@@ -41,7 +41,7 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	tips := []*btcjson.GetChainTipsResult{
 		{Height: 120, Hash: hash, Status: "active"},
-		{Height: 119, Hash: "fork-hash", Status: "valid-fork"},
+		{Height: 119, Hash: strings.Repeat("b", 64), BranchLen: 1, Status: "valid-fork"},
 	}
 	fake := &fakeRPCCaller{
 		results: map[string]interface{}{

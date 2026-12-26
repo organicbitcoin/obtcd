@@ -439,20 +439,20 @@ func testBlockFileErrors(tc *testContext) bool {
 		return false
 	}
 
-	// Ensure errors in readBlock and readBlockRegion when requesting a file
+	// Ensure errors in readBlock and readCheckedRegion when requesting a file
 	// number that doesn't exist.
 	block0Hash := tc.blocks[0].Hash()
 	testName = "readBlock invalid file number"
 	invalidLoc := blockLocation{
 		blockFileNum: ^uint32(0),
-		blockLen:     80,
+		blockLen:     blockRecordOverhead + blockHdrSize,
 	}
 	_, err = store.readBlock(block0Hash, invalidLoc)
 	if !checkDbError(tc.t, testName, err, database.ErrDriverSpecific) {
 		return false
 	}
-	testName = "readBlockRegion invalid file number"
-	_, err = store.readBlockRegion(invalidLoc, 0, 80)
+	testName = "readCheckedRegion invalid file number"
+	_, err = store.readCheckedRegion(invalidLoc, &database.BlockRegion{Hash: block0Hash, Len: blockHdrSize})
 	if !checkDbError(tc.t, testName, err, database.ErrDriverSpecific) {
 		return false
 	}

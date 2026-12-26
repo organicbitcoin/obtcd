@@ -9,8 +9,10 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -490,6 +492,165 @@ func TestFlatFileRollbackPrefix(t *testing.T) {
 			require.Equal(t, n, wc.curFileNum)
 			f.reopen(t)
 			f.checkCurrent(t, false)
+		})
+	}
+}
+
+// A read descriptor can outlive an incomplete file. Once the full file
+// is back, retrying in the same database must open the restored path.
+func TestFlatFileReaderReopen(t *testing.T) {
+	for _, mode := range []string{"block", "header", "batch", "region", "different block", "different header"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			store := f.db.store
+			const num = 2
+			path := blockFilePath(f.path, num)
+			require.NoError(t, os.Rename(path, path+".saved"))
+			different := mode == "different block" || mode == "different header"
+			content := []byte("partial")
+			if different {
+				// An archive can also contain a complete file from
+				// a different point in the retained block sequence.
+				var err error
+				content, err = os.ReadFile(blockFilePath(f.path, num-1))
+				require.NoError(t, err)
+			}
+			require.NoError(t, os.WriteFile(path, content, 0600))
+			block := f.blocks[num]
+			raw, err := block.Bytes()
+			require.NoError(t, err)
+			read := func() ([]byte, error) {
+				tx, err := f.db.Begin(false)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				switch mode {
+				case "header", "different header":
+					return tx.FetchBlockHeader(block.Hash())
+				case "batch":
+					data, err := tx.FetchBlocks([]chainhash.Hash{*f.blocks[1].Hash(), *block.Hash()})
+					if err != nil {
+						require.Nil(t, data)
+						return nil, err
+					}
+					return data[1], nil
+				case "region":
+					return tx.FetchBlockRegion(&database.BlockRegion{Hash: block.Hash(), Offset: 2, Len: 8})
+				default:
+					return tx.FetchBlock(block.Hash())
+				}
+			}
+			data, err := read()
+			if different {
+				require.ErrorContains(t, err, "stored block header does not match")
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
+			require.True(t, database.IsCorruption(err))
+			require.Nil(t, data)
+			require.NoError(t, os.Rename(path, path+".partial"))
+			require.NoError(t, os.Rename(path+".saved", path))
+
+			data, err = read()
+			require.NoError(t, err)
+			switch mode {
+			case "header", "different header":
+				raw = raw[:blockHdrSize]
+			case "region":
+				raw = raw[2:10]
+			}
+			require.Equal(t, raw, data)
+			require.Equal(t, len(store.openBlockFiles), store.openBlocksLRU.Len())
+			require.Equal(t, len(store.openBlockFiles), len(store.fileNumToLRUElem))
+			f.checkCurrent(t, false)
+			require.NoError(t, f.prune(nil))
+			f.checkCurrent(t, true)
+			f.checkFiles(t, recoveryPruned)
+		})
+	}
+}
+
+type pausedRecordReader struct {
+	filer
+	entered chan<- struct{}
+	resume  <-chan struct{}
+	err     error
+}
+
+func (r pausedRecordReader) ReadAt([]byte, int64) (int, error) {
+	r.entered <- struct{}{}
+	<-r.resume
+	return 0, r.err
+}
+
+// Two failed reads can both try to release a cached file. They must
+// let each other finish, even if a prune commits while they are reading.
+func TestFlatFileReaderHandoff(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prune=%t", prune), func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			store := f.db.store
+			const num = 2
+			reader, err := store.blockFile(num)
+			require.NoError(t, err)
+			reader.RUnlock()
+			entered := make(chan struct{}, 2)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			temporary := errors.New("temporary read interruption")
+			reader.file = pausedRecordReader{reader.file, entered, resume, temporary}
+
+			done := make(chan error, 2)
+			for range 2 {
+				go func() {
+					done <- f.db.View(func(tx database.Tx) error {
+						_, err := tx.FetchBlock(f.blocks[num].Hash())
+						return err
+					})
+				}()
+			}
+			for range 2 {
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("waiting for concurrent reads")
+				}
+			}
+			if prune {
+				committed := make(chan error, 1)
+				go func() { committed <- f.prune(nil) }()
+				select {
+				case err := <-committed:
+					require.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("pruning blocked on active reads")
+				}
+				f.checkFiles(t, 0)
+			}
+			release()
+			for range 2 {
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, temporary)
+				case <-time.After(10 * time.Second):
+					t.Fatal("failed readers did not finish")
+				}
+			}
+			require.NotContains(t, store.openBlockFiles, uint32(num))
+			require.Zero(t, store.openBlocksLRU.Len())
+			require.Empty(t, store.fileNumToLRUElem)
+			if prune {
+				f.checkFiles(t, recoveryPruned)
+			} else {
+				// A delayed failure on the old handle must not evict
+				// the replacement that another retry has opened.
+				replacement, err := store.blockFile(num)
+				require.NoError(t, err)
+				replacement.RUnlock()
+				store.discardReader(num, reader)
+				require.Same(t, replacement, store.openBlockFiles[uint32(num)])
+			}
+			f.checkCurrent(t, prune)
 		})
 	}
 }

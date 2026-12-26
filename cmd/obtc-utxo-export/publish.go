@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/cmd/internal/reapscan"
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
 
 func (w *jsonlGzipWriter) publishSnapshot(cfg *config, m *exportManifest) error {
@@ -26,7 +27,7 @@ func (w *jsonlGzipWriter) publishSnapshot(cfg *config, m *exportManifest) error 
 // Build the report after gzip.Close has included the trailer in the file hash.
 func (w *jsonlGzipWriter) publishWithReport(path string, describe func() any) error {
 	return w.finish(func(temp string) error {
-		return publishPair(temp, w.path, path, describe(), os.Rename)
+		return publishPair(temp, w.path, path, describe(), pathutil.ReplaceFile)
 	})
 }
 

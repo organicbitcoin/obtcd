@@ -23,6 +23,7 @@ func TestMempoolCounters(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &btcjson.GetMempoolInfoResult{Size: 2, Bytes: 9007199254740993}, used)
 	for _, raw := range []string{`null`, `{}`, `{"size":0}`, `{"size":null,"bytes":0}`,
+		`{"size":0,"bytes":1}`, `{"size":1,"bytes":0}`, `{"size":2,"bytes":1}`,
 		`{"size":-1,"bytes":0}`, `{"size":1,"bytes":-1}`, `{"size":0,"bytes":"0"}`} {
 		got, err := FutureGetMempoolInfoResult(snapshotResult(raw)).Receive()
 		require.Error(t, err, raw)

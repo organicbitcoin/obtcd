@@ -47,8 +47,26 @@ Run `./btcd --version` or `./btcd --debuglevel=show` to check the build
 and list logging subsystems without creating a node home. When using
 `--configfile`, point it at a readable file. If the file is absent, the
 node tries to create it from the bundled sample. Startup stops if the
-selected file still cannot be read. The default `btcd.conf` is optional
-on a fresh installation without the sample.
+selected file still cannot be read, even when its path matches the default.
+On a fresh installation without the sample, `btcd.conf` is optional when
+you omit `--configfile` and its short form `-C`.
+
+When a service starts the node by name through `PATH`, the node looks
+for `sample-btcd.conf` beside the installed executable. When you
+provide the executable path, the node looks in the directory you
+specified. For example, `./bin/btcd` looks in `./bin`. To select an
+existing service configuration, pass its path to `--configfile`.
+
+The node and `btcctl` use a hard link to publish a complete first-run
+configuration without overwriting an existing file. If the filesystem
+does not support hard links, prepare the file before starting the program.
+
+Keep logs and profiles outside the block database directory. Use separate
+files for the configuration and the peer snapshot (`peers.json`). If the
+node reports a path conflict, correct the paths before retrying startup.
+The legacy Bitcoin `--regtest` mode resets its block database on startup.
+Keep the configuration and any links to it outside that directory.
+OBTC's `--obtcregtest` keeps its database across restarts.
 
 Choose a [local regtest lab](../RUN_LOCAL_DEMO.md) or
 [public testnet configuration](testnet-join.md). The testnet guide includes

@@ -25,11 +25,16 @@ func TestStatusGenesisAndIncompleteFields(t *testing.T) {
 		value  any
 	}{
 		{"genesis", "", "", nil},
+		{"zero block id", "getblockchaininfo", "bestblockhash", strings.Repeat("0", 64)},
 		{"height omitted", "getblockchaininfo", "blocks", "omit"},
 		{"height null", "getblockchaininfo", "blocks", nil},
 		{"invalid headers", "getblockchaininfo", "headers", -2},
 		{"null active height", "getchaintips", "height", nil},
 		{"missing active height", "getchaintips", "height", "omit"},
+		{"missing active branch length", "getchaintips", "branchlen", "omit"},
+		{"null active branch length", "getchaintips", "branchlen", nil},
+		{"empty pool with bytes", "getmempoolinfo", "bytes", 190},
+		{"transactions without bytes", "getmempoolinfo", "size", 1},
 		{"size omitted", "getmempoolinfo", "size", "omit"},
 		{"size null", "getmempoolinfo", "size", nil},
 		{"size negative", "getmempoolinfo", "size", -1},
@@ -38,7 +43,7 @@ func TestStatusGenesisAndIncompleteFields(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := map[string]any{"blocks": 0, "headers": 0, "bestblockhash": hash, "chain": net.Name}
-			tip := map[string]any{"height": 0, "status": "active", "hash": hash}
+			tip := map[string]any{"height": 0, "branchlen": 0, "status": "active", "hash": hash}
 			mempool := map[string]any{"size": 0, "bytes": 0}
 			if tc.method != "" {
 				obj := map[string]map[string]any{"getblockchaininfo": info, "getchaintips": tip, "getmempoolinfo": mempool}[tc.method]
@@ -75,7 +80,7 @@ func TestStatusFinalTipMissingHeight(t *testing.T) {
 	f := statusFixture(hash)
 	info := map[string]any{"blocks": 0, "headers": 0, "bestblockhash": hash, "chain": net.Name}
 	f.results["getblockchaininfo"] = info
-	f.results["getchaintips"] = []map[string]any{{"height": 0, "status": "active", "hash": hash}}
+	f.results["getchaintips"] = []map[string]any{{"height": 0, "branchlen": 0, "status": "active", "hash": hash}}
 	n := 0
 	c := &statusCollector{rpc: statusHook{f, func(method string) {
 		if method == "getblockchaininfo" {
@@ -110,6 +115,8 @@ func TestExpiryIndexAvailabilityAndJSON(t *testing.T) {
 	}{
 		{"disabled", map[string]bool{"disabled": true}, true, true, 0},
 		{"initializing", btcjson.ExpiryIndexStatsResult{TipHeight: -1}, true, false, -1},
+		{"unpublished batch", btcjson.ExpiryIndexStatsResult{TipHeight: -1, TotalUTXOs: 3, TotalExpiryKeys: 1}, false, false, 0},
+		{"disabled with counts", btcjson.ExpiryIndexStatsResult{Disabled: true, TotalUTXOs: 3, TotalExpiryKeys: 1}, false, false, 0},
 		{"missing height", map[string]any{"total_utxos": 0, "total_expiry_keys": 0}, false, false, 0},
 		{"negative keys", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalExpiryKeys: -1}, false, false, 0},
 		{"outputs without keys", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 2}, false, false, 0},
@@ -236,6 +243,72 @@ func TestStatusOptionalFeatureFlags(t *testing.T) {
 				if section.ok != valid || (section.detail == "") != valid {
 					t.Errorf("reply %v affected %s: %+v warnings=%v", tc.reply, method, section, got.Warnings)
 				}
+			}
+		})
+	}
+}
+
+func TestStatusPeerCounts(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	outbound := map[string]bool{"inbound": false, "syncnode": false}
+	inbound := map[string]bool{"inbound": true, "syncnode": true}
+	for _, tc := range []struct {
+		name string
+		row  any
+	}{
+		{"null", nil},
+		{"missing inbound", map[string]bool{"syncnode": true}},
+		{"missing syncnode", map[string]bool{"inbound": true}},
+		{"null inbound", map[string]any{"syncnode": false, "inbound": nil}},
+		{"null syncnode", map[string]any{"syncnode": nil, "inbound": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := statusFixture(hash)
+			c := &statusCollector{rpc: f}
+			f.results["getpeerinfo"] = []any{outbound, tc.row, inbound}
+			if got, err := c.Snapshot(context.Background()); err == nil || got != nil {
+				t.Fatal("incomplete peer contributed to health metrics")
+			}
+			f.results["getpeerinfo"] = []any{outbound, inbound}
+			got, err := c.Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := got.Peers
+			if p.Count != 2 || p.Inbound != 1 || p.Outbound != 1 || p.SyncPeer != 1 {
+				t.Fatalf("unexpected peer counts after retry: %+v", p)
+			}
+		})
+	}
+}
+
+func TestStatusGenesisHeaderTime(t *testing.T) {
+	net := &chaincfg.ObtcRegTestParams
+	hash := net.GenesisHash.String()
+	for _, name := range []string{"explicit zero", "omitted", "null"} {
+		t.Run(name, func(t *testing.T) {
+			f := statusFixture(hash)
+			f.results["getblockchaininfo"] = btcjson.GetBlockChainInfoResult{
+				Chain: net.Name, BestBlockHash: hash, MedianTime: 1000,
+			}
+			f.results["getchaintips"] = []*btcjson.GetChainTipsResult{{Hash: hash, Status: "active"}}
+			header := map[string]any{"hash": hash, "time": 2000}
+			want := int64(1000)
+			switch name {
+			case "explicit zero":
+				header["height"] = 0
+				want = 2000
+			case "null":
+				header["height"] = nil
+			}
+			f.results["getblockheader"] = header
+			got, err := (&statusCollector{rpc: f}).Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			warned := strings.Contains(strings.Join(got.Warnings, " "), "using median time")
+			if got.Chain.TipTimeUnix != want || warned != (want == 1000) {
+				t.Fatalf("tip time %d, warnings %v", got.Chain.TipTimeUnix, got.Warnings)
 			}
 		})
 	}

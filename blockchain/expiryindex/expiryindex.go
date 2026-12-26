@@ -1269,8 +1269,8 @@ func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
 }
 
 // GetStatsWithTip reads the counters and their block hash from one
-// database snapshot. Disabled and unpublished indexes have no block hash.
-// GetStats remains available for offline inspection of the counters alone.
+// database snapshot. Disabled and newly created empty indexes have no
+// block hash. Use GetStats for offline inspection of unfinished batches.
 func (idx *ExpiryIndex) GetStatsWithTip() (*ExpiryIndexStats, chainhash.Hash, error) {
 	return idx.readStats(true)
 }
@@ -1293,6 +1293,10 @@ func (idx *ExpiryIndex) readStats(includeHash bool) (*ExpiryIndexStats, chainhas
 			if err != nil {
 				return err
 			}
+			if tipHeight == -1 {
+				stats.TipHeight = tipHeight
+				return checkEmptyIndexTip(dbTx)
+			}
 		}
 		persisted, initialized, err := dbGetIndexStats(dbTx)
 		if err != nil {
@@ -1300,6 +1304,14 @@ func (idx *ExpiryIndex) readStats(includeHash bool) (*ExpiryIndexStats, chainhas
 		}
 		if !initialized {
 			return fmt.Errorf("persisted expiry index stats are not initialized")
+		}
+		if includeHash {
+			// A live snapshot must agree with the presence of rows in
+			// all four mappings. Check only the first key in each so the
+			// full count audit stays an offline operation.
+			if err := checkMappingPresence(dbTx, persisted, true); err != nil {
+				return err
+			}
 		}
 		stats, err = makeExpiryIndexStats(tipHeight, persisted)
 		return err

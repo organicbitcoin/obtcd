@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -320,4 +321,83 @@ func TestBlockRegionReadPlan(t *testing.T) {
 			}))
 		})
 	}
+}
+
+// When a read-only handle leaves the cache, reopening its path can
+// return another generation of the file. A batch that reuses one header
+// check must also use the same handle for all regions of that block.
+func TestBlockRegionBatchSnapshot(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	const num = 1
+	first, err := os.ReadFile(blockFilePath(f.path, num))
+	require.NoError(t, err)
+	next, err := os.ReadFile(blockFilePath(f.path, num+1))
+	require.NoError(t, err)
+	opens := 0
+	f.db.store.openFileFunc = func(n uint32) (*lockableFile, error) {
+		if n != num {
+			return nil, fmt.Errorf("unexpected file %d", n)
+		}
+		opens++
+		content := first
+		if opens > 1 {
+			content = next
+		}
+		return &lockableFile{file: &mockFile{data: content, maxSize: -1}}, nil
+	}
+	block := f.blocks[num]
+	raw, err := block.Bytes()
+	require.NoError(t, err)
+	regions := []database.BlockRegion{
+		{Hash: block.Hash(), Offset: 150, Len: 5},
+		{Hash: block.Hash(), Offset: 0, Len: blockHdrSize},
+		{Hash: block.Hash(), Offset: 76, Len: 4},
+	}
+	require.NoError(t, f.db.View(func(tx database.Tx) error {
+		got, err := tx.FetchBlockRegions(regions)
+		require.NoError(t, err)
+		for i, r := range regions {
+			require.Equal(t, raw[r.Offset:r.Offset+r.Len], got[i], "region %d", i)
+		}
+		require.Equal(t, 1, opens)
+		return nil
+	}))
+}
+
+// A small requested region can fit the stored length even when that
+// length does not cover the header needed to identify the record.
+func TestBlockRegionIncompleteHeader(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	first := database.BlockRegion{Hash: f.blocks[0].Hash(), Len: 1}
+	second := database.BlockRegion{Hash: f.blocks[1].Hash(), Len: 1}
+	regions := []database.BlockRegion{first, second}
+	tx, err := f.db.Begin(true)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	index := tx.Metadata().Bucket(blockIdxBucketName)
+	loc, err := deserializeBlockLoc(index.Get(second.Hash[:]))
+	require.NoError(t, err)
+	loc.blockLen = blockRecordOverhead + blockHdrSize - 1
+	require.NoError(t, index.Put(second.Hash[:], serializeBlockLoc(loc)))
+
+	row, err := tx.FetchBlockRegion(&second)
+	requireRegionError(t, err, database.ErrCorruption)
+	require.Nil(t, row)
+	rows, err := tx.FetchBlockRegions(regions)
+	requireRegionError(t, err, database.ErrCorruption)
+	require.Nil(t, rows)
+	require.NotContains(t, f.db.store.openBlockFiles, loc.blockFileNum)
+
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, f.db.View(func(tx database.Tx) error {
+		got, err := tx.FetchBlockRegions(regions)
+		require.NoError(t, err)
+		require.Len(t, got, len(regions))
+		for i, block := range f.blocks[:2] {
+			raw, err := block.Bytes()
+			require.NoError(t, err)
+			require.Equal(t, raw[:1], got[i])
+		}
+		return nil
+	}))
 }

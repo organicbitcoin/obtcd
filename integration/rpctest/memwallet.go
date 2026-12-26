@@ -8,17 +8,19 @@ package rpctest
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"sync"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/rpcclient"
+	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -108,6 +110,12 @@ type undoEntry struct {
 	utxosCreated   []wire.OutPoint
 }
 
+// walletRPC is the portion of the harness connection used for payments.
+type walletRPC interface {
+	LoadTxFilter(bool, []btcutil.Address, []wire.OutPoint) error
+	SendRawTransaction(*wire.MsgTx, bool) (*chainhash.Hash, error)
+}
+
 // memWallet is a simple in-memory wallet whose purpose is to provide basic
 // wallet functionality to the harness. The wallet uses a hard-coded HD key
 // hierarchy which promotes reproducibility between harness test runs.
@@ -147,7 +155,7 @@ type memWallet struct {
 
 	net *chaincfg.Params
 
-	rpc *rpcclient.Client
+	rpc walletRPC
 
 	sync.RWMutex
 }
@@ -263,7 +271,9 @@ func (m *memWallet) syncedThrough(height int32, hash *chainhash.Hash) bool {
 
 // SetRPCClient saves the passed rpc connection to btcd as the wallet's
 // personal rpc connection.
-func (m *memWallet) SetRPCClient(rpcClient *rpcclient.Client) {
+func (m *memWallet) SetRPCClient(rpcClient walletRPC) {
+	m.Lock()
+	defer m.Unlock()
 	m.rpc = rpcClient
 }
 
@@ -366,11 +376,14 @@ func (m *memWallet) evalOutputs(outputs []*wire.TxOut, txHash *chainhash.Hash,
 	for i, output := range outputs {
 		pkScript := output.PkScript
 
-		// Scan all the addresses we currently control to see if the
-		// output is paying to us.
+		// This wallet only creates and spends P2PKH outputs. Data
+		// outputs can contain the same bytes as a wallet address.
+		class, payees, _, err := txscript.ExtractPkScriptAddrs(pkScript, m.net)
+		if err != nil || class != txscript.PubKeyHashTy || len(payees) != 1 {
+			continue
+		}
 		for keyIndex, addr := range m.addrs {
-			pkHash := addr.ScriptAddress()
-			if !bytes.Contains(pkScript, pkHash) {
+			if !bytes.Equal(payees[0].ScriptAddress(), addr.ScriptAddress()) {
 				continue
 			}
 
@@ -391,6 +404,7 @@ func (m *memWallet) evalOutputs(outputs []*wire.TxOut, txHash *chainhash.Hash,
 				pkScript:       pkScript,
 			}
 			undo.utxosCreated = append(undo.utxosCreated, op)
+			break
 		}
 	}
 }
@@ -447,6 +461,10 @@ func (m *memWallet) unwindBlock(update *chainUpdate) {
 // loads the address into the RPC client's transaction filter to ensure any
 // transactions that involve it are delivered via the notifications.
 func (m *memWallet) newAddress() (btcutil.Address, error) {
+	if m.rpc == nil {
+		return nil, fmt.Errorf("wallet RPC client is not connected")
+	}
+
 	index := m.hdIndex
 
 	childKey, err := m.hdRoot.Derive(index)
@@ -525,30 +543,40 @@ func (m *memWallet) fundTx(tx *wire.MsgTx, amt btcutil.Amount,
 		// observing the specified fee rate. If we don't have enough
 		// coins from he current amount selected to pay the fee, then
 		// continue to grab more coins.
-		reqFee := btcutil.Amount(txSize * int(feeRate))
+		reqFee := btcutil.Amount(txSize) * feeRate
 		if amtSelected-reqFee < amt {
 			continue
 		}
 
-		// If we have any change left over and we should create a change
-		// output, then add an additional output to the transaction
-		// reserved for it.
-		changeVal := amtSelected - amt - reqFee
-		if changeVal > 0 && change {
-			addr, err := m.newAddress()
-			if err != nil {
-				return err
-			}
-			pkScript, err := txscript.PayToAddrScript(addr)
-			if err != nil {
-				return err
-			}
-			changeOutput := &wire.TxOut{
-				Value:    int64(changeVal),
-				PkScript: pkScript,
-			}
-			tx.AddTxOut(changeOutput)
+		if !change || amtSelected == amt+reqFee {
+			return nil
 		}
+
+		// All harness addresses are P2PKH. Size the change output and
+		// the output count before allocating another wallet address.
+		template, err := txscript.PayToAddrScript(m.coinbaseAddr)
+		if err != nil {
+			return err
+		}
+		changeOutput := wire.NewTxOut(0, template)
+		n := uint64(len(tx.TxOut))
+		extra := changeOutput.SerializeSize() +
+			wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
+		remainder := amtSelected - amt - reqFee - btcutil.Amount(extra)*feeRate
+		changeOutput.Value = int64(remainder)
+		if remainder <= 0 || mempool.IsDust(changeOutput, mempool.DefaultMinRelayTxFee) {
+			return nil
+		}
+
+		addr, err := m.newAddress()
+		if err != nil {
+			return err
+		}
+		changeOutput.PkScript, err = txscript.PayToAddrScript(addr)
+		if err != nil {
+			return err
+		}
+		tx.AddTxOut(changeOutput)
 
 		return nil
 	}
@@ -564,12 +592,7 @@ func (m *memWallet) fundTx(tx *wire.MsgTx, amt btcutil.Amount,
 func (m *memWallet) SendOutputs(outputs []*wire.TxOut,
 	feeRate btcutil.Amount) (*chainhash.Hash, error) {
 
-	tx, err := m.CreateTransaction(outputs, feeRate, true)
-	if err != nil {
-		return nil, err
-	}
-
-	return m.rpc.SendRawTransaction(tx, true)
+	return m.sendOutputs(outputs, feeRate, true)
 }
 
 // SendOutputsWithoutChange creates and sends a transaction that pays to the
@@ -578,12 +601,33 @@ func (m *memWallet) SendOutputs(outputs []*wire.TxOut,
 func (m *memWallet) SendOutputsWithoutChange(outputs []*wire.TxOut,
 	feeRate btcutil.Amount) (*chainhash.Hash, error) {
 
-	tx, err := m.CreateTransaction(outputs, feeRate, false)
+	return m.sendOutputs(outputs, feeRate, false)
+}
+
+func (m *memWallet) sendOutputs(outputs []*wire.TxOut, feeRate btcutil.Amount,
+	change bool) (*chainhash.Hash, error) {
+
+	m.RLock()
+	rpc := m.rpc
+	m.RUnlock()
+	if rpc == nil {
+		return nil, fmt.Errorf("wallet RPC client is not connected")
+	}
+
+	tx, err := m.CreateTransaction(outputs, feeRate, change)
 	if err != nil {
 		return nil, err
 	}
 
-	return m.rpc.SendRawTransaction(tx, true)
+	id, err := rpc.SendRawTransaction(tx, true)
+	// Release the inputs only when the node explicitly declined the
+	// transaction. A lost reply can also follow a successful submission.
+	var rpcErr *btcjson.RPCError
+	if errors.As(err, &rpcErr) && (rpcErr.Code == btcjson.ErrRPCTxRejected ||
+		rpcErr.Code == btcjson.ErrRPCTxError) {
+		m.UnlockOutputs(tx.TxIn)
+	}
+	return id, err
 }
 
 // CreateTransaction returns a fully signed transaction paying to the specified

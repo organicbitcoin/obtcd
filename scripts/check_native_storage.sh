@@ -8,7 +8,7 @@ export PYTHONUTF8=1
 
 if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
     python=python
-    required=(--require TestRetryReplace)
+    required=(--require TestRetryReplace --require TestPeerSnapshotOpenReader)
 else
     python=python3
     required=(--require TestQuickWrapperBuildAndExit --require TestDevnetManifestPublication
@@ -16,6 +16,25 @@ else
 fi
 bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -count=1 -timeout=20m ./... |
     "$python" -u scripts/ci_go_test.py --check-modules default "${required[@]}" \
+        --compact --require TestPeerSnapshotConcurrentSave --require TestCreateRetry \
+        --require TestNodePeerConfigRetry/linked_path --require TestNodeRegressionConfigRetry/directory_link --require TestNodeAlternateDatabaseNotice \
+        --require TestRecoveryCheckpointAppears --require TestInitialCheckpointWriteInterrupt/waiting_for_writer \
+        --require TestDiagnosticGenesisOutput --require TestDiagnosticReplyCancellation --require TestDevnetBlockTipHeight \
+        --require TestDevnetBlockGenesisBoundary/raw/history --require TestLabWalletExpiryRows --require TestLabWalletExpiryWindow \
+        --require TestExpiringAmountTipRestore --require TestBlockRegionIncompleteHeader \
+        --require TestNodeConfigFromPath --require TestFlatFileReaderHandoff/prune=true --require TestFlatFileReaderCapacity \
+        --require TestFlatFileReaderReopen/different_block --require TestFlatFileReaderReopen/region --require TestBlockRegionBatchSnapshot \
+        --require TestNodeExplicitDefaultPath --require TestConfigFileReadFailure/file_as_parent \
+        --require TestManagerColdRetry --require TestManagerOfflineStorageRetry --require TestManagerInitialTipInterrupt \
+        --require TestManagerCreationWriteRetry --require TestManagerShutdownBeforeCreation --require TestManagerRequiresTipBeforeChangingRows \
+        --require TestRecoveryAnchorInterrupt --require TestUtxoReplayReadRetry/spent_input --require TestUtxoReadBatchInterrupt --require TestUtxoReplayInputInterrupt \
+        --require TestPoolSizeTransitions --require TestPoolSizeWitnessRemoval --require TestPoolSizeConcurrentSnapshot --require TestMempoolInfoSnapshot \
+        --require TestStatusSnapshotCancellation --require TestStatusPeerCounts --require TestStatusGenesisHeaderTime --require TestStatusForkSummary --require TestChainTipsReplaceSnapshot \
+        --require TestFeeSnapshotCompatibility --require TestFeeRestoreOwnsObservations --require TestFeeRollbackReleasesSamples \
+        --require TestExpiryRPCUnpublishedStats --require TestEmptyAmountPageRequiresMappings --require TestPublishedMappingPresence \
+        --require TestMemWalletPaymentResult --require TestMemWalletChangeFee --require TestBlockSparseAccess --require TestBlockEncodingCaches \
+        --require TestFirstRunConfigPublication --require TestClientConfigPublication --require TestNodeConfigSampleRetry \
+        --require TestNodeLogDataRetry/metadata --require TestNodeLogBlockRestart --require TestExpiringScanCompletion/empty \
         --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus --require TestOfflineDirectoryIsLiteral \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
@@ -96,7 +115,7 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestGetTxOutSameBlockSpend --require TestProcessBlockFinalMembership \
         --require TestBlockLocationIdentity --require TestPendingBlockBufferReuse --require TestStoreBlockAfterBufferReuse \
         --require TestGetTxOutInterruptedRead --require TestGetBlockInterruptedRead --require TestAddressQueryStopsBetweenParents \
-        --require TestVerifyChainTipChange --require TestRPCBlockLookupIdentity --require TestNodeFeeWindowRestart --require TestFeeWindowTip \
+        --require TestVerifyChainTipChange --require TestRPCBlockLookupIdentity --require TestNodeFeeWindowRestart --require TestNodePaidFeeRestart --require TestFeeWindowTip \
         --require TestOfflineForkMappings --require TestRebuildRechecksNodeSnapshotOnPublish \
         --require TestPruneInfoTipMappings --require TestChainInfoWaitingForWriter \
         --require TestAddBlockCLISmoke --require TestImportResume --require TestFindCheckpointCandidates \

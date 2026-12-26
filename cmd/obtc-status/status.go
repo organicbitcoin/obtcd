@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/internal/rpcresult"
 	"github.com/btcsuite/btcd/internal/rpcwire"
 )
 
@@ -250,10 +251,22 @@ type statusChainInfo struct {
 	InitialBlockDownload bool    `json:"initialblockdownload"`
 }
 
+// A deadline can expire while a complete reply is being decoded. Stop
+// between calls and do not publish a snapshot after the final deadline.
+func callStatusRPC(ctx context.Context, caller rpcCaller, method string, params []any, result any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := caller.Call(ctx, method, params, result); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 // Both omitted and null heights leave the invalid initial value in place.
 func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*statusChainInfo, error) {
 	info := statusChainInfo{Blocks: -1, Headers: -1}
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+	if err := callStatusRPC(ctx, caller, "getblockchaininfo", nil, &info); err != nil {
 		return nil, err
 	}
 	if info.Chain == "" || network != "" && info.Chain != network {
@@ -263,7 +276,7 @@ func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*stat
 	if info.Blocks < 0 || info.Headers < -1 {
 		return nil, fmt.Errorf("missing or invalid chain height")
 	}
-	hash, err := checkedBlockHash(info.BestBlockHash)
+	hash, err := rpcwire.RequiredBlockHash(info.BestBlockHash)
 	if err != nil {
 		return nil, fmt.Errorf("invalid chain tip: %w", err)
 	}
@@ -305,31 +318,30 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 
 func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusChainInfo) (*statusSnapshot, error) {
 	var (
-		peerInfo    []btcjson.GetPeerInfoResult
-		mempoolInfo = btcjson.GetMempoolInfoResult{Size: -1, Bytes: -1}
-		chainTips   []*struct {
-			Height *int32 `json:"height"`
-			Hash   string `json:"hash"`
-			Status string `json:"status"`
+		peerInfo []struct {
+			Inbound  *bool `json:"inbound"`
+			SyncNode *bool `json:"syncnode"`
 		}
+		mempoolInfo = btcjson.GetMempoolInfoResult{Size: -1, Bytes: -1}
+		chainTips   rpcresult.ChainTips
 	)
-	if err := c.rpc.Call(ctx, "getpeerinfo", nil, &peerInfo); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, "getpeerinfo", nil, &peerInfo); err != nil {
 		return nil, err
 	}
-	if err := c.rpc.Call(ctx, "getmempoolinfo", nil, &mempoolInfo); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, "getmempoolinfo", nil, &mempoolInfo); err != nil {
 		return nil, err
 	}
-	if mempoolInfo.Size < 0 || mempoolInfo.Bytes < 0 {
-		return nil, fmt.Errorf("missing or negative mempool counters")
+	if !mempoolInfo.ValidCounts() {
+		return nil, fmt.Errorf("missing or inconsistent mempool counters")
 	}
-	if err := c.rpc.Call(ctx, "getchaintips", nil, &chainTips); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, "getchaintips", nil, &chainTips); err != nil {
 		return nil, err
 	}
 
-	var header btcjson.GetBlockHeaderVerboseResult
+	header := btcjson.GetBlockHeaderVerboseResult{Height: -1}
 	tipTimeUnix := chainInfo.MedianTime
 	var warnings []string
-	err := c.rpc.Call(ctx, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)
+	err := callStatusRPC(ctx, c.rpc, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)
 	if err == nil && header.Time > 0 && strings.EqualFold(header.Hash, chainInfo.BestBlockHash) && header.Height == chainInfo.Blocks {
 		tipTimeUnix = header.Time
 	} else {
@@ -376,42 +388,30 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 		},
 	}
 
-	for _, peer := range peerInfo {
+	for i, peer := range peerInfo {
+		if peer.Inbound == nil || peer.SyncNode == nil {
+			return nil, fmt.Errorf("incomplete peer counters at index %d", i)
+		}
 		snapshot.Peers.Count++
-		if peer.Inbound {
+		if *peer.Inbound {
 			snapshot.Peers.Inbound++
 		} else {
 			snapshot.Peers.Outbound++
 		}
-		if peer.SyncNode {
+		if *peer.SyncNode {
 			snapshot.Peers.SyncPeer++
 		}
 	}
 
-	active := false
 	for _, tip := range chainTips {
-		if tip == nil {
-			return nil, fmt.Errorf("empty chain tip entry")
-		}
-		switch tip.Status {
-		case "active":
-			if active {
-				return nil, fmt.Errorf("multiple active chain tips")
-			}
-			active = true
-			if tip.Height == nil || *tip.Height < 0 {
-				return nil, fmt.Errorf("missing or negative active tip height")
-			}
-			snapshot.Tips.ActiveHeight = *tip.Height
+		if tip.Status == "active" {
+			snapshot.Tips.ActiveHeight = tip.Height
 			snapshot.Tips.ActiveHash = strings.ToLower(tip.Hash)
-		default:
+		} else {
 			snapshot.Tips.ForkCount++
 		}
 	}
 
-	if !active {
-		return nil, fmt.Errorf("missing active chain tip")
-	}
 	c.fillOptionalSections(ctx, snapshot)
 	sort.Strings(snapshot.Warnings)
 	return snapshot, nil
@@ -421,7 +421,7 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 // features explicitly supplied these values before displaying them.
 func (c *statusCollector) readFeature(ctx context.Context, method string, result any) error {
 	var raw json.RawMessage
-	if err := c.rpc.Call(ctx, method, nil, &raw); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, method, nil, &raw); err != nil {
 		return err
 	}
 	var fields map[string]json.RawMessage
@@ -446,7 +446,7 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 	case *btcjson.GetExpiryCommitmentResult:
 		if v.Enabled {
 			required = append(required, "active", "active_at_next_height", "tip_height", "enable_at_height")
-			if _, err := checkedBlockHash(v.Root); err != nil {
+			if _, err := checkedHash(v.Root); err != nil {
 				return fmt.Errorf("%s: invalid commitment root", method)
 			}
 		}
@@ -471,16 +471,16 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *statusSnapshot) {
 	// An index being initialized can have a tip of -1. Counters are
 	// always present for an enabled index, including when both are zero.
-	stats := btcjson.ExpiryIndexStatsResult{TipHeight: -2, TotalUTXOs: -1, TotalExpiryKeys: -1}
+	var stats btcjson.ExpiryIndexStatsResult
 	if err := c.readFeature(ctx, "getexpiryindexstats", &stats); err != nil {
 		snapshot.ExpiryIndex.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpiryindexstats failed")
-	} else if stats.Disabled {
-		snapshot.ExpiryIndex.Available = true
-		snapshot.ExpiryIndex.Disabled = true
 	} else if stats.TipHeight < -1 || !stats.ValidCounts() {
 		snapshot.ExpiryIndex.Error = "missing or invalid expiry index counters"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
+	} else if stats.Disabled {
+		snapshot.ExpiryIndex.Available = true
+		snapshot.ExpiryIndex.Disabled = true
 	} else if stats.TipHash != "" && (stats.TipHeight < 0 ||
 		stats.TipHeight == snapshot.Chain.Blocks && !strings.EqualFold(stats.TipHash, snapshot.Chain.BestBlockHash)) {
 		snapshot.ExpiryIndex.Error = "expiry index block does not match the chain tip"

@@ -4,10 +4,12 @@
 
 //go:build !windows
 
-package validationfile
+package pathutil
 
 import "os"
 
-func replaceFile(source, target string) error {
+// ReplaceFile publishes a closed, staged file without first removing the
+// destination. On Windows a reader may briefly prevent replacement.
+func ReplaceFile(source, target string) error {
 	return os.Rename(source, target)
 }

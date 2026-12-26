@@ -98,9 +98,6 @@ func (p *pruneState) cleanup(store *blockStore) {
 	for p.nextFile < end {
 		num := p.nextFile
 		store.lruMutex.Lock()
-		if elem := store.fileNumToLRUElem[num]; elem != nil {
-			store.openBlocksLRU.Remove(elem)
-		}
 		store.closeFile(num)
 		store.lruMutex.Unlock()
 

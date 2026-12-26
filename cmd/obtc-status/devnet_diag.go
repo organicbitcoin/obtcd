@@ -302,6 +302,9 @@ func validateExpiryPage(result *btcjson.ListExpiringResult, start, end int32, li
 		if r.AmountSat < 0 || r.AmountSat > btcutil.MaxSatoshi {
 			return nil, fmt.Errorf("invalid expiry amount for %s", op)
 		}
+		if r.CreateHeight == 0 {
+			return nil, fmt.Errorf("genesis output cannot expire: %s", op)
+		}
 		if r.ExpiryHeight < uint64(start) || r.ExpiryHeight > uint64(end) || r.CreateHeight > uint64(tip.height) ||
 			ep.CalculateExpiryKey(int32(r.CreateHeight)) != r.ExpiryHeight || r.BlocksToExpiry != int64(r.ExpiryHeight)-tip.height {
 			return nil, fmt.Errorf("inconsistent expiry heights for %s", op)
@@ -576,6 +579,11 @@ func buildChainState(ctx context.Context, caller rpcCaller, tip diagnosticTip, p
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// Retain the genesis block for ancestry checks. Its coinbase
+		// never enters the node's UTXO set.
+		if block.Height == 0 {
+			continue
+		}
 		for txIndex, tx := range block.Txs {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -612,7 +620,7 @@ func buildChainState(ctx context.Context, caller rpcCaller, tip diagnosticTip, p
 
 func fetchRawBlock(ctx context.Context, caller rpcCaller, blockHash string) (*wire.MsgBlock, error) {
 	var rawHex string
-	if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
+	if err := callStatusRPC(ctx, caller, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
 		return nil, err
 	}
 	data, err := hex.DecodeString(strings.TrimSpace(rawHex))

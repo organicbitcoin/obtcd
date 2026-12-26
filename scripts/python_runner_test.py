@@ -14,6 +14,10 @@ class PythonRunner(unittest.TestCase):
     def invoke(self, files, required=()):
         with tempfile.TemporaryDirectory() as temp:
             for name, body in files.items():
+                (Path(temp) / name).parent.mkdir(exist_ok=True, parents=True)
+                if body is None:
+                    (Path(temp) / name).write_text("import unittest\n")
+                    continue
                 (Path(temp) / name).write_text(
                     "import unittest\nclass Case(unittest.TestCase):\n"
                     f"    def test_something(self):\n        {body}\n"
@@ -48,3 +52,41 @@ class PythonRunner(unittest.TestCase):
                 result = self.invoke(files, required)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
+
+    def test_discovers_nested_suites_once_without_package_markers(self):
+        files = {
+            "first/check_test.py": "pass",
+            "second/check_test.py": "pass",
+            "second/tests/test_cli.py": "pass",
+            "other/test_both_test.py": "pass",
+            "other/tool.py": 'self.fail("helper")',
+        }
+        result = self.invoke(files, [
+            "first.check_test.Case", "second.check_test.Case", "second.tests.test_cli.Case",
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Ran 4 tests", result.stderr)
+
+    def test_collects_import_and_test_failures_together(self):
+        result = self.invoke({
+            "broken/early_test.py": "broken syntax",
+            "tools/test_late.py": 'self.fail("later failure")',
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SyntaxError", result.stderr)
+        self.assertIn("later failure", result.stderr)
+
+    def test_empty_test_module_does_not_hide_behind_another_suite(self):
+        result = self.invoke({
+            "nested/test_empty.py": None,
+            "other_test.py": "pass",
+        }, ["other_test.Case"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No Python tests discovered in nested/test_empty.py", result.stderr)
+        self.assertIn("Ran 1 test", result.stderr)
+
+    def test_only_the_top_level_go_reporter_is_a_command(self):
+        result = self.invoke({"ci_go_test.py": None, "tools/ci_go_test.py": "pass"},
+                             ["tools.ci_go_test.Case"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Ran 1 test", result.stderr)

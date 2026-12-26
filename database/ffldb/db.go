@@ -1546,17 +1546,8 @@ func (tx *transaction) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
 		return nil, err
 	}
 
-	// Read the block from the appropriate location.  The function also
-	// performs a checksum over the data to detect data corruption.
-	blockBytes, err := tx.db.store.readBlock(hash, location)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkBlockIdentity(hash, blockBytes); err != nil {
-		return nil, err
-	}
-
-	return blockBytes, nil
+	// Verify the record and block identity on the same file handle.
+	return tx.db.store.readBlock(hash, location)
 }
 
 // FetchBlocks returns the raw serialized bytes for the blocks identified by the
@@ -1779,25 +1770,21 @@ func (tx *transaction) FetchBlockRegions(regions []database.BlockRegion) ([][]by
 	}
 	sort.Sort(bulkFetchDataSorter(fetchList))
 
-	// The sorted batch can reuse the previous identity check for other
-	// regions of that block. Different hashes can share a location after
-	// a partial restore, so the file offset alone is insufficient.
-	for i := range fetchList {
-		fetchData := &fetchList[i]
-		ri := fetchData.replyIndex
-		region := &regions[ri]
-		location := fetchData.blockLocation
-		var err error
-		if i > 0 && *fetchList[i-1].blockLocation == *location &&
-			*regions[fetchList[i-1].replyIndex].Hash == *region.Hash {
-			blockRegions[ri], err = tx.db.store.readBlockRegion(*location,
-				region.Offset, region.Len)
-		} else {
-			blockRegions[ri], err = tx.db.store.readCheckedRegion(*location, region)
+	// Reuse a single header check only for requests naming the same
+	// block at the same location. Two index entries can share a file
+	// offset after a partial restore.
+	for len(fetchList) != 0 {
+		first := fetchList[0]
+		hash := *regions[first.replyIndex].Hash
+		end := 1
+		for end < len(fetchList) && *fetchList[end].blockLocation == *first.blockLocation &&
+			*regions[fetchList[end].replyIndex].Hash == hash {
+			end++
 		}
-		if err != nil {
+		if err := tx.db.store.readRegionBatch(fetchList[:end], regions, blockRegions); err != nil {
 			return nil, err
 		}
+		fetchList = fetchList[end:]
 	}
 
 	return blockRegions, nil

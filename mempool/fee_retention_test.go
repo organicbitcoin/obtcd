@@ -76,3 +76,41 @@ func TestFeeSampleRetentionAfterRestore(t *testing.T) {
 	tester.rollback()
 	require.Len(t, restored.bin[0], 3)
 }
+
+// The second block fills the remaining slots and displaces one sample.
+// Undo must restore the original samples and release the unused backing
+// array entries, even if the bin stays small for the rest of the run.
+func TestFeeRollbackReleasesSamples(t *testing.T) {
+	tester := estimateFeeTester{ef: newTestFeeEstimator(4, 3, 2), t: t}
+	observe := func(n int) []*wire.MsgTx {
+		var txs []*wire.MsgTx
+		for i := 0; i < n; i++ {
+			tx := tester.testTx(1000)
+			tester.ef.ObserveTransaction(tx)
+			txs = append(txs, tx.Tx.MsgTx())
+		}
+		return txs
+	}
+	tester.newBlock(observe(2))
+	original := append([]*observedTransaction(nil), tester.ef.bin[0]...)
+	next := observe(3)
+	tester.newBlock(next)
+	full := tester.ef.bin[0]
+	require.Len(t, full, 4)
+	tester.rollback()
+	require.ElementsMatch(t, original, tester.ef.bin[0])
+	for _, slot := range full[len(original):] {
+		require.Nil(t, slot)
+	}
+	for _, tx := range next {
+		require.EqualValues(t, mining.UnminedHeight, tester.ef.observed[tx.TxHash()].mined)
+	}
+
+	restored, err := RestoreFeeEstimator(tester.ef.Save())
+	require.NoError(t, err)
+	tester.ef = restored
+	tester.newBlock(next)
+	require.Len(t, restored.bin[0], 4)
+	tester.rollback()
+	require.ElementsMatch(t, original, restored.bin[0])
+}

@@ -525,7 +525,9 @@ func (view *UtxoViewpoint) commit() {
 // Upon completion of this function, the view will contain an entry for each
 // requested outpoint.  Spent outputs, or those which otherwise don't exist,
 // will result in a nil entry in the view.
-func (view *UtxoViewpoint) fetchUtxosFromCache(cache *utxoCache, outpoints []wire.OutPoint) error {
+func (view *UtxoViewpoint) fetchUtxosFromCache(cache *utxoCache, outpoints []wire.OutPoint,
+	interrupt <-chan struct{}) error {
+
 	// Nothing to do if there are no requested outputs.
 	if len(outpoints) == 0 {
 		return nil
@@ -539,7 +541,7 @@ func (view *UtxoViewpoint) fetchUtxosFromCache(cache *utxoCache, outpoints []wir
 	// will result in nil entries in the view.  This is intentionally done
 	// so other code can use the presence of an entry in the store as a way
 	// to unnecessarily avoid attempting to reload it from the database.
-	entries, err := cache.fetchEntries(outpoints)
+	entries, err := cache.fetchEntriesInterruptible(outpoints, interrupt)
 	if err != nil {
 		return err
 	}
@@ -570,7 +572,7 @@ func (view *UtxoViewpoint) fetchUtxos(cache *utxoCache, outpoints []wire.OutPoin
 	}
 
 	// Request the input utxos from the database.
-	return view.fetchUtxosFromCache(cache, needed)
+	return view.fetchUtxosFromCache(cache, needed, nil)
 }
 
 // findInputsToFetch goes through all the blocks and returns all the outpoints of
@@ -638,7 +640,7 @@ func (view *UtxoViewpoint) findInputsToFetch(block *btcutil.Block) []wire.OutPoi
 // the block are added to the view and entries that are already in the view
 // are not modified.
 func (view *UtxoViewpoint) fetchInputUtxos(cache *utxoCache, block *btcutil.Block) error {
-	return view.fetchUtxosFromCache(cache, view.findInputsToFetch(block))
+	return view.fetchUtxosFromCache(cache, view.findInputsToFetch(block), nil)
 }
 
 // NewUtxoViewpoint returns a new empty unspent transaction output view.

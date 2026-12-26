@@ -84,6 +84,8 @@ func TestExpiryIndexStatsReplies(t *testing.T) {
 		`{"disabled":false,"tip_height":2,"total_expiry_keys":0}`,
 		`{"disabled":false,"tip_height":2,"total_utxos":1}`,
 		`{"disabled":false,"tip_height":-2,"total_utxos":0,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":-1,"total_utxos":3,"total_expiry_keys":1}`,
+		`{"disabled":true,"tip_height":0,"total_utxos":3,"total_expiry_keys":1}`,
 		`{"disabled":false,"tip_height":0,"total_utxos":-1,"total_expiry_keys":0}`,
 		`{"disabled":false,"tip_height":0,"total_utxos":0,"total_expiry_keys":-1}`,
 		`{"disabled":false,"tip_height":"unknown","total_utxos":0,"total_expiry_keys":0}`,

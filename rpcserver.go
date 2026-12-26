@@ -2501,19 +2501,10 @@ func handleGetInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (in
 
 // handleGetMempoolInfo implements the getmempoolinfo command.
 func handleGetMempoolInfo(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
-	mempoolTxns := s.cfg.TxMemPool.TxDescs()
-
-	var numBytes int64
-	for _, txD := range mempoolTxns {
-		numBytes += int64(txD.Tx.MsgTx().SerializeSize())
-	}
-
-	ret := &btcjson.GetMempoolInfoResult{
-		Size:  int64(len(mempoolTxns)),
-		Bytes: numBytes,
-	}
-
-	return ret, nil
+	count, size := s.cfg.TxMemPool.CountAndSize()
+	return &btcjson.GetMempoolInfoResult{
+		Size: int64(count), Bytes: size,
+	}, nil
 }
 
 // handleGetMiningInfo implements the getmininginfo command. We only return the
@@ -5470,6 +5461,7 @@ type rpcserverConfig struct {
 	// TxMemPool defines the transaction memory pool to interact with.
 	TxMemPool interface {
 		mempool.TxMempool
+		CountAndSize() (int, int64)
 		LookupOutpoint(wire.OutPoint) (*btcutil.Tx, bool)
 	}
 

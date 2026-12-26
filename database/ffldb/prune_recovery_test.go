@@ -36,6 +36,11 @@ type pruneRecoveryFixture struct {
 
 func newPruneRecoveryFixture(t *testing.T) *pruneRecoveryFixture {
 	t.Helper()
+	return newPruneFixtureWithBlocks(t, recoveryBlocks)
+}
+
+func newPruneFixtureWithBlocks(t *testing.T, count int) *pruneRecoveryFixture {
+	t.Helper()
 	params := chaincfg.ObtcRegTestParams
 	path := filepath.Join(t.TempDir(), "prune")
 	idb, err := database.Create(dbType, path, params.Net)
@@ -48,7 +53,7 @@ func newPruneRecoveryFixture(t *testing.T) *pruneRecoveryFixture {
 	})
 	f.db.store.maxBlockFileSize = recoveryFileSize
 	require.NoError(t, f.db.Update(func(tx database.Tx) error {
-		for i := 0; i < recoveryBlocks; i++ {
+		for i := 0; i < count; i++ {
 			msg := params.GenesisBlock.Copy()
 			msg.Header.Nonce = uint32(i)
 			block := btcutil.NewBlock(msg)
@@ -110,7 +115,7 @@ func (f *pruneRecoveryFixture) checkView(t *testing.T, tx database.Tx, pruned bo
 	}
 	require.Equal(t, []byte(want), tx.Metadata().Get([]byte("checkpoint")))
 	for i, block := range f.blocks {
-		live := !pruned || i >= recoveryPruned
+		live := !pruned || i >= len(f.blocks)-recoveryKeep
 		has, err := tx.HasBlock(block.Hash())
 		require.NoError(t, err)
 		require.Equal(t, live, has, "block %d", i)
@@ -500,4 +505,61 @@ func TestPruneTransactionState(t *testing.T) {
 		require.Empty(t, removed)
 		return err
 	}))
+}
+
+// Cache eviction and pruning both close old handles. A reader that spans
+// a prune can still need to reopen a file evicted before that commit.
+func TestFlatFileReaderCapacity(t *testing.T) {
+	const count = maxOpenFiles + 3
+	const retained = count - recoveryKeep
+	f := newPruneFixtureWithBlocks(t, count)
+	store := f.db.store
+	held, err := f.db.Begin(false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Rollback() })
+	read := func(i int) {
+		t.Helper()
+		got, err := held.FetchBlock(f.blocks[i].Hash())
+		require.NoError(t, err)
+		want, err := f.blocks[i].Bytes()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	checkCache := func() {
+		t.Helper()
+		require.LessOrEqual(t, len(store.openBlockFiles), maxOpenFiles)
+		require.Equal(t, len(store.openBlockFiles), len(store.fileNumToLRUElem))
+		require.Equal(t, len(store.openBlockFiles), store.openBlocksLRU.Len())
+		for e := store.openBlocksLRU.Front(); e != nil; e = e.Next() {
+			num := e.Value.(uint32)
+			require.Same(t, e, store.fileNumToLRUElem[num])
+			require.NotNil(t, store.openBlockFiles[num])
+		}
+	}
+	for i := range maxOpenFiles {
+		read(i)
+	}
+	checkCache()
+	require.Len(t, store.openBlockFiles, maxOpenFiles)
+	first := store.openBlockFiles[0]
+	read(0)
+	read(maxOpenFiles)
+	require.Same(t, first, store.openBlockFiles[0])
+	require.NotContains(t, store.openBlockFiles, uint32(1))
+	checkCache()
+
+	require.NoError(t, f.prune(nil))
+	f.checkFiles(t, 0)
+	read(1)
+	f.checkView(t, held, false)
+	f.checkCurrent(t, true)
+	checkCache()
+	require.NoError(t, held.Rollback())
+	f.checkFiles(t, retained)
+	checkCache()
+	for file := range store.openBlockFiles {
+		require.GreaterOrEqual(t, file, uint32(retained))
+	}
+	f.reopen(t)
+	f.checkCurrent(t, true)
 }

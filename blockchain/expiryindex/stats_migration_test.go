@@ -248,3 +248,55 @@ func TestExpiryAuditMissingBucket(t *testing.T) {
 		})
 	}
 }
+
+// A zero counter pair is valid only for empty mappings. Conversely a
+// published nonzero count cannot describe a missing or empty bucket.
+func TestPublishedMappingPresence(t *testing.T) {
+	check := func(t *testing.T, idx *ExpiryIndex) {
+		t.Helper()
+		stats, hash, err := idx.GetStatsWithTip()
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.Nil(t, stats)
+		require.Zero(t, hash)
+		_, err = idx.GetStats()
+		require.NoError(t, err)
+	}
+	for _, name := range expiryDataBuckets {
+		for _, mode := range []string{"empty", "missing"} {
+			t.Run(string(name)+"/"+mode, func(t *testing.T) {
+				db, idx := publishedStatsFixture(t)
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					meta := tx.Metadata()
+					if err := meta.DeleteBucket(name); err != nil {
+						return err
+					}
+					if mode == "empty" {
+						_, err := meta.CreateBucket(name)
+						return err
+					}
+					return nil
+				}))
+				check(t, idx)
+			})
+		}
+	}
+	t.Run("nonempty rows at zero count", func(t *testing.T) {
+		db, idx := publishedStatsFixture(t)
+		before, tip, err := idx.GetStatsWithTip()
+		require.NoError(t, err)
+		store := func(stats persistedIndexStats) {
+			t.Helper()
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexStats(tx, stats)
+			}))
+		}
+		store(persistedIndexStats{})
+		check(t, idx)
+		store(persistedIndexStats{totalUTXOs: uint64(before.TotalUTXOs),
+			totalExpiryKeys: uint64(before.TotalExpiryKeys)})
+		after, hash, err := idx.GetStatsWithTip()
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+		require.Equal(t, tip, hash)
+	})
+}

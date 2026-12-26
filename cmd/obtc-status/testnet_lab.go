@@ -112,6 +112,7 @@ type labWalletSnapshot struct {
 	BlocksAvailable   bool      `json:"blocks_available"`
 	BalanceAvailable  bool      `json:"balance_available"`
 	ExpiryAvailable   bool      `json:"expiry_available"`
+	ExpiryTruncated   bool      `json:"expiry_truncated,omitempty"`
 	Balance           float64   `json:"balance,omitempty"`
 	Blocks            int32     `json:"blocks,omitempty"`
 	ExpiryTipHeight   int32     `json:"expiry_tip_height,omitempty"`
@@ -861,6 +862,36 @@ func (s *testnetLabServer) collectNode(ctx context.Context, node labNode) labNod
 	return labNodeSnapshot{Node: node, Healthy: true, Snapshot: status}
 }
 
+type labWalletExpiryItem struct {
+	Status            string `json:"status"`
+	NearExpiryWarning *bool  `json:"near_expiry_warning"`
+	RenewalRisk       string `json:"renewal_risk"`
+}
+
+// An empty array describes a wallet with no matching outputs. Missing
+// values or unknown categories cannot contribute reliable counts.
+func validWalletExpiryItems(items []labWalletExpiryItem) bool {
+	if items == nil {
+		return false
+	}
+	for _, item := range items {
+		if item.NearExpiryWarning == nil {
+			return false
+		}
+		switch strings.ToLower(item.Status) {
+		case "ok", "expiring", "expired":
+		default:
+			return false
+		}
+		switch strings.ToLower(item.RenewalRisk) {
+		case "ok", "near_expiry", "too_late_next_block", "expired":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) labWalletSnapshot {
 	user := resolveSecret(wallet.RPCUser, wallet.RPCUserEnv)
 	pass := resolveSecret(wallet.RPCPass, wallet.RPCPassEnv)
@@ -893,24 +924,30 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	}
 
 	var expiry struct {
-		TipHeight    *int32 `json:"tip_height"`
-		WindowBlocks uint64 `json:"window_blocks"`
-		Items        []struct {
-			Status               string `json:"status"`
-			NearExpiryWarning    bool   `json:"near_expiry_warning"`
-			RenewableInNextBlock bool   `json:"renewable_in_next_block"`
-			RenewalRisk          string `json:"renewal_risk"`
-		} `json:"items"`
+		TipHeight    *int32                `json:"tip_height"`
+		WindowBlocks uint64                `json:"window_blocks"`
+		Items        []labWalletExpiryItem `json:"items"`
 	}
-	params := []interface{}{100}
+	// Keep the report bounded while distinguishing a full page from
+	// an incomplete one. Only the displayed items contribute to counts.
+	const expiryLimit = 100
+	params := []any{expiryLimit + 1}
 	if err := caller.Call(ctx, "obtc.getexpiry", params, &expiry); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry failed: "+err.Error())
 	} else if expiry.TipHeight == nil || *expiry.TipHeight < 0 || expiry.WindowBlocks == 0 {
 		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry returned an invalid tip or window")
+	} else if !validWalletExpiryItems(expiry.Items) {
+		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry returned incomplete or unknown expiry items")
 	} else {
 		snapshot.ExpiryAvailable = true
 		snapshot.ExpiryTipHeight = *expiry.TipHeight
 		snapshot.ExpiryWindow = expiry.WindowBlocks
+		if len(expiry.Items) > expiryLimit {
+			snapshot.ExpiryTruncated = true
+			snapshot.Warnings = append(snapshot.Warnings,
+				fmt.Sprintf("Expiry counts cover only the first %d outputs", expiryLimit))
+			expiry.Items = expiry.Items[:expiryLimit]
+		}
 		snapshot.ExpiryItems = len(expiry.Items)
 		for _, item := range expiry.Items {
 			switch strings.ToLower(item.Status) {
@@ -919,7 +956,7 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 			case "expired":
 				snapshot.ExpiredItems++
 			}
-			if item.NearExpiryWarning {
+			if *item.NearExpiryWarning {
 				snapshot.NearExpiryItems++
 			}
 			if strings.EqualFold(item.RenewalRisk, "too_late_next_block") {
@@ -1088,7 +1125,7 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 		History:      []labReapBlock{},
 	}
 	err = walkRecentBlocks(ctx, caller, params, tip, count, func(ref blockRef) (string, error) {
-		raw, parent, err := fetchVerboseBlock(ctx, caller, ref)
+		raw, pos, err := fetchVerboseBlock(ctx, caller, ref)
 		if err != nil {
 			return "", err
 		}
@@ -1102,7 +1139,7 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 		}
 		detail.HistoryScanned++
 		if ref.height < int64(ep.EnableAtHeight) {
-			return parent, nil
+			return pos.parent, nil
 		}
 		entries, err := labReapTxsFromBlock(txs)
 		if err != nil {
@@ -1111,7 +1148,7 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 		if len(entries) != 0 {
 			detail.History = append(detail.History, labReapBlock{Height: ref.height, Hash: ref.hash, Time: block.Time, ReapTxs: entries})
 		}
-		return parent, nil
+		return pos.parent, nil
 	})
 	if err != nil {
 		return nil, err

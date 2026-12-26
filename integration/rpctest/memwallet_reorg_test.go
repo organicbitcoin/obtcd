@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -127,4 +128,25 @@ func TestMemWalletReplacementIdentity(t *testing.T) {
 	w.unwindBlock(newChainUpdate(1, &canonical))
 	require.EqualValues(t, 0, w.SyncedHeight())
 	require.Empty(t, w.reorgJournal)
+}
+
+// A payment can carry a memo with the same address identifier. Only
+// spendable P2PKH outputs belong in the harness wallet's balance.
+func TestMemWalletPaymentWithMemo(t *testing.T) {
+	w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+	memo, err := txscript.NullDataScript(w.coinbaseAddr.ScriptAddress())
+	require.NoError(t, err)
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Hash: chainhash.Hash{1}}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(0, memo))
+	tx.AddTxOut(newTestOutput(t, w.coinbaseAddr, 50_000))
+
+	w.ingestBlock(&chainUpdate{blockHeight: 1, isConnect: true,
+		filteredTxns: []*btcutil.Tx{btcutil.NewTx(tx)}})
+	require.Len(t, w.utxos, 1)
+	require.Contains(t, w.utxos, wire.OutPoint{Hash: tx.TxHash(), Index: 1})
+	require.EqualValues(t, 50_000, w.ConfirmedBalance())
+	w.unwindBlock(&chainUpdate{blockHeight: 1})
+	require.Empty(t, w.utxos)
+	require.Zero(t, w.ConfirmedBalance())
 }

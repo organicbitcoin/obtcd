@@ -119,6 +119,37 @@ var subsystemLoggers = map[string]btclog.Logger{
 	v2transport.Subsystem: v2trLog,
 }
 
+// checkLogFile runs before creating the log directory or writing the
+// first startup diagnostic. Compare file identities for existing aliases.
+func checkLogFile(c *config, network *params, logFile string) error {
+	if err := checkDatabaseOutputs(c.blockDbPath(c.DbType, network), "log file", logFile); err != nil {
+		return fmt.Errorf("check log directory: %w", err)
+	}
+	info, err := os.Stat(logFile)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check log file: %w", err)
+	}
+	for _, node := range []struct{ name, path string }{
+		{"configuration", c.ConfigFile},
+		{"peer snapshot", filepath.Join(c.DataDir, addrmgr.PeersFileName)},
+	} {
+		other, err := os.Stat(node.path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("check log file against %s: %w", node.name, err)
+		}
+		if os.SameFile(info, other) {
+			return fmt.Errorf("log file %q is also the %s file", logFile, node.name)
+		}
+	}
+	return nil
+}
+
 // initLogRotator enables file logging and rotation in logFile's directory.
 func initLogRotator(logFile string) error {
 	logDir, _ := filepath.Split(logFile)

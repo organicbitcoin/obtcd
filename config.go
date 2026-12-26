@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/btcsuite/btcd/addrmgr"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -31,6 +32,8 @@ import (
 	"github.com/btcsuite/btcd/connmgr"
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
+	"github.com/btcsuite/btcd/internal/configfile"
+	"github.com/btcsuite/btcd/internal/pathutil"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/netsync"
 	"github.com/btcsuite/btcd/peer"
@@ -597,19 +600,25 @@ func loadConfig() (*config, []string, error) {
 		}
 	}
 
-	// Load additional config from file.
+	// An explicit -C or --configfile selects a file even if its path
+	// happens to match the optional default for this installation.
+	explicitConfig := preParser.FindOptionByLongName("configfile").IsSet()
 	var configFileError error
 	parser := newConfigParser(&cfg, &serviceOpts, flags.Default)
-	if !(preCfg.RegressionTest || preCfg.SimNet || preCfg.SigNet) ||
-		preCfg.ConfigFile != defaultConfigFile {
+	if explicitConfig || !(preCfg.RegressionTest || preCfg.SimNet || preCfg.SigNet) {
 
+		var missingSample bool
 		info, statErr := os.Stat(preCfg.ConfigFile)
 		switch {
 		case os.IsNotExist(statErr):
 			err := createDefaultConfigFile(preCfg.ConfigFile)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error creating a "+
-					"default config file: %v\n", err)
+			// A second startup may have published the file first.
+			// Only an absent sample permits running without a file.
+			missingSample = errors.Is(err, errConfigSampleMissing)
+			if err != nil && !missingSample && !errors.Is(err, os.ErrExist) {
+				err = fmt.Errorf("create configuration %s: %w", preCfg.ConfigFile, err)
+				fmt.Fprintln(os.Stderr, err)
+				return nil, nil, err
 			}
 		case statErr != nil:
 			fmt.Fprintln(os.Stderr, statErr)
@@ -625,8 +634,7 @@ func loadConfig() (*config, []string, error) {
 			// A fresh installation can run without the optional default
 			// file when the sample is unavailable. Never ignore a failed
 			// read of an existing file or a separate configuration path.
-			if preCfg.ConfigFile != defaultConfigFile ||
-				!os.IsNotExist(statErr) || !os.IsNotExist(err) {
+			if explicitConfig || !missingSample || !os.IsNotExist(err) {
 				fmt.Fprintf(os.Stderr, "Error parsing config "+
 					"file: %v\n", err)
 				fmt.Fprintln(os.Stderr, usageMessage)
@@ -1366,16 +1374,14 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Appending startup diagnostics to the configuration would prevent
-	// the next restart. Check the actual file selected by the pre-parser.
+	if err := cfg.checkConfigPath(selectedNet); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
+	}
 	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
-	if logInfo, err := os.Stat(logFile); err == nil {
-		configInfo, err := os.Stat(cfg.ConfigFile)
-		if err == nil && os.SameFile(logInfo, configInfo) {
-			err = fmt.Errorf("log file %q is also the configuration file", logFile)
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
+	if err := checkLogFile(&cfg, selectedNet, logFile); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
 	}
 	if err := initLogRotator(logFile); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -1400,17 +1406,54 @@ func loadConfig() (*config, []string, error) {
 	return &cfg, remainingArgs, nil
 }
 
-// createDefaultConfig copies the file sample-btcd.conf to the given destination path,
-// and populates it with some randomly generated RPC username and password.
-func createDefaultConfigFile(destinationPath string) error {
-	// Create the destination directory if it does not exists
-	err := os.MkdirAll(filepath.Dir(destinationPath), 0700)
-	if err != nil {
-		return err
+// checkConfigPath runs before the first log, database or peer write.
+func (c *config) checkConfigPath(network *params) error {
+	// Legacy regtest removes the database file or directory on startup.
+	if c.RegressionTest {
+		db := c.blockDbPath(c.DbType, network)
+		if err := checkDatabaseOutputs(db, "configuration", c.ConfigFile); err != nil {
+			return err
+		}
+		// The reset also removes links under the database. Check the
+		// configured path before resolving its links to external files.
+		entry, err := filepath.Abs(c.ConfigFile)
+		if err != nil {
+			return fmt.Errorf("resolve configuration %q: %w", c.ConfigFile, err)
+		}
+		if pathutil.Overlap(db, entry) {
+			return fmt.Errorf("configuration %q uses a link in the block database %q", c.ConfigFile, db)
+		}
 	}
 
-	// We assume sample config file path is same as binary
-	path, err := filepath.Abs(filepath.Dir(os.Args[0]))
+	// An INI file at peers.json would leave the address manager without
+	// a usable snapshot for the entire run. Detect aliases before startup.
+	input, err := os.Stat(c.ConfigFile)
+	if err == nil {
+		peers, err := os.Stat(filepath.Join(c.DataDir, addrmgr.PeersFileName))
+		if err == nil && os.SameFile(input, peers) {
+			return fmt.Errorf("configuration %q is also the peer snapshot", c.ConfigFile)
+		}
+	}
+	return nil
+}
+
+var errConfigSampleMissing = errors.New("configuration sample is not installed")
+
+// createDefaultConfigFile copies sample-btcd.conf to the given destination path,
+// and populates it with some randomly generated RPC username and password.
+func createDefaultConfigFile(destinationPath string) error {
+	// Commands started via PATH can have only the program name in
+	// argv[0]. In that case the working directory is unrelated to the
+	// installation. Keep explicit paths, including paths through a link.
+	executable := os.Args[0]
+	if filepath.Base(executable) == executable {
+		resolved, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("locate installed configuration sample: %w", err)
+		}
+		executable = resolved
+	}
+	path, err := filepath.Abs(filepath.Dir(executable))
 	if err != nil {
 		return err
 	}
@@ -1431,40 +1474,34 @@ func createDefaultConfigFile(destinationPath string) error {
 	generatedRPCPass := base64.StdEncoding.EncodeToString(randomBytes)
 
 	src, err := os.Open(sampleConfigPath)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("%w: %w", errConfigSampleMissing, err)
+	}
 	if err != nil {
 		return err
 	}
 	defer src.Close()
 
-	dest, err := os.OpenFile(destinationPath,
-		os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	defer dest.Close()
-
-	// We copy every line from the sample config file to the destination,
-	// only replacing the two lines for rpcuser and rpcpass
-	reader := bufio.NewReader(src)
-	for err != io.EOF {
-		var line string
-		line, err = reader.ReadString('\n')
-		if err != nil && err != io.EOF {
-			return err
+	return configfile.Create(destinationPath, func(dest io.Writer) error {
+		reader := bufio.NewReader(src)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if strings.Contains(line, "rpcuser=") {
+				line = "rpcuser=" + generatedRPCUser + "\n"
+			} else if strings.Contains(line, "rpcpass=") {
+				line = "rpcpass=" + generatedRPCPass + "\n"
+			}
+			if _, writeErr := io.WriteString(dest, line); writeErr != nil {
+				return writeErr
+			}
+			if err == io.EOF {
+				return nil
+			}
 		}
-
-		if strings.Contains(line, "rpcuser=") {
-			line = "rpcuser=" + generatedRPCUser + "\n"
-		} else if strings.Contains(line, "rpcpass=") {
-			line = "rpcpass=" + generatedRPCPass + "\n"
-		}
-
-		if _, err := dest.WriteString(line); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	})
 }
 
 // btcdDial connects to the address on the named network using the appropriate

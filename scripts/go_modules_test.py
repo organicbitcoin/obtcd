@@ -110,11 +110,17 @@ class ModuleInventory(unittest.TestCase):
 class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync", "TestExpiryValidatorCLI",
                     "TestOperatorRunbookRPCExamples", "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
-                    "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
-                    "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
+                    "TestHarness", "TestRpcServer", "TestRPCNodeStop", "TestWalletSyncSnapshot",
+                    "TestWalletReorgNotifications", "TestWalletPaymentRecovery", "TestWaitForWalletReplacement",
                     "TestOBTCListExpiringOrderingAndCursorContract")
     tagged_subtests = ("TestOBTCExpiryBranchSync/same_height", "TestOBTCMempoolCounters/empty_address_page",
                        "TestOperatorRunbookRPCExamples/getexpiryindexstats", "TestOperatorRunbookRPCExamples/getreapplan",
+                       "TestRpcServer/network_default", "TestRpcServer/network_window", "TestRpcServer/network_height",
+                       "TestRpcServer/best_block", "TestRpcServer/block_count", "TestRpcServer/block_hash",
+                       "TestRpcServer/batch_blocks", "TestHarness/send_outputs", "TestHarness/connect_node",
+                       "TestHarness/active_harnesses", "TestHarness/join_blocks", "TestHarness/join_mempools",
+                       "TestHarness/submit_block", "TestHarness/custom_coinbase", "TestHarness/wallet_reorg",
+                       "TestHarness/wallet_locks",
                        "TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
                        "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 
@@ -140,9 +146,15 @@ if [[ $1 == list ]]; then
     exit 0
 fi
 if [[ " $* " == *" -list "* ]]; then
+    if [[ "$FAIL_AT" == "listing" ]]; then
+        echo '{"Action":"output","Output":null,"Package":"sample"}'
+        exit 0
+    fi
+    echo '{"Action":"start","Package":"sample"}'
     for name in $TEST_TAGGED_NAMES; do
         printf '{"Action":"output","Output":"%s","Package":"sample"}\\n' "$name"
     done
+    echo '{"Action":"pass","Package":"sample"}'
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
@@ -163,7 +175,7 @@ if [[ " $* " == *" -tags=rpctest "* ]]; then
     exit 0
 fi
 echo "$PWD" >> "$TEST_LOG"
-if [[ $PWD == "$FAIL_AT" ]]; then exit 23; fi
+if [[ $PWD == "$FAIL_AT" ]]; then exit "$TEST_FAIL_CODE"; fi
 if [[ " $* " == *" -coverprofile=coverage.txt "* ]]; then
     [[ " $* " == *" -coverpkg=./... "* ]] || exit 24
     echo 'github.com/btcsuite/btcd/btcec/v2/example.go:1.1,2.1 1 1' > coverage.txt
@@ -171,13 +183,13 @@ fi
 """, encoding="utf-8")
         go.chmod(0o700)
 
-    def invoke(self, command, fail=""):
+    def invoke(self, command, fail="", code=23):
         self.log.write_text("", encoding="utf-8")
         env = dict(
             os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
             TEST_TAGGED_NAMES=" ".join(self.tagged_tests),
             TEST_TAGGED_SUBTESTS=" ".join(self.tagged_subtests),
-            TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
+            TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail, TEST_FAIL_CODE=str(code),
         )
         # The generated test events include deliberate failures. Keep them
         # in the subprocess log and out of the parent job's Actions summary.
@@ -188,6 +200,77 @@ fi
         )
         visits = [str(Path(p).relative_to(self.root)) for p in self.log.read_text().splitlines()]
         return result, visits
+
+    def workspace_fixture(self):
+        # Give every module a real test. One of them imports a sibling
+        # that cannot be fetched, so independent module builds won't work.
+        shutil.copy(ROOT / "scripts/check_go_workspace.sh", self.root / "scripts")
+        temp = self.root / "work dir"
+        temp.mkdir()
+        for module in self.modules:
+            folder = self.root / module
+            name = "node" if module == "." else module
+            (folder / "go.mod").write_text(f"module example.org/{name}\n\ngo 1.24.0\n")
+            (folder / "value.go").write_text("package sample\nconst Value = 42\n")
+            (folder / "value_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestValue(t *testing.T) {}\n'
+            )
+        test = self.root / "value_test.go"
+        test.write_text(
+            'package sample\nimport ("testing"; dep "example.org/btcutil")\n'
+            'func TestLocal(t *testing.T) { if dep.Value != 42 {t.Error("wrong module")} }\n'
+        )
+        env = dict(os.environ, GOPROXY="off", GOWORK="off", TMPDIR=str(temp),
+                   OBTC_TEST_SHUFFLE="431")
+        env.pop("GITHUB_STEP_SUMMARY", None)
+        return env
+
+    def test_local_workspace(self):
+        env = self.workspace_fixture()
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                if failure:
+                    (self.root / "btcutil/value.go").write_text("package sample\nconst Value = 41\n")
+                result = subprocess.run(
+                    ["bash", "scripts/check_go_workspace.sh"], cwd=self.root, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode == 0, not failure, result.stdout)
+                if failure:
+                    self.assertIn("wrong module", result.stdout)
+                else:
+                    self.assertIn(f"Verified {len(self.modules)} top-level tests", result.stdout)
+                self.assertIn("-test.shuffle 431", result.stdout)
+                self.assertIn("example.org/v2transport", result.stdout)
+                self.assertEqual(list(self.root.rglob("go.work*")), [])
+
+    def test_local_rpc_workspace(self):
+        env = self.workspace_fixture()
+        (self.root / "node_test.go").write_text(
+            '//go:build rpctest\n\npackage sample\n'
+            'import ("testing"; "os/exec"; "path/filepath"; "strings"; dep "example.org/btcutil")\n'
+            'func TestLocalRPC(t *testing.T) {\n'
+            '  path, err := exec.Command("go", "list", "-f", "{{.Dir}}", "example.org/btcutil").CombinedOutput()\n'
+            '  want, _ := filepath.Abs("btcutil")\n'
+            '  if err != nil || strings.TrimSpace(string(path)) != want {t.Fatalf("node module: %s %v",path,err)}\n'
+            '  if dep.Value != 42 {t.Error("wrong node dependency")}\n'
+            '}\n'
+        )
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                if fail:
+                    (self.root / "btcutil/value.go").write_text("package sample\nconst Value = 41\n")
+                result = subprocess.run(
+                    ["make", "check-local-rpctest", "RPCTEST_REQUIRED=TestLocalRPC"],
+                    cwd=self.root, env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode == 0, not fail, result.stdout)
+                if fail:
+                    self.assertIn("wrong node dependency", result.stdout)
+                else:
+                    self.assertIn("Verified 2 top-level tests", result.stdout)
+                self.assertEqual(list(self.root.rglob("go.work*")), [])
 
     def test_operator_inventory(self):
         required = {"test_monitor_mainnet72h_sync.sh", "test_run_mainnet72h_observation.sh"}
@@ -219,7 +302,7 @@ fi
                 self.assertCountEqual(visits, self.modules)
 
     def test_first_failure(self):
-        for command in (["make", "unit"], ["bash", "scripts/tidy_modules.sh"]):
+        for command in (["bash", "scripts/for_each_go_module.sh", "go", "test"], ["bash", "scripts/tidy_modules.sh"]):
             with self.subTest(command=command):
                 result, visits = self.invoke(command, str(self.root / "btcutil/psbt"))
                 self.assertNotEqual(result.returncode, 0)
@@ -265,8 +348,26 @@ fi
         self.assertIn("-p 1 -tags=rpctest", tagged[0])
         self.assertIn(f"Verified {len(self.tagged_tests)} top-level tests", result.stdout)
         (self.root / "tagged").unlink()
-        result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
+        result, visits = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual(visits, self.modules)
+        self.assertIn("btcutil (exit 23)", result.stdout)
+        self.assertIn(f"Verified {len(self.tagged_tests)} top-level tests", result.stdout)
+        self.assertEqual(len((self.root / "tagged").read_text().splitlines()), 1)
+        result, visits = self.invoke(["make", "unit"], "tagged")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual(visits, self.modules)
+
+    def test_interrupted_unit_run_stops_before_tagged_packages(self):
+        result, visits = self.invoke(["make", "unit"], str(self.root / "btcec"), code=130)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(visits, [".", "btcec"])
+        self.assertFalse((self.root / "tagged").exists())
+
+    def test_unit_dry_run_does_not_execute_tests(self):
+        result, visits = self.invoke(["make", "-n", "unit"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(visits)
         self.assertFalse((self.root / "tagged").exists())
 
     def test_fixtures_preserve_actions_summary(self):
@@ -281,6 +382,14 @@ fi
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Go test run failed", result.stdout)
         self.assertEqual(outer.read_text(encoding="utf-8"), "real results\n")
+
+    def test_broken_listing_still_reports_completed_tests(self):
+        result, _ = self.invoke(["make", "unit-rpctest"], "listing")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Cannot list tests in module .", result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+        self.assertIn(f"Passed {len(self.tagged_tests)} top-level tests", result.stdout)
+        self.assertIn("Go test run failed", result.stdout)
 
     def test_tagged_runner_failure_after_passes(self):
         for target in ("unit-rpctest", "unit-rpctest-race"):

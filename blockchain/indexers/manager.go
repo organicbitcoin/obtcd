@@ -331,6 +331,9 @@ func (m *Manager) maybeCreateIndexes(dbTx database.Tx, interrupt <-chan struct{}
 		// The tip for the index does not exist, so create it and
 		// invoke the create callback for the index so it can perform
 		// any one-time initialization it requires.
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
+		}
 		if err := indexer.Create(dbTx); err != nil {
 			return err
 		}
@@ -345,6 +348,10 @@ func (m *Manager) maybeCreateIndexes(dbTx database.Tx, interrupt <-chan struct{}
 		err := dbPutIndexerTip(dbTx, idxKey, &chainhash.Hash{}, -1)
 		if err != nil {
 			return err
+		}
+		// Treat tip creation and the index rows as one startup batch.
+		if interruptRequested(interrupt) {
+			return errInterruptRequested
 		}
 	}
 

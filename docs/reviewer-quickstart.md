@@ -115,13 +115,15 @@ on those systems.
 
 To run the inventory checks individually, use Bash, Python 3 and a Go
 toolchain that supports the race detector. The RPC tests start temporary
-nodes on loopback. Use the `*_test.py` convention under `scripts/` for Python
-tests. CI discovers these files, checks for the existing suites, and fails
-if any test is skipped.
+nodes on loopback. CI discovers both `*_test.py` and `test_*.py` under
+`scripts/`, including nested directories without an `__init__.py`. It
+checks for the existing suites and fails if any test is skipped.
 
 ```bash
 set -eo pipefail
 make check-python-tests check-operator-tests
+make check-go-workspace
+make check-local-rpctest
 make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 python3 scripts/ci_coverage.py
 make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
@@ -130,9 +132,26 @@ make unit-rpctest
 make unit-rpctest-race
 ```
 
+The standalone jobs use each module's declared dependencies. A separate
+Linux job runs all seven modules in a temporary Go workspace so that
+the node also runs against the sibling modules in this checkout. It
+builds with `-trimpath`, shuffles the test order and prints the seed for
+each package. To repeat a failure, run
+`OBTC_TEST_SHUFFLE=<seed> make check-go-workspace` using the seed from
+the failing package. The independent `make check-local-rpctest` step
+uses the same workspace setup for the tagged integration tests and their
+node subprocesses. Both commands remove their temporary workspace on exit.
+
+For native, coverage, race, recovery and default workspace runs, `--compact`
+keeps package progress and shuffle seeds visible while buffering the full
+Go output. A failure, skip or incomplete report replays the output for
+diagnosis. This keeps slow console writes out of timed shutdown tests.
+
 The reporter matches top-level tests and their counts to `go test -list`
-for each module or tagged package. Missing results, unexpected repetitions,
-skips (including subtests) and unfinished runs fail the job. Every start
+for each module or tagged package. It also checks for one result per
+selected package, including packages that build without any test files.
+Missing results, unexpected repetitions, skipped tests or subtests and
+unfinished runs fail the job. Every start
 must have one matching completion within the same package run. Each
 subtest must start and finish while its top-level test is running in
 the same package and module.
@@ -150,8 +169,11 @@ The normal Go run includes fuzz seeds and examples with expected output.
 Run performance measurements and sustained fuzzing separately.
 
 For a plain run, `make unit` runs each module's default tests and then
-`make unit-rpctest`. The latter discovers packages with additional test
-files under the `rpctest` tag and runs them serially. This also keeps
+the same tagged suite as `make unit-rpctest`. An ordinary test failure
+still allows the remaining modules and tagged suite to run. The command
+returns a failure if either stage fails and stops on interruption.
+The tagged suite discovers packages with additional test files under
+the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
 in the plain run. The RPC job checks chain work and pruning over live
 RPC, including the zero prune height on a new node. It follows an indexed
@@ -182,13 +204,23 @@ they build. The harness verifies the node's build information. An
 unexpected node exit or a forced stop after the shutdown timeout fails
 the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
 separate regtest nodes. It checks each reply, exit status, UTXO
-checkpoint and expiry index tip before any restart. The two RPC runs use
+checkpoint and expiry index tip before any restart. All three RPC runs use
 the same list of mandatory scenarios in the Makefile. They also check
 that the test wallet follows the active block hash and balance when a
 branch crosses the first REAP, disconnects, and becomes active again.
 
+To isolate an individual RPC scenario, use the subtest name from the log.
+
+```bash
+go test -tags=rpctest -count=1 -run '^TestRpcServer$/^batch_blocks$' ./integration
+go test -tags=rpctest -count=1 -run '^TestHarness$/^wallet_reorg$' ./integration/rpctest
+```
+
 The **Build Matrix** runs the default Go tests in all seven modules on
 Linux, macOS and Windows without coverage or race instrumentation.
+Each hosted job has 45 minutes for setup, builds, tests and inventory
+checks. The 20-minute Go timeout applies separately to each test
+binary. A timeout fails that job. The other platforms continue.
 Each host checks its results against its own Go test list. Git Bash
 runs the same module loop on Windows. The validation tools and replay
 audit run on all three hosts. Linux and macOS also require the POSIX
@@ -235,6 +267,38 @@ newer checkpoint. To repeat these cases locally, run
 go test -count=3 -race ./database/ffldb -run '^TestCache(Metadata|BlockWriteRetry|CloseAtCapacity)'
 go test -count=3 -race ./blockchain -run '^Test(UtxoCache(StaleFlush|FlushBase)|UtxoRecoveryTarget)$'
 ```
+
+To check file recovery and the data returned by a restarted node, run
+these tests on an isolated checkout. They use temporary databases and
+local regtest nodes.
+
+```bash
+go test -count=3 -race ./database/ffldb -run '^Test(FlatFileReader(Reopen|Handoff|Capacity)|BlockRegion(BatchSnapshot|IncompleteHeader))$'
+go test -count=3 -race ./blockchain/expiryindex -run '^Test(ExpiringAmountTipRestore|ExpiringScanCompletion)$'
+go test -count=3 -race ./blockchain -run '^Test(RecoveryCheckpointAppears|InitialCheckpointWriteInterrupt|UtxoReplay(ReadRetry|InputInterrupt))$'
+go test -count=3 -race ./blockchain/indexers -run '^TestManager(ColdRetry|OfflineStorageRetry|CreationWriteRetry|InitialTipInterrupt)$'
+go test -count=3 -race . -run '^TestNode(PaidFeeRestart|LogBlockRestart|ConfigFromPath|PeerConfigRetry|RegressionConfigRetry)$'
+```
+
+The file tests restore a complete block file after a short read or a
+record mismatch and retry on the same open database. A separate case
+keeps an old read transaction open across a prune and forces the file
+cache to evict a block that the reader still needs. The batch test
+checks that all requested regions of one block come from the file
+used to verify its header.
+
+The expiry tests remove one half of the stored height and hash pair,
+then request both a continuation and an empty page. Once the pair is
+restored, pagination resumes from the previous expiry key and outpoint.
+The index manager tests interrupt creation and repeat an offline rewind
+after read and write failures.
+
+`TestNodePaidFeeRestart` mines a payment, restarts the node, detaches
+the block and confirms the payment returns to the mempool. It restarts
+again with an empty mempool, reconsiders the block and rebuilds the
+expiry index. At each step it compares the fee estimate and the expected
+chain state. The startup path tests cover launching through `PATH` and
+retrying after correcting a path conflict.
 
 The native jobs require a scheduled stop that fails to flush UTXOs
 and another that fails to save the fee estimator. Both cases restart

@@ -12,8 +12,8 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -107,16 +107,11 @@ type observedTransaction struct {
 	observed int32
 
 	// The height of the block in which it was mined.
-	// If the transaction has not yet been mined, it is zero.
+	// Pending transactions use mining.UnminedHeight.
 	mined int32
 }
 
-func (o *observedTransaction) Serialize(w io.Writer) {
-	binary.Write(w, binary.BigEndian, o.hash)
-	binary.Write(w, binary.BigEndian, o.feeRate)
-	binary.Write(w, binary.BigEndian, o.observed)
-	binary.Write(w, binary.BigEndian, o.mined)
-}
+const feeObservationSize = chainhash.HashSize + 8 + 4 + 4
 
 // readFeeFields reads the fixed-width fields in serialization order.
 func readFeeFields(r io.Reader, fields ...any) error {
@@ -128,22 +123,10 @@ func readFeeFields(r io.Reader, fields ...any) error {
 	return nil
 }
 
-// registeredBlock has the hash of a block and the list of transactions
-// it mined which had been previously observed by the FeeEstimator. It
-// is used if Rollback is called to reverse the effect of registering
-// a block.
+// registeredBlock records the samples displaced by a block for rollback.
 type registeredBlock struct {
 	hash         chainhash.Hash
 	transactions []*observedTransaction
-}
-
-func (rb *registeredBlock) serialize(w io.Writer, txs map[*observedTransaction]uint32) {
-	binary.Write(w, binary.BigEndian, rb.hash)
-
-	binary.Write(w, binary.BigEndian, uint32(len(rb.transactions)))
-	for _, o := range rb.transactions {
-		binary.Write(w, binary.BigEndian, txs[o])
-	}
 }
 
 // FeeEstimator manages the data necessary to create
@@ -493,37 +476,27 @@ func (ef *FeeEstimator) rollback() {
 		replacementCounters[blocksToConfirm] = counter
 	}
 
-	// Continue going through bins to find other txs to remove
-	// which did not replace any other when they were entered.
-	for i, j := range replacementCounters {
-		for {
-			l := len(ef.bin[i])
-			if j >= l {
-				break
-			}
-
-			prev := ef.bin[i][j]
-
-			if prev.mined == ef.lastKnownHeight {
-				prev.mined = mining.UnminedHeight
-
-				newBin := append(ef.bin[i][0:j], ef.bin[i][j+1:l]...)
-				// TODO This line should prevent an unintentional memory
-				// leak but it causes a panic when it is uncommented.
-				// ef.bin[i][j] = nil
-				ef.bin[i] = newBin
-
+	// Entries preceding the replacement counter have already been
+	// restored. Compact the rest in one pass and release removed
+	// references even when this bin is not filled again.
+	for i, start := range replacementCounters {
+		bin := ef.bin[i]
+		kept := start
+		for _, sample := range bin[start:] {
+			if sample.mined == ef.lastKnownHeight {
+				sample.mined = mining.UnminedHeight
 				continue
 			}
-
-			j++
+			bin[kept] = sample
+			kept++
 		}
+		clear(bin[kept:])
+		ef.bin[i] = bin[:kept]
 	}
 
 	ef.dropped[last] = nil
 	ef.dropped = ef.dropped[0:last]
 
-	// The number of blocks the fee estimator has seen is decrimented.
 	ef.numBlocksRegistered--
 	ef.lastKnownHeight--
 }
@@ -657,7 +630,7 @@ const estimateFeeSaveVersion = 1
 
 // readFeeSamples reads the observation references used by both the
 // confirmation bins and the rollback history.
-func readFeeSamples(r *bytes.Reader, observed []*observedTransaction) ([]*observedTransaction, error) {
+func readFeeSamples(r *bytes.Buffer, observed []*observedTransaction) ([]*observedTransaction, error) {
 	var count uint32
 	if err := binary.Read(r, binary.BigEndian, &count); err != nil {
 		return nil, err
@@ -671,10 +644,7 @@ func readFeeSamples(r *bytes.Reader, observed []*observedTransaction) ([]*observ
 
 	samples := make([]*observedTransaction, count)
 	for i := range samples {
-		var index uint32
-		if err := binary.Read(r, binary.BigEndian, &index); err != nil {
-			return nil, err
-		}
+		index := binary.BigEndian.Uint32(r.Next(4))
 		if uint64(index) >= uint64(len(observed)) || observed[index] == nil {
 			return nil, fmt.Errorf("invalid or duplicate fee observation reference %d", index)
 		}
@@ -717,83 +687,77 @@ func (ef *FeeEstimator) validateRollbackHistory() error {
 // restored with data from an earlier session of the program.
 type FeeEstimatorState []byte
 
-// observedTxSet is a set of txs that can that is sorted
-// by hash. It exists for serialization purposes so that
-// a serialized state always comes out the same.
-type observedTxSet []*observedTransaction
-
-func (q observedTxSet) Len() int { return len(q) }
-
-func (q observedTxSet) Less(i, j int) bool {
-	return strings.Compare(q[i].hash.String(), q[j].hash.String()) < 0
-}
-
-func (q observedTxSet) Swap(i, j int) {
-	q[i], q[j] = q[j], q[i]
-}
-
-// Save records the current state of the FeeEstimator to a []byte that
-// can be restored later.
-func (ef *FeeEstimator) Save() FeeEstimatorState {
-	ef.mtx.Lock()
-	defer ef.mtx.Unlock()
-
-	// TODO figure out what the capacity should be.
-	w := bytes.NewBuffer(make([]byte, 0))
-
-	binary.Write(w, binary.BigEndian, uint32(estimateFeeSaveVersion))
-
-	// Insert basic parameters.
-	binary.Write(w, binary.BigEndian, &ef.maxRollback)
-	binary.Write(w, binary.BigEndian, &ef.binSize)
-	binary.Write(w, binary.BigEndian, &ef.maxReplacements)
-	binary.Write(w, binary.BigEndian, &ef.minRegisteredBlocks)
-	binary.Write(w, binary.BigEndian, &ef.lastKnownHeight)
-	binary.Write(w, binary.BigEndian, &ef.numBlocksRegistered)
-
-	// Put all the observed transactions in a sorted list.
-	var txCount uint32
-	ots := make([]*observedTransaction, len(ef.observed))
-	for hash := range ef.observed {
-		ots[txCount] = ef.observed[hash]
-		txCount++
-	}
-
-	sort.Sort(observedTxSet(ots))
-
-	txCount = 0
-	observed := make(map[*observedTransaction]uint32)
-	binary.Write(w, binary.BigEndian, uint32(len(ef.observed)))
-	for _, ot := range ots {
-		ot.Serialize(w)
-		observed[ot] = txCount
-		txCount++
-	}
-
-	// Save all the right bins.
-	for _, list := range ef.bin {
-
-		binary.Write(w, binary.BigEndian, uint32(len(list)))
-
-		for _, o := range list {
-			binary.Write(w, binary.BigEndian, observed[o])
+// compareFeeObservations preserves the version-one order of displayed
+// transaction IDs without formatting two strings for every comparison.
+func compareFeeObservations(a, b *observedTransaction) int {
+	for i := len(a.hash) - 1; i >= 0; i-- {
+		if a.hash[i] != b.hash[i] {
+			return int(a.hash[i]) - int(b.hash[i])
 		}
 	}
+	return 0
+}
 
-	// Dropped transactions.
-	binary.Write(w, binary.BigEndian, uint32(len(ef.dropped)))
-	for _, registered := range ef.dropped {
-		registered.serialize(w, observed)
+// Save records a consistent version-one snapshot for the next startup.
+func (ef *FeeEstimator) Save() FeeEstimatorState {
+	ef.mtx.RLock()
+	defer ef.mtx.RUnlock()
+
+	// Eight header fields, the observation table, length-prefixed
+	// bins, then the rollback count and its length-prefixed lists.
+	size := 8*4 + len(ef.observed)*feeObservationSize + 4
+	for _, bin := range ef.bin {
+		size += 4 + 4*len(bin)
+	}
+	for _, block := range ef.dropped {
+		size += chainhash.HashSize + 4 + 4*len(block.transactions)
+	}
+	state := make(FeeEstimatorState, 0, size)
+	put := func(v uint32) { state = binary.BigEndian.AppendUint32(state, v) }
+	put(estimateFeeSaveVersion)
+	put(ef.maxRollback)
+	put(uint32(ef.binSize))
+	put(uint32(ef.maxReplacements))
+	put(ef.minRegisteredBlocks)
+	put(uint32(ef.lastKnownHeight))
+	put(ef.numBlocksRegistered)
+	put(uint32(len(ef.observed)))
+
+	observations := make([]*observedTransaction, 0, len(ef.observed))
+	for _, o := range ef.observed {
+		observations = append(observations, o)
+	}
+	slices.SortFunc(observations, compareFeeObservations)
+	index := make(map[*observedTransaction]uint32, len(observations))
+	for i, o := range observations {
+		state = append(state, o.hash[:]...)
+		state = binary.BigEndian.AppendUint64(state, math.Float64bits(float64(o.feeRate)))
+		put(uint32(o.observed))
+		put(uint32(o.mined))
+		index[o] = uint32(i)
 	}
 
-	// Commit the tx and return.
-	return FeeEstimatorState(w.Bytes())
+	putSamples := func(samples []*observedTransaction) {
+		put(uint32(len(samples)))
+		for _, o := range samples {
+			put(index[o])
+		}
+	}
+	for _, bin := range ef.bin {
+		putSamples(bin)
+	}
+	put(uint32(len(ef.dropped)))
+	for _, block := range ef.dropped {
+		state = append(state, block.hash[:]...)
+		putSamples(block.transactions)
+	}
+	return state
 }
 
 // RestoreFeeEstimator takes a FeeEstimatorState that was previously
 // returned by Save and restores it to a FeeEstimator
 func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
-	r := bytes.NewReader([]byte(data))
+	r := bytes.NewBuffer(data)
 
 	// Check version
 	var version uint32
@@ -805,10 +769,7 @@ func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
 		return nil, fmt.Errorf("Incorrect version: expected %d found %d", estimateFeeSaveVersion, version)
 	}
 
-	ef := &FeeEstimator{
-		observed:   make(map[chainhash.Hash]*observedTransaction),
-		needsPrune: true,
-	}
+	ef := &FeeEstimator{needsPrune: true}
 
 	// Read basic parameters.
 	var numObserved uint32
@@ -822,17 +783,21 @@ func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
 		return nil, errors.New("invalid fee estimator bin settings")
 	}
 
-	const observationSize = chainhash.HashSize + 8 + 4 + 4
-	if uint64(numObserved) > uint64(r.Len()/observationSize) {
+	if uint64(numObserved) > uint64(r.Len()/feeObservationSize) {
 		return nil, io.ErrUnexpectedEOF
 	}
+	ef.observed = make(map[chainhash.Hash]*observedTransaction, numObserved)
 	observed := make([]*observedTransaction, numObserved)
 	for i := range observed {
+		// The size check above guarantees a complete fixed-width record.
+		// Copy the ID since the caller may reuse the snapshot buffer.
+		record := r.Next(feeObservationSize)
 		ot := new(observedTransaction)
-		err := readFeeFields(r, &ot.hash, &ot.feeRate, &ot.observed, &ot.mined)
-		if err != nil {
-			return nil, fmt.Errorf("read fee observation %d: %w", i, err)
-		}
+		copy(ot.hash[:], record[:chainhash.HashSize])
+		fields := record[chainhash.HashSize:]
+		ot.feeRate = SatoshiPerByte(math.Float64frombits(binary.BigEndian.Uint64(fields)))
+		ot.observed = int32(binary.BigEndian.Uint32(fields[8:]))
+		ot.mined = int32(binary.BigEndian.Uint32(fields[12:]))
 		if _, exists := ef.observed[ot.hash]; exists {
 			return nil, fmt.Errorf("duplicate fee observation %d", i)
 		}

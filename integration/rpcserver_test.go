@@ -17,7 +17,6 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
 )
@@ -83,7 +82,7 @@ func testGetBlockHash(r *rpctest.Harness, t *testing.T) {
 
 	info, err := r.Client.GetInfo()
 	if err != nil {
-		t.Fatalf("call to getinfo cailed: %v", err)
+		t.Fatalf("call to getinfo failed: %v", err)
 	}
 
 	blockHash, err := r.Client.GetBlockHash(int64(info.Blocks))
@@ -99,42 +98,55 @@ func testGetBlockHash(r *rpctest.Harness, t *testing.T) {
 }
 
 func testBulkClient(r *rpctest.Harness, t *testing.T) {
-	// Create a new block connecting to the current tip.
-	generatedBlockHashes, err := r.Client.Generate(20)
-	if err != nil {
-		t.Fatalf("Unable to generate block: %v", err)
-	}
-
-	var futureBlockResults []rpcclient.FutureGetBlockResult
-	for _, hash := range generatedBlockHashes {
-		futureBlockResults = append(futureBlockResults, r.BatchClient.GetBlockAsync(hash))
-	}
-
-	err = r.BatchClient.Send()
+	before, err := r.Client.GetBlockCount()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	isKnownBlockHash := func(blockHash chainhash.Hash) bool {
-		for _, hash := range generatedBlockHashes {
-			if blockHash.IsEqual(hash) {
-				return true
-			}
-		}
-		return false
+	generated, err := r.Client.Generate(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(generated) != 20 {
+		t.Fatalf("generated %d blocks, want 20", len(generated))
 	}
 
-	for _, block := range futureBlockResults {
-		msgBlock, err := block.Receive()
+	// Queue two result types per height and consume them in reverse.
+	// Membership in the batch alone would miss duplicated or swapped replies.
+	blocks := make([]rpcclient.FutureGetBlockResult, len(generated))
+	hashes := make([]rpcclient.FutureGetBlockHashResult, len(generated))
+	for i, hash := range generated {
+		blocks[i] = r.BatchClient.GetBlockAsync(hash)
+		hashes[i] = r.BatchClient.GetBlockHashAsync(before + int64(i) + 1)
+	}
+	if err := r.BatchClient.Send(); err != nil {
+		t.Fatal(err)
+	}
+	for i := len(generated) - 1; i >= 0; i-- {
+		hash, err := hashes[i].Receive()
 		if err != nil {
 			t.Fatal(err)
 		}
-		blockHash := msgBlock.Header.BlockHash()
-		if !isKnownBlockHash(blockHash) {
-			t.Fatalf("expected hash %s  to be in generated hash list", blockHash)
+		block, err := blocks[i].Receive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *hash != *generated[i] || block.BlockHash() != *generated[i] {
+			t.Fatalf("reply %d: hash %v, block %v, want %v", i, hash, block.BlockHash(), generated[i])
 		}
 	}
 
+	// A second batch on the same connection must only contain new calls.
+	count := r.BatchClient.GetBlockCountAsync()
+	if err := r.BatchClient.Send(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := count.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before+int64(len(generated)) {
+		t.Fatalf("batch height %d, want %d", after, before+int64(len(generated)))
+	}
 }
 
 func calculateHashesPerSecBetweenBlockHeights(r *rpctest.Harness, t *testing.T, startHeight, endHeight int64) float64 {
@@ -288,16 +300,6 @@ func testGetNetworkHashPS3(r *rpctest.Harness, t *testing.T) {
 	}
 }
 
-var rpcTestCases = []rpctest.HarnessTestCase{
-	testGetBestBlock,
-	testGetBlockCount,
-	testGetBlockHash,
-	testBulkClient,
-	testGetNetworkHashPS,
-	testGetNetworkHashPS2,
-	testGetNetworkHashPS3,
-}
-
 func TestMain(m *testing.M) {
 	exitCode := m.Run()
 
@@ -311,9 +313,9 @@ func TestMain(m *testing.M) {
 }
 
 func TestRpcServer(t *testing.T) {
-	// The cases below generate 23 blocks and then query fixed height
-	// ranges ending at 148. Begin each invocation with a fresh tip at
-	// 125, including when go test repeats the suite in one process.
+	// The range queries use a fixed tip at height 148. Build that tip
+	// explicitly so each subtest can also run in isolation with -run.
+	const queryHeight = 148
 	cfg := []string{"--rejectnonstd"}
 	h, err := rpctest.New(&chaincfg.SimNetParams, nil, cfg, "")
 	if err != nil {
@@ -324,10 +326,22 @@ func TestRpcServer(t *testing.T) {
 			t.Errorf("tear down RPC test node: %v", err)
 		}
 	})
-	if err := h.SetUp(true, 25); err != nil {
+	if err := h.SetUp(true, queryHeight-uint32(h.ActiveNet.CoinbaseMaturity)); err != nil {
 		t.Fatal(err)
 	}
-	for _, testCase := range rpcTestCases {
-		testCase(h, t)
+	// Run the read-only cases before the cases which generate blocks.
+	for _, tc := range []struct {
+		name string
+		run  rpctest.HarnessTestCase
+	}{
+		{"network_default", testGetNetworkHashPS},
+		{"network_window", testGetNetworkHashPS2},
+		{"network_height", testGetNetworkHashPS3},
+		{"best_block", testGetBestBlock},
+		{"block_count", testGetBlockCount},
+		{"block_hash", testGetBlockHash},
+		{"batch_blocks", testBulkClient},
+	} {
+		t.Run(tc.name, func(t *testing.T) { tc.run(h, t) })
 	}
 }

@@ -47,6 +47,12 @@ func (m *MockTxMempool) RawMempoolVerbose() map[string]*btcjson.
 	return args.Get(0).(map[string]*btcjson.GetRawMempoolVerboseResult)
 }
 
+// CountAndSize mocks a single RPC read of the main pool counters.
+func (m *MockTxMempool) CountAndSize() (int, int64) {
+	args := m.Called()
+	return args.Int(0), args.Get(1).(int64)
+}
+
 // Count returns the number of transactions in the main pool. It does not
 // include the orphan pool.
 func (m *MockTxMempool) Count() int {

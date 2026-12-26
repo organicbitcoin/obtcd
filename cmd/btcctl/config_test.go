@@ -275,3 +275,34 @@ func TestRunConfiguredNode(t *testing.T) {
 	require.Len(t, requests, 1)
 	require.JSONEq(t, `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[7]}`, <-requests)
 }
+
+func TestClientConfigPublication(t *testing.T) {
+	dir := t.TempDir()
+	server := filepath.Join(dir, "server.conf")
+	dst := filepath.Join(dir, "cli", "btcctl.conf")
+	require.ErrorIs(t, createDefaultConfigFile(dst, server), os.ErrNotExist)
+	require.NoFileExists(t, dst)
+	require.Error(t, createDefaultConfigFile(dst, dir))
+	require.NoFileExists(t, dst)
+	for _, input := range []string{"", "rpcuser=example\n", "rpcpass=example\n"} {
+		require.NoError(t, os.WriteFile(server, []byte(input), 0600))
+		require.NoError(t, createDefaultConfigFile(dst, server))
+		require.NoFileExists(t, dst)
+	}
+
+	const settings = "rpcuser=example\nrpcpass=fixture\nnotls=1\n"
+	require.NoError(t, os.WriteFile(server, []byte(settings+"maxpeers=3\n"), 0600))
+	require.NoError(t, createDefaultConfigFile(dst, server))
+	got, err := os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, settings, string(got))
+
+	// A second startup that already checked for a missing file cannot
+	// overwrite the completed file or discard later operator changes.
+	other := []byte("rpcserver=localhost\n")
+	require.NoError(t, os.WriteFile(dst, other, 0600))
+	require.ErrorIs(t, createDefaultConfigFile(dst, server), os.ErrExist)
+	got, err = os.ReadFile(dst)
+	require.NoError(t, err)
+	require.Equal(t, other, got)
+}

@@ -294,6 +294,17 @@ func (s *utxoCache) totalMemoryUsage() uint64 {
 //
 // The returned entries are NOT safe for concurrent access.
 func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error) {
+	return s.fetchEntriesInterruptible(outpoints, nil)
+}
+
+// fetchEntriesInterruptible lets startup abandon a batch of disk reads
+// without publishing a partial set of positive or negative cache entries.
+func (s *utxoCache) fetchEntriesInterruptible(outpoints []wire.OutPoint,
+	interrupt <-chan struct{}) ([]*UtxoEntry, error) {
+
+	if interrupt != nil && interruptRequested(interrupt) {
+		return nil, ErrInterruptRequested
+	}
 	entries := make([]*UtxoEntry, len(outpoints))
 	var (
 		missingOps    []wire.OutPoint
@@ -319,6 +330,9 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	// Return early and don't attempt access the database if we don't have any
 	// missing outpoints.
 	if len(missingOps) == 0 {
+		if interrupt != nil && interruptRequested(interrupt) {
+			return nil, ErrInterruptRequested
+		}
 		return entries, nil
 	}
 
@@ -331,6 +345,9 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 		}
 
 		for i := range missingOps {
+			if interrupt != nil && interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
 			entry, err := dbFetchUtxoEntry(dbTx, utxoBucket, missingOps[i])
 			if err != nil {
 				return err
@@ -343,6 +360,10 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	if interrupt != nil && interruptRequested(interrupt) {
+		return nil, ErrInterruptRequested
 	}
 
 	// Add each of the entries to the UTXO cache and update their memory
@@ -382,10 +403,18 @@ func (view *UtxoViewpoint) stageBlock(cache *utxoCache, block *btcutil.Block, st
 
 // replayBlock compares the inputs in the recovered UTXO view against the
 // rollback data before publishing any changes or advancing the checkpoint.
-func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut) error {
+func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut,
+	interrupt <-chan struct{}) error {
+
 	view := NewUtxoViewpoint()
+	// A single replay block may require thousands of disk lookups. Keep
+	// read and shutdown errors separate from inconsistencies in the view.
+	needed := view.findInputsToFetch(block)
+	if err := view.fetchUtxosFromCache(s, needed, interrupt); err != nil {
+		return err
+	}
 	spent := make([]SpentTxOut, 0, len(journal))
-	if err := view.stageBlock(s, block, &spent); err != nil {
+	if err := view.connectTransactions(block, &spent); err != nil {
 		// During startup both the block and its inputs come from a
 		// previously committed chain. A missing input here indicates a
 		// gap in the restored data. Preserve any underlying I/O errors.
@@ -668,6 +697,9 @@ func checkCheckpointCoins(block *btcutil.Block, interrupt <-chan struct{},
 		if err != nil {
 			return err
 		}
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
 		if got != nil && got.IsSpent() {
 			got = nil
 		}
@@ -786,6 +818,10 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		return fmt.Errorf("verify UTXO recovery point: %w", err)
 	}
 
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
+	}
+
 	// Pruning must retain the blocks needed to replay from the persisted
 	// checkpoint. Only a successful flush during or after replay can move
 	// this horizon forward, even if the entire replay fits in memory.
@@ -818,7 +854,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return ErrInterruptRequested
 		}
 
-		err = s.replayBlock(block, journal)
+		err = s.replayBlock(block, journal, interrupt)
 		if err != nil {
 			return err
 		}

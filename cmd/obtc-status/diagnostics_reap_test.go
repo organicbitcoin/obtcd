@@ -346,3 +346,39 @@ func TestDiagnosticStrictOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestDiagnosticGenesisOutput(t *testing.T) {
+	src, node, f := diagnosticsFixture(t, 0)
+	params := &chaincfg.ObtcRegTestParams
+	ctx := context.Background()
+	genesis := params.GenesisBlock.Transactions[0]
+	op := wire.OutPoint{Hash: genesis.TxHash()}
+	// A full, arithmetically consistent row can still refer to the
+	// genesis coinbase, which the node never adds to the UTXO table.
+	expiry := chaincfg.GetExpiryParams(params).CalculateExpiryKey(0)
+	f.change(func() {
+		f.page = btcjson.ListExpiringResult{EndHeight: int32(expiry), TotalResults: 1,
+			ExpiringUTXOs: []btcjson.ExpiringUTXOResult{{
+				TxID: op.Hash.String(), AmountSat: genesis.TxOut[0].Value,
+				CreateHeight: 0, ExpiryHeight: expiry, BlocksToExpiry: int64(expiry),
+			}},
+		}
+	})
+	page, err := src.LoadExpiryOrdering(ctx, node, 0, int32(expiry), 1)
+	require.Error(t, err)
+	require.Nil(t, page)
+	check := func(height int) {
+		t.Helper()
+		state, err := src.loadChainState(ctx, node, params)
+		require.NoError(t, err)
+		require.Len(t, state.Blocks, height+1)
+		require.Equal(t, params.GenesisHash.String(), state.Blocks[0].Hash)
+		require.NotContains(t, state.Outputs, op)
+		require.Len(t, state.Outputs, height)
+	}
+	check(0)
+	f.change(func() { f.blocks = append(f.blocks, diagnosticChild(f.blocks[0], 1)) })
+	check(1)
+	f.change(func() { f.blocks = f.blocks[:1] })
+	check(0)
+}

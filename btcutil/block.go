@@ -78,8 +78,8 @@ func (b *Block) BytesNoWitness() ([]byte, error) {
 	}
 
 	// Serialize the MsgBlock.
-	var w bytes.Buffer
-	err := b.msgBlock.SerializeNoWitness(&w)
+	w := bytes.NewBuffer(make([]byte, 0, b.msgBlock.SerializeSizeStripped()))
+	err := b.msgBlock.SerializeNoWitness(w)
 	if err != nil {
 		return nil, err
 	}
@@ -113,8 +113,8 @@ func (b *Block) Hash() *chainhash.Hash {
 // properties such as caching the hash so subsequent calls are more efficient.
 func (b *Block) Tx(txNum int) (*Tx, error) {
 	// Ensure the requested transaction is in range.
-	numTx := uint64(len(b.msgBlock.Transactions))
-	if txNum < 0 || uint64(txNum) >= numTx {
+	numTx := len(b.msgBlock.Transactions)
+	if txNum < 0 || txNum >= numTx {
 		str := fmt.Sprintf("transaction index %d is out of range - max %d",
 			txNum, numTx-1)
 		return nil, OutOfRangeError(str)
@@ -159,28 +159,19 @@ func (b *Block) Transactions() []*Tx {
 		uint64(len(b.msgBlock.Transactions)),
 	)
 
-	// Generate and cache the wrapped transactions for all that haven't
-	// already been done.
+	// Tx may already have wrapped a sparse subset before Bytes was
+	// requested. Advance the offset for every transaction, including
+	// those existing wrappers, to keep later byte ranges aligned.
 	for i, tx := range b.transactions {
 		if tx == nil {
-			newTx := NewTx(b.msgBlock.Transactions[i])
-			newTx.SetIndex(i)
-
-			size := b.msgBlock.Transactions[i].SerializeSize()
-
-			// The block may not always have the serializedBlock.
-			if len(b.serializedBlock) > 0 {
-				// This allows for the reuse of the already
-				// serialized tx.
-				newTx.setBytes(
-					b.serializedBlock[offset : offset+size],
-				)
-
-				// Increment offset for this block.
-				offset += size
-			}
-
-			b.transactions[i] = newTx
+			tx = NewTx(b.msgBlock.Transactions[i])
+			tx.SetIndex(i)
+			b.transactions[i] = tx
+		}
+		if len(b.serializedBlock) > 0 {
+			end := offset + b.msgBlock.Transactions[i].SerializeSize()
+			tx.setBytes(b.serializedBlock[offset:end])
+			offset = end
 		}
 	}
 

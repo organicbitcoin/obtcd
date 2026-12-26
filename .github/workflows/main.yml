@@ -11,6 +11,7 @@ permissions:
 
 env:
   GO_VERSION: 1.24.0
+  GOWORK: "off"
 
 jobs:
   build:
@@ -46,7 +47,7 @@ jobs:
 
       - name: Test all modules with coverage
         shell: bash
-        run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
+        run: make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover --compact
 
       - name: Verify profiles and report statement coverage
         run: python3 scripts/ci_coverage.py
@@ -117,7 +118,31 @@ jobs:
 
       - name: Test all modules with the race detector
         shell: bash
-        run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
+        run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race --compact
+
+  test-workspace:
+    name: Local Go modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        id: setup
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: '**/go.sum'
+
+      - name: Test the node with all modules from this checkout
+        run: make check-go-workspace
+
+      - name: Run RPC integration tests with local Go modules
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: make check-local-rpctest
 
   test-recovery:
     name: Chain recovery
@@ -144,7 +169,7 @@ jobs:
               --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
               --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
               --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
-              --require TestNodeRefundHistoryRestart/rounds-70
+              --require TestNodeRefundHistoryRestart/rounds-70 --compact
 
       - name: Check expiry benchmark fixtures and repeated block connections
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -256,6 +281,8 @@ jobs:
 
   build-matrix:
     name: Build Matrix
+    # Go's per-package timeout does not cover builds and test discovery.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"testing"
 )
 
@@ -14,30 +13,20 @@ var (
 )
 
 func TestCreateDefaultConfigFile(t *testing.T) {
-	// find out where the sample config lives
-	_, path, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatalf("Failed finding config file path")
-	}
-	sampleConfigFile := filepath.Join(filepath.Dir(path), "sample-btcd.conf")
-
-	// Setup a temporary directory
+	// Go runs the test in the package directory. runtime.Caller paths
+	// are not filesystem paths under -trimpath, and a compiled test
+	// binary may live beside an existing operator configuration.
 	tmpDir := t.TempDir()
 	testpath := filepath.Join(tmpDir, "test.conf")
-
-	// copy config file to location of btcd binary
-	data, err := os.ReadFile(sampleConfigFile)
+	data, err := os.ReadFile(sampleConfigFilename)
 	if err != nil {
-		t.Fatalf("Failed reading sample config file: %v", err)
+		t.Fatal(err)
 	}
-	appPath, err := filepath.Abs(filepath.Dir(os.Args[0]))
-	if err != nil {
-		t.Fatalf("Failed obtaining app path: %v", err)
-	}
-	tmpConfigFile := filepath.Join(appPath, "sample-btcd.conf")
-	err = os.WriteFile(tmpConfigFile, data, 0644)
-	if err != nil {
-		t.Fatalf("Failed copying sample config file: %v", err)
+	previous := os.Args
+	t.Cleanup(func() { os.Args = previous })
+	os.Args = []string{filepath.Join(tmpDir, "obtcd")}
+	if err := os.WriteFile(filepath.Join(tmpDir, sampleConfigFilename), data, 0600); err != nil {
+		t.Fatal(err)
 	}
 
 	err = createDefaultConfigFile(testpath)

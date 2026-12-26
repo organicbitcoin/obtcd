@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -406,6 +407,153 @@ func TestNodeMainProfileDirectoryRetry(t *testing.T) {
 			require.NoError(t, btcdMain(nil))
 			checkProfileFile(t, profile)
 			require.DirExists(t, filepath.Join(network, "blocks_ffldb"))
+		})
+	}
+}
+
+// Logging starts before ffldb opens, including during maintenance. A linked
+// log must not append startup diagnostics to an existing data file.
+func TestNodeLogDataRetry(t *testing.T) {
+	for _, name := range []string{"block", "metadata", "peers", "inside database"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			network := netName(&obtcRegTestParams)
+			data := filepath.Join(defaultHomeDir, "data", network)
+			db := filepath.Join(data, "blocks_ffldb")
+			logs := filepath.Join(defaultHomeDir, "custom")
+			var original string
+			switch name {
+			case "block":
+				original = filepath.Join(db, "000000000.fdb")
+			case "metadata":
+				original = filepath.Join(db, "metadata", "CURRENT")
+			case "peers":
+				original = filepath.Join(data, "peers.json")
+			default:
+				logs = db
+			}
+			logFile := filepath.Join(logs, network, defaultLogFilename)
+			if original != "" {
+				legacyFile(t, original, "previous")
+				require.NoError(t, os.MkdirAll(filepath.Dir(logFile), 0700))
+				require.NoError(t, os.Link(original, logFile))
+			}
+			// Stop at config parsing so a test failure cannot try to
+			// open the small fixture as a database.
+			os.Args = append(args, "--logdir="+logs, "--debuglevel=info")
+			prevNet := activeNetParams
+			t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
+			_, _, err := loadConfig()
+			if original != "" {
+				checkLegacyFile(t, original, "previous")
+			} else {
+				require.NoDirExists(t, db)
+			}
+			require.ErrorContains(t, err, "log file")
+			require.Nil(t, logRotator)
+			require.Same(t, prevNet, activeNetParams)
+			os.Args = args
+			_, _, err = loadConfig()
+			require.NoError(t, err)
+			require.NotNil(t, logRotator)
+		})
+	}
+}
+
+// Legacy regtest resets its database on every start. Reject a configuration
+// in the reset path while the operator can still move it out of the way.
+func TestNodeRegressionConfigRetry(t *testing.T) {
+	for _, name := range []string{"database file", "inside database", "file link", "directory link"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			for i, arg := range args {
+				if arg == "--obtcregtest" {
+					args[i] = "--regtest"
+				}
+			}
+			db := filepath.Join(defaultHomeDir, "data", netName(&regressionNetParams), "blocks_ffldb")
+			const settings = "maxpeers=3\n"
+			input := db
+			moved := filepath.Join(defaultHomeDir, "moved.conf")
+			switch name {
+			case "file link", "directory link":
+				// Resetting the link would invalidate the next startup
+				// even though the target itself is outside the database.
+				settingsDir := filepath.Join(defaultHomeDir, "settings")
+				moved = filepath.Join(settingsDir, "node.conf")
+				legacyFile(t, moved, settings)
+				require.NoError(t, os.MkdirAll(db, 0700))
+				if name == "file link" {
+					input = filepath.Join(db, "node.conf")
+					require.NoError(t, os.Symlink(moved, input))
+				} else {
+					link := filepath.Join(db, "settings")
+					require.NoError(t, os.Symlink(settingsDir, link))
+					input = filepath.Join(link, "node.conf")
+				}
+			default:
+				if name == "inside database" {
+					input = filepath.Join(db, "settings", "node.conf")
+				}
+				legacyFile(t, input, settings)
+			}
+			os.Args = append(args, "--configfile="+input)
+			t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
+			_, _, err := loadConfig()
+			require.ErrorContains(t, err, "configuration")
+			require.ErrorContains(t, err, "block database")
+			require.Nil(t, logRotator)
+			checkLegacyFile(t, input, settings)
+
+			if name == "database file" || name == "inside database" {
+				require.NoError(t, os.Rename(input, moved))
+			}
+			withRestartNode(t, append(args, "--configfile="+moved), func(s *server) {
+				require.Equal(t, 3, cfg.MaxPeers)
+				require.Zero(t, s.chain.BestSnapshot().Height)
+			})
+			checkLegacyFile(t, moved, settings)
+			require.DirExists(t, db)
+		})
+	}
+}
+
+func TestNodePeerConfigRetry(t *testing.T) {
+	for _, name := range []string{"same path", "linked path"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			dir := filepath.Join(defaultHomeDir, "data", netName(&obtcRegTestParams))
+			peers := filepath.Join(dir, "peers.json")
+			const settings = "maxpeers=3\n"
+			legacyFile(t, peers, settings)
+			input := peers
+			fixed := filepath.Join(defaultHomeDir, "node.conf")
+			if name == "linked path" {
+				require.NoError(t, os.Link(peers, fixed))
+				input = fixed
+			}
+			os.Args = append(args, "--configfile="+input)
+			t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
+			_, _, err := loadConfig()
+			require.ErrorContains(t, err, "peer snapshot")
+			require.ErrorContains(t, err, "configuration")
+			require.Nil(t, logRotator)
+			require.NoDirExists(t, filepath.Join(dir, "blocks_ffldb"))
+			checkLegacyFile(t, input, settings)
+
+			if name == "same path" {
+				require.NoError(t, os.Rename(peers, fixed))
+			} else {
+				require.NoError(t, os.Remove(peers))
+			}
+			withRestartNode(t, append(args, "--configfile="+fixed), func(s *server) {
+				require.Equal(t, 3, cfg.MaxPeers)
+				require.Zero(t, s.chain.BestSnapshot().Height)
+			})
+			checkLegacyFile(t, fixed, settings)
+			data, err := os.ReadFile(peers)
+			require.NoError(t, err)
+			require.True(t, json.Valid(data))
 		})
 	}
 }
