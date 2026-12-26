@@ -416,3 +416,39 @@ func TestReindexExpiryStopDuringSourceCheck(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, stats.TotalUTXOs)
 }
+
+func TestExpiryClearVersionChanged(t *testing.T) {
+	for _, step := range []string{"fast", "first marked", "later marked"} {
+		t.Run(step, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			marked := step != "fast"
+			if marked {
+				require.NoError(t, db.Update(prepareExpiryReset))
+			} else {
+				require.NoError(t, db.Update(resetExpiryIndexMetadata))
+			}
+			var before map[string]map[string]string
+			wrapped := &expiryClearTransition{DB: db}
+			change := func() {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return dbPutIndexVersion(tx, CurrentIndexVersion+1)
+				}))
+				before = readExpiryRecords(t, db)
+			}
+			wrapped.beforeWrite = change
+			if step == "later marked" {
+				wrapped.beforeWrite = func() { wrapped.beforeWrite = change }
+			}
+			require.ErrorContains(t, clearExpiryDataBatches(wrapped, nil, 1, marked), "newer")
+			require.NotNil(t, before)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexVersion(tx, CurrentIndexVersion)
+			}))
+			require.NoError(t, clearExpiryDataBatches(db, nil, 1, marked))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}

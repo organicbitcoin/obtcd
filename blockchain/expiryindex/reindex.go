@@ -23,6 +23,9 @@ var expiryDataBuckets = [][]byte{
 }
 
 func resetExpiryIndexMetadata(dbTx database.Tx) error {
+	if _, err := checkedIndexVersion(dbTx); err != nil {
+		return err
+	}
 	if err := dbPutAccumulatorState(dbTx, NewMuHash()); err != nil {
 		return fmt.Errorf("failed to reset accumulator: %w", err)
 	}
@@ -117,6 +120,9 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 			}
 			// A prior view does not authorize another batch if a different
 			// writer has since finished or changed the reset.
+			if _, err := checkedIndexVersion(dbTx); err != nil {
+				return err
+			}
 			if marked || totalDeleted != 0 {
 				_, _, err := dbGetIndexStats(dbTx)
 				if err == nil {
