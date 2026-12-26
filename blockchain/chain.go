@@ -1141,6 +1141,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	// and remove the utxos created by the blocks.
 	view := NewUtxoViewpoint()
 	view.SetBestHash(&tip.hash)
+	total := b.BestSnapshot().TotalTxns
 	for e := detachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
 		block, stxos, err := fetchBlockWithJournal(b.db, n)
@@ -1148,6 +1149,12 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 			return nil, err
 		}
 
+		// Check before subtracting. A restored count can look plausible
+		// at the tip but fall short at an earlier multi-transaction block.
+		if err := checkTransactionTotal(block, total); err != nil {
+			return nil, err
+		}
+		total -= uint64(len(block.MsgBlock().Transactions))
 		if e != detachNodes.Front() {
 			if err := b.checkDetachPoint(block, view); err != nil {
 				return nil, err
@@ -1182,6 +1189,9 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		var err error
 		forkBlock, _, err = fetchBlockWithJournal(b.db, fork)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkTransactionTotal(forkBlock, total); err != nil {
 			return nil, err
 		}
 		if err := b.checkDetachPoint(forkBlock, view); err != nil {

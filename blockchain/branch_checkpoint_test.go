@@ -241,3 +241,65 @@ func TestDetachGenesisCheckpoint(t *testing.T) {
 	require.NoError(t, chain.ReconsiderBlock(parent.Hash()))
 	require.Equal(t, *parent.Hash(), restart().BestSnapshot().Hash)
 }
+
+func writeCheckpointTotal(t *testing.T, chain *BlockChain, total uint64) {
+	t.Helper()
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		state, err := deserializeBestChainState(tx.Metadata().Get(chainStateKeyName))
+		if err != nil {
+			return err
+		}
+		state.totalTxns = total
+		return tx.Metadata().Put(chainStateKeyName, serializeBestChainState(state))
+	}))
+}
+
+func TestStartupTransactionTotals(t *testing.T) {
+	db, restart, chain, _, child := recordRollbackChain(t)
+	main, _, err := chain.ProcessBlock(child, BFNone)
+	require.NoError(t, err)
+	require.True(t, main)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	want := chain.BestSnapshot().TotalTxns
+	require.EqualValues(t, 4, want)
+	for _, total := range []uint64{want - 1, ^uint64(0)} {
+		writeCheckpointTotal(t, chain, total)
+		loaded, err := reloadChainIndex(chain, db)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, child.Hash().String())
+		require.Nil(t, loaded.stateSnapshot)
+		require.Nil(t, loaded.bestChain.Tip())
+		require.NoError(t, assertConsistencyState(chain, child.Hash()))
+	}
+	writeCheckpointTotal(t, chain, want)
+	require.Equal(t, want, restart().BestSnapshot().TotalTxns)
+}
+
+func TestDetachTransactionTotals(t *testing.T) {
+	_, restart, chain, parent, child := recordRollbackChain(t)
+	_, _, err := chain.ProcessBlock(child, BFNone)
+	require.NoError(t, err)
+	tail := branchBlocks(t, chain, child, 3, 1)
+	tip := tail[2]
+	want := chain.BestSnapshot().TotalTxns
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	// The stored count is plausible at the tip but omits a transaction
+	// at height two. The problem becomes visible on the way back.
+	writeCheckpointTotal(t, chain, want-1)
+	chain = restart()
+	events := 0
+	chain.Subscribe(func(*Notification) { events++ })
+	err = chain.InvalidateBlock(child.Hash())
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, child.Hash().String())
+	require.Zero(t, events)
+	require.Equal(t, *tip.Hash(), chain.BestSnapshot().Hash)
+	assertBestRecord(t, chain)
+	require.NoError(t, assertConsistencyState(chain, tip.Hash()))
+
+	writeCheckpointTotal(t, chain, want)
+	chain = restart()
+	require.NoError(t, chain.InvalidateBlock(child.Hash()))
+	checkSpendRecords(t, restart(), parent, child, false)
+	require.EqualValues(t, 2, chain.BestSnapshot().TotalTxns)
+}

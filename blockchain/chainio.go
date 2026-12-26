@@ -1343,6 +1343,19 @@ func (b *BlockChain) createChainState(interrupt <-chan struct{}) error {
 	return nil
 }
 
+// checkTransactionTotal bounds a stored cumulative count using the block
+// already in hand. Every earlier block has at least one transaction and
+// every transaction has at least one output. At genesis the count is exact.
+func checkTransactionTotal(block *btcutil.Block, total uint64) error {
+	height := uint64(block.Height())
+	count := uint64(len(block.MsgBlock().Transactions))
+	if total < height+count || total > height*MaxOutputsPerBlock+count {
+		return corruptBlockIndex("transaction total %d disagrees with block %s at height %d",
+			total, block.Hash(), height)
+	}
+	return nil
+}
+
 // checkBestMappings verifies both directions of the active chain index
 // before using the block as a recovery point.
 func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
@@ -1517,6 +1530,9 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 
 		block, err := dbFetchBlockByNode(dbTx, tip)
 		if err != nil {
+			return err
+		}
+		if err := checkTransactionTotal(block, state.totalTxns); err != nil {
 			return err
 		}
 		// Check just the recovered tip before repairing records or
