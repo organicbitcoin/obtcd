@@ -303,3 +303,51 @@ func TestNodeMainGenerationRestart(t *testing.T) {
 		require.Zero(t, previous.cpuMiner.HashesPerSecond())
 	}
 }
+
+// Profiling starts before the database opens, even for an index command.
+// Pointing an output at storage must not truncate an existing block file
+// or create a file where ffldb expects to create a directory.
+func TestNodeMainDatabaseProfileRetry(t *testing.T) {
+	for _, path := range []string{"database root", "block file", "metadata", "new block file"} {
+		t.Run(path, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			data := filepath.Join(defaultHomeDir, "data", netName(&obtcRegTestParams))
+			require.NoError(t, os.MkdirAll(data, 0700))
+			root := filepath.Join(data, "blocks_ffldb")
+			output := root
+			var before []byte
+			if path != "database root" {
+				runMaintenanceNode(t, append(args, "--expiryindex"))
+				switch path {
+				case "block file":
+					output = filepath.Join(root, "000000000.fdb")
+				case "metadata":
+					output = filepath.Join(root, "metadata", "CURRENT")
+				case "new block file":
+					output = filepath.Join(root, "000000001.fdb")
+				}
+				if path != "new block file" {
+					var err error
+					before, err = os.ReadFile(output)
+					require.NoError(t, err)
+				}
+			}
+			os.Args = append(args, "--dropcfindex", "--memprofile="+output)
+			err := btcdMain(nil)
+			require.ErrorContains(t, err, "block database")
+			require.Nil(t, logRotator)
+			if before == nil {
+				require.NoFileExists(t, output)
+			} else {
+				after, err := os.ReadFile(output)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+			}
+			profile := filepath.Join(data, "blocks_ffldb.heap")
+			os.Args = append(args, "--dropcfindex", "--memprofile="+profile)
+			require.NoError(t, btcdMain(nil))
+			checkProfileFile(t, profile)
+			require.DirExists(t, root)
+		})
+	}
+}

@@ -83,6 +83,51 @@ func sameProfileEntry(output, node string) bool {
 	return err == nil && os.SameFile(parent, other)
 }
 
+// A profile is opened before the block database. Keep the entire ffldb
+// directory available for block and metadata files, including files that
+// will only be created on the next flush.
+func checkProfileDatabase(c *config, dbDir string) error {
+	for _, path := range []string{c.CPUProfile, c.MemoryProfile, c.TraceProfile} {
+		if path == "" {
+			continue
+		}
+		conflict := fmt.Errorf("profile %q uses the block database %q", path, dbDir)
+		// The database directory might not exist on a first startup.
+		if sameProfileEntry(path, dbDir) {
+			return conflict
+		}
+		db, err := os.Stat(dbDir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+			absolute = resolved
+		}
+		// Compare actual directories so an operator can use relative
+		// paths and a mounted data directory with different spellings.
+		for dir := filepath.Dir(absolute); ; dir = filepath.Dir(dir) {
+			info, err := os.Stat(dir)
+			if err != nil {
+				return err
+			}
+			if os.SameFile(info, db) {
+				return conflict
+			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
+		}
+	}
+	return nil
+}
+
 // Open all destinations before truncating any. Comparing the open files
 // also detects hard links and symlinks to the same output.
 func (p *fileProfiles) open(c *config) error {

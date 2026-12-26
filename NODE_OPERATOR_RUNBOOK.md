@@ -232,8 +232,11 @@ addresses and personal identifiers from reports.
    directory on the authorized test network. Retain the failing copy for review.
 
 Choose separate output files for `--cpuprofile`, `--memprofile` and
-`--traceprofile`. A conflict with the node configuration, active log or
-`peers.json` stops startup. Select a different output path and retry.
+`--traceprofile`. Keep them outside the active `blocks_ffldb` directory,
+including the shared database selected for a 72h rehearsal. A conflict
+with this directory, the node configuration, active log or `peers.json`
+stops startup before the profile is written. Choose a different output
+path and retry.
 
 Older databases can require a one-time full counter scan. See [index
 storage](blockchain/expiryindex/README.md) before classifying a slow first
