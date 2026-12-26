@@ -210,7 +210,7 @@ func (idx *ExpiryIndex) IndexTip() (*chainhash.Hash, int32, error) {
 		if err != nil {
 			return err
 		}
-		tipHash, err = dbGetAccumulatorTipHash(dbTx)
+		tipHash, err = checkedTipHash(dbTx, tipHeight)
 		return err
 	})
 	if err != nil {
@@ -311,10 +311,15 @@ func (idx *ExpiryIndex) Init() error {
 		if err != nil {
 			return fmt.Errorf("failed to get tip height: %w", err)
 		}
-		if storedVersion == CurrentIndexVersion && indexTipHeight >= 0 {
+		if storedVersion != CurrentIndexVersion {
+			return nil
+		}
+		if _, err := checkedTipHash(dbTx, indexTipHeight); err != nil {
+			return err
+		}
+		if indexTipHeight >= 0 {
 			return checkPublishedState(dbTx)
 		}
-
 		return nil
 	})
 
@@ -1000,7 +1005,7 @@ func (idx *ExpiryIndex) GetAccumulatorSnapshot() (AccumulatorSnapshot, error) {
 		if err != nil {
 			return err
 		}
-		snapshot.TipHash, err = dbGetAccumulatorTipHash(dbTx)
+		snapshot.TipHash, err = checkedTipHash(dbTx, snapshot.TipHeight)
 		if err != nil {
 			return err
 		}

@@ -152,3 +152,44 @@ func TestNewerExpirySchemaPreserved(t *testing.T) {
 		})
 	}
 }
+
+// A missing height must not turn a published index into an automatic
+// reset request. Only an unpublished index may have a zero block hash.
+func TestExpiryIndexTipPair(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(database.Tx) error
+	}{
+		{"missing height", func(tx database.Tx) error { return tx.Metadata().Bucket(bktExpiryMeta).Delete(keyTipHeightIndexed) }},
+		{"empty height", func(tx database.Tx) error { return dbPutTipHeightIndexed(tx, -1) }},
+		{"zero hash", func(tx database.Tx) error { return dbPutAccumulatorTipHash(tx, nil) }},
+		{"unfinished writer", func(tx database.Tx) error { return dbPutIndexMeta(tx, keyRebuildWriter, encodeStatsCounter(1)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(tc.change))
+			before := readExpiryRecords(t, db)
+			source := oneRowSnapshot(t)
+			reopened, err := NewExpiryIndex(db, idx.params)
+			require.NoError(t, err)
+			reopened.SetChainAccessor(source)
+			var dbErr database.Error
+			require.ErrorAs(t, reopened.Init(), &dbErr)
+			require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+			require.False(t, reopened.initialized)
+			require.Zero(t, source.forEachCalls)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			hash, _, err := idx.IndexTip()
+			require.ErrorAs(t, err, &dbErr)
+			require.Nil(t, hash)
+			snapshot, err := idx.GetAccumulatorSnapshot()
+			require.ErrorAs(t, err, &dbErr)
+			require.Zero(t, snapshot)
+			reopened.RequestReindex()
+			require.NoError(t, reopened.Init())
+			require.NoError(t, reopened.CheckReapParent(*source.blocks[5].Hash(), 5))
+			_, err = reopened.AuditStats()
+			require.NoError(t, err)
+		})
+	}
+}

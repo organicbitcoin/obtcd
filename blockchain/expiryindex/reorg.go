@@ -25,7 +25,7 @@ func (idx *ExpiryIndex) CheckIndexTip(tx database.Tx, hash chainhash.Hash, heigh
 	if err != nil {
 		return err
 	}
-	tip, err := dbGetAccumulatorTipHash(tx)
+	tip, err := checkedTipHash(tx, indexed)
 	if err != nil {
 		return err
 	}

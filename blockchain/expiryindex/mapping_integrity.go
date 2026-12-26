@@ -15,9 +15,6 @@ import (
 // catch-up can change it. An interrupted rebuild has height -1 and can
 // legitimately contain partial batches. Only published tips come here.
 func checkPublishedState(tx database.Tx) error {
-	if _, err := dbGetAccumulatorTipHash(tx); err != nil {
-		return err
-	}
 	if _, err := dbGetAccumulatorState(tx); err != nil {
 		return database.Error{ErrorCode: database.ErrCorruption,
 			Description: "invalid expiry accumulator state", Err: err}

@@ -57,6 +57,7 @@ func testSingleExpiryKeyPressure(t *testing.T, theoreticalMaxOutputs, scanPageSi
 
 	identityRoot := NewMuHash().Digest()
 	block := createPressureBlockWithSpendableOutputs(t, blockHeight, theoreticalMaxOutputs, &identityRoot)
+	seedSafetyTip(t, db, idx, blockHeight-1, block.MsgBlock().Header.PrevBlock)
 	expiryKey := idx.expiryParams.CalculateExpiryKey(blockHeight)
 
 	t.Logf("pressure case: connect one block with %d spendable outputs under expiry_key=%d",
@@ -233,7 +234,7 @@ func createPressureBlockWithSpendableOutputs(t *testing.T, height int32, spendab
 	root *[AccumulatorDigestSize]byte) *btcutil.Block {
 	t.Helper()
 
-	var prevHash chainhash.Hash
+	prevHash := *createTestBlock(t, height-1).Hash()
 	var merkleRoot chainhash.Hash
 
 	header := &wire.BlockHeader{
