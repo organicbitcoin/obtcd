@@ -240,6 +240,10 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	if stats.TipHeight != chainInfo.Blocks {
 		return "", nil, fmt.Errorf("expiry index tip %d does not match chain height %d", stats.TipHeight, chainInfo.Blocks)
 	}
+	if stats.TipHash != "" && stats.TipHash != chainInfo.BestBlockHash {
+		return "", nil, fmt.Errorf("expiry index block %s differs from chain tip %s at height %d",
+			stats.TipHash, chainInfo.BestBlockHash, chainInfo.Blocks)
+	}
 
 	pageSize := cfg.PageSize
 	if pageSize == 0 {

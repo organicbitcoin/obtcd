@@ -36,8 +36,11 @@ row count against that value only for a stable, complete scan. Use a
 separate output directory for each range at a given snapshot, since the
 filenames use the snapshot height and hash.
 
-The exporter checks the chain tip before and after scanning and compares
-each nonempty page's height with the starting tip. It also checks the
+Before opening an output file, the exporter compares the height and
+optional `tip_hash` in `getexpiryindexstats` with the starting chain tip.
+A mismatch stops the export even with `--allow-moving-tip`. The exporter
+checks the chain tip again after scanning and compares each nonempty
+page's height with the starting tip. It also checks the
 index tip hash on every page, including empty pages, when the node reports
 it. In that case the manifest records `page_tip_hashes: true`. Older nodes
 omit this hash, so a temporary change at the same height may go undetected.
