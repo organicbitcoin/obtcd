@@ -122,6 +122,8 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestFinishOutputFile --require TestPublishPairRollback \
         --require TestDirectExportCloseFailure --require TestExportManifestFailure \
         --require TestPreviewSummaryFailure --require TestExportOutputFailure --require TestRPCExportIntermediateTip \
+        --require TestShadowHistoricalSource --require TestExportCommand \
+        --require TestRPCExportExpiryWindow/second_page --require TestReportedExpiryWindow/later_row \
         --require TestRehearsalCLI --require TestShadowCommand --require TestSingleCause \
         --require TestHarnessNodeFailure --require TestHarnessChildIgnoresInterrupt \
         --require TestHarnessRegistryWhileDraining/single --require TestHarnessRegistryWhileDraining/all \

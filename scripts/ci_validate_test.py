@@ -251,6 +251,8 @@ class RunnerTests(unittest.TestCase):
                      "TestFinishOutputFile", "TestPublishPairRollback",
                      "TestDirectExportCloseFailure", "TestExportManifestFailure",
                      "TestPreviewSummaryFailure", "TestExportOutputFailure", "TestRPCExportIntermediateTip",
+                     "TestShadowHistoricalSource", "TestExportCommand",
+                     "TestRPCExportExpiryWindow/second_page", "TestReportedExpiryWindow/later_row",
                      "TestRehearsalCLI", "TestShadowCommand", "TestSingleCause",
                      "TestHarnessNodeFailure", "TestHarnessChildIgnoresInterrupt",
                      "TestHarnessRegistryWhileDraining/single", "TestHarnessRegistryWhileDraining/all",
