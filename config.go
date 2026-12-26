@@ -31,6 +31,7 @@ import (
 	"github.com/btcsuite/btcd/connmgr"
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
+	"github.com/btcsuite/btcd/internal/configfile"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/netsync"
 	"github.com/btcsuite/btcd/peer"
@@ -1403,12 +1404,6 @@ func loadConfig() (*config, []string, error) {
 // createDefaultConfig copies the file sample-btcd.conf to the given destination path,
 // and populates it with some randomly generated RPC username and password.
 func createDefaultConfigFile(destinationPath string) error {
-	// Create the destination directory if it does not exists
-	err := os.MkdirAll(filepath.Dir(destinationPath), 0700)
-	if err != nil {
-		return err
-	}
-
 	// We assume sample config file path is same as binary
 	path, err := filepath.Abs(filepath.Dir(os.Args[0]))
 	if err != nil {
@@ -1436,35 +1431,26 @@ func createDefaultConfigFile(destinationPath string) error {
 	}
 	defer src.Close()
 
-	dest, err := os.OpenFile(destinationPath,
-		os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	defer dest.Close()
-
-	// We copy every line from the sample config file to the destination,
-	// only replacing the two lines for rpcuser and rpcpass
-	reader := bufio.NewReader(src)
-	for err != io.EOF {
-		var line string
-		line, err = reader.ReadString('\n')
-		if err != nil && err != io.EOF {
-			return err
+	return configfile.Create(destinationPath, func(dest io.Writer) error {
+		reader := bufio.NewReader(src)
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if strings.Contains(line, "rpcuser=") {
+				line = "rpcuser=" + generatedRPCUser + "\n"
+			} else if strings.Contains(line, "rpcpass=") {
+				line = "rpcpass=" + generatedRPCPass + "\n"
+			}
+			if _, writeErr := io.WriteString(dest, line); writeErr != nil {
+				return writeErr
+			}
+			if err == io.EOF {
+				return nil
+			}
 		}
-
-		if strings.Contains(line, "rpcuser=") {
-			line = "rpcuser=" + generatedRPCUser + "\n"
-		} else if strings.Contains(line, "rpcpass=") {
-			line = "rpcpass=" + generatedRPCPass + "\n"
-		}
-
-		if _, err := dest.WriteString(line); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	})
 }
 
 // btcdDial connects to the address on the named network using the appropriate

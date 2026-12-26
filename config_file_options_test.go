@@ -222,3 +222,29 @@ func TestNodeDirectoryLiteralBase(t *testing.T) {
 		require.Equal(t, tc.want, got)
 	}
 }
+
+// A failed first run must leave the destination available for a retry.
+// Another startup may create the configuration while the sample is read.
+func TestFirstRunConfigPublication(t *testing.T) {
+	dir := t.TempDir()
+	previous := os.Args
+	t.Cleanup(func() { os.Args = previous })
+	os.Args = []string{filepath.Join(dir, "obtcd")}
+	sample := filepath.Join(dir, sampleConfigFilename)
+	dst := filepath.Join(dir, "home", "node.conf")
+	require.NoError(t, os.Mkdir(sample, 0700))
+	require.Error(t, createDefaultConfigFile(dst))
+	require.NoFileExists(t, dst)
+	require.NoError(t, os.Remove(sample))
+
+	original := "maxpeers=3\nlogdir=operator-logs"
+	require.NoError(t, os.WriteFile(sample, []byte(original), 0600))
+	require.NoError(t, createDefaultConfigFile(dst))
+	checkLegacyFile(t, dst, original)
+	require.NoError(t, os.WriteFile(sample, []byte("maxpeers=8\n"), 0600))
+	require.ErrorIs(t, createDefaultConfigFile(dst), os.ErrExist)
+	checkLegacyFile(t, dst, original)
+	files, err := os.ReadDir(filepath.Dir(dst))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+}
