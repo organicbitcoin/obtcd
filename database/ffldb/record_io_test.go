@@ -9,8 +9,10 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -550,6 +552,92 @@ func TestFlatFileReaderReopen(t *testing.T) {
 			require.NoError(t, f.prune(nil))
 			f.checkCurrent(t, true)
 			f.checkFiles(t, recoveryPruned)
+		})
+	}
+}
+
+type pausedRecordReader struct {
+	filer
+	entered chan<- struct{}
+	resume  <-chan struct{}
+	err     error
+}
+
+func (r pausedRecordReader) ReadAt([]byte, int64) (int, error) {
+	r.entered <- struct{}{}
+	<-r.resume
+	return 0, r.err
+}
+
+// Two failed reads can both try to release a cached file. They must
+// let each other finish, even if a prune commits while they are reading.
+func TestFlatFileReaderHandoff(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prune=%t", prune), func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			store := f.db.store
+			const num = 2
+			reader, err := store.blockFile(num)
+			require.NoError(t, err)
+			reader.RUnlock()
+			entered := make(chan struct{}, 2)
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			temporary := errors.New("temporary read interruption")
+			reader.file = pausedRecordReader{reader.file, entered, resume, temporary}
+
+			done := make(chan error, 2)
+			for range 2 {
+				go func() {
+					done <- f.db.View(func(tx database.Tx) error {
+						_, err := tx.FetchBlock(f.blocks[num].Hash())
+						return err
+					})
+				}()
+			}
+			for range 2 {
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("waiting for concurrent reads")
+				}
+			}
+			if prune {
+				committed := make(chan error, 1)
+				go func() { committed <- f.prune(nil) }()
+				select {
+				case err := <-committed:
+					require.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("pruning blocked on active reads")
+				}
+				f.checkFiles(t, 0)
+			}
+			release()
+			for range 2 {
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, temporary)
+				case <-time.After(10 * time.Second):
+					t.Fatal("failed readers did not finish")
+				}
+			}
+			require.NotContains(t, store.openBlockFiles, uint32(num))
+			require.Zero(t, store.openBlocksLRU.Len())
+			require.Empty(t, store.fileNumToLRUElem)
+			if prune {
+				f.checkFiles(t, recoveryPruned)
+			} else {
+				// A delayed failure on the old handle must not evict
+				// the replacement that another retry has opened.
+				replacement, err := store.blockFile(num)
+				require.NoError(t, err)
+				replacement.RUnlock()
+				store.discardReader(num, reader)
+				require.Same(t, replacement, store.openBlockFiles[uint32(num)])
+			}
+			f.checkCurrent(t, prune)
 		})
 	}
 }
