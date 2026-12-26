@@ -171,6 +171,9 @@ class RunnerTests(unittest.TestCase):
                      "TestExpiryResumeMarkerChanged", "TestExpiryClearDeleteRetry",
                      "TestExpiryClearStopDuringBatch/final_counters", "TestExpiryClearVersionChanged",
                      "TestExpiryFastClearResetChanged", "TestExpiryReplacementKeyCount",
+                     "TestExpiryClearMissingBucket", "TestExpiryFreshClearRestoresLayout",
+                     "TestExpiryClearLayoutRollback", "TestNodeMainPeerProfileRetry",
+                     "TestPublishConcurrentWriters", "TestPeerSnapshotBlocked/not_directory",
                      "TestNewerExpirySchemaPreserved", "TestShadowResetRecovery", "TestNodeExpirySchemaRestart",
                      "TestStartupAtomicRecordRepair", "TestStartupStorageVersions", "TestStartupPreservesIncompleteChainState",
                      "TestBlockSnapshotReadFailure", "TestGenesisStartupInterrupt", "TestGenesisRecordRollback",
@@ -230,6 +233,7 @@ class RunnerTests(unittest.TestCase):
                      "TestHarnessTearDownAllFailures", "TestOperatorBranchTransactionRetry"):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)
+        self.assertNotIn("--require TestRetryReplace", calls)
 
     def test_windows_native_packages(self):
         run = self.invoke("", runner_os="Windows")
@@ -238,6 +242,10 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("go test -mod=readonly -json -count=1 -timeout=20m ./...", calls.splitlines())
         self.assertIn("python -u scripts/ci_go_test.py --check-packages ./... --require ", calls)
         self.assertIn("--require TestActionWaitForInheritedPipe", calls)
+        self.assertIn("--require TestRetryReplace", calls)
+        self.assertIn("--require TestPublishConcurrentWriters", calls)
+        self.assertIn("--require TestNodeMainPeerProfileRetry", calls)
+        self.assertIn("--require TestExpiryClearMissingBucket", calls)
         self.assertIn("--require TestRecoveryCheckpointAnchor", calls)
         self.assertNotIn("--check-modules default", calls)
 

@@ -9,7 +9,7 @@ export PYTHONUTF8=1
 if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
     python=python
     command=(go test -mod=readonly -json -count=1 -timeout=20m ./...)
-    inventory=(--check-packages ./...)
+    inventory=(--check-packages ./... --require TestRetryReplace)
 else
     python=python3
     command=(bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./...)
@@ -51,6 +51,9 @@ fi
         --require TestExpiryResumeMarkerChanged --require TestExpiryClearDeleteRetry \
         --require TestExpiryClearStopDuringBatch/final_counters --require TestExpiryClearVersionChanged \
         --require TestExpiryFastClearResetChanged --require TestExpiryReplacementKeyCount \
+        --require TestExpiryClearMissingBucket --require TestExpiryFreshClearRestoresLayout \
+        --require TestExpiryClearLayoutRollback --require TestNodeMainPeerProfileRetry \
+        --require TestPublishConcurrentWriters --require TestPeerSnapshotBlocked/not_directory \
         --require TestNewerExpirySchemaPreserved --require TestShadowResetRecovery --require TestNodeExpirySchemaRestart \
         --require TestStartupAtomicRecordRepair --require TestStartupStorageVersions --require TestStartupPreservesIncompleteChainState \
         --require TestBlockSnapshotReadFailure --require TestGenesisStartupInterrupt --require TestGenesisRecordRollback \
