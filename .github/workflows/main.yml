@@ -232,14 +232,20 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Go Vet (all modules)
-        run: bash scripts/for_each_go_module.sh go vet -mod=readonly ./...
+        run: bash scripts/for_each_go_module.sh --keep-going go vet -mod=readonly ./...
+
+      - name: Go Vet (rpctest build)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: bash scripts/for_each_go_module.sh --keep-going go vet -mod=readonly -tags=rpctest ./...
 
       - name: Go Fmt Check
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           unformatted=$(gofmt -s -l .) || exit 1
           if [ -n "$unformatted" ]; then

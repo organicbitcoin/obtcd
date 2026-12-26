@@ -141,6 +141,10 @@ modules after a test failure and still report the failure. The tagged
 runner does the same for modules with additional integration tests.
 The offline operator job runs every `scripts/phase6/test_*.sh` fixture
 and reports a failed run even when a later fixture passes.
+Both the local CI runner and Actions run `go vet` in every module with
+the default build and with `-tags=rpctest`. A failure in either build
+still allows the remaining modules and formatting check to run.
+
 The normal Go run includes fuzz seeds and examples with expected output.
 Run performance measurements and sustained fuzzing separately.
 

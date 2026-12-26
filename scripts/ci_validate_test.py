@@ -351,6 +351,27 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
                           "        run: " + target, workflow)
 
+    def test_quality_checks_all_builds(self):
+        default = "go vet -mod=readonly ./..."
+        tagged = "go vet -mod=readonly -tags=rpctest ./..."
+        for failure in (default, tagged):
+            with self.subTest(failure=failure):
+                run = self.invoke(failure)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("  - Code quality", run.stdout)
+                calls = self.calls.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(calls.count(default), 7)
+                self.assertEqual(calls.count(tagged), 7)
+                self.assertIn("gofmt -s -l .", calls)
+        workflow = (self.root / ".github/workflows/main.yml").read_text()
+        job = workflow.split("  vet:\n", 1)[1].split("  build-matrix:", 1)[0]
+        self.assertIn("id: setup", job)
+        runner = "bash scripts/for_each_go_module.sh --keep-going "
+        self.assertIn(runner + default, job)
+        for command in (runner + tagged, "|\n          unformatted=$(gofmt"):
+            self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
+                          "        run: " + command, job)
+
     def test_independent_rpc_suites(self):
         # A failed ordinary run must not hide an independent race failure.
         run = self.invoke("make unit-rpctest")

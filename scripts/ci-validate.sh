@@ -219,9 +219,12 @@ job_rpctest() {
 }
 
 job_quality() {
-    local unformatted
+    local unformatted result=0
 
-    run_cmd "Vetting all Go modules" bash scripts/for_each_go_module.sh go vet -mod=readonly ./... || return 1
+    run_cmd "Vetting all Go modules" bash scripts/for_each_go_module.sh \
+        --keep-going go vet -mod=readonly ./... || result=1
+    run_cmd "Vetting the rpctest build" bash scripts/for_each_go_module.sh \
+        --keep-going go vet -mod=readonly -tags=rpctest ./... || result=1
 
     print_status "Checking gofmt -s -l ."
     unformatted="$(gofmt -s -l .)" || return 1
@@ -230,6 +233,7 @@ job_quality() {
         echo "${unformatted}"
         return 1
     fi
+    return "${result}"
 }
 
 job_build_matrix() {
