@@ -548,6 +548,39 @@ class GoTestReport(unittest.TestCase):
         run, _ = self.invoke([self.package_run(test)])
         self.assertEqual(run.returncode, 0, run.stdout)
 
+    def test_compact_progress_and_failure_replay(self):
+        def output(text):
+            return json.dumps({"Action": "output", "Package": "example", "Output": text + "\n"})
+
+        # Exceed the in-memory spool limit. A healthy run only needs the
+        # seed, per-package result and verified test count in the console.
+        lines = ["Go module .", self.event("start"), output("-test.shuffle 37"),
+                 output("begin diagnostic"), output("x" * (1 << 20)), output("end diagnostic"),
+                 self.completed("pass", "TestA")]
+        complete = lines + [self.event("pass")]
+        normal, summary = self.invoke(complete)
+        compact, compact_summary = self.invoke(complete, "--compact")
+        self.assertEqual(normal.returncode, 0)
+        self.assertEqual(compact.returncode, 0)
+        self.assertEqual(summary, compact_summary)
+        self.assertIn("begin diagnostic", normal.stdout)
+        self.assertNotIn("diagnostic", compact.stdout)
+        self.assertIn("example -test.shuffle 37", compact.stdout)
+        self.assertIn("pass example", compact.stdout)
+
+        for reason, events, flags in (
+            ("test", lines + [self.completed("fail", "TestB"), self.event("fail")], []),
+            ("skip", lines + [self.completed("skip", "TestB"), self.event("pass")], []),
+            ("missing", complete, ["--require", "TestB"]),
+            ("truncated", lines, []),
+        ):
+            with self.subTest(reason=reason):
+                result, summary = self.invoke(events, "--compact", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Go test run failed", summary)
+                self.assertEqual(result.stdout.count("begin diagnostic"), 1)
+                self.assertEqual(result.stdout.count("end diagnostic"), 1)
+
     def test_module_progress_and_package_without_tests(self):
         lines = [
             "Go module .", self.completed("skip", package="empty"),

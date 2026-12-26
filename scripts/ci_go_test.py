@@ -10,8 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def test_files(module, tag):
@@ -100,6 +102,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--require", action="append", default=[], metavar="TEST",
                         help="require the exact name of a test or subtest, e.g. TestRecovery/long")
+    parser.add_argument("--compact", action="store_true",
+                        help="report package progress and replay full Go output on failure")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--check-modules", choices=("default", "cover", "race"),
                        help="verify every selected top-level test in every Go module")
@@ -111,9 +115,19 @@ def main():
                        help="emit go test -json for all packages that gain tests under TAG")
     args = parser.parse_args()
     if args.run_tag:
-        if args.require:
-            parser.error("--require belongs on the report checker")
+        if args.require or args.compact:
+            parser.error("--require and --compact belong on the report checker")
         return run_tagged(args.run_tag)
+    # A busy Actions console can block a test binary writing a shutdown
+    # diagnostic. Drain the pipe to a bounded-memory spool and replay it
+    # after verification on any failure, including missing test results.
+    if args.compact:
+        with tempfile.SpooledTemporaryFile(max_size=1 << 20, mode="w+", encoding="utf-8") as log:
+            return check_report(args, log)
+    return check_report(args, sys.stdout)
+
+
+def check_report(args, log):
     missing = set(args.require)
     observed = Counter()
     tested_packages = set()
@@ -150,11 +164,16 @@ def main():
             print(f"Invalid Go test event on line {number}: {err}", file=sys.stderr)
             failed += 1
             continue
-        if "Output" in event:
-            sys.stdout.write(event["Output"])
         action = event.get("Action")
         name = event.get("Test")
         package = event.get("Package")
+        if "Output" in event:
+            log.write(event["Output"])
+            if args.compact and not name and event["Output"].startswith("-test.shuffle "):
+                print(package, event["Output"].strip())
+        if args.compact and not name and action in ("pass", "fail", "skip"):
+            status = "no test files" if action == "skip" else action
+            print(f"{status} {package} {event.get('Elapsed', 0)}s")
         key = (module or ".", package, name)
         package_key = (key[0], package, None)
         if name and action in ("run", "pass", "fail", "skip"):
@@ -264,6 +283,9 @@ def main():
         print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
     incomplete = failed or skipped or missing or omitted or unexpected or empty or running or unlisted or not passed
     if incomplete:
+        if args.compact:
+            log.seek(0)
+            shutil.copyfileobj(log, sys.stdout)
         report += " Go test run failed. See the job log for details."
     elif expected:
         report += f" Verified {sum(expected.values())} top-level tests against go test -list."
