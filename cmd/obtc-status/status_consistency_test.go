@@ -230,3 +230,51 @@ func TestStatusSnapshotFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusIndexBlock(t *testing.T) {
+	current, other := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, tip string
+		height    int32
+		valid     bool
+	}{
+		{"legacy", "", 144, true},
+		{"matching", strings.ToUpper(current), 144, true},
+		{"lagging", other, 143, true},
+		{"other branch", other, 144, false},
+		{"short hash", "01", 143, false},
+		{"unpublished", current, -1, false},
+		{"zero hash", strings.Repeat("0", 64), 143, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := statusFixture(current)
+			f.results["getexpiryindexstats"] = btcjson.ExpiryIndexStatsResult{
+				TipHeight: tc.height, TipHash: tc.tip, TotalUTXOs: 27, TotalExpiryKeys: 3,
+			}
+			c := &statusCollector{rpc: f}
+			got, err := c.Snapshot(context.Background())
+			require.NoError(t, err)
+			require.True(t, got.ExpiryCommitment.Available)
+			require.Equal(t, tc.valid, got.ExpiryIndex.HasStats())
+			h := (&statusServer{collector: c, timeout: time.Second}).routes()
+			label := "Index Block Hash</th><td>"
+			if !tc.valid {
+				require.NotEmpty(t, got.ExpiryIndex.Error)
+				require.Len(t, got.Warnings, 1)
+				checkDashboardHTML(t, h, "/", nil, []string{label, "Total UTXOs</th><td>27"})
+				return
+			}
+			require.Equal(t, strings.ToLower(tc.tip), got.ExpiryIndex.TipHash)
+			if tc.tip == "" {
+				checkDashboardHTML(t, h, "/", []string{"Total UTXOs</th><td>27"}, []string{label})
+			} else {
+				checkDashboardHTML(t, h, "/", []string{label + strings.ToLower(tc.tip)}, nil)
+			}
+			if tc.height != 144 {
+				require.Contains(t, got.Warnings, "expiry index height differs from chain tip")
+			} else {
+				require.Empty(t, got.Warnings)
+			}
+		})
+	}
+}

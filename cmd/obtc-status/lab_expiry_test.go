@@ -152,7 +152,7 @@ func TestLabPreviewIncludesFutureRowsWithoutPicking(t *testing.T) {
 }
 
 func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
-	for _, name := range []string{"single read", "incomplete", "negative keys", "negative UTXOs", "missing keys", "extra keys", "failed first read"} {
+	for _, name := range []string{"single read", "other branch", "incomplete", "negative keys", "negative UTXOs", "missing keys", "extra keys", "failed first read"} {
 		t.Run(name, func(t *testing.T) {
 			s, node := labDetailFixture(t, 144, func(method string, n int, _ []json.RawMessage, v any) any {
 				switch method {
@@ -167,6 +167,8 @@ func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
 						return nil
 					case "incomplete":
 						return map[string]any{"tip_height": 144}
+					case "other branch":
+						stats.TipHash = strings.Repeat("b", 64)
 					case "negative keys":
 						stats.TotalExpiryKeys = -1
 					case "negative UTXOs":
@@ -176,6 +178,7 @@ func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
 					case "extra keys":
 						stats.TotalUTXOs, stats.TotalExpiryKeys = 9, 10
 					default:
+						stats.TipHash = labTipID
 						stats.TotalUTXOs, stats.TotalExpiryKeys = 9, 2
 					}
 					return stats
@@ -191,7 +194,7 @@ func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || d.Stats.TotalUTXOs != 9 || d.Stats.TotalExpiryKeys != 2 || d.EndHeight != 288 {
+			if err != nil || d.Stats.TipHash != labTipID || d.Stats.TotalUTXOs != 9 || d.Stats.TotalExpiryKeys != 2 || d.EndHeight != 288 {
 				t.Errorf("lost index metadata %+v, %v", d, err)
 			}
 		})

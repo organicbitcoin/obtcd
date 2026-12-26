@@ -425,10 +425,11 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 		return err
 	}
 	var flags struct {
-		Disabled *bool `json:"disabled"`
-		Enabled  *bool `json:"enabled"`
-		Active   *bool `json:"active"`
-		Next     *bool `json:"active_at_next_height"`
+		Disabled *bool   `json:"disabled"`
+		TipHash  *string `json:"tip_hash"`
+		Enabled  *bool   `json:"enabled"`
+		Active   *bool   `json:"active"`
+		Next     *bool   `json:"active_at_next_height"`
 	}
 	if err := json.Unmarshal(raw, &flags); err != nil {
 		return err
@@ -437,6 +438,12 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 	case method == "getexpiryindexstats":
 		if flags.Disabled == nil {
 			return fmt.Errorf("%s: missing disabled flag", method)
+		}
+		if flags.TipHash != nil {
+			tip, err := checkedBlockHash(*flags.TipHash)
+			if err != nil || *flags.Disabled || strings.Trim(tip, "0") == "" {
+				return fmt.Errorf("%s: invalid index block hash", method)
+			}
 		}
 	case flags.Enabled == nil:
 		return fmt.Errorf("%s: missing enabled flag", method)
@@ -461,7 +468,12 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	} else if stats.TipHeight < -1 || !stats.ValidCounts() {
 		snapshot.ExpiryIndex.Error = "missing or invalid expiry index counters"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
+	} else if stats.TipHash != "" && (stats.TipHeight < 0 ||
+		stats.TipHeight == snapshot.Chain.Blocks && !strings.EqualFold(stats.TipHash, snapshot.Chain.BestBlockHash)) {
+		snapshot.ExpiryIndex.Error = "expiry index block does not match the chain tip"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
 	} else {
+		stats.TipHash = strings.ToLower(stats.TipHash)
 		snapshot.ExpiryIndex = expiryIndexStatus{Available: true, ExpiryIndexStatsResult: stats}
 		if stats.TipHeight != snapshot.Chain.Blocks {
 			snapshot.Warnings = append(snapshot.Warnings, "expiry index height differs from chain tip")
@@ -661,6 +673,9 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
     {{end}}
     {{if .Snapshot.ExpiryIndex.HasStats}}
     <tr><th>Tip Height</th><td>{{.Snapshot.ExpiryIndex.TipHeight}}</td></tr>
+    {{with .Snapshot.ExpiryIndex.TipHash}}
+    <tr><th>Index Block Hash</th><td>{{.}}</td></tr>
+    {{end}}
     <tr><th>Total UTXOs</th><td>{{.Snapshot.ExpiryIndex.TotalUTXOs}}</td></tr>
     <tr><th>Total Expiry Keys</th><td>{{.Snapshot.ExpiryIndex.TotalExpiryKeys}}</td></tr>
     {{end}}
