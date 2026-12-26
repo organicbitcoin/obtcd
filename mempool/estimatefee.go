@@ -107,16 +107,11 @@ type observedTransaction struct {
 	observed int32
 
 	// The height of the block in which it was mined.
-	// If the transaction has not yet been mined, it is zero.
+	// Pending transactions use mining.UnminedHeight.
 	mined int32
 }
 
-func (o *observedTransaction) Serialize(w io.Writer) {
-	binary.Write(w, binary.BigEndian, o.hash)
-	binary.Write(w, binary.BigEndian, o.feeRate)
-	binary.Write(w, binary.BigEndian, o.observed)
-	binary.Write(w, binary.BigEndian, o.mined)
-}
+const feeObservationSize = chainhash.HashSize + 8 + 4 + 4
 
 // readFeeFields reads the fixed-width fields in serialization order.
 func readFeeFields(r io.Reader, fields ...any) error {
@@ -128,22 +123,10 @@ func readFeeFields(r io.Reader, fields ...any) error {
 	return nil
 }
 
-// registeredBlock has the hash of a block and the list of transactions
-// it mined which had been previously observed by the FeeEstimator. It
-// is used if Rollback is called to reverse the effect of registering
-// a block.
+// registeredBlock records the samples displaced by a block for rollback.
 type registeredBlock struct {
 	hash         chainhash.Hash
 	transactions []*observedTransaction
-}
-
-func (rb *registeredBlock) serialize(w io.Writer, txs map[*observedTransaction]uint32) {
-	binary.Write(w, binary.BigEndian, rb.hash)
-
-	binary.Write(w, binary.BigEndian, uint32(len(rb.transactions)))
-	for _, o := range rb.transactions {
-		binary.Write(w, binary.BigEndian, txs[o])
-	}
 }
 
 // FeeEstimator manages the data necessary to create
@@ -718,62 +701,60 @@ func compareFeeObservations(a, b *observedTransaction) int {
 	return 0
 }
 
-// Save records the current state of the FeeEstimator to a []byte that
-// can be restored later.
+// Save records a consistent version-one snapshot for the next startup.
 func (ef *FeeEstimator) Save() FeeEstimatorState {
-	ef.mtx.Lock()
-	defer ef.mtx.Unlock()
+	ef.mtx.RLock()
+	defer ef.mtx.RUnlock()
 
-	// TODO figure out what the capacity should be.
-	w := bytes.NewBuffer(make([]byte, 0))
+	// Eight header fields, the observation table, length-prefixed
+	// bins, then the rollback count and its length-prefixed lists.
+	size := 8*4 + len(ef.observed)*feeObservationSize + 4
+	for _, bin := range ef.bin {
+		size += 4 + 4*len(bin)
+	}
+	for _, block := range ef.dropped {
+		size += chainhash.HashSize + 4 + 4*len(block.transactions)
+	}
+	state := make(FeeEstimatorState, 0, size)
+	put := func(v uint32) { state = binary.BigEndian.AppendUint32(state, v) }
+	put(estimateFeeSaveVersion)
+	put(ef.maxRollback)
+	put(uint32(ef.binSize))
+	put(uint32(ef.maxReplacements))
+	put(ef.minRegisteredBlocks)
+	put(uint32(ef.lastKnownHeight))
+	put(ef.numBlocksRegistered)
+	put(uint32(len(ef.observed)))
 
-	binary.Write(w, binary.BigEndian, uint32(estimateFeeSaveVersion))
-
-	// Insert basic parameters.
-	binary.Write(w, binary.BigEndian, &ef.maxRollback)
-	binary.Write(w, binary.BigEndian, &ef.binSize)
-	binary.Write(w, binary.BigEndian, &ef.maxReplacements)
-	binary.Write(w, binary.BigEndian, &ef.minRegisteredBlocks)
-	binary.Write(w, binary.BigEndian, &ef.lastKnownHeight)
-	binary.Write(w, binary.BigEndian, &ef.numBlocksRegistered)
-
-	// Put all the observed transactions in a sorted list.
-	var txCount uint32
-	ots := make([]*observedTransaction, len(ef.observed))
-	for hash := range ef.observed {
-		ots[txCount] = ef.observed[hash]
-		txCount++
+	observations := make([]*observedTransaction, 0, len(ef.observed))
+	for _, o := range ef.observed {
+		observations = append(observations, o)
+	}
+	slices.SortFunc(observations, compareFeeObservations)
+	index := make(map[*observedTransaction]uint32, len(observations))
+	for i, o := range observations {
+		state = append(state, o.hash[:]...)
+		state = binary.BigEndian.AppendUint64(state, math.Float64bits(float64(o.feeRate)))
+		put(uint32(o.observed))
+		put(uint32(o.mined))
+		index[o] = uint32(i)
 	}
 
-	slices.SortFunc(ots, compareFeeObservations)
-
-	txCount = 0
-	observed := make(map[*observedTransaction]uint32)
-	binary.Write(w, binary.BigEndian, uint32(len(ef.observed)))
-	for _, ot := range ots {
-		ot.Serialize(w)
-		observed[ot] = txCount
-		txCount++
-	}
-
-	// Save all the right bins.
-	for _, list := range ef.bin {
-
-		binary.Write(w, binary.BigEndian, uint32(len(list)))
-
-		for _, o := range list {
-			binary.Write(w, binary.BigEndian, observed[o])
+	putSamples := func(samples []*observedTransaction) {
+		put(uint32(len(samples)))
+		for _, o := range samples {
+			put(index[o])
 		}
 	}
-
-	// Dropped transactions.
-	binary.Write(w, binary.BigEndian, uint32(len(ef.dropped)))
-	for _, registered := range ef.dropped {
-		registered.serialize(w, observed)
+	for _, bin := range ef.bin {
+		putSamples(bin)
 	}
-
-	// Commit the tx and return.
-	return FeeEstimatorState(w.Bytes())
+	put(uint32(len(ef.dropped)))
+	for _, block := range ef.dropped {
+		state = append(state, block.hash[:]...)
+		putSamples(block.transactions)
+	}
+	return state
 }
 
 // RestoreFeeEstimator takes a FeeEstimatorState that was previously
@@ -808,8 +789,7 @@ func RestoreFeeEstimator(data FeeEstimatorState) (*FeeEstimator, error) {
 		return nil, errors.New("invalid fee estimator bin settings")
 	}
 
-	const observationSize = chainhash.HashSize + 8 + 4 + 4
-	if uint64(numObserved) > uint64(r.Len()/observationSize) {
+	if uint64(numObserved) > uint64(r.Len()/feeObservationSize) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	observed := make([]*observedTransaction, numObserved)
