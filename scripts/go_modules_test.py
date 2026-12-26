@@ -189,6 +189,43 @@ fi
         visits = [str(Path(p).relative_to(self.root)) for p in self.log.read_text().splitlines()]
         return result, visits
 
+    def test_local_workspace(self):
+        # Give every module a real test. One of them imports a sibling
+        # that cannot be fetched, so independent module builds won't work.
+        shutil.copy(ROOT / "scripts/check_go_workspace.sh", self.root / "scripts")
+        temp = self.root / "work dir"
+        temp.mkdir()
+        for module in self.modules:
+            folder = self.root / module
+            name = "node" if module == "." else module
+            (folder / "go.mod").write_text(f"module example.org/{name}\n\ngo 1.24.0\n")
+            (folder / "value.go").write_text("package sample\nconst Value = 42\n")
+            (folder / "value_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestValue(t *testing.T) {}\n'
+            )
+        test = self.root / "value_test.go"
+        test.write_text(
+            'package sample\nimport ("testing"; dep "example.org/btcutil")\n'
+            'func TestLocal(t *testing.T) { if dep.Value != 42 {t.Error("wrong module")} }\n'
+        )
+        env = dict(os.environ, GOPROXY="off", GOWORK="off", TMPDIR=str(temp))
+        env.pop("GITHUB_STEP_SUMMARY", None)
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                if failure:
+                    (self.root / "btcutil/value.go").write_text("package sample\nconst Value = 41\n")
+                result = subprocess.run(
+                    ["bash", "scripts/check_go_workspace.sh"], cwd=self.root, env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode == 0, not failure, result.stdout)
+                if failure:
+                    self.assertIn("wrong module", result.stdout)
+                else:
+                    self.assertIn(f"Verified {len(self.modules)} top-level tests", result.stdout)
+                self.assertIn("example.org/v2transport", result.stdout)
+                self.assertEqual(list(self.root.rglob("go.work*")), [])
+
     def test_operator_inventory(self):
         required = {"test_monitor_mainnet72h_sync.sh", "test_run_mainnet72h_observation.sh"}
         names = {path.name for path in (ROOT / "scripts/phase6").glob("test_*.sh")}
