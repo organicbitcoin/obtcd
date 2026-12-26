@@ -170,3 +170,40 @@ func TestLogRotatorLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.ElementsMatch(t, messages, strings.Fields(string(data)))
 }
+
+func TestNodeMainOutputRetry(t *testing.T) {
+	args := nodeMainArgs(t)
+	logDir := filepath.Join(defaultHomeDir, "logs", netName(&obtcRegTestParams))
+	require.NoError(t, os.MkdirAll(logDir, 0700))
+	input := filepath.Join(logDir, defaultLogFilename)
+	original := []byte("maxpeers=2\n")
+	require.NoError(t, os.WriteFile(input, original, 0600))
+
+	// A maintenance invocation still writes startup diagnostics. The
+	// requested log file here is also the configuration being read.
+	args = append(args, "--configfile="+input, "--debuglevel=info", "--dropcfindex")
+	os.Args = args
+	err := btcdMain(nil)
+	checkConfig := func() {
+		t.Helper()
+		got, readErr := os.ReadFile(input)
+		require.NoError(t, readErr)
+		require.Equal(t, original, got)
+		require.Nil(t, logRotator)
+	}
+	checkConfig()
+	require.ErrorContains(t, err, "configuration")
+	require.NoDirExists(t, filepath.Join(defaultHomeDir, "data"))
+
+	args = append(args, "--logdir="+filepath.Join(defaultHomeDir, "newlogs"))
+	os.Args = append(args, "--memprofile="+input)
+	require.ErrorContains(t, btcdMain(nil), "configuration")
+	checkConfig()
+	require.NoDirExists(t, filepath.Join(defaultHomeDir, "data"))
+
+	os.Args = args
+	require.NoError(t, btcdMain(nil))
+	checkConfig()
+	require.Equal(t, 2, cfg.MaxPeers)
+	require.DirExists(t, blockDbPath(cfg.DbType))
+}

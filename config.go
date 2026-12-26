@@ -783,9 +783,18 @@ func loadConfig() (*config, []string, error) {
 	cfg.LogDir = cleanAndExpandPath(cfg.LogDir)
 	cfg.LogDir = filepath.Join(cfg.LogDir, netName(selectedNet))
 
-	// Initialize log rotation.  After log rotation has been initialized, the
-	// logger variables may be used.
-	if err := initLogRotator(filepath.Join(cfg.LogDir, defaultLogFilename)); err != nil {
+	// Appending startup diagnostics to the configuration would prevent
+	// the next restart. Check the actual file selected by the pre-parser.
+	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
+	if logInfo, err := os.Stat(logFile); err == nil {
+		configInfo, err := os.Stat(preCfg.ConfigFile)
+		if err == nil && os.SameFile(logInfo, configInfo) {
+			err = fmt.Errorf("log file %q is also the configuration file", logFile)
+			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
+		}
+	}
+	if err := initLogRotator(logFile); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return nil, nil, err
 	}
