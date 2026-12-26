@@ -1372,16 +1372,10 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Appending startup diagnostics to the configuration would prevent
-	// the next restart. Check the actual file selected by the pre-parser.
 	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
-	if logInfo, err := os.Stat(logFile); err == nil {
-		configInfo, err := os.Stat(cfg.ConfigFile)
-		if err == nil && os.SameFile(logInfo, configInfo) {
-			err = fmt.Errorf("log file %q is also the configuration file", logFile)
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
+	if err := checkLogFile(&cfg, selectedNet, logFile); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
 	}
 	if err := initLogRotator(logFile); err != nil {
 		fmt.Fprintln(os.Stderr, err)

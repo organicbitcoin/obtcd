@@ -309,14 +309,20 @@ func removeRegressionDB(dbPath string) error {
 
 // blockDbPath returns the path to the block database given a database type.
 func blockDbPath(dbType string) string {
+	return cfg.blockDbPath(dbType, activeNetParams)
+}
+
+// The configuration parser checks output paths before publishing either
+// the global configuration or the selected network.
+func (c *config) blockDbPath(dbType string, network *params) string {
 	// The database name is based on the database type.
 	dbName := blockDbNamePrefix + "_" + dbType
 	if dbType == "sqlite" {
 		dbName = dbName + ".db"
 	}
-	dbDir := cfg.DataDir
-	if reuseMainNetDBForObtcMainNet72h() {
-		dbDir = filepath.Join(filepath.Dir(cfg.DataDir), netName(&mainNetParams))
+	dbDir := c.DataDir
+	if c.reusesMainNetDB(network) {
+		dbDir = filepath.Join(filepath.Dir(c.DataDir), netName(&mainNetParams))
 	}
 	dbPath := filepath.Join(dbDir, dbName)
 	return dbPath
@@ -334,9 +340,12 @@ func blockDbNetwork() wire.BitcoinNet {
 }
 
 func reuseMainNetDBForObtcMainNet72h() bool {
-	return cfg != nil && cfg.ObtcMainNet72h &&
-		cfg.ReuseMainNetDB72h &&
-		activeNetParams.Net == wire.ObtcMainNet72h
+	return cfg.reusesMainNetDB(activeNetParams)
+}
+
+func (c *config) reusesMainNetDB(network *params) bool {
+	return c != nil && c.ObtcMainNet72h && c.ReuseMainNetDB72h &&
+		network.Net == wire.ObtcMainNet72h
 }
 
 func verifyObtcMainNet72hDatabase(db database.DB) error {

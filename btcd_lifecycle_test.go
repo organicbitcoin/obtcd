@@ -409,3 +409,52 @@ func TestNodeMainProfileDirectoryRetry(t *testing.T) {
 		})
 	}
 }
+
+// Logging starts before ffldb opens, including during maintenance. A linked
+// log must not append startup diagnostics to an existing data file.
+func TestNodeLogDataRetry(t *testing.T) {
+	for _, name := range []string{"block", "metadata", "peers", "inside database"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			network := netName(&obtcRegTestParams)
+			data := filepath.Join(defaultHomeDir, "data", network)
+			db := filepath.Join(data, "blocks_ffldb")
+			logs := filepath.Join(defaultHomeDir, "custom")
+			var original string
+			switch name {
+			case "block":
+				original = filepath.Join(db, "000000000.fdb")
+			case "metadata":
+				original = filepath.Join(db, "metadata", "CURRENT")
+			case "peers":
+				original = filepath.Join(data, "peers.json")
+			default:
+				logs = db
+			}
+			logFile := filepath.Join(logs, network, defaultLogFilename)
+			if original != "" {
+				legacyFile(t, original, "previous")
+				require.NoError(t, os.MkdirAll(filepath.Dir(logFile), 0700))
+				require.NoError(t, os.Link(original, logFile))
+			}
+			// Stop at config parsing so a test failure cannot try to
+			// open the small fixture as a database.
+			os.Args = append(args, "--logdir="+logs, "--debuglevel=info")
+			prevNet := activeNetParams
+			t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
+			_, _, err := loadConfig()
+			if original != "" {
+				checkLegacyFile(t, original, "previous")
+			} else {
+				require.NoDirExists(t, db)
+			}
+			require.ErrorContains(t, err, "log file")
+			require.Nil(t, logRotator)
+			require.Same(t, prevNet, activeNetParams)
+			os.Args = args
+			_, _, err = loadConfig()
+			require.NoError(t, err)
+			require.NotNil(t, logRotator)
+		})
+	}
+}

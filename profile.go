@@ -84,36 +84,39 @@ func sameProfileEntry(output, node string) bool {
 	return err == nil && os.SameFile(parent, other)
 }
 
-// A profile is opened before the block database. Keep the entire ffldb
-// directory available for block and metadata files, including files that
-// will only be created on the next flush.
 func checkProfileDatabase(c *config, dbDir string) error {
 	if c.CPUProfile == "" && c.MemoryProfile == "" && c.TraceProfile == "" {
 		return nil
 	}
+	return checkDatabaseOutputs(dbDir, "profile", c.CPUProfile, c.MemoryProfile, c.TraceProfile)
+}
+
+// Logs and profiles open before the database. Keep the entire ffldb
+// directory available, including files yet to be created on a later flush.
+func checkDatabaseOutputs(dbDir, kind string, paths ...string) error {
 	db, err := pathutil.Resolve(dbDir)
 	if err != nil {
 		return fmt.Errorf("resolve block database %q: %w", dbDir, err)
 	}
-	for _, path := range []string{c.CPUProfile, c.MemoryProfile, c.TraceProfile} {
+	for _, path := range paths {
 		if path == "" {
 			continue
 		}
 		output, err := pathutil.Resolve(path)
 		if err != nil {
-			return fmt.Errorf("resolve profile %q: %w", path, err)
+			return fmt.Errorf("resolve %s %q: %w", kind, path, err)
 		}
 		// Check both directions. On the first startup the output could
 		// occupy an as-yet missing parent of the database directory.
 		if sameProfileEntry(path, dbDir) || pathutil.Overlap(output, db) {
-			return fmt.Errorf("profile %q uses the block database %q", path, dbDir)
+			return fmt.Errorf("%s %q uses the block database %q", kind, path, dbDir)
 		}
 		linked, err := pathutil.LinkedWithin(db, output)
 		if err != nil {
-			return fmt.Errorf("check profile %q against block database: %w", path, err)
+			return fmt.Errorf("check %s %q against block database: %w", kind, path, err)
 		}
 		if linked {
-			return fmt.Errorf("profile %q is linked to a file in the block database %q", path, dbDir)
+			return fmt.Errorf("%s %q is linked to a file in the block database %q", kind, path, dbDir)
 		}
 	}
 	return nil
