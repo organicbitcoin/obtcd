@@ -726,3 +726,36 @@ func TestUtxoReplayReadRetry(t *testing.T) {
 		})
 	}
 }
+
+// A checkpoint may become available between the initial read and the
+// legacy startup write. Retry from that checkpoint without relabeling it.
+func TestRecoveryCheckpointAppears(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 3, 1)
+	tip := chain.bestChain.Tip()
+	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Delete(utxoStateConsistencyKeyName)
+	}))
+
+	db := &recoveryReadDB{DB: chain.db, at: 1, after: func() error {
+		return chain.db.Update(func(tx database.Tx) error {
+			return dbPutUtxoStateConsistency(tx, p.GenesisHash)
+		})
+	}}
+	cache := newUtxoCache(db, 1<<20)
+	chain.utxoCache = cache
+	err := chain.InitConsistentState(tip, nil)
+	require.ErrorContains(t, err, "recovery point changed during startup")
+	require.Zero(t, cache.lastFlushHash)
+	require.Zero(t, cache.lastFlushTime)
+	require.Zero(t, cache.cachedEntries.length())
+	require.NoError(t, assertConsistencyState(chain, p.GenesisHash))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 0))
+
+	require.NoError(t, chain.InitConsistentState(tip, nil))
+	require.Equal(t, *p.GenesisHash, cache.lastFlushHash)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	require.NoError(t, assertConsistencyState(chain, &tip.hash))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 3))
+}
