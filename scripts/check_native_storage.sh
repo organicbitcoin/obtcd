@@ -44,7 +44,13 @@ fi
         --require TestRawTransactionDuringConfirmation --require TestAddressHistoryDuringConfirmation \
         --require TestTransactionQueriesDuringBranchChange --require TestAddressPageIndexFailure \
         --require TestBatchTransactionIdentity --require TestExpiryIndexStatsReplies --require TestRawTransactionReads \
+        --require TestExpiringRequestBounds --require TestExpiringCursorProgress \
+        --require TestExpiringRowOrder --require TestRPCExportExpiryKeyCounts \
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
+        --require TestFastRebuildSourceAtReset --require TestExpiryClearMarkerIntegrity \
+        --require TestExpiryResumeMarkerChanged --require TestExpiryClearDeleteRetry \
+        --require TestExpiryClearStopDuringBatch/final_counters --require TestExpiryClearVersionChanged \
+        --require TestExpiryFastClearResetChanged --require TestExpiryReplacementKeyCount \
         --require TestNewerExpirySchemaPreserved --require TestShadowResetRecovery --require TestNodeExpirySchemaRestart \
         --require TestStartupAtomicRecordRepair --require TestStartupStorageVersions --require TestStartupPreservesIncompleteChainState \
         --require TestBlockSnapshotReadFailure --require TestGenesisStartupInterrupt --require TestGenesisRecordRollback \
