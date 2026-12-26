@@ -270,42 +270,56 @@ func TestGBTRejectedRequests(t *testing.T) {
 // A long poll has one deadline check. If that check finds no changes, a
 // single later pool notification still needs to wake it on the same tip.
 func TestGBTLongPollAfterDeadline(t *testing.T) {
-	s, source := newLongPollRPC(t)
-	state := s.gbtValueState
-	state.Lock()
-	if err := state.updateBlockTemplate(s, true); err != nil {
-		state.Unlock()
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{"normal", time.Minute},
+		{"equal wall time", 0},
+		{"clock stepped back", -time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, source := newLongPollRPC(t)
+			state := s.gbtValueState
+			state.Lock()
+			if err := state.updateBlockTemplate(s, true); err != nil {
+				state.Unlock()
+				t.Fatal(err)
+			}
+			generated := time.Now().Add(-(gbtRegenerateSeconds + 1) * time.Second)
+			state.lastGenerated = generated
+			id := encodeTemplateID(state.prevHash, state.lastGenerated, true)
+			state.Unlock()
+			start := source.reads.Load()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			var result interface{}
+			var pollErr error
+			go func() {
+				defer close(done)
+				result, pollErr = handleGetBlockTemplateLongPoll(s, id, true, ctx.Done())
+			}()
+			// One read during registration and one by the expired timer. Both
+			// observed the unchanged pool before we publish the update below.
+			require.Eventually(t, func() bool { return source.reads.Load() >= start+2 }, 2*time.Second, time.Millisecond)
+			select {
+			case <-done:
+				t.Fatal("deadline alone returned unchanged work")
+			default:
+			}
+			// A clock correction can place a newer pool update at or
+			// before the wall time stamped on an existing template.
+			updated := generated.Add(tc.offset)
+			source.updated.Store(updated.UnixNano())
+			state.NotifyMempoolTx(updated)
+			<-done
+			require.NoError(t, pollErr)
+			work := result.(*btcjson.GetBlockTemplateResult)
+			require.NotEqual(t, id, work.LongPollID)
+			require.NotNil(t, work.SubmitOld)
+			require.True(t, *work.SubmitOld)
+			require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), work.PreviousHash)
+		})
 	}
-	state.lastGenerated = time.Now().Add(-(gbtRegenerateSeconds + 1) * time.Second)
-	id := encodeTemplateID(state.prevHash, state.lastGenerated, true)
-	state.Unlock()
-	start := source.reads.Load()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	done := make(chan struct{})
-	defer func() { cancel(); <-done }()
-	var result interface{}
-	var pollErr error
-	go func() {
-		defer close(done)
-		result, pollErr = handleGetBlockTemplateLongPoll(s, id, true, ctx.Done())
-	}()
-	// One read during registration and one by the expired timer. Both
-	// observed the unchanged pool before we publish the update below.
-	require.Eventually(t, func() bool { return source.reads.Load() >= start+2 }, 2*time.Second, time.Millisecond)
-	select {
-	case <-done:
-		t.Fatal("deadline alone returned unchanged work")
-	default:
-	}
-	updated := time.Now()
-	source.updated.Store(updated.UnixNano())
-	state.NotifyMempoolTx(updated)
-	<-done
-	require.NoError(t, pollErr)
-	work := result.(*btcjson.GetBlockTemplateResult)
-	require.NotEqual(t, id, work.LongPollID)
-	require.NotNil(t, work.SubmitOld)
-	require.True(t, *work.SubmitOld)
-	require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), work.PreviousHash)
 }

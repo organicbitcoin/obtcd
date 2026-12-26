@@ -1589,10 +1589,14 @@ func (state *gbtWorkState) NotifyMempoolTx(lastUpdated time.Time) {
 			return
 		}
 
-		if !time.Now().Before(state.lastGenerated.Add(time.Second *
-			gbtRegenerateSeconds)) {
+		// The pool advances its own revision even if the clock steps
+		// backwards. Compare it to the revision in the template, never
+		// to the wall time at which we generated that template.
+		if lastUpdated.After(state.lastTxUpdate) &&
+			!time.Now().Before(state.lastGenerated.Add(time.Second*gbtRegenerateSeconds)) {
 
-			state.notifyLongPollers(state.prevHash, lastUpdated)
+			// Include waiters on the current generation in the cutoff.
+			state.notifyLongPollers(state.prevHash, state.lastGenerated.Add(time.Nanosecond))
 		}
 	}()
 }
