@@ -398,3 +398,44 @@ func TestExpiryIndexStatsBlockIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitmentTipAndActivation(t *testing.T) {
+	id := strings.Repeat("ab", 32)
+	empty := strings.Repeat("0", 64)
+	for _, tc := range []struct {
+		name                string
+		height, activation  int32
+		hash                string
+		active, next, valid bool
+	}{
+		{"unpublished", -1, 100, empty, false, false, true},
+		{"unpublished with block", -1, 100, id, false, false, false},
+		{"genesis without block", 0, 100, empty, false, false, false},
+		{"unknown activation", 0, 0, id, false, false, true},
+		{"negative activation", 50, -1, id, true, true, false},
+		{"before", 98, 100, id, false, false, true},
+		{"next too early", 98, 100, id, false, true, false},
+		{"active next", 99, 100, id, false, true, true},
+		{"missing next", 99, 100, id, false, false, false},
+		{"active too soon", 99, 100, id, true, true, false},
+		{"at activation", 100, 100, id, true, true, true},
+		{"active too late", 100, 100, id, false, true, false},
+		{"inactive next", 100, 100, id, true, false, false},
+		{"last height", math.MaxInt32, math.MaxInt32, id, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := &btcjson.GetExpiryCommitmentResult{
+				Enabled: true, TipHeight: tc.height, TipHash: tc.hash, Root: id,
+				EnableAtHeight: tc.activation, Active: tc.active, ActiveAtNextHeight: tc.next,
+			}
+			got, err := FutureGetExpiryCommitmentResult(snapshotResult(replyJSON(t, want))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}

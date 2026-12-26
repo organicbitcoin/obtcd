@@ -322,15 +322,19 @@ func (r FutureGetExpiryCommitmentResult) Receive() (*btcjson.GetExpiryCommitment
 	if err != nil {
 		return nil, err
 	}
-	if tip.TipHeight < -1 || !tip.Enabled && (tip.Active || tip.ActiveAtNextHeight) {
+	if !tip.ValidActivation() {
 		return nil, errors.New("inconsistent expiry commitment status")
 	}
 	if tip.Enabled {
 		if _, err := decodeChainHash(tip.Root); err != nil {
 			return nil, fmt.Errorf("invalid expiry commitment root: %w", err)
 		}
-		if _, err := decodeChainHash(tip.TipHash); err != nil {
+		hash, err := decodeChainHash(tip.TipHash)
+		if err != nil {
 			return nil, fmt.Errorf("invalid expiry commitment tip: %w", err)
+		}
+		if (tip.TipHeight == -1) != (*hash == (chainhash.Hash{})) {
+			return nil, errors.New("inconsistent expiry commitment tip hash")
 		}
 	}
 	return tip, nil

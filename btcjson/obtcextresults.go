@@ -157,3 +157,20 @@ type GetExpiryCommitmentResult struct {
 	// TipHeight+1 (the next block to be mined).
 	ActiveAtNextHeight bool `json:"active_at_next_height"`
 }
+
+// ValidActivation reports whether the two activation flags agree with the
+// indexed height and the configured commitment activation height.
+func (r GetExpiryCommitmentResult) ValidActivation() bool {
+	if r.TipHeight < -1 || r.EnableAtHeight < 0 {
+		return false
+	}
+	if !r.Enabled {
+		return !r.Active && !r.ActiveAtNextHeight
+	}
+	// A server without network parameters reports no activation metadata.
+	if r.EnableAtHeight == 0 && !r.Active && !r.ActiveAtNextHeight {
+		return true
+	}
+	return r.Active == (r.TipHeight >= r.EnableAtHeight) &&
+		r.ActiveAtNextHeight == (int64(r.TipHeight)+1 >= int64(r.EnableAtHeight))
+}
