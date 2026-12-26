@@ -25,7 +25,10 @@ go build -o ./obtc-utxo-export ./cmd/obtc-utxo-export
 
 The command scans `listexpiring` from `0` to `snapshot_height + expiry_window`,
 using the node's configured batch limit unless `--page-size` is set.
-The node must report the requested OBTC network. Each unfiltered page must
+The node must report the requested OBTC network. The exporter checks
+the reported expiry window, when available, and verifies that every
+output expires exactly one network window after its creation height.
+This also applies with `--allow-moving-tip`. Each unfiltered page must
 be ordered by expiry height, transaction ID and numeric output index. A
 continuation must identify the last returned row.
 

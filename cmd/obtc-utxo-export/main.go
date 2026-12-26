@@ -179,7 +179,7 @@ func runWithOutput(cfg *config, out io.Writer) error {
 	var manifest *exportManifest
 	switch cfg.Source {
 	case "rpc":
-		utxoPath, manifest, err = exportOnline(cfg)
+		utxoPath, manifest, err = exportOnline(cfg, chaincfg.GetExpiryParams(params).WindowBlocks)
 	case "btcd-db":
 		utxoPath, manifest, err = exportBTCDDB(cfg, params)
 	default:
@@ -212,7 +212,7 @@ func movedTipError(m *exportManifest) error {
 		m.SnapshotHeight, m.SnapshotHash, m.FinalHeight, m.FinalHash)
 }
 
-func exportOnline(cfg *config) (string, *exportManifest, error) {
+func exportOnline(cfg *config, window uint64) (string, *exportManifest, error) {
 	client, err := rpcClient(cfg)
 	if err != nil {
 		return "", nil, err
@@ -243,6 +243,11 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	if stats.TipHash != "" && stats.TipHash != chainInfo.BestBlockHash {
 		return "", nil, fmt.Errorf("expiry index block %s differs from chain tip %s at height %d",
 			stats.TipHash, chainInfo.BestBlockHash, chainInfo.Blocks)
+	}
+
+	if p := stats.NetworkParams; p != nil && p.WindowBlocks != 0 && p.WindowBlocks != window {
+		return "", nil, fmt.Errorf("RPC expiry window %d differs from %s window %d",
+			p.WindowBlocks, cfg.Network, window)
 	}
 
 	pageSize := cfg.PageSize
@@ -285,7 +290,7 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 		OutputFile:           utxoPath,
 	}
 
-	if err := scanExpiryPages(client, manifest, writer); err != nil {
+	if err := scanExpiryPages(client, manifest, writer, window); err != nil {
 		return "", nil, err
 	}
 
