@@ -407,3 +407,36 @@ func TestExpiryZeroTransition(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryReplacementUndercount(t *testing.T) {
+	for _, replacement := range []uint64{100, 101} {
+		db, idx, done := newStatsTestIndex(t)
+		defer done()
+		a, b := makeOutPoint(1, 0), makeOutPoint(2, 0)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			if err := putTxOutMapping(tx, &a, 100, 10); err != nil {
+				return err
+			}
+			if err := putTxOutMapping(tx, &b, 100, 20); err != nil {
+				return err
+			}
+			return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 1, totalExpiryKeys: 1})
+		}))
+		before := readExpiryRecords(t, db)
+		replace := func(tx database.Tx) error {
+			return putTxOutMapping(tx, &a, replacement, 30)
+		}
+		var damaged database.Error
+		require.ErrorAs(t, db.Update(replace), &damaged)
+		require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+		require.Equal(t, before, readExpiryRecords(t, db))
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: 1})
+		}))
+		require.NoError(t, db.Update(replace))
+		stats, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, 2, stats.TotalUTXOs)
+		require.Equal(t, int(replacement-100)+1, stats.TotalExpiryKeys)
+	}
+}

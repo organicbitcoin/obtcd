@@ -694,9 +694,8 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		if err := reapBucket.Delete(existingReapKey); err != nil {
 			return fmt.Errorf("failed to replace REAP mapping: %w", err)
 		}
-		stats.totalUTXOs--
-		if !expiryPrefixExists(expiryBucket, oldExpiryKey) {
-			stats.totalExpiryKeys--
+		if err := stats.recordRemoval(dbTx, expiryBucket, oldExpiryKey); err != nil {
+			return err
 		}
 	}
 
@@ -737,6 +736,19 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		}
 	}
 
+	return nil
+}
+
+// recordRemoval accounts for deleting all four rows of an output. A
+// replacement must check the zero transition before writing the new rows.
+func (stats *persistedIndexStats) recordRemoval(tx database.Tx, bucket database.Bucket, expiryKey uint64) error {
+	stats.totalUTXOs--
+	if !expiryPrefixExists(bucket, expiryKey) {
+		stats.totalExpiryKeys--
+	}
+	if stats.totalUTXOs == 0 {
+		return checkEmptyMappings(tx)
+	}
 	return nil
 }
 
@@ -863,14 +875,8 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 		return fmt.Errorf("failed to delete REAP strict mapping: %w", err)
 	}
 
-	stats.totalUTXOs--
-	if !expiryPrefixExists(expiryBucket, expiryKey) {
-		stats.totalExpiryKeys--
-	}
-	if stats.totalUTXOs == 0 {
-		if err := checkEmptyMappings(dbTx); err != nil {
-			return err
-		}
+	if err := stats.recordRemoval(dbTx, expiryBucket, expiryKey); err != nil {
+		return err
 	}
 	if err := dbPutIndexStats(dbTx, stats); err != nil {
 		return fmt.Errorf("failed to update index stats: %w", err)
