@@ -361,6 +361,7 @@ class RunnerTests(unittest.TestCase):
         text = (self.root / ".github/workflows/main.yml").read_text()
         job = text.split("  build-matrix:\n", 1)[1]
         self.assertIn("id: setup", job)
+        self.assertIn("    timeout-minutes: 45\n", job.split("    steps:", 1)[0])
         self.assertIn("fail-fast: false", job)
         independent = "if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
         self.assertIn(independent + "        run: |\n          cd cmd/btcctl", job)

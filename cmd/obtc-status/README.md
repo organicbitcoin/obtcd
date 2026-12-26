@@ -42,6 +42,12 @@ DevNet. Missing manifests show planned nodes. Invalid manifests produce
 warnings. A synchronized set requires all nodes to respond on the configured
 network and agree on both height and block hash.
 
+The DevNet block view checks height and latest-block queries against the
+active chain. A query by block hash can also return a detached block.
+When a returned block matches the tip, its reported height must match
+the tip height. The first block after genesis must name the selected
+network's genesis block as its parent.
+
 Use `--testnet-lab --lab-manifest=./testnet-lab.json` for an existing Lab
 manifest. The server reads it again on each request. The declared network
 must match the selected network. Node names must be unique. For a selected
@@ -70,6 +76,11 @@ Substitute an actual manifest name. Omit `node` to use the first entry.
   `blocks_available`, `balance_available` and `expiry_available`. A missing
   height suppresses the sync-lag calculation. Where zero values are omitted
   from JSON, the availability flag distinguishes zero from unavailable.
+- Wallet expiry counts cover up to 100 outputs. If the wallet returns
+  more, the dashboard shows a warning and sets `expiry_truncated` to
+  `true`. An empty `items` array is a valid zero count. Missing items,
+  incomplete warnings or unrecognized expiry categories make the expiry
+  counts unavailable. The wallet height and balance are checked separately.
 - The Lab reads the last `--lab-log-tail-lines` records per source (400 by
   default), including rotated files in modification time order. It reports
   unreadable sources and selected records larger than 1 MiB. An on-demand

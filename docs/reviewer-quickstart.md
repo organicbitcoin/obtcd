@@ -218,6 +218,9 @@ go test -tags=rpctest -count=1 -run '^TestHarness$/^wallet_reorg$' ./integration
 
 The **Build Matrix** runs the default Go tests in all seven modules on
 Linux, macOS and Windows without coverage or race instrumentation.
+Each hosted job has 45 minutes for setup, builds, tests and inventory
+checks. The 20-minute Go timeout applies separately to each test
+binary. A timeout fails that job. The other platforms continue.
 Each host checks its results against its own Go test list. Git Bash
 runs the same module loop on Windows. The validation tools and replay
 audit run on all three hosts. Linux and macOS also require the POSIX
@@ -264,6 +267,38 @@ newer checkpoint. To repeat these cases locally, run
 go test -count=3 -race ./database/ffldb -run '^TestCache(Metadata|BlockWriteRetry|CloseAtCapacity)'
 go test -count=3 -race ./blockchain -run '^Test(UtxoCache(StaleFlush|FlushBase)|UtxoRecoveryTarget)$'
 ```
+
+To check file recovery and the data returned by a restarted node, run
+these tests on an isolated checkout. They use temporary databases and
+local regtest nodes.
+
+```bash
+go test -count=3 -race ./database/ffldb -run '^Test(FlatFileReader(Reopen|Handoff|Capacity)|BlockRegion(BatchSnapshot|IncompleteHeader))$'
+go test -count=3 -race ./blockchain/expiryindex -run '^Test(ExpiringAmountTipRestore|ExpiringScanCompletion)$'
+go test -count=3 -race ./blockchain -run '^Test(RecoveryCheckpointAppears|InitialCheckpointWriteInterrupt|UtxoReplay(ReadRetry|InputInterrupt))$'
+go test -count=3 -race ./blockchain/indexers -run '^TestManager(ColdRetry|OfflineStorageRetry|CreationWriteRetry|InitialTipInterrupt)$'
+go test -count=3 -race . -run '^TestNode(PaidFeeRestart|LogBlockRestart|ConfigFromPath|PeerConfigRetry|RegressionConfigRetry)$'
+```
+
+The file tests restore a complete block file after a short read or a
+record mismatch and retry on the same open database. A separate case
+keeps an old read transaction open across a prune and forces the file
+cache to evict a block that the reader still needs. The batch test
+checks that all requested regions of one block come from the file
+used to verify its header.
+
+The expiry tests remove one half of the stored height and hash pair,
+then request both a continuation and an empty page. Once the pair is
+restored, pagination resumes from the previous expiry key and outpoint.
+The index manager tests interrupt creation and repeat an offline rewind
+after read and write failures.
+
+`TestNodePaidFeeRestart` mines a payment, restarts the node, detaches
+the block and confirms the payment returns to the mempool. It restarts
+again with an empty mempool, reconsiders the block and rebuilds the
+expiry index. At each step it compares the fee estimate and the expected
+chain state. The startup path tests cover launching through `PATH` and
+retrying after correcting a path conflict.
 
 The native jobs require a scheduled stop that fails to flush UTXOs
 and another that fails to save the fee estimator. Both cases restart

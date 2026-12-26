@@ -281,6 +281,8 @@ jobs:
 
   build-matrix:
     name: Build Matrix
+    # Go's per-package timeout does not cover builds and test discovery.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
