@@ -4375,6 +4375,10 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 		TotalUTXOs:      stats.TotalUTXOs,
 		TotalExpiryKeys: stats.TotalExpiryKeys,
 	}
+	if !result.ValidCounts() {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+			"Inconsistent expiry index output and expiry height counts")
+	}
 
 	// Add network parameters if available
 	if s.cfg.ChainParams != nil {

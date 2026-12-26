@@ -347,3 +347,36 @@ func TestListExpiringIndexHeight(t *testing.T) {
 		require.Equal(t, want, retry)
 	}
 }
+
+func TestExpiryRPCStatsRecovery(t *testing.T) {
+	s := newPreviewRPC(t, 3, 1)
+	get := func() (interface{}, error) {
+		return handleGetExpiryIndexStats(s, &btcjson.GetExpiryIndexStatsCmd{}, nil)
+	}
+	before, err := get()
+	require.NoError(t, err)
+	stats := before.(*btcjson.ExpiryIndexStatsResult)
+	require.Positive(t, stats.TotalUTXOs)
+	require.Positive(t, stats.TotalExpiryKeys)
+
+	for _, tc := range []struct {
+		name, key string
+		value     []byte
+	}{
+		{"missing height groups", "stats-total-expiry-keys", make([]byte, 8)},
+		{"too many height groups", "stats-total-expiry-keys", binary.LittleEndian.AppendUint64(nil, uint64(stats.TotalUTXOs)+1)},
+		{"unrepresentable count", "stats-total-utxos", binary.LittleEndian.AppendUint64(nil, math.MaxUint64)},
+		{"partial counter", "stats-total-utxos", []byte{1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := changeExpiryTip(t, s, tc.key, tc.value)
+			got, err := get()
+			restore()
+			requireQueryCode(t, err, btcjson.ErrRPCInternal.Code)
+			require.Nil(t, got)
+			after, err := get()
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+}
