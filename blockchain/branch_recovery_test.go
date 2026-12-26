@@ -614,11 +614,14 @@ func TestBranchStatusWriteFailure(t *testing.T) {
 // tip must account for the entire ancestry and keep other branches usable.
 func TestRestoredBranchSelection(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		root int
+		name    string
+		root    int
+		restart bool
 	}{
-		{"parent", 7},
-		{"ancestor", 2},
+		{"parent", 7, true},
+		{"ancestor", 2, true},
+		{"live parent", 7, false},
+		{"live ancestor", 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chain, p, done := utxoCacheTestChain(t.Name())
@@ -629,19 +632,15 @@ func TestRestoredBranchSelection(t *testing.T) {
 			root := long[tc.root]
 			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
 			require.NoError(t, chain.InvalidateBlock(root.Hash()))
-			require.NoError(t, chain.db.Update(func(tx database.Tx) error {
-				headers := tx.Metadata().Bucket(blockIndexBucketName)
-				for _, block := range long[tc.root+1:] {
-					key := blockIndexKey(block.Hash(), uint32(block.Height()))
-					row := append([]byte(nil), headers.Get(key)...)
-					require.NotZero(t, row[blockHdrSize]&byte(statusInvalidAncestor))
-					row[blockHdrSize] &^= byte(statusInvalidAncestor)
-					if err := headers.Put(key, row); err != nil {
-						return err
-					}
-				}
-				return nil
-			}))
+			// Restore the earlier child flags. Cover both startup and
+			// discovery during live branch selection.
+			for _, block := range long[tc.root+1:] {
+				node := chain.index.LookupNode(block.Hash())
+				require.NotZero(t, chain.index.NodeStatus(node)&statusInvalidAncestor)
+				chain.index.UnsetStatusFlags(node, statusInvalidAncestor)
+				chain.index.SetStatusFlags(node, statusValid)
+			}
+			require.NoError(t, chain.index.flushToDB())
 
 			reload := func() *BlockChain {
 				t.Helper()
@@ -650,7 +649,13 @@ func TestRestoredBranchSelection(t *testing.T) {
 				require.NoError(t, err)
 				return next
 			}
-			chain = reload()
+			if tc.restart {
+				chain = reload()
+				require.Equal(t, *active[11].Hash(), chain.BestSnapshot().Hash)
+				for i, block := range long {
+					assertBranchStatus(t, chain, block, i >= tc.root)
+				}
+			}
 			require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
 			require.Equal(t, *other[7].Hash(), chain.BestSnapshot().Hash)
 			assertBestRecord(t, chain)
