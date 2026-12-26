@@ -21,6 +21,9 @@ func TestScanExpiringAmountsConsistency(t *testing.T) {
 	first := statsTestOutPoint("scan", 0)
 	second := statsTestOutPoint("scan", 1)
 	if err := db.Update(func(tx database.Tx) error {
+		if err := dbPutTipHeightIndexed(tx, 12); err != nil {
+			return err
+		}
 		if err := dbPutAccumulatorTipHash(tx, &tip); err != nil {
 			return err
 		}
@@ -81,6 +84,9 @@ func TestExpiringAmountPageMappings(t *testing.T) {
 			tip := chainhash.Hash{1}
 			first, second := makeOutPoint(1, 0), makeOutPoint(2, 1)
 			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := dbPutTipHeightIndexed(tx, 12); err != nil {
+					return err
+				}
 				if err := dbPutAccumulatorTipHash(tx, &tip); err != nil {
 					return err
 				}

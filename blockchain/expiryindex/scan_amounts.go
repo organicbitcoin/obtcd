@@ -28,9 +28,18 @@ func (idx *ExpiryIndex) ScanExpiringUTXOsWithAmounts(fromKey, toKey uint64,
 	maxResults int, startAfter *wire.OutPoint, tipHash chainhash.Hash) ([]ExpiringAmount, bool, error) {
 
 	check := func(tx database.Tx) error {
-		hash, err := dbGetAccumulatorTipHash(tx)
+		height, err := checkedTipHeight(tx)
 		if err != nil {
 			return err
+		}
+		hash, err := checkedTipHash(tx, height)
+		if err != nil {
+			return err
+		}
+		// During a rebuild a zero hash can coexist with committed
+		// batches. Only serve pages from a published snapshot.
+		if height < 0 {
+			return fmt.Errorf("expiry index tip is not published")
 		}
 		if hash != tipHash {
 			return fmt.Errorf("expiry index tip changed, retry the scan")
