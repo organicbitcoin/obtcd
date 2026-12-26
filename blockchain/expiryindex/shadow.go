@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -99,13 +98,13 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 	}
 	stats.ChainTipHash = tipHash.String()
 
-	if err := resetShadowIndex(db); err != nil {
+	writer := newRebuildWriter(db, nil, true)
+	if err := writer.reset(nil); err != nil {
 		return nil, err
 	}
 
 	mh := NewMuHash()
 	expiryKeys := make(map[uint64]struct{})
-	writer := rebuildWriter{db: db, shadow: true}
 	batch := make([]rebuildBatchEntry, 0, min(batchSize, DefaultBatchSize))
 	flush := func() error {
 		if err := writer.appendBatch(batch, len(expiryKeys)); err != nil {
@@ -220,18 +219,4 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		stats.RatePerSec = float64(stats.SeenUTXOs) / stats.DurationSeconds
 	}
 	return stats, nil
-}
-
-// Check the destination in the same transaction that invalidates
-// the previous tip. A later batch failure must leave the reset marker.
-func resetShadowIndex(db database.DB) error {
-	if err := db.Update(func(tx database.Tx) error {
-		if blockchain.HasChainState(tx) {
-			return fmt.Errorf("refusing to build a shadow index in a node database")
-		}
-		return prepareExpiryReset(tx)
-	}); err != nil {
-		return err
-	}
-	return clearExpiryDataBatches(db, nil, defaultClearBatchSize, true)
 }

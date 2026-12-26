@@ -1616,8 +1616,18 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	log.Infof("ExpiryIndex: Starting fast rebuild from UTXO set")
 
 	snapshot, pinned := idx.chain.(snapshotChainAccessor)
+	amounts, haveAmounts := idx.chain.(amountAwareChainAccessor)
+	if !pinned && !haveAmounts {
+		// Prepare a clean genesis replay without claiming a snapshot
+		// writer. A height-only source cannot populate ordered amounts.
+		if err := clearExpiryIndexBucketsBatched(idx.db, idx.interrupt); err != nil {
+			return rebuildFailure(errRebuildReset, err)
+		}
+		idx.curTipHeight = -1
+		return fmt.Errorf("fast expiry rebuild requires UTXO amounts")
+	}
 
-	writer := rebuildWriter{db: idx.db, interrupt: idx.interrupt}
+	writer := newRebuildWriter(idx.db, idx.interrupt, false)
 	resetToEmpty := func(logPrefix string, cause error) error {
 		log.Warnf("%s: %v", logPrefix, cause)
 		clearErr := writer.discard(errors.Is(cause, ErrRebuildInterrupted))
@@ -1639,7 +1649,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		if tipErr != nil {
 			return rebuildFailure(errRebuildSnapshot, tipErr)
 		}
-		err = resetExpiryIndexForRebuild(idx.db, idx.interrupt, func(tx database.Tx) error {
+		err = writer.reset(func(tx database.Tx) error {
 			if !blockchain.HasChainState(tx) {
 				return nil
 			}
@@ -1649,7 +1659,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			return nil
 		})
 	} else {
-		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+		err = writer.fastClear(defaultClearBatchSize)
 	}
 	if err != nil {
 		if errors.Is(err, errRebuildSnapshot) {
@@ -1720,13 +1730,9 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		if populateErr != nil {
 			populateErr = rebuildFailure(errRebuildSnapshot, populateErr)
 		}
-	} else if amounts, ok := idx.chain.(amountAwareChainAccessor); ok {
+	} else {
 		populateErr = amounts.ForEachUTXOWithAmount(visit)
 		populateErr = scanResult(visitErr, populateErr)
-	} else {
-		// The index has been cleared, so incremental replay can safely
-		// recover the amounts which determine the strict REAP order.
-		return fmt.Errorf("fast expiry rebuild requires UTXO amounts")
 	}
 	if populateErr == nil && idx.interruptRequested() {
 		populateErr = ErrRebuildInterrupted

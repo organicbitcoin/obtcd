@@ -32,7 +32,7 @@ type heightOnlyChain struct{ ChainAccessor }
 
 // Identical MuHash roots do not imply identical amount ordering.
 func TestRebuildHeightOnlySourceNeedsJournals(t *testing.T) {
-	_, idx := snapshotIndex(t)
+	db, idx := snapshotIndex(t)
 	genesis, tip := createTestBlock(t, 0), createTestBlock(t, 1)
 	tip.MsgBlock().Header.PrevBlock = *genesis.Hash()
 	tx := tip.MsgBlock().Transactions[0]
@@ -56,6 +56,7 @@ func TestRebuildHeightOnlySourceNeedsJournals(t *testing.T) {
 	require.EqualValues(t, 800, rows[1].Amount)
 	require.Equal(t, []int32{0, 1}, mock.spendJournalRequests)
 	require.Zero(t, mock.forEachCalls)
+	require.NotContains(t, readExpiryRecords(t, db)[string(bktExpiryMeta)], string(keyRebuildWriter))
 }
 
 func TestRebuildRejectsImpossibleSnapshots(t *testing.T) {

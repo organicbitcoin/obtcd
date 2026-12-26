@@ -53,7 +53,6 @@ func TestExpiryRebuildWriterStop(t *testing.T) {
 		{"batch waiting", 3, 0, 0},
 		{"batch mapping", 3, 1, 0},
 		{"batch counters", 3, 6, 0},
-		{"batch writer", 3, 7, 0},
 		{"publish waiting", 4, 0, 1},
 		{"publish accumulator", 4, 1, 1},
 		{"publish height", 4, 3, 1},
@@ -194,4 +193,38 @@ func TestExpiryRebuildSameSizeRetry(t *testing.T) {
 	require.Equal(t, makeOutPoint(7, 0), candidates[0].OutPoint)
 	require.EqualValues(t, 123, candidates[0].Amount)
 	require.NotContains(t, readExpiryRecords(t, db)[string(bktExpiryMeta)], string(keyRebuildWriter))
+}
+
+// An explicit reset between clearing and the first batch supersedes even
+// a scan that has not written any rows yet.
+func TestExpiryRebuildResetBeforeFirstBatch(t *testing.T) {
+	for _, path := range []string{"fast", "shadow"} {
+		t.Run(path, func(t *testing.T) {
+			db, idx := snapshotIndex(t)
+			var reset map[string]map[string]string
+			store := &rebuildStepDB{DB: db, at: 3, before: func() {
+				require.NoError(t, ReindexExpiryIndex(db))
+				reset = readExpiryRecords(t, db)
+			}}
+			source := oneRowSnapshot(t)
+			if path == "fast" {
+				idx.db = store
+				idx.SetChainAccessor(source)
+				require.Error(t, idx.Init())
+				require.Empty(t, source.spendJournalRequests)
+			} else {
+				_, err := BuildShadowIndexFromUTXO(store, idx.params, func(add func(ShadowUTXO) error) error {
+					return add(ShadowUTXO{OutPoint: makeOutPoint(7, 0), CreateHeight: 2, Amount: 123})
+				}, ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: source.blocks[5].Hash()})
+				require.Error(t, err)
+			}
+			require.NotNil(t, reset)
+			require.Equal(t, reset, readExpiryRecords(t, db))
+			retry, err := NewExpiryIndex(db, idx.params)
+			require.NoError(t, err)
+			retry.SetChainAccessor(source)
+			require.NoError(t, retry.Init())
+			require.NoError(t, retry.CheckReapParent(*source.blocks[5].Hash(), 5))
+		})
+	}
 }

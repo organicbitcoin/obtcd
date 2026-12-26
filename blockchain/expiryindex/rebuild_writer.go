@@ -37,9 +37,25 @@ type rebuildWriter struct {
 	committed persistedIndexStats
 }
 
-func (w *rebuildWriter) check(tx database.Tx) error {
+// Claim the empty destination in the last clear transaction so even the
+// first batch and an empty source have to match this scan's reset.
+func newRebuildWriter(db database.DB, interrupt <-chan struct{}, shadow bool) *rebuildWriter {
+	return &rebuildWriter{
+		db: db, interrupt: interrupt, shadow: shadow,
+		id: encodeStatsCounter(rebuildSequence.Add(1)),
+	}
+}
+
+func (w *rebuildWriter) checkDestination(tx database.Tx) error {
 	if w.shadow && blockchain.HasChainState(tx) {
 		return fmt.Errorf("refusing to build a shadow index in a node database")
+	}
+	return nil
+}
+
+func (w *rebuildWriter) check(tx database.Tx) error {
+	if err := w.checkDestination(tx); err != nil {
+		return err
 	}
 	version, err := checkedIndexVersion(tx)
 	if err != nil {
@@ -92,10 +108,6 @@ func (w *rebuildWriter) appendBatch(batch []rebuildBatchEntry, keys int) error {
 		totalUTXOs:      w.committed.totalUTXOs + uint64(len(batch)),
 		totalExpiryKeys: uint64(keys),
 	}
-	id := w.id
-	if id == nil {
-		id = encodeStatsCounter(rebuildSequence.Add(1))
-	}
 	if err := w.update(func(tx database.Tx) error {
 		for _, entry := range batch {
 			if isInterruptRequested(w.interrupt) {
@@ -105,17 +117,11 @@ func (w *rebuildWriter) appendBatch(batch []rebuildBatchEntry, keys int) error {
 				return fmt.Errorf("failed to add UTXO %v: %w", entry.outpoint, err)
 			}
 		}
-		if err := dbPutIndexStats(tx, next); err != nil {
-			return err
-		}
-		if w.id == nil {
-			return dbPutIndexMeta(tx, keyRebuildWriter, id)
-		}
-		return nil
+		return dbPutIndexStats(tx, next)
 	}); err != nil {
 		return err
 	}
-	w.committed, w.id = next, id
+	w.committed = next
 	return nil
 }
 
@@ -134,7 +140,8 @@ func (w *rebuildWriter) publish(write func(database.Tx) error) error {
 // at height -1 instead of delaying shutdown for another full clear.
 func (w *rebuildWriter) discard(interrupted bool) error {
 	if w.shadow {
-		return resetExpiryIndexForRebuild(w.db, nil, w.check)
+		cleanup := rebuildWriter{db: w.db, shadow: true}
+		return cleanup.reset(w.check)
 	}
 	if err := w.db.Update(func(tx database.Tx) error {
 		if err := w.check(tx); err != nil {
