@@ -312,3 +312,50 @@ func TestHarnessSetupBounds(t *testing.T) {
 	h.ConnectionRetryTimeout = 0
 	require.NoError(t, h.checkRetrySchedule())
 }
+
+func TestHarnessRegistryWhileDraining(t *testing.T) {
+	for _, name := range []string{"single", "all"} {
+		t.Run(name, func(t *testing.T) {
+			h := newStartupHarness(t)
+			h.wallet.Start()
+			// Hold an accepted update so the teardown is known to be
+			// waiting for the syncer, just as it could wait for a callback.
+			h.wallet.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					h.wallet.Unlock()
+				}
+			}()
+			h.wallet.IngestBlock(1, nil, nil)
+			done := make(chan error, 1)
+			stop := h.TearDown
+			if name == "all" {
+				stop = TearDownAll
+			}
+			go func() { done <- stop() }()
+			require.Eventually(t, func() bool {
+				h.wallet.chainMtx.Lock()
+				defer h.wallet.chainMtx.Unlock()
+				return h.wallet.chainStopped
+			}, 5*time.Second, time.Millisecond)
+			active := make(chan []*Harness, 1)
+			go func() { active <- ActiveHarnesses() }()
+			select {
+			case list := <-active:
+				require.Contains(t, list, h)
+			case <-time.After(2 * time.Second):
+				t.Fatal("registry blocked by an unfinished shutdown")
+			}
+			again := make(chan error, 1)
+			go func() { again <- h.TearDown() }()
+			h.wallet.Unlock()
+			locked = false
+			require.NoError(t, <-done)
+			require.NoError(t, <-again)
+			require.NotContains(t, ActiveHarnesses(), h)
+			require.NoDirExists(t, h.testNodeDir)
+			require.EqualValues(t, 1, h.wallet.SyncedHeight())
+		})
+	}
+}

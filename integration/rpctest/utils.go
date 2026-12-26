@@ -198,14 +198,11 @@ func (h *Harness) waitForWallet(timeout time.Duration) error {
 	return nil
 }
 
-// TearDownAll tears down all active test harnesses.
+// TearDownAll tears down the harnesses active at the time of the call.
 func TearDownAll() error {
-	harnessStateMtx.Lock()
-	defer harnessStateMtx.Unlock()
-
 	var failures []error
-	for _, harness := range testInstances {
-		if err := harness.tearDown(); err != nil {
+	for _, harness := range ActiveHarnesses() {
+		if err := harness.TearDown(); err != nil {
 			failures = append(failures, err)
 		}
 	}

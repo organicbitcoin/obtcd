@@ -59,7 +59,7 @@ var (
 	// etc.
 	testInstances = make(map[string]*Harness)
 
-	// Used to protest concurrent access to above declared variables.
+	// Protects the registry and shared test executable.
 	harnessStateMtx sync.RWMutex
 
 	// ListenAddressGenerator is a function that is used to generate two
@@ -118,6 +118,7 @@ type Harness struct {
 	testNodeDir string
 	nodeNum     int
 
+	lifecycle sync.Mutex
 	sync.Mutex
 }
 
@@ -265,6 +266,12 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	return h, nil
 }
 
+func (h *Harness) registered() bool {
+	harnessStateMtx.RLock()
+	defer harnessStateMtx.RUnlock()
+	return testInstances[h.testNodeDir] == h
+}
+
 // SetUp initializes the rpc test state. Initialization includes: starting up a
 // simnet node, creating a websockets client and connecting to the started
 // node, and finally: optionally generating and submitting a testchain with a
@@ -272,13 +279,11 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 // releases the harness and its temporary directory. Calling TearDown again
 // is safe.
 //
-// NOTE: This method and TearDown should always be called from the same
-// goroutine as they are not concurrent safe.
+// SetUp and TearDown are serialized per harness.
 func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err error) {
-	harnessStateMtx.RLock()
-	active := testInstances[h.testNodeDir] == h
-	harnessStateMtx.RUnlock()
-	if !active {
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if !h.registered() {
 		return fmt.Errorf("harness already torn down")
 	}
 	if h.node.cmd.Process != nil {
@@ -286,7 +291,7 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 	}
 	defer func() {
 		if err != nil {
-			if cleanupErr := h.TearDown(); cleanupErr != nil {
+			if cleanupErr := h.tearDown(); cleanupErr != nil {
 				err = errors.Join(err, cleanupErr)
 			}
 		}
@@ -343,9 +348,10 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 // tearDown stops the running rpc test instance.  All created processes are
 // killed, and temporary directories removed.
 //
-// This function MUST be called with the harness state mutex held (for writes).
+// The caller holds h.lifecycle. Never hold the registry lock while
+// waiting for a client callback, wallet update, or child process to finish.
 func (h *Harness) tearDown() error {
-	if testInstances[h.testNodeDir] != h {
+	if !h.registered() {
 		return nil
 	}
 	if h.Client != nil {
@@ -369,6 +375,8 @@ func (h *Harness) tearDown() error {
 		return errors.Join(stopErr, err)
 	}
 
+	harnessStateMtx.Lock()
+	defer harnessStateMtx.Unlock()
 	delete(testInstances, h.testNodeDir)
 	return errors.Join(stopErr, removeUnusedExecutable())
 }
@@ -376,11 +384,10 @@ func (h *Harness) tearDown() error {
 // TearDown stops the running rpc test instance. All created processes are
 // killed, and temporary directories removed.
 //
-// NOTE: This method and SetUp should always be called from the same goroutine
-// as they are not concurrent safe.
+// Concurrent callers wait for an in-progress setup or teardown to finish.
 func (h *Harness) TearDown() error {
-	harnessStateMtx.Lock()
-	defer harnessStateMtx.Unlock()
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
 
 	return h.tearDown()
 }
