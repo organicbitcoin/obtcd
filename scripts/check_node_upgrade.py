@@ -207,31 +207,48 @@ def check(stage, height, *nodes, expected=None):
     return expected
 
 
-def check_monitor(root, options, fresh, rebuilt):
+def check_monitor(root, options, first, second, height):
     """Use two running candidate processes to check the operator data format."""
     from phase6.check_observation import check_sample
 
-    run_id = "regtest-sample"
+    run_id = f"regtest-{height}"
     commit = options.monitor_commit
     monitor = Path(__file__).resolve().parent / "phase6" / "monitor_mainnet72h_sync.sh"
     # Keep host configuration and operator output destinations out of the lab.
-    env = dict(fresh.env, BTCCTL_CONFIG="", S3_URI="")
+    env = dict(first.env, BTCCTL_CONFIG="", S3_URI="")
     subprocess.run([
         "bash", monitor, "--strict", "--network=obtcregtest",
         "--btcctl", options.new_ctl, "--notls", f"--rpcuser={root.name}",
         "--rpcpass=regtest", "--outdir", root, "--run-id", run_id,
-        f"--node=fresh|{fresh.rpc}|validator|{commit}",
-        f"--node=rebuilt|{rebuilt.rpc}|validator|{commit}",
+        f"--node={first.home.name}|{first.rpc}|validator|{commit}",
+        f"--node={second.home.name}|{second.rpc}|validator|{commit}",
     ], env=env, cwd=root, text=True, capture_output=True, check=True, timeout=options.timeout)
     sample, = (root / run_id / "automation").iterdir()
     _, state, _ = check_sample(sample, run_id, "obtcregtest", commit)
-    height = state.height
-    if height != options.height:
-        raise RuntimeError(f"monitor captured height {height}, expected {options.height}")
+    if state.height != height or state.tip != first.call("getblockhash", height):
+        raise RuntimeError(f"monitor did not capture the expected block at {height}")
     print(f"Verified one two-node regtest sample at height {height}.", flush=True)
 
 
+def check_activation(root, options):
+    """Sample inactive, active-next and active RPC responses before expiry."""
+    root.mkdir()
+    with running(root / "observer", options, "new", listen=True) as source, \
+            running(root / "fresh", options, "new") as peer:
+        peer.join(source)
+        previous = 0
+        # The regtest commitment activates at 110. No output expires until 145.
+        for height in (108, 109, 110):
+            source.mine(height - previous)
+            peer.wait("getblockcount", height)
+            check_monitor(root, options, source, peer, height)
+            previous = height
+
+
 def exercise(root, options):
+    if options.monitor_commit:
+        check_activation(root / "activation", options)
+
     target = root / "target"
     backup = root / "backup"
     restored = root / "restored"
@@ -261,7 +278,7 @@ def exercise(root, options):
                 check("Rebuilt expiry index", options.height, rebuilt, expected=last)
                 if options.monitor_commit:
                     rebuilt.join(observer)
-                    check_monitor(root, options, fresh, rebuilt)
+                    check_monitor(root, options, fresh, rebuilt, options.height)
 
             # Never open upgraded data with the old binary. Verify the backup
             # before connecting so a fresh download cannot hide a bad restore.
@@ -281,7 +298,7 @@ def main():
             parser.add_argument(f"--{version}-{program}", type=executable, required=True)
     parser.add_argument("--height", type=int, default=3 * WINDOW,
                         help="height for cold sync and index rebuild (default: 432)")
-    parser.add_argument("--monitor-commit", help="collect a two-node sample tagged with this candidate commit")
+    parser.add_argument("--monitor-commit", help="collect two-node samples tagged with this candidate commit")
     parser.add_argument("--timeout", type=int, default=120,
                         help="seconds per RPC, shutdown or synchronization wait")
     options = parser.parse_args()

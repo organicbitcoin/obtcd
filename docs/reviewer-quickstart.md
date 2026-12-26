@@ -234,6 +234,11 @@ monitoring scripts. For a shallow clone, fetch the
 the current checkout with their respective packagers. It runs the
 resulting node and CLI binaries on loopback with temporary data.
 
+Two current nodes first exercise the monitor at heights 108, 109 and
+110 on an isolated chain. These samples cover the transitions when
+the commitment is inactive, active for the next block and active for
+the current block. The upgrade test starts with separate data.
+
 The old node saves a database at height 144. The new node must recover
 that height offline, process the first expiring coinbase at 145 and
 stay in agreement with the old observer. At 2,016 a new node syncs from
@@ -241,7 +246,7 @@ scratch. Another rebuilds the expiry index. The test compares their
 monitor samples, restores the old binary with its matching height-144
 backup, lets it catch up and verifies one further block. Use
 `OBTC_UPGRADE_HEIGHT=432 make check-release-upgrade` for a shorter check.
-The height setting must exceed 288. This local sample does not count
+The height setting must exceed 288. These local samples do not count
 towards a public observation window.
 
 To exercise a branch switch across the earlier commitment activation,
