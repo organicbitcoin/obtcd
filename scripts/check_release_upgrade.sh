@@ -39,4 +39,4 @@ new="$scratch/build/candidate-${head:0:12}-$GOOS-$GOARCH"
 python3 scripts/check_node_upgrade.py \
     --old-node "$old/btcd-$GOOS-$GOARCH" --old-ctl "$old/btcctl-$GOOS-$GOARCH" \
     --new-node "$new/btcd-$GOOS-$GOARCH" --new-ctl "$new/btcctl-$GOOS-$GOARCH" \
-    --height "${OBTC_UPGRADE_HEIGHT:-2016}"
+    --monitor-commit "$head" --height "${OBTC_UPGRADE_HEIGHT:-2016}"

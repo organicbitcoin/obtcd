@@ -207,6 +207,29 @@ def check(stage, height, *nodes, expected=None):
     return expected
 
 
+def check_monitor(root, options, fresh, rebuilt):
+    """Use two running candidate processes to check the operator data format."""
+    from phase6.check_observation import check_sample
+
+    run_id = "regtest-sample"
+    commit = options.monitor_commit
+    monitor = Path(__file__).resolve().parent / "phase6" / "monitor_mainnet72h_sync.sh"
+    # Keep host configuration and operator output destinations out of the lab.
+    env = dict(fresh.env, BTCCTL_CONFIG="", S3_URI="")
+    subprocess.run([
+        "bash", monitor, "--strict", "--network=obtcregtest",
+        "--btcctl", options.new_ctl, "--notls", f"--rpcuser={root.name}",
+        "--rpcpass=regtest", "--outdir", root, "--run-id", run_id,
+        f"--node=fresh|{fresh.rpc}|validator|{commit}",
+        f"--node=rebuilt|{rebuilt.rpc}|validator|{commit}",
+    ], env=env, cwd=root, text=True, capture_output=True, check=True, timeout=options.timeout)
+    sample, = (root / run_id / "automation").iterdir()
+    _, height, _ = check_sample(sample, run_id, "obtcregtest", commit)
+    if height != options.height:
+        raise RuntimeError(f"monitor captured height {height}, expected {options.height}")
+    print(f"Verified one two-node regtest sample at height {height}.", flush=True)
+
+
 def exercise(root, options):
     target = root / "target"
     backup = root / "backup"
@@ -235,6 +258,9 @@ def exercise(root, options):
             check("Cold sync", options.height, fresh, expected=last)
             with running(target, options, "new", height=options.height, reindex=True) as rebuilt:
                 check("Rebuilt expiry index", options.height, rebuilt, expected=last)
+                if options.monitor_commit:
+                    rebuilt.join(observer)
+                    check_monitor(root, options, fresh, rebuilt)
 
             # Never open upgraded data with the old binary. Verify the backup
             # before connecting so a fresh download cannot hide a bad restore.
@@ -254,6 +280,7 @@ def main():
             parser.add_argument(f"--{version}-{program}", type=executable, required=True)
     parser.add_argument("--height", type=int, default=3 * WINDOW,
                         help="height for cold sync and index rebuild (default: 432)")
+    parser.add_argument("--monitor-commit", help="collect a two-node sample tagged with this candidate commit")
     parser.add_argument("--timeout", type=int, default=120,
                         help="seconds per RPC, shutdown or synchronization wait")
     options = parser.parse_args()
@@ -265,7 +292,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="obtc-upgrade-") as directory:
             exercise(Path(directory), options)
     except subprocess.CalledProcessError as error:
-        sys.exit(f"btcctl failed: {error.stderr.strip()}")
+        sys.exit(f"{error.cmd[0]} failed: {error.stderr.strip()}")
     except subprocess.TimeoutExpired as error:
         sys.exit(f"Timed out after {error.timeout} seconds waiting for {error.cmd[0]}")
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
