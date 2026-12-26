@@ -72,11 +72,7 @@ func (w *rebuildWriter) check(tx database.Tx) error {
 	if !found || stats != w.committed {
 		return fmt.Errorf("expiry rebuild counters changed during scan")
 	}
-	if stats.totalUTXOs == 0 {
-		return checkEmptyMappings(tx)
-	}
-	_, err = readIndexMappings(tx)
-	return err
+	return checkMappingPresence(tx, stats, true)
 }
 
 func (w *rebuildWriter) update(write func(database.Tx) error) error {

@@ -228,3 +228,36 @@ func TestExpiryRebuildResetBeforeFirstBatch(t *testing.T) {
 		})
 	}
 }
+
+// Even when the counters survive, losing a mapping between the last
+// batch and publication must leave the tip unpublished.
+func TestExpiryRebuildIncompleteMappings(t *testing.T) {
+	for _, name := range expiryDataBuckets {
+		t.Run(string(name), func(t *testing.T) {
+			db, idx := snapshotIndex(t)
+			source := oneRowSnapshot(t)
+			idx.SetChainAccessor(source)
+			var before map[string]map[string]string
+			idx.db = &rebuildStepDB{DB: db, at: 4, before: func() {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					c := tx.Metadata().Bucket(name).Cursor()
+					if !c.First() {
+						return errors.New("batch was not written")
+					}
+					return c.Delete()
+				}))
+				before = readExpiryRecords(t, db)
+			}}
+			require.ErrorContains(t, idx.Init(), "inconsistent expiry index bucket")
+			require.NotNil(t, before)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.Empty(t, source.spendJournalRequests)
+			require.False(t, idx.initialized)
+			require.NoError(t, idx.Init())
+			require.NoError(t, idx.CheckReapParent(*source.blocks[5].Hash(), 5))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 1, stats.TotalUTXOs)
+		})
+	}
+}

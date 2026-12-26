@@ -26,9 +26,13 @@ func checkPublishedState(tx database.Tx) error {
 	if err != nil {
 		return err
 	}
+	return checkMappingPresence(tx, stats, found)
+}
 
-	// All four mappings have one row per indexed output. Check only for
-	// emptiness here. AuditStats performs the full consistency scan.
+// All four mappings have one row per indexed output. A single seek per
+// bucket checks their emptiness at startup and between rebuild batches.
+// AuditStats performs the full consistency scan.
+func checkMappingPresence(tx database.Tx, stats persistedIndexStats, found bool) error {
 	nonempty := stats.totalUTXOs != 0
 	if nonempty && stats.totalExpiryKeys == 0 {
 		return database.Error{ErrorCode: database.ErrCorruption,
