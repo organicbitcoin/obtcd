@@ -151,8 +151,10 @@ The simulator fixture extends its chain with a coinbase-only block and checks
 that a missing transaction list leaves the previous snapshot unchanged. The
 `TestOBTCExpiryBranchSync` test compares a newly synchronized
 node with the two nodes that mined competing branches across the first
-REAP transaction. It checks every indexed output and the next REAP plan
-before and after the next block.
+REAP transaction. At height 146 the separate nodes report equal counts
+but different block hashes. After synchronization the test compares
+the indexed hashes, every live output and the next REAP plan, then
+repeats those checks after one more block.
 
 This focused check uses a single isolated node for expiry pagination.
 

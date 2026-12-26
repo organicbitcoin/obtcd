@@ -110,7 +110,8 @@ class ModuleCommands(unittest.TestCase):
                     "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
                     "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
                     "TestOBTCListExpiringOrderingAndCursorContract")
-    tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
+    tagged_subtests = ("TestOBTCExpiryBranchSync/same_height",
+                       "TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
                        "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 
     def setUp(self):
@@ -257,7 +258,7 @@ fi
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("Missing required tests " + missing, result.stdout)
 
-    def test_tagged_snapshot_requires_both_outcomes(self):
+    def test_tagged_runner_requires_each_subtest(self):
         cases = self.tagged_subtests
         for i, missing in enumerate(cases):
             with self.subTest(missing=missing):
