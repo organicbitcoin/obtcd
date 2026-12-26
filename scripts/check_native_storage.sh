@@ -21,6 +21,8 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestRecoveryCheckpointAppears --require TestInitialCheckpointWriteInterrupt/waiting_for_writer \
         --require TestDiagnosticGenesisOutput --require TestDiagnosticReplyCancellation --require TestDevnetBlockTipHeight \
         --require TestDevnetBlockGenesisBoundary/raw/history --require TestLabWalletExpiryRows --require TestLabWalletExpiryWindow \
+        --require TestNodeConfigFromPath --require TestFlatFileReaderHandoff/prune=true --require TestFlatFileReaderCapacity \
+        --require TestFlatFileReaderReopen/different_block --require TestFlatFileReaderReopen/region --require TestBlockRegionBatchSnapshot \
         --require TestNodeExplicitDefaultPath --require TestConfigFileReadFailure/file_as_parent \
         --require TestManagerColdRetry --require TestManagerOfflineStorageRetry --require TestManagerInitialTipInterrupt \
         --require TestManagerCreationWriteRetry --require TestManagerShutdownBeforeCreation --require TestManagerRequiresTipBeforeChangingRows \

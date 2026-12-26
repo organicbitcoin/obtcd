@@ -288,6 +288,8 @@ class RunnerTests(unittest.TestCase):
                          "TestRecoveryCheckpointAppears", "TestInitialCheckpointWriteInterrupt/waiting_for_writer",
                          "TestDiagnosticGenesisOutput", "TestDiagnosticReplyCancellation", "TestDevnetBlockTipHeight",
                          "TestDevnetBlockGenesisBoundary/raw/history", "TestLabWalletExpiryRows", "TestLabWalletExpiryWindow",
+                         "TestNodeConfigFromPath", "TestFlatFileReaderHandoff/prune=true", "TestFlatFileReaderCapacity",
+                         "TestFlatFileReaderReopen/different_block", "TestFlatFileReaderReopen/region", "TestBlockRegionBatchSnapshot",
                          "TestNodeExplicitDefaultPath", "TestConfigFileReadFailure/file_as_parent",
                          "TestManagerColdRetry", "TestManagerOfflineStorageRetry", "TestManagerInitialTipInterrupt",
                          "TestManagerCreationWriteRetry", "TestManagerShutdownBeforeCreation", "TestManagerRequiresTipBeforeChangingRows",
@@ -309,6 +311,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(calls.splitlines().count("go test -mod=readonly -json -count=1 -timeout=20m ./..."), 7)
         self.assertIn("python -u scripts/ci_go_test.py --check-modules default --require ", calls)
         self.assertIn("--require TestActionWaitForInheritedPipe", calls)
+        self.assertIn("--require TestNodeConfigFromPath", calls)
+        self.assertIn("--require TestFlatFileReaderReopen/different_block", calls)
+        self.assertIn("--require TestBlockRegionBatchSnapshot", calls)
         self.assertIn("--require TestRetryReplace", calls)
         self.assertIn("--require TestUtxoReplayInputInterrupt", calls)
         self.assertIn("--require TestPoolSizeConcurrentSnapshot", calls)
