@@ -389,3 +389,30 @@ func TestExpiryResumeMarkerChanged(t *testing.T) {
 		})
 	}
 }
+
+func TestReindexExpiryStopDuringSourceCheck(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	before := readExpiryRecords(t, db)
+	unavailable := errors.New("checkpoint snapshot unavailable")
+	for _, readErr := range []error{nil, unavailable} {
+		stop := make(chan struct{})
+		err := resetExpiryIndexForRebuild(db, stop, func(tx database.Tx) error {
+			require.NoError(t, checkPublishedState(tx))
+			close(stop)
+			return readErr
+		})
+		if readErr != nil {
+			require.ErrorIs(t, err, unavailable)
+		} else {
+			require.ErrorIs(t, err, ErrRebuildInterrupted)
+		}
+		require.Equal(t, before, readExpiryRecords(t, db))
+		stats, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, 3, stats.TotalUTXOs)
+	}
+	require.NoError(t, ReindexExpiryIndex(db))
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Zero(t, stats.TotalUTXOs)
+}

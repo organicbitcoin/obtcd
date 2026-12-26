@@ -303,7 +303,18 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}, check
 				return err
 			}
 		}
-		return prepareExpiryReset(tx)
+		// Reading the checkpoint can take time on a large block. A
+		// shutdown during that read must leave the published index usable.
+		if isInterruptRequested(interrupt) {
+			return ErrRebuildInterrupted
+		}
+		if err := prepareExpiryReset(tx); err != nil {
+			return err
+		}
+		if isInterruptRequested(interrupt) {
+			return ErrRebuildInterrupted
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
