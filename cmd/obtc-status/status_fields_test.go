@@ -244,3 +244,37 @@ func TestStatusOptionalFeatureFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusPeerCounts(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	outbound := map[string]bool{"inbound": false, "syncnode": false}
+	inbound := map[string]bool{"inbound": true, "syncnode": true}
+	for _, tc := range []struct {
+		name string
+		row  any
+	}{
+		{"null", nil},
+		{"missing inbound", map[string]bool{"syncnode": true}},
+		{"missing syncnode", map[string]bool{"inbound": true}},
+		{"null inbound", map[string]any{"syncnode": false, "inbound": nil}},
+		{"null syncnode", map[string]any{"syncnode": nil, "inbound": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := statusFixture(hash)
+			c := &statusCollector{rpc: f}
+			f.results["getpeerinfo"] = []any{outbound, tc.row, inbound}
+			if got, err := c.Snapshot(context.Background()); err == nil || got != nil {
+				t.Fatal("incomplete peer contributed to health metrics")
+			}
+			f.results["getpeerinfo"] = []any{outbound, inbound}
+			got, err := c.Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := got.Peers
+			if p.Count != 2 || p.Inbound != 1 || p.Outbound != 1 || p.SyncPeer != 1 {
+				t.Fatalf("unexpected peer counts after retry: %+v", p)
+			}
+		})
+	}
+}

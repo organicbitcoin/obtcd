@@ -318,7 +318,10 @@ func (c *statusCollector) Snapshot(ctx context.Context) (*statusSnapshot, error)
 
 func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusChainInfo) (*statusSnapshot, error) {
 	var (
-		peerInfo    []btcjson.GetPeerInfoResult
+		peerInfo []struct {
+			Inbound  *bool `json:"inbound"`
+			SyncNode *bool `json:"syncnode"`
+		}
 		mempoolInfo = btcjson.GetMempoolInfoResult{Size: -1, Bytes: -1}
 		chainTips   rpcresult.ChainTips
 	)
@@ -385,14 +388,17 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 		},
 	}
 
-	for _, peer := range peerInfo {
+	for i, peer := range peerInfo {
+		if peer.Inbound == nil || peer.SyncNode == nil {
+			return nil, fmt.Errorf("incomplete peer counters at index %d", i)
+		}
 		snapshot.Peers.Count++
-		if peer.Inbound {
+		if *peer.Inbound {
 			snapshot.Peers.Inbound++
 		} else {
 			snapshot.Peers.Outbound++
 		}
-		if peer.SyncNode {
+		if *peer.SyncNode {
 			snapshot.Peers.SyncPeer++
 		}
 	}
