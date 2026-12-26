@@ -388,9 +388,6 @@ func (s *simulator) mineBlocks(num uint32) ([]*chainhash.Hash, error) {
 		return nil, err
 	}
 
-	if uint64(len(hashes)) != uint64(num) {
-		return nil, fmt.Errorf("generate returned %d block hashes, expected %d", len(hashes), num)
-	}
 	s.wallet.clearPending()
 	return hashes, nil
 }

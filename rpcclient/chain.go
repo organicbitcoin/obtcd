@@ -43,16 +43,32 @@ func receiveHash(future chan *Response) (*chainhash.Hash, error) {
 }
 
 func receiveHashes(future chan *Response, method string) ([]*chainhash.Hash, error) {
-	ids, err := receiveJSON[[]string](future)
+	reply, err := receiveResponse(future)
 	if err != nil {
 		return nil, err
 	}
+	ids, err := decodeJSON[[]string](reply.result)
+	if err != nil {
+		return nil, err
+	}
+	// Only generatetoaddress allows a partial result when it exhausts
+	// the configured attempt limit.
+	if count := reply.requestedCount; count != nil {
+		if int64(len(ids)) > *count || (method == "generate" && int64(len(ids)) != *count) {
+			return nil, fmt.Errorf("%s returned %d block hashes, expected %d", method, len(ids), *count)
+		}
+	}
 	hashes := make([]*chainhash.Hash, len(ids))
+	seen := make(map[chainhash.Hash]struct{}, len(ids))
 	for i, id := range ids {
 		hashes[i], err = decodeChainHash(id)
 		if err != nil {
 			return nil, fmt.Errorf("%s entry %d: %w", method, i, err)
 		}
+		if _, ok := seen[*hashes[i]]; ok {
+			return nil, fmt.Errorf("%s duplicate entry %d", method, i)
+		}
+		seen[*hashes[i]] = struct{}{}
 	}
 	return hashes, nil
 }

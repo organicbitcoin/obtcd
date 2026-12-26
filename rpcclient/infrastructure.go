@@ -332,10 +332,11 @@ type Response struct {
 // Keep the values needed for typed decoding independent of transport and
 // reply order. Raw requests continue to receive the original JSON.
 type replyContext struct {
-	requestedHash string
-	selection     []string // Ordered block hashes or explicitly requested statistics.
-	singleHeader  bool
-	proposal      bool
+	requestedHash  string
+	requestedCount *int64
+	selection      []string // Ordered block hashes or explicitly requested statistics.
+	singleHeader   bool
+	proposal       bool
 }
 
 func (r *jsonRequest) deliver(response *Response) {
@@ -705,6 +706,12 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		responseChan:   make(chan *Response, 1),
 	}
 	switch query := cmd.(type) {
+	case *btcjson.GenerateCmd:
+		n := int64(query.NumBlocks)
+		req.requestedCount = &n
+	case *btcjson.GenerateToAddressCmd:
+		n := query.NumBlocks
+		req.requestedCount = &n
 	case *btcjson.RescanBlocksCmd:
 		// A non-nil empty slice denotes an explicitly empty scan.
 		req.selection = append([]string{}, query.BlockHashes...)
