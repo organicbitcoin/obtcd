@@ -118,3 +118,35 @@ func TestCacheMetadataClosed(t *testing.T) {
 	require.ErrorIs(t, err, leveldb.ErrClosed)
 	require.Equal(t, 1, pending.Len())
 }
+
+func TestCacheMetadataInitializationRetry(t *testing.T) {
+	store := &metadataSpace{Storage: storage.NewMemStorage()}
+	defer store.Close()
+	ldb, err := leveldb.Open(store, nil)
+	require.NoError(t, err)
+	defer ldb.Close()
+	rows := []struct{ key, data []byte }{
+		{bucketizedKey(metadataBucketID, writeLocKeyName), serializeWriteRow(0, 0)},
+		{blockIdxBucketKey, blockIdxBucketID[:]},
+		{curBucketIDKeyName, blockIdxBucketID[:]},
+	}
+
+	store.full.Store(true)
+	err = initDB(ldb)
+	require.ErrorIs(t, err, syscall.ENOSPC)
+	require.True(t, database.IsStorageUnavailable(err))
+	for _, row := range rows {
+		_, err := ldb.Get(row.key, nil)
+		require.ErrorIs(t, err, leveldb.ErrNotFound)
+	}
+
+	// Reuse the writer to make sure the failed commit released it.
+	store.full.Store(false)
+	require.NoError(t, initDB(ldb))
+	require.Positive(t, store.tables.Load())
+	for _, row := range rows {
+		got, err := ldb.Get(row.key, nil)
+		require.NoError(t, err)
+		require.Equal(t, row.data, got)
+	}
+}
