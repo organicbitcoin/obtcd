@@ -91,6 +91,15 @@ func checkHistoryRetry(t *testing.T, db database.DB, chain *blockchain.BlockChai
 // Index creation is one transaction. If shutdown arrives as a tip is
 // written, do not start another index or commit an unfinished set.
 func TestManagerInitialTipInterrupt(t *testing.T) {
+	checkInitialTipAbort(t, nil)
+}
+
+func TestManagerCreationWriteRetry(t *testing.T) {
+	checkInitialTipAbort(t, errors.New("initial tip write failed"))
+}
+
+func checkInitialTipAbort(t *testing.T, writeErr error) {
+	t.Helper()
 	for _, at := range []int{1, 2} {
 		t.Run(fmt.Sprint(at), func(t *testing.T) {
 			db, chain := indexResumeChain(t, 1)
@@ -108,6 +117,9 @@ func TestManagerInitialTipInterrupt(t *testing.T) {
 					if bucket == string(indexTipsBucketName) {
 						writes++
 						if writes == at {
+							if writeErr != nil {
+								return writeErr
+							}
 							close(stop)
 						}
 					}
@@ -115,7 +127,11 @@ func TestManagerInitialTipInterrupt(t *testing.T) {
 				}}
 				return manager.maybeCreateIndexes(indexTx, stop)
 			})
-			require.ErrorIs(t, err, errInterruptRequested)
+			if writeErr != nil {
+				require.ErrorIs(t, err, writeErr)
+			} else {
+				require.ErrorIs(t, err, errInterruptRequested)
+			}
 			require.Equal(t, []string{"a create", "b create"}[:at], events)
 			require.Equal(t, at, writes)
 			require.NoError(t, db.View(func(tx database.Tx) error {
@@ -130,4 +146,38 @@ func TestManagerInitialTipInterrupt(t *testing.T) {
 			assertIndexerTip(t, db, b, &tip.Hash, tip.Height)
 		})
 	}
+}
+
+func TestManagerShutdownBeforeCreation(t *testing.T) {
+	db, chain := indexResumeChain(t, 1)
+	traced := &dropDB{DB: db}
+	closed := make(chan struct{})
+	close(closed)
+	require.NoError(t, NewManager(traced, nil).Init(chain, closed))
+
+	var events []string
+	idx := &resumeIndex{name: "history", hook: func(event string) error {
+		events = append(events, event)
+		return nil
+	}}
+	manager := NewManager(traced, []Indexer{idx})
+	require.ErrorIs(t, manager.Init(chain, closed), errInterruptRequested)
+	require.ErrorIs(t, manager.initUpdate(closed, func(database.Tx) error {
+		t.Fatal("started an update during shutdown")
+		return nil
+	}), errInterruptRequested)
+	require.Zero(t, traced.views)
+	require.Zero(t, traced.writes)
+
+	// A pending-drop lookup may finish after shutdown has been requested.
+	lookup := &interruptAfterLookupDB{DB: traced, stop: make(chan struct{})}
+	manager = NewManager(lookup, []Indexer{idx})
+	require.ErrorIs(t, manager.Init(chain, lookup.stop), errInterruptRequested)
+	require.Equal(t, 1, traced.views)
+	require.Zero(t, traced.writes)
+	require.Empty(t, events)
+
+	require.NoError(t, manager.Init(chain, nil))
+	require.Equal(t, []string{"history create", "history init", "history add 0", "history add 1"}, events)
+	assertIndexerTip(t, db, idx, &chain.BestSnapshot().Hash, 1)
 }
