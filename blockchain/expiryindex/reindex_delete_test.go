@@ -194,3 +194,28 @@ func TestExpiryFreshClearRestoresLayout(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryClearLayoutRollback(t *testing.T) {
+	for _, name := range expiryDataBuckets {
+		t.Run(string(name), func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			before := readExpiryRecords(t, db)
+			failure := errors.New("layout unavailable")
+			wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
+				return newReindexInterceptBucket(meta, map[string]error{string(name): failure}, nil, nil)
+			}}
+			// A failure after staging the reset must preserve the tip,
+			// counters and mappings from the previous complete snapshot.
+			require.ErrorIs(t, clearExpiryIndexBucketsBatchedWithSize(wrapped, nil, 1), failure)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.EqualValues(t, 12, stats.TipHeight)
+			require.Equal(t, 3, stats.TotalUTXOs)
+			require.NoError(t, clearExpiryIndexBucketsBatchedWithSize(db, nil, 1))
+			stats, err = idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}
