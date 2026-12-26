@@ -292,3 +292,37 @@ func TestResumeDropChecksAllMarkers(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestDropMissingTipsRetry(t *testing.T) {
+	for _, kind := range []string{"tx", "filter", "address"} {
+		t.Run(kind, func(t *testing.T) {
+			db, idx, roots := dropFixture(t, kind)
+			require.NoError(t, db.DB.Update(func(tx database.Tx) error {
+				return tx.Metadata().DeleteBucket(indexTipsBucketName)
+			}))
+			// Failure to publish the marker rolls back the tips bucket.
+			db.badWrite = 1
+			require.ErrorIs(t, dropIndex(db, idx.Key(), idx.Name(), nil), db.fault)
+			require.NoError(t, db.DB.View(func(tx database.Tx) error {
+				require.Nil(t, tx.Metadata().Bucket(indexTipsBucketName))
+				return nil
+			}))
+
+			// Once the marker commits, startup can finish the interrupted
+			// operation even though no index height was available.
+			db.badWrite = db.writes + 2
+			require.ErrorIs(t, dropIndex(db, idx.Key(), idx.Name(), nil), db.fault)
+			require.NoError(t, db.DB.View(func(tx database.Tx) error {
+				tips := tx.Metadata().Bucket(indexTipsBucketName)
+				require.Nil(t, tips.Get(idx.Key()))
+				require.Equal(t, idx.Key(), tips.Get(indexDropKey(idx.Key())))
+				for _, root := range roots {
+					require.Equal(t, []byte{1}, tx.Metadata().Bucket(root).Get([]byte("row")))
+				}
+				return nil
+			}))
+			require.NoError(t, NewManager(db.DB, []Indexer{idx}).maybeFinishDrops(nil))
+			assertDropFinished(t, db.DB, idx, roots)
+		})
+	}
+}
