@@ -57,6 +57,11 @@ func (i *resumeIndex) DisconnectBlock(tx database.Tx, block *btcutil.Block, _ []
 
 func indexResumeChain(t *testing.T, height int32) (database.DB, *blockchain.BlockChain) {
 	t.Helper()
+	return indexResumeChainWithScript(t, height, nil)
+}
+
+func indexResumeChainWithScript(t *testing.T, height int32, script []byte) (database.DB, *blockchain.BlockChain) {
+	t.Helper()
 	params := chaincfg.RegressionNetParams
 	db := createIndexersTestDB(t, &params)
 	chain, err := blockchain.New(&blockchain.Config{
@@ -65,6 +70,9 @@ func indexResumeChain(t *testing.T, height int32) (database.DB, *blockchain.Bloc
 	require.NoError(t, err)
 	for h := int32(1); h <= height; h++ {
 		cb := testhelper.CreateCoinbaseTx(h, blockchain.CalcBlockSubsidy(h, &params))
+		if script != nil {
+			cb.TxOut[0].PkScript = script
+		}
 		header := wire.BlockHeader{
 			Version: 1, PrevBlock: chain.BestSnapshot().Hash, MerkleRoot: cb.TxHash(),
 			Bits: params.PowLimitBits, Timestamp: time.Unix(time.Now().Unix()+int64(h), 0),
