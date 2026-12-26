@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/internal/rpcresult"
 	"github.com/btcsuite/btcd/internal/rpcwire"
 )
 
@@ -319,11 +320,7 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 	var (
 		peerInfo    []btcjson.GetPeerInfoResult
 		mempoolInfo = btcjson.GetMempoolInfoResult{Size: -1, Bytes: -1}
-		chainTips   []*struct {
-			Height *int32 `json:"height"`
-			Hash   string `json:"hash"`
-			Status string `json:"status"`
-		}
+		chainTips   rpcresult.ChainTips
 	)
 	if err := callStatusRPC(ctx, c.rpc, "getpeerinfo", nil, &peerInfo); err != nil {
 		return nil, err
@@ -400,30 +397,15 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 		}
 	}
 
-	active := false
 	for _, tip := range chainTips {
-		if tip == nil {
-			return nil, fmt.Errorf("empty chain tip entry")
-		}
-		switch tip.Status {
-		case "active":
-			if active {
-				return nil, fmt.Errorf("multiple active chain tips")
-			}
-			active = true
-			if tip.Height == nil || *tip.Height < 0 {
-				return nil, fmt.Errorf("missing or negative active tip height")
-			}
-			snapshot.Tips.ActiveHeight = *tip.Height
+		if tip.Status == "active" {
+			snapshot.Tips.ActiveHeight = tip.Height
 			snapshot.Tips.ActiveHash = strings.ToLower(tip.Hash)
-		default:
+		} else {
 			snapshot.Tips.ForkCount++
 		}
 	}
 
-	if !active {
-		return nil, fmt.Errorf("missing active chain tip")
-	}
 	c.fillOptionalSections(ctx, snapshot)
 	sort.Strings(snapshot.Warnings)
 	return snapshot, nil

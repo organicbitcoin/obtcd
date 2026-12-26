@@ -488,3 +488,49 @@ func TestStatusSnapshotCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusForkSummary(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	fork := &btcjson.GetChainTipsResult{
+		Height: 145, Hash: strings.Repeat("b", 64), BranchLen: 2, Status: "valid-fork",
+	}
+	for _, test := range []string{"valid", "missing status", "short hash", "duplicate fork", "duplicate active hash", "zero branch", "branch past genesis"} {
+		t.Run(test, func(t *testing.T) {
+			f := statusFixture(hash)
+			active := f.results["getchaintips"].([]*btcjson.GetChainTipsResult)[0]
+			row := *fork
+			tips := []*btcjson.GetChainTipsResult{&row, active}
+			switch test {
+			case "missing status":
+				row.Status = ""
+			case "short hash":
+				row.Hash = "bb"
+			case "duplicate fork":
+				duplicate := row
+				duplicate.Hash = strings.ToUpper(row.Hash)
+				tips = append(tips, &duplicate)
+			case "duplicate active hash":
+				row.Hash = strings.ToUpper(hash)
+			case "zero branch":
+				row.BranchLen = 0
+			case "branch past genesis":
+				row.BranchLen = row.Height + 1
+			}
+			f.results["getchaintips"] = tips
+			c := &statusCollector{rpc: f}
+			got, err := c.Snapshot(context.Background())
+			if test == "valid" {
+				require.NoError(t, err)
+				require.Equal(t, hash, got.Tips.ActiveHash)
+				require.EqualValues(t, 1, got.Tips.ForkCount)
+				return
+			}
+			require.Error(t, err)
+			require.Nil(t, got)
+			s := &statusServer{collector: c, timeout: time.Second}
+			rec := httptest.NewRecorder()
+			s.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		})
+	}
+}

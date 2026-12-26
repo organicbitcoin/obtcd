@@ -30,6 +30,8 @@ func TestStatusGenesisAndIncompleteFields(t *testing.T) {
 		{"invalid headers", "getblockchaininfo", "headers", -2},
 		{"null active height", "getchaintips", "height", nil},
 		{"missing active height", "getchaintips", "height", "omit"},
+		{"missing active branch length", "getchaintips", "branchlen", "omit"},
+		{"null active branch length", "getchaintips", "branchlen", nil},
 		{"size omitted", "getmempoolinfo", "size", "omit"},
 		{"size null", "getmempoolinfo", "size", nil},
 		{"size negative", "getmempoolinfo", "size", -1},
@@ -38,7 +40,7 @@ func TestStatusGenesisAndIncompleteFields(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := map[string]any{"blocks": 0, "headers": 0, "bestblockhash": hash, "chain": net.Name}
-			tip := map[string]any{"height": 0, "status": "active", "hash": hash}
+			tip := map[string]any{"height": 0, "branchlen": 0, "status": "active", "hash": hash}
 			mempool := map[string]any{"size": 0, "bytes": 0}
 			if tc.method != "" {
 				obj := map[string]map[string]any{"getblockchaininfo": info, "getchaintips": tip, "getmempoolinfo": mempool}[tc.method]
@@ -75,7 +77,7 @@ func TestStatusFinalTipMissingHeight(t *testing.T) {
 	f := statusFixture(hash)
 	info := map[string]any{"blocks": 0, "headers": 0, "bestblockhash": hash, "chain": net.Name}
 	f.results["getblockchaininfo"] = info
-	f.results["getchaintips"] = []map[string]any{{"height": 0, "status": "active", "hash": hash}}
+	f.results["getchaintips"] = []map[string]any{{"height": 0, "branchlen": 0, "status": "active", "hash": hash}}
 	n := 0
 	c := &statusCollector{rpc: statusHook{f, func(method string) {
 		if method == "getblockchaininfo" {
