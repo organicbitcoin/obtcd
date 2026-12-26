@@ -8,12 +8,17 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
 func TestStatusCommand(t *testing.T) {
+	rpcFlag := "--rpcserver"
+	if runtime.GOOS == "windows" {
+		rpcFlag = "/rpcserver:"
+	}
 	for _, tc := range []struct {
 		name           string
 		args           []string
@@ -21,7 +26,7 @@ func TestStatusCommand(t *testing.T) {
 		stdout, stderr string
 		serve          bool
 	}{
-		{"help", []string{"--help"}, 0, "--rpcserver", "", false},
+		{"help", []string{"--help"}, 0, rpcFlag, "", false},
 		{"version", []string{"--version"}, 0, "obtc-status version " + version(), "", false},
 		{"unknown flag", []string{"--not-an-option"}, 2, "", "unknown flag", false},
 		{"positional", []string{"ignored"}, 2, "", "argument", false},

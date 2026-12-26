@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg"
@@ -286,8 +287,7 @@ func TestStateSaveAfterPartialFailure(t *testing.T) {
 	require.NoError(t, err)
 	err = saveUpdates(operationErr, updates...)
 	require.ErrorIs(t, err, operationErr)
-	require.ErrorContains(t, err, "save state")
-	require.ErrorContains(t, err, dir)
+	require.ErrorContains(t, err, "save state "+strconv.Quote(dir)+":")
 	// The recipient's cursor must advance even if the primary save fails.
 	state, err := readState(path)
 	require.NoError(t, err)
