@@ -218,18 +218,42 @@ type serviceOptions struct {
 	ServiceCommand string `short:"s" long:"service" description:"Service command {install, remove, start, stop}"`
 }
 
-// cleanAndExpandPath expands environment variables and leading ~ in the
-// passed path, cleans the result, and returns it.
-func cleanAndExpandPath(path string) string {
-	// Expand initial ~ to OS specific home directory.
-	if strings.HasPrefix(path, "~") {
-		homeDir := filepath.Dir(defaultHomeDir)
-		path = strings.Replace(path, "~", homeDir, 1)
+// cleanAndExpandPath resolves a configured node directory. A missing
+// variable must not redirect a restart to a different database or log.
+func cleanAndExpandPath(path string) (string, error) {
+	// os.Expand silently drops empty or unterminated braces.
+	for rest := path; ; {
+		_, suffix, found := strings.Cut(rest, "${")
+		if !found {
+			break
+		}
+		name, tail, closed := strings.Cut(suffix, "}")
+		if !closed || name == "" {
+			return "", errors.New("invalid environment variable reference")
+		}
+		rest = tail
 	}
-
-	// NOTE: The os.ExpandEnv doesn't work with Windows-style %VARIABLE%,
-	// but they variables can still be expanded via POSIX-style $VARIABLE.
-	return filepath.Clean(os.ExpandEnv(path))
+	tilde := strings.HasPrefix(path, "~")
+	var expandErr error
+	path = os.Expand(path, func(name string) string {
+		value := os.Getenv(name)
+		if value == "" && expandErr == nil {
+			expandErr = fmt.Errorf("environment variable %q is unset or empty", name)
+		}
+		return value
+	})
+	if expandErr != nil {
+		return "", expandErr
+	}
+	if path == "" {
+		return "", errors.New("empty directory, use . for the current directory")
+	}
+	// Preserve the platform-specific base used by existing nodes. A
+	// literal dollar in the application data directory is not a variable.
+	if tilde {
+		path = filepath.Dir(defaultHomeDir) + path[1:]
+	}
+	return filepath.Clean(path), nil
 }
 
 // validLogLevel returns whether or not logLevel is a valid debug log level.
@@ -784,12 +808,26 @@ func loadConfig() (*config, []string, error) {
 	// All data is specific to a network, so namespacing the data directory
 	// means each individual piece of serialized data does not have to
 	// worry about changing names per network and such.
-	cfg.DataDir = cleanAndExpandPath(cfg.DataDir)
+	if cfg.DataDir != defaultDataDir {
+		cfg.DataDir, err = cleanAndExpandPath(cfg.DataDir)
+		if err != nil {
+			err := fmt.Errorf("%s: invalid --datadir: %w", funcName, err)
+			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
+		}
+	}
 	cfg.DataDir = filepath.Join(cfg.DataDir, netName(selectedNet))
 
 	// Append the network type to the log directory so it is "namespaced"
 	// per network in the same fashion as the data directory.
-	cfg.LogDir = cleanAndExpandPath(cfg.LogDir)
+	if cfg.LogDir != defaultLogDir {
+		cfg.LogDir, err = cleanAndExpandPath(cfg.LogDir)
+		if err != nil {
+			err := fmt.Errorf("%s: invalid --logdir: %w", funcName, err)
+			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
+		}
+	}
 	cfg.LogDir = filepath.Join(cfg.LogDir, netName(selectedNet))
 
 	applyLevels, err := parseDebugLevels(cfg.DebugLevel)
