@@ -87,3 +87,66 @@ func TestLabWalletMeasurementAvailability(t *testing.T) {
 		})
 	}
 }
+
+func walletExpiryFixture(t *testing.T, response func([]json.RawMessage) any) labWalletSnapshot {
+	t.Helper()
+	s, node := labDetailFixture(t, 120, func(method string, _ int, args []json.RawMessage, v any) any {
+		switch method {
+		case "getinfo":
+			return map[string]any{"blocks": 120}
+		case "getblockcount":
+			return 120
+		case "getbalance":
+			return 0
+		case "obtc.getexpiry":
+			return response(args)
+		}
+		t.Errorf("unexpected method %s", method)
+		return nil
+	})
+	return s.collectWallet(context.Background(), labWallet{Name: "sample", RPCServer: node.RPCServer})
+}
+
+// Do not turn a missing item or metric into a zero-risk output. The
+// independently collected wallet balance and height remain available.
+func TestLabWalletExpiryRows(t *testing.T) {
+	ok := map[string]any{"status": "ok", "near_expiry_warning": false, "renewal_risk": "ok"}
+	expiring := map[string]any{"status": "expiring", "near_expiry_warning": true, "renewal_risk": "near_expiry"}
+	expired := map[string]any{"status": "expired", "near_expiry_warning": false, "renewal_risk": "expired"}
+	for _, tc := range []struct {
+		name  string
+		items any
+		valid bool
+	}{
+		{"missing", nil, false},
+		{"null", nil, false},
+		{"empty", []any{}, true},
+		{"complete", []any{ok, expiring, expired}, true},
+		{"null entry", []any{expiring, nil}, false},
+		{"missing status", []any{expired, map[string]any{"near_expiry_warning": false, "renewal_risk": "ok"}}, false},
+		{"missing warning", []any{map[string]any{"status": "ok", "renewal_risk": "ok"}}, false},
+		{"missing risk", []any{map[string]any{"status": "expiring", "near_expiry_warning": true}}, false},
+		{"unknown status", []any{map[string]any{"status": "unknown", "near_expiry_warning": false, "renewal_risk": "ok"}}, false},
+		{"unknown risk", []any{map[string]any{"status": "ok", "near_expiry_warning": false, "renewal_risk": "unknown"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := walletExpiryFixture(t, func([]json.RawMessage) any {
+				v := map[string]any{"tip_height": 120, "window_blocks": 144}
+				if tc.name != "missing" {
+					v["items"] = tc.items
+				}
+				return v
+			})
+			if !got.Healthy || !got.BlocksAvailable || !got.BalanceAvailable || got.ExpiryAvailable != tc.valid {
+				t.Fatalf("incorrect availability %+v", got)
+			}
+			if !tc.valid && (len(got.Warnings) == 0 || got.ExpiryWindow != 0 || got.ExpiryItems != 0 ||
+				got.ExpiringItems != 0 || got.NearExpiryItems != 0 || got.ExpiredItems != 0 || got.TooLateRenewItems != 0) {
+				t.Errorf("published partial expiry metrics %+v", got)
+			}
+			if tc.name == "complete" && (got.ExpiryItems != 3 || got.ExpiringItems != 1 || got.NearExpiryItems != 1 || got.ExpiredItems != 1) {
+				t.Errorf("incorrect expiry counts %+v", got)
+			}
+		})
+	}
+}

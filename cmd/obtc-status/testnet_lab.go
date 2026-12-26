@@ -861,6 +861,36 @@ func (s *testnetLabServer) collectNode(ctx context.Context, node labNode) labNod
 	return labNodeSnapshot{Node: node, Healthy: true, Snapshot: status}
 }
 
+type labWalletExpiryItem struct {
+	Status            string `json:"status"`
+	NearExpiryWarning *bool  `json:"near_expiry_warning"`
+	RenewalRisk       string `json:"renewal_risk"`
+}
+
+// An empty array describes a wallet with no matching outputs. Missing
+// values or unknown categories cannot contribute reliable counts.
+func validWalletExpiryItems(items []labWalletExpiryItem) bool {
+	if items == nil {
+		return false
+	}
+	for _, item := range items {
+		if item.NearExpiryWarning == nil {
+			return false
+		}
+		switch strings.ToLower(item.Status) {
+		case "ok", "expiring", "expired":
+		default:
+			return false
+		}
+		switch strings.ToLower(item.RenewalRisk) {
+		case "ok", "near_expiry", "too_late_next_block", "expired":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) labWalletSnapshot {
 	user := resolveSecret(wallet.RPCUser, wallet.RPCUserEnv)
 	pass := resolveSecret(wallet.RPCPass, wallet.RPCPassEnv)
@@ -893,20 +923,17 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 	}
 
 	var expiry struct {
-		TipHeight    *int32 `json:"tip_height"`
-		WindowBlocks uint64 `json:"window_blocks"`
-		Items        []struct {
-			Status               string `json:"status"`
-			NearExpiryWarning    bool   `json:"near_expiry_warning"`
-			RenewableInNextBlock bool   `json:"renewable_in_next_block"`
-			RenewalRisk          string `json:"renewal_risk"`
-		} `json:"items"`
+		TipHeight    *int32                `json:"tip_height"`
+		WindowBlocks uint64                `json:"window_blocks"`
+		Items        []labWalletExpiryItem `json:"items"`
 	}
 	params := []interface{}{100}
 	if err := caller.Call(ctx, "obtc.getexpiry", params, &expiry); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry failed: "+err.Error())
 	} else if expiry.TipHeight == nil || *expiry.TipHeight < 0 || expiry.WindowBlocks == 0 {
 		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry returned an invalid tip or window")
+	} else if !validWalletExpiryItems(expiry.Items) {
+		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry returned incomplete or unknown expiry items")
 	} else {
 		snapshot.ExpiryAvailable = true
 		snapshot.ExpiryTipHeight = *expiry.TipHeight
@@ -919,7 +946,7 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 			case "expired":
 				snapshot.ExpiredItems++
 			}
-			if item.NearExpiryWarning {
+			if *item.NearExpiryWarning {
 				snapshot.NearExpiryItems++
 			}
 			if strings.EqualFold(item.RenewalRisk, "too_late_next_block") {
