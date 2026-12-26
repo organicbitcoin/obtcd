@@ -300,11 +300,14 @@ python3 scripts/phase6/check_observation.py "$OUT_DIR/$RUN_ID" \
 ```
 
 The check reads `automation/*/summary.json`. It requires at least two
-distinct nodes, a shared observation span of 72 hours and gaps no longer
-than 12 hours on each node. It checks matching heights, block hashes,
+distinct node names and RPC endpoints with the same pairings throughout.
+It accounts for default ports, hostname case and IPv6 spelling. It keeps
+RPC paths distinct and does not resolve DNS aliases. The nodes must share
+at least 72 hours of observations with no gap over 12 hours on any node.
+It checks matching heights, block hashes,
 expiry counts, roots and activation flags. It compares the next REAP
-plan's parent, selection marker, input count, amounts and weight. An incomplete snapshot, a monitor alert or a build change
-interrupts this check. A block can arrive during sampling. Preserve and
+plan's parent, selection marker, input count, amounts and weight. An incomplete
+snapshot, a monitor alert or a build change interrupts this check. A block can arrive during sampling. Preserve and
 explain the interruption, repeat the comparison and collect a fresh
 continuous window under a new run ID.
 

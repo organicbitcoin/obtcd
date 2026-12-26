@@ -97,6 +97,45 @@ class ObservationWindow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "at least two"):
             self.check()
 
+    def test_same_rpc_endpoint_under_two_names(self):
+        for left, right in (
+            ("127.0.0.1", "127.0.0.1:39528"),
+            ("ObServer/Node", "observer:39528/Node"),
+            ("[::1]", "[0:0:0:0:0:0:0:1]:39528/"),
+            ("2001:db8::1", "[2001:db8::1]:39528"),
+        ):
+            with self.subTest(left=left, right=right):
+                for path in self.samples:
+                    report = json.loads(path.read_text())
+                    report["nodes"][0]["rpcserver"] = left
+                    report["nodes"][1]["rpcserver"] = right
+                    path.write_text(json.dumps(report))
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    self.check()
+
+    def test_fixed_node_endpoints(self):
+        # Reordering and an explicit default port leave the pair unchanged.
+        path = self.samples[2]
+        report = json.loads(path.read_text())
+        report["nodes"].reverse()
+        report["nodes"][0]["rpcserver"] = "VALIDATOR"
+        path.write_text(json.dumps(report))
+        self.check()
+        for endpoint in ("another:39528", "validator:39529", "validator/other"):
+            with self.subTest(endpoint=endpoint):
+                report["nodes"][0]["rpcserver"] = endpoint
+                path.write_text(json.dumps(report))
+                with self.assertRaisesRegex(ValueError, "node set changed"):
+                    self.check()
+
+    def test_distinct_rpc_paths(self):
+        for path in self.samples:
+            report = json.loads(path.read_text())
+            report["nodes"][0]["rpcserver"] = "gateway/A"
+            report["nodes"][1]["rpcserver"] = "gateway/a"
+            path.write_text(json.dumps(report))
+        self.check()
+
     def test_different_branch_at_the_same_height(self):
         path = self.samples[2]
         report = json.loads(path.read_text())

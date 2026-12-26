@@ -6,14 +6,19 @@
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import ipaddress
 import json
 from pathlib import Path
 import re
 import sys
+from urllib.parse import urlsplit
 
 
 WINDOW = timedelta(hours=72)
 MAX_GAP = timedelta(hours=12)
+# Node ports used by btcctl.normalizeAddress when --rpcserver omits the port.
+RPC_PORTS = {"obtcmainnet": 9528, "obtcmainnet72h": 39528,
+             "obtctestnet": 19528, "obtcregtest": 29528}
 
 
 def require(condition, message):
@@ -27,6 +32,21 @@ def timestamp(value, pattern="%Y-%m-%dT%H:%M:%SZ"):
 
 def number(value):
     return type(value) is int and value >= 0
+
+
+def endpoint_key(endpoint, network):
+    # Match btcctl's handling of bare IPv6 and paths without resolving DNS.
+    authority, _, path = endpoint.partition("/")
+    if authority.count(":") > 1 and not authority.startswith("["):
+        authority = f"[{authority}]"
+    parsed = urlsplit("//" + authority)
+    host = parsed.hostname
+    require(host and not authority.endswith(":") and parsed.username is None,
+            "missing or invalid RPC endpoint")
+    if ":" in host:
+        host = str(ipaddress.IPv6Address(host))
+    port = parsed.port if parsed.port is not None else RPC_PORTS[network]
+    return host, port, path
 
 
 def check_node(node, network, commit, activation):
@@ -83,16 +103,19 @@ def check_sample(path, run_id, network, commit):
     end = timestamp(report["captured_at"])
     require(end <= datetime.now(timezone.utc), "snapshot is in the future")
     captures = {}
+    names = set()
     endpoints = set()
     states = set()
     for node in nodes:
-        name, endpoint = node["name"], node["rpcserver"]
-        require(name.strip() and name not in captures and
-                endpoint.strip() and endpoint not in endpoints, "duplicate or missing node")
+        name = node["name"]
+        endpoint = endpoint_key(node["rpcserver"], network)
+        require(name.strip() and name not in names and endpoint not in endpoints,
+                "duplicate or missing node")
+        names.add(name)
         endpoints.add(endpoint)
         when = timestamp(node["captured_at"])
         require(start <= when <= end, "node capture outside the snapshot")
-        captures[name] = when
+        captures[name, endpoint] = when
         states.add(check_node(node, network, commit, activation))
     require(len(states) == 1, "nodes disagree on height, block, expiry state or REAP plan")
     return captures, states.pop()[0], activation
@@ -113,8 +136,8 @@ def check_window(run_dir, network, commit):
             else:
                 require(activation == first_activation, "activation height changed")
                 require(captures.keys() == previous.keys(), "observed node set changed")
-                for name, when in captures.items():
-                    gap = when - previous[name]
+                for identity, when in captures.items():
+                    gap = when - previous[identity]
                     require(timedelta(0) < gap <= MAX_GAP,
                             "timestamps out of order or samples over 12h apart")
             previous = captures
