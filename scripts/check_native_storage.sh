@@ -48,6 +48,10 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestExpiringRowOrder --require TestRPCExportExpiryKeyCounts \
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
         --require TestFastRebuildSourceAtReset --require TestExpiryClearMarkerIntegrity \
+        --require TestExpiryRebuildRestart/publication --require TestExpiryRebuildSameSizeRetry \
+        --require TestExpiryRebuildWriterStop/publish_writer --require TestExpiryRebuildReplaced/shadow/cleanup \
+        --require TestIncrementalCatchUpCommit/commit_failed --require TestIncrementalCatchUpRequiresEmptyParent/partial_rows \
+        --require TestExpiryIndexTipPair/missing_height --require TestShadowRechecksDestination/cleanup_clear \
         --require TestExpiryResumeMarkerChanged --require TestExpiryClearDeleteRetry \
         --require TestExpiryClearMetadataRetry --require TestExpiryClearStopDuringReset \
         --require TestExpiryResumeMarkerChanged/counter_restored --require TestExpiryBenchmarkBlocks \

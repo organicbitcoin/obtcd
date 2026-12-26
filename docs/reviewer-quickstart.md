@@ -101,6 +101,7 @@ Run focused checks that do not require a full external network:
 
 ```bash
 go test ./chaincfg ./wire -count=1
+go test ./blockchain/expiryindex -run 'ExpiryRebuild|IncrementalCatchUp|ExpiryIndexTipPair|ShadowRechecksDestination' -count=1
 go test ./mempool -run 'REAP|RejectREAPSystemTxFromMempool' -count=1
 go test ./mining -run 'REAP|Accounting|Witness' -count=1
 ```
@@ -132,6 +133,9 @@ for each module or tagged package. Missing results, unexpected repetitions,
 skips (including subtests) and unfinished runs fail the job. Every start
 must have one matching completion within the same package run. Each
 subtest also needs its top-level result in that package and module.
+The coverage, race and native jobs continue through the remaining
+modules after a test failure and still report the failure. The tagged
+runner does the same for modules with additional integration tests.
 The normal Go run includes fuzz seeds and examples with expected output.
 Run performance measurements and sustained fuzzing separately.
 
@@ -159,7 +163,8 @@ The test compares pages of one, two and three scanned outputs with an
 unfiltered scan across four expiry heights. It checks every continuation,
 including cursors on pages where the amount filter hides every row.
 
-The RPC job repeats the tagged suite with `make unit-rpctest-race`.
+After the harness builds, the RPC job runs both tagged suites even if
+the ordinary run fails. The second run uses `make unit-rpctest-race`.
 This enables Go's race detector in the tests and the node executables
 they build. The harness verifies the node's build information. An
 unexpected node exit or a forced stop after the shutdown timeout fails
