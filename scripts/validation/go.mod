@@ -2,10 +2,14 @@ module validation-tools
 
 go 1.24.0
 
-replace github.com/btcsuite/btcd => ../..
+// Use the same block decoding code as the node under test.
+replace (
+	github.com/btcsuite/btcd => ../..
+	github.com/btcsuite/btcd/btcutil => ../../btcutil
+)
 
 require (
-	github.com/btcsuite/btcd v0.23.5-0.20231215221805-96c9fd8078fd
+	github.com/btcsuite/btcd v0.24.2
 	github.com/btcsuite/btcd/btcutil v1.1.5
 	github.com/btcsuite/btcd/chaincfg/chainhash v1.1.0
 )
