@@ -1396,3 +1396,34 @@ func TestNodeDetachRecoveryRestart(t *testing.T) {
 	})
 	require.Equal(t, before, readRestartLedger(t))
 }
+
+func TestNodeLogBlockRestart(t *testing.T) {
+	args := restartNodeArgs(t)
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 5)
+	})
+	before := readRestartLedger(t)
+	block := filepath.Join(blockDbPath(cfg.DbType), "000000000.fdb")
+	contents, err := os.ReadFile(block)
+	require.NoError(t, err)
+	require.NotEmpty(t, contents)
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, netName(activeNetParams), defaultLogFilename)
+	require.NoError(t, os.MkdirAll(filepath.Dir(logFile), 0700))
+	require.NoError(t, os.Link(block, logFile))
+	bad := append(slices.Clone(args), "--logdir="+dir, "--debuglevel=info")
+	require.ErrorContains(t, requireNodeStartupError(t, bad), "block database")
+	after, err := os.ReadFile(block)
+	require.NoError(t, err)
+	require.Equal(t, contents, after)
+	require.Equal(t, before, readRestartLedger(t))
+
+	// Leave the alias in place. Selecting the original log directory
+	// should be enough to resume mining on the same ledger.
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, before.Tip.Hash, s.chain.BestSnapshot().Hash)
+		require.Equal(t, before.Expiry, restartExpiryState(t, s))
+		generateRestartBlocks(t, s, 1)
+	})
+	require.Equal(t, before.Tip.Height+1, readRestartLedger(t).Tip.Height)
+}
