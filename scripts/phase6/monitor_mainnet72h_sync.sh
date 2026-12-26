@@ -32,8 +32,10 @@ Usage:
 Options:
   --network <name>             OBTC network (default: obtcmainnet72h)
   --network=<name>
-  --node <name|rpcserver|role> Node to check; repeatable
-  --node=<name|rpcserver|role>
+  --node <name|rpcserver|role[|commit]>  Node to check (repeatable)
+  --node=<name|rpcserver|role[|commit]>
+                               Add the deployed source commit for a window
+                               check. Also captures the expiry commitment.
   --rpcuser <user>             RPC username shared by all nodes
   --rpcuser=<user>
   --rpcpass <pass>             RPC password shared by all nodes
@@ -302,7 +304,7 @@ json_string() {
 
 node_json_files=()
 for node in "${NODES[@]}"; do
-    IFS='|' read -r node_name rpcserver role extra <<<"${node}"
+    IFS='|' read -r node_name rpcserver role commit <<<"${node}"
     if [[ -z "${node_name}" || -z "${rpcserver}" ]]; then
         echo "[ERROR] --node must use name|rpcserver|role: ${node}" >&2
         exit 1
@@ -319,7 +321,17 @@ for node in "${NODES[@]}"; do
     fi
 
     method_rows=()
-    for method in getblockchaininfo getpeerinfo getchaintips getmempoolinfo getmininginfo getexpiryindexstats getreapplan; do
+    methods=(getblockchaininfo getpeerinfo getchaintips getmempoolinfo getmininginfo getexpiryindexstats getreapplan)
+    commitment_file=/dev/null
+    if [[ -n "${commit}" ]]; then
+        if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "[ERROR] expected full commit ID for ${node_name}" >&2
+            exit 1
+        fi
+        methods+=(getexpirycommitment)
+        commitment_file="${node_dir}/getexpirycommitment.json"
+    fi
+    for method in "${methods[@]}"; do
         out_file="${node_dir}/${method}.json"
         err_file="${node_dir}/${method}.err"
         meta="$(run_rpc "${rpcserver}" "${method}" "${out_file}" "${err_file}")"
@@ -334,6 +346,8 @@ for node in "${NODES[@]}"; do
     jq -n \
         --arg name "${node_name}" \
         --arg role "${role}" \
+        --arg commit "${commit}" \
+        --slurpfile commitment "${commitment_file}" \
         --arg rpcserver "${rpcserver}" \
         --arg captured_at "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
         --slurpfile chain "${node_dir}/getblockchaininfo.json" \
@@ -362,7 +376,14 @@ for node in "${NODES[@]}"; do
           reap_tax_total:($reap[0].tax_total // null),
           reap_est_weight:($reap[0].est_weight // null),
           rpc_methods:$methods
-        }' >"${node_status}"
+        } + (if $commit == "" then {} else {
+          commit:$commit,
+          chain:$chain[0].chain,
+          expiry_tip_hash:$expiry[0].tip_hash,
+          expiry_total_keys:$expiry[0].total_expiry_keys,
+          expiry_commitment:$commitment[0],
+          reap_parent_hash:$reap[0].parent_hash
+        } end)' >"${node_status}"
     node_json_files+=("${node_status}")
 done
 
