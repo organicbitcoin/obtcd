@@ -169,7 +169,7 @@ unit:
 	exit "$$result"
 
 # Share the required integration scenarios between native and race builds.
-RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
+RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryActivationRecovery TestOBTCExpiryBranchSync \
 	TestOBTCExpiryBranchSync/same_height TestExpiryValidatorCLI \
 	TestOperatorRunbookRPCExamples/getexpiryindexstats TestOperatorRunbookRPCExamples/getreapplan \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
