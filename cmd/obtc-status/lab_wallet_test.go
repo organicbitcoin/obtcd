@@ -150,3 +150,35 @@ func TestLabWalletExpiryRows(t *testing.T) {
 		})
 	}
 }
+
+// Fetch one extra item so exactly 100 outputs and a partial window have
+// different reports. The extra item must not affect any displayed count.
+func TestLabWalletExpiryWindow(t *testing.T) {
+	for _, size := range []int{99, 100, 101, 105} {
+		got := walletExpiryFixture(t, func(args []json.RawMessage) any {
+			var limit int
+			if len(args) != 1 || json.Unmarshal(args[0], &limit) != nil || limit <= 0 {
+				t.Errorf("unexpected expiry limit %s", args)
+				return nil
+			}
+			items := make([]any, min(limit, size))
+			for i := range items {
+				items[i] = map[string]any{"status": "ok", "near_expiry_warning": false, "renewal_risk": "ok"}
+			}
+			if len(items) > 100 {
+				items[100] = map[string]any{"status": "expiring", "near_expiry_warning": true, "renewal_risk": "near_expiry"}
+			}
+			return map[string]any{"tip_height": 120, "window_blocks": 144, "items": items}
+		})
+		if !got.ExpiryAvailable || got.ExpiryItems != min(size, 100) || got.ExpiringItems != 0 || got.NearExpiryItems != 0 {
+			t.Errorf("size %d incorrect expiry counts %+v", size, got)
+		}
+		var html strings.Builder
+		if err := testnetLabTemplate.ExecuteTemplate(&html, "wallet-table", []labWalletSnapshot{got}); err != nil {
+			t.Fatal(err)
+		}
+		if got.ExpiryTruncated != (size > 100) || strings.Contains(html.String(), "first 100") != got.ExpiryTruncated {
+			t.Errorf("size %d missing or spurious limit notice, warnings %v", size, got.Warnings)
+		}
+	}
+}

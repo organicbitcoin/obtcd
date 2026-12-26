@@ -112,6 +112,7 @@ type labWalletSnapshot struct {
 	BlocksAvailable   bool      `json:"blocks_available"`
 	BalanceAvailable  bool      `json:"balance_available"`
 	ExpiryAvailable   bool      `json:"expiry_available"`
+	ExpiryTruncated   bool      `json:"expiry_truncated,omitempty"`
 	Balance           float64   `json:"balance,omitempty"`
 	Blocks            int32     `json:"blocks,omitempty"`
 	ExpiryTipHeight   int32     `json:"expiry_tip_height,omitempty"`
@@ -927,7 +928,10 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 		WindowBlocks uint64                `json:"window_blocks"`
 		Items        []labWalletExpiryItem `json:"items"`
 	}
-	params := []interface{}{100}
+	// Keep the report bounded while distinguishing a full page from
+	// an incomplete one. Only the displayed items contribute to counts.
+	const expiryLimit = 100
+	params := []any{expiryLimit + 1}
 	if err := caller.Call(ctx, "obtc.getexpiry", params, &expiry); err != nil {
 		snapshot.Warnings = append(snapshot.Warnings, "obtc.getexpiry failed: "+err.Error())
 	} else if expiry.TipHeight == nil || *expiry.TipHeight < 0 || expiry.WindowBlocks == 0 {
@@ -938,6 +942,12 @@ func (s *testnetLabServer) collectWallet(ctx context.Context, wallet labWallet) 
 		snapshot.ExpiryAvailable = true
 		snapshot.ExpiryTipHeight = *expiry.TipHeight
 		snapshot.ExpiryWindow = expiry.WindowBlocks
+		if len(expiry.Items) > expiryLimit {
+			snapshot.ExpiryTruncated = true
+			snapshot.Warnings = append(snapshot.Warnings,
+				fmt.Sprintf("Expiry counts cover only the first %d outputs", expiryLimit))
+			expiry.Items = expiry.Items[:expiryLimit]
+		}
 		snapshot.ExpiryItems = len(expiry.Items)
 		for _, item := range expiry.Items {
 			switch strings.ToLower(item.Status) {
