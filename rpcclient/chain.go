@@ -1362,6 +1362,12 @@ func (r FutureGetBlockStatsResult) Receive() (*btcjson.GetBlockStatsResult, erro
 	if err != nil {
 		return nil, err
 	}
+	if result.Height < 0 {
+		return nil, fmt.Errorf("invalid block statistics height %d", result.Height)
+	}
+	if h := reply.requestedHeight; h != nil && slices.Contains(reply.selection, "height") && result.Height != *h {
+		return nil, fmt.Errorf("received statistics for height %d, requested %d", result.Height, *h)
+	}
 	if result.Hash != "" || slices.Contains(reply.selection, "blockhash") {
 		if err := checkBlockResultHash(result.Hash, reply.requestedHash); err != nil {
 			return nil, err

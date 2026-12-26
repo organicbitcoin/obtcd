@@ -332,11 +332,12 @@ type Response struct {
 // Keep the values needed for typed decoding independent of transport and
 // reply order. Raw requests continue to receive the original JSON.
 type replyContext struct {
-	requestedHash  string
-	requestedCount *int64
-	selection      []string // Ordered block hashes or explicitly requested statistics.
-	singleHeader   bool
-	proposal       bool
+	requestedHash   string
+	requestedCount  *int64
+	requestedHeight *int64
+	selection       []string // Ordered block hashes or explicitly requested statistics.
+	singleHeader    bool
+	proposal        bool
 }
 
 func (r *jsonRequest) deliver(response *Response) {
@@ -716,7 +717,21 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		// A non-nil empty slice denotes an explicitly empty scan.
 		req.selection = append([]string{}, query.BlockHashes...)
 	case *btcjson.GetBlockStatsCmd:
-		req.requestedHash, _ = query.HashOrHeight.Value.(string)
+		// Read just the first parameter from the encoded request. This
+		// normalizes integer widths and snapshots pointer-valued heights.
+		var target struct {
+			Params [1]btcjson.HashOrHeight `json:"params"`
+		}
+		if err := json.Unmarshal(marshalledJSON, &target); err != nil {
+			return nil, fmt.Errorf("%w: invalid block hash or height: %v", ErrInvalidParam, err)
+		}
+		switch value := target.Params[0].Value.(type) {
+		case string:
+			req.requestedHash = value
+		case int:
+			height := int64(value)
+			req.requestedHeight = &height
+		}
 		if query.Stats == nil {
 			req.selection = []string{"blockhash", "height"}
 		} else {

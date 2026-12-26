@@ -170,3 +170,38 @@ func TestStatisticsRequestIdentity(t *testing.T) {
 	_, err = c.GetChainTxStatsNBlocksBlockHash(1, id)
 	require.NoError(t, err)
 }
+
+func TestBlockStatHeights(t *testing.T) {
+	hash := replyJSON(t, chainhash.Hash{0xab}.String())
+	c := scriptedRPC(t,
+		rpcStep{"getblockstats", "[17]", `{"height":16,"blockhash":` + hash + "}"},
+		rpcStep{"getblockstats", `[0,["height"]]`, `{"height":1}`},
+		rpcStep{"getblockstats", `[17,["height"]]`, `{"height":17}`},
+		rpcStep{"getblockstats", `[17,["avgfee"]]`, `{"avgfee":0}`},
+		rpcStep{"getblockstats", "[" + hash + `,["height"]]`, `{"height":-1}`},
+	)
+	stats, err := c.GetBlockStats(int32(17), nil)
+	require.ErrorContains(t, err, "height")
+	require.Nil(t, stats)
+	heights := []string{"height"}
+	stats, err = c.GetBlockStats(uint64(0), &heights)
+	require.ErrorContains(t, err, "height")
+	require.Nil(t, stats)
+	h := int64(17)
+	future := c.GetBlockStatsAsync(&h, &heights)
+	h++
+	stats, err = future.Receive()
+	require.NoError(t, err)
+	require.EqualValues(t, 17, stats.Height)
+	stats, err = c.GetBlockStats(17, &[]string{"avgfee"})
+	require.NoError(t, err)
+	require.Zero(t, stats.AverageFee)
+	stats, err = c.GetBlockStats(chainhash.Hash{0xab}, &heights)
+	require.ErrorContains(t, err, "height")
+	require.Nil(t, stats)
+	for _, input := range []any{(*int)(nil), false, 1.5} {
+		stats, err = c.GetBlockStats(input, nil)
+		require.ErrorIs(t, err, ErrInvalidParam)
+		require.Nil(t, stats)
+	}
+}
