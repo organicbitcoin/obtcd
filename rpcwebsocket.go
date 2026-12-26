@@ -2678,7 +2678,7 @@ func descendantBlock(prevHash *chainhash.Hash, curBlock *btcutil.Block) error {
 // we'll send back a rescan progress notification to the websockets client. The
 // final block and block hash that we've scanned will be returned.
 func scanBlockChunks(wsc *wsClient, addresses []string, lookups *rescanKeys, minBlock,
-	maxBlock int32, startHash *chainhash.Hash) (
+	maxBlock int32, startHash *chainhash.Hash, progress <-chan time.Time) (
 	*btcutil.Block, *chainhash.Hash, error) {
 
 	chain := wsc.server.cfg.Chain
@@ -2689,11 +2689,6 @@ func scanBlockChunks(wsc *wsClient, addresses []string, lookups *rescanKeys, min
 		lastBlock     *btcutil.Block
 		lastBlockHash *chainhash.Hash
 	)
-
-	// A ticker is created to wait at least 10 seconds before notifying the
-	// websocket client of the current progress completed by the rescan.
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
 
 	// Instead of fetching all block shas at once, fetch in smaller chunks
 	// to ensure large rescans consume a limited amount of memory.
@@ -2811,7 +2806,7 @@ fetchRange:
 			// completed.  Continue with next block if no progress
 			// notification is needed yet.
 			select {
-			case <-ticker.C: // fallthrough
+			case <-progress:
 			default:
 				continue
 			}
@@ -2929,10 +2924,13 @@ func handleRescan(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		// With all the arguments parsed, we'll execute our chunked rescan
 		// which will notify the clients of any address deposits or output
 		// spends.
+		// Keep the same progress schedule across retries of an unread suffix.
+		ticker := time.NewTicker(10 * time.Second)
 		var lastBlock *btcutil.Block
 		lastBlock, lastBlockHash, err = scanBlockChunks(
-			wsc, addresses, &lookups, minBlock, maxBlock, minBlockHash,
+			wsc, addresses, &lookups, minBlock, maxBlock, minBlockHash, ticker.C,
 		)
+		ticker.Stop()
 		if err != nil {
 			return nil, err
 		}
