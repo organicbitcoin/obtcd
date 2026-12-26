@@ -152,7 +152,7 @@ func TestFastRebuildInterruptResetsPartialIndex(t *testing.T) {
 	interrupt := make(chan struct{})
 	mock := &rebuildMockChain{
 		bestHeight: 5,
-		blocks:     make(map[int32]*btcutil.Block),
+		blocks:     map[int32]*btcutil.Block{5: createTestBlock(t, 5)},
 		utxos:      utxos,
 		forEachAfter: func(processed int) {
 			if processed == DefaultBatchSize+1 {
@@ -180,9 +180,9 @@ func TestFastRebuildInterruptResetsPartialIndex(t *testing.T) {
 	if _, err := idx.AuditStats(); err != nil {
 		t.Fatalf("audit interrupted rebuild: %v", err)
 	}
-	if len(mock.blockRequests) != 0 {
-		t.Fatalf("interrupted fast rebuild fell back to blocks: %v", mock.blockRequests)
-	}
+	// Only the pre-scan tip was read. No block replay or finalization.
+	require.Equal(t, []int32{5}, mock.blockRequests)
+	require.Empty(t, mock.spendJournalRequests)
 	if err := clearExpiryIndexBucketsBatchedWithSize(db, nil, 10); err != nil {
 		t.Fatalf("clear interrupted rebuild in batches: %v", err)
 	}
@@ -903,6 +903,7 @@ func TestFastRebuildFromUTXOLeavesCleanStateOnFailure(t *testing.T) {
 		prepareDB func(database.DB) error
 		mock      *rebuildMockChain
 		chainTip  int32
+		loseTip   bool
 	}{
 		{
 			name: "iterator error after partial population",
@@ -918,12 +919,12 @@ func TestFastRebuildFromUTXOLeavesCleanStateOnFailure(t *testing.T) {
 		{
 			name: "finalization block lookup error",
 			mock: &rebuildMockChain{
-				bestHeight:  9,
-				blocks:      make(map[int32]*btcutil.Block),
-				utxos:       map[wire.OutPoint]int32{makeOutPoint(3, 0): 2},
-				blockErrors: map[int32]error{9: database.Error{ErrorCode: database.ErrBlockNotFound, Description: "missing tip block"}},
+				bestHeight: 9,
+				blocks:     map[int32]*btcutil.Block{9: createTestBlock(t, 9)},
+				utxos:      map[wire.OutPoint]int32{makeOutPoint(3, 0): 2},
 			},
 			chainTip: 9,
+			loseTip:  true,
 		},
 		{
 			name: "flush failure due to missing bucket",
@@ -976,9 +977,15 @@ func TestFastRebuildFromUTXOLeavesCleanStateOnFailure(t *testing.T) {
 				}
 			}
 			idx.chain = test.mock
+			if test.loseTip {
+				test.mock.forEachAfter = func(int) { delete(test.mock.blocks, test.chainTip) }
+			}
 
-			if err := idx.fastRebuildFromUTXO(test.chainTip); err == nil {
-				t.Fatal("expected fast rebuild to fail")
+			err = idx.fastRebuildFromUTXO(test.chainTip)
+			require.Error(t, err)
+			if test.loseTip {
+				require.ErrorIs(t, err, errRebuildSnapshot)
+				require.Equal(t, []int32{test.chainTip, test.chainTip}, test.mock.blockRequests)
 			}
 
 			stats, err := idx.GetStats()

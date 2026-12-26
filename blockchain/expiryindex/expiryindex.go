@@ -1678,19 +1678,25 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// If repopulation fails partway through, we re-clear the index so that
 	// the next startup triggers a clean full rebuild rather than leaving a
 	// partially-populated index that looks valid.
+	// Amount-only accessors cannot identify a scan's tip themselves.
+	// Capture it before clearing the old index and check it again after
+	// the scan. A pinned accessor supplies the exact tip it walked.
+	var snapshotHash chainhash.Hash
 	var err error
+	if pinned || chainTipHeight >= 0 {
+		snapshotHash, err = idx.rebuildTip(chainTipHeight)
+		if err != nil {
+			return rebuildFailure(errRebuildSnapshot, err)
+		}
+	}
 	if pinned {
 		// Check the node checkpoint in the same writer that invalidates
 		// the index. A read before waiting for that writer can go stale.
-		hash, tipErr := idx.rebuildTip(chainTipHeight)
-		if tipErr != nil {
-			return rebuildFailure(errRebuildSnapshot, tipErr)
-		}
 		err = writer.reset(func(tx database.Tx) error {
 			if !blockchain.HasChainState(tx) {
 				return nil
 			}
-			if err := blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, hash); err != nil {
+			if err := blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, snapshotHash); err != nil {
 				return rebuildFailure(errRebuildSnapshot, err)
 			}
 			return nil
@@ -1760,7 +1766,6 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		}
 		return visitErr
 	}
-	var snapshotHash chainhash.Hash
 	if pinned {
 		snapshotHash, populateErr = snapshot.ForEachUTXOAtTip(chainTipHeight, visit)
 		populateErr = scanResult(visitErr, populateErr)
@@ -1792,12 +1797,9 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	if chainTipHeight >= 0 {
 		tipHash, err = idx.rebuildTip(chainTipHeight)
 		if err != nil {
-			if pinned {
-				err = rebuildFailure(errRebuildSnapshot, err)
-			}
-			return resetToEmpty("ExpiryIndex: cannot load rebuild tip", err)
+			return resetToEmpty("ExpiryIndex: cannot load rebuild tip", rebuildFailure(errRebuildSnapshot, err))
 		}
-		if pinned && snapshotHash != tipHash {
+		if snapshotHash != tipHash {
 			return resetToEmpty("ExpiryIndex: chain changed during rebuild", errRebuildSnapshot)
 		}
 	}
