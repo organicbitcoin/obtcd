@@ -755,14 +755,28 @@ func (reader recordReader) checkedRegion(r *database.BlockRegion) ([]byte, error
 	return reader.read(blockRecordHeaderSize+r.Offset, r.Len)
 }
 
-// readBlockRegion reads a range after the batch verified its block.
-func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32) (_ []byte, err error) {
-	reader, err := s.recordReader(loc)
+// readRegionBatch reads a nonempty group of bounds-checked regions
+// for the same block. Keep the handle used to check the first header
+// until the entire group is complete.
+func (s *blockStore) readRegionBatch(group []bulkFetchData, regions []database.BlockRegion, dest [][]byte) (err error) {
+	reader, err := s.recordReader(*group[0].blockLocation)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { reader.release(err) }()
-	return reader.read(blockRecordHeaderSize+offset, numBytes)
+	for i, item := range group {
+		idx := item.replyIndex
+		r := &regions[idx]
+		if i == 0 {
+			dest[idx], err = reader.checkedRegion(r)
+		} else {
+			dest[idx], err = reader.read(blockRecordHeaderSize+r.Offset, r.Len)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkActiveFile verifies an already open writer. The first open checks
