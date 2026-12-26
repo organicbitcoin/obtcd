@@ -366,11 +366,14 @@ func (m *memWallet) evalOutputs(outputs []*wire.TxOut, txHash *chainhash.Hash,
 	for i, output := range outputs {
 		pkScript := output.PkScript
 
-		// Scan all the addresses we currently control to see if the
-		// output is paying to us.
+		// This wallet only creates and spends P2PKH outputs. Data
+		// outputs can contain the same bytes as a wallet address.
+		class, payees, _, err := txscript.ExtractPkScriptAddrs(pkScript, m.net)
+		if err != nil || class != txscript.PubKeyHashTy || len(payees) != 1 {
+			continue
+		}
 		for keyIndex, addr := range m.addrs {
-			pkHash := addr.ScriptAddress()
-			if !bytes.Contains(pkScript, pkHash) {
+			if !bytes.Equal(payees[0].ScriptAddress(), addr.ScriptAddress()) {
 				continue
 			}
 
@@ -391,6 +394,7 @@ func (m *memWallet) evalOutputs(outputs []*wire.TxOut, txHash *chainhash.Hash,
 				pkScript:       pkScript,
 			}
 			undo.utxosCreated = append(undo.utxosCreated, op)
+			break
 		}
 	}
 }
