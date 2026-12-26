@@ -30,6 +30,13 @@ fi
         --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
         --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \
         --require TestForkPointReadRetry --require TestConnectStatusRollback \
+        --require TestDetachRecoveryRecords --require TestReplayRecoveryRecords \
+        --require TestDetachRecoveryCoins --require TestDetachGenesisCheckpoint \
+        --require TestDetachWritesRestoredOutputOnce --require TestRecoveryMarkerBranch \
+        --require TestStartupTransactionTotals --require TestDetachTransactionTotals \
+        --require TestReplayEarlierInput --require TestNodeDetachRecoveryRestart \
+        --require TestNodeCheckpointRestart/anchor --require TestNodeCheckpointRestart/replay \
+        --require TestNodeCheckpointRestart/journal --require TestReplayRecoveryRecords/after_flush \
         --require TestExpiryReorgPreflightRetry --require TestBranchStatusWriteFailure \
         --require TestPruneStoredTip --require TestPruneInterruptedReattach \
         --require TestPruneInfoReadRetry --require TestPruneInfoConcurrentCommit --require TestPruneInfoSideBranch \
