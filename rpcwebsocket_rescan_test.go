@@ -545,3 +545,49 @@ func TestRescanFixedRangeRemoved(t *testing.T) {
 	require.ErrorIs(t, err, &ErrRescanReorg)
 	require.Empty(t, client.ntfnChan)
 }
+
+func TestRescanDetachedDuringRead(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		name := "replace unread suffix"
+		if first {
+			name = "replace begin block"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 0)
+			if !first {
+				extendExpiryBranch(t, s, 91)
+			}
+			addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), s.cfg.ChainParams)
+			require.NoError(t, err)
+			tpl, err := s.cfg.Generator.NewBlockTemplate(addr)
+			require.NoError(t, err)
+			processExpiryBlock(t, s, tpl.Block, true)
+			detached := tpl.Block.BlockHash()
+			client, cmd := newRescanClientOnServer(t, s)
+			var replacement *wire.MsgBlock
+			replace := func() {
+				require.NoError(t, s.cfg.Chain.InvalidateBlock(&detached))
+				replacement = extendExpiryBranch(t, s, 92)
+			}
+			if first {
+				db.after = replace
+				checkRescanPauses(t, client, 0, nil)
+			} else {
+				db.after = func() { db.after = replace }
+				checkRescanPauses(t, client, 1, nil)
+			}
+			_, err = handleRescan(client, cmd)
+			require.NotNil(t, replacement)
+			if first {
+				require.ErrorIs(t, err, &ErrRescanReorg)
+				require.Empty(t, s.ntfnMgr.queueNotification)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, btcjson.NewRescanFinishedNtfn(replacement.BlockHash().String(),
+					2, replacement.Header.Timestamp.Unix()), nextRescanNotification(t, client))
+			}
+			// A wallet must never receive the payment removed during I/O.
+			require.Empty(t, client.ntfnChan)
+		})
+	}
+}

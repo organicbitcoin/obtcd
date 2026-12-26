@@ -2767,14 +2767,9 @@ fetchRange:
 				return nil, nil, nil
 			}
 			blk, err := chain.BlockByHash(&hashList[i])
-			if err != nil {
-				// A missing block on the active chain is a read
-				// failure. Refetching the same range cannot fix it.
-				if chain.MainChainHasBlock(&hashList[i]) {
-					return nil, nil, btcjson.NewRPCError(
-						btcjson.ErrRPCDatabase, "Database error: "+err.Error())
-				}
-
+			// BlockByHash resolves membership before reading from disk.
+			// Recheck after the read, before publishing any wallet events.
+			if !chain.MainChainHasBlock(&hashList[i]) {
 				// A fixed endpoint or an already scanned block
 				// was disconnected. The client must choose a new
 				// range, since notifications cannot be retracted.
@@ -2788,6 +2783,11 @@ fetchRange:
 				// the new branch ends at the last scanned block.
 				minBlock += int32(i)
 				continue fetchRange
+			}
+			if err != nil {
+				// Refetching the same active range cannot repair a read failure.
+				return nil, nil, btcjson.NewRPCError(
+					btcjson.ErrRPCDatabase, "Database error: "+err.Error())
 			}
 			if i == 0 && lastBlockHash != nil {
 				// Ensure the new hashList is on the same fork
