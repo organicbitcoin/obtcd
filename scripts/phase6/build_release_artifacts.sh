@@ -111,6 +111,12 @@ if [[ -z "${COMMIT}" ]]; then
     COMMIT="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
 fi
 
+# go build runs from REPO_ROOT, while the manifest is written from the
+# caller's directory. Resolve --out before those directories diverge.
+if [[ ${OUT_DIR} != /* ]]; then
+    OUT_DIR="${PWD}/${OUT_DIR}"
+fi
+
 SHORT_COMMIT="${COMMIT:0:12}"
 ARTIFACT_DIR="${OUT_DIR}/${VERSION}-${SHORT_COMMIT}-${GOOS_VALUE}-${GOARCH_VALUE}"
 EXT=""
