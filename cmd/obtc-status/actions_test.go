@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -196,9 +195,6 @@ func TestActionTailMatchesCombinedOutput(t *testing.T) {
 // The script can exit while a helper still owns its output pipe. Keep
 // that pipe open deterministically until the test releases the helper.
 func TestActionWaitForInheritedPipe(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("requires inherited file descriptors")
-	}
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash unavailable")
@@ -212,8 +208,11 @@ func TestActionWaitForInheritedPipe(t *testing.T) {
 	release := time.AfterFunc(4*time.Second, func() { _ = w.Close() })
 	defer release.Stop()
 
-	cmd := exec.CommandContext(context.Background(), bash, "-c", `(read -r line <&3) & printf 'done\n'`)
-	cmd.ExtraFiles = []*os.File{r}
+	// Pass the reader through standard input on every host. Duplicate it
+	// in Bash before starting the background job, which would otherwise
+	// have its standard input redirected away from the test pipe.
+	cmd := exec.CommandContext(context.Background(), bash, "-c", `exec 3<&0; (read -r line <&3) & printf 'done\n'`)
+	cmd.Stdin = r
 	output, err := runActionCommand(cmd)
 	if !errors.Is(err, exec.ErrWaitDelay) || output != "done\n" {
 		t.Errorf("unexpected inherited-pipe result %q, err=%v", output, err)
