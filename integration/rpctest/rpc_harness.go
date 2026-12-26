@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,19 +133,27 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	harnessStateMtx.Lock()
 	defer harnessStateMtx.Unlock()
 
-	// Add a flag for the appropriate network type based on the provided
-	// chain params.
+	if activeNet == nil {
+		return nil, fmt.Errorf("rpctest.New requires network parameters")
+	}
+	// Several nodes may share a flag slice, including spare capacity.
+	// Keep every node's network and mining flags private to that instance.
+	extraArgs = slices.Clone(extraArgs)
 	switch activeNet.Net {
 	case wire.MainNet:
 		// No extra flags since mainnet is the default
 	case wire.TestNet3:
 		extraArgs = append(extraArgs, "--testnet")
+	case wire.TestNet4:
+		extraArgs = append(extraArgs, "--testnet4")
 	case wire.TestNet:
 		extraArgs = append(extraArgs, "--regtest")
 	case wire.SimNet:
 		extraArgs = append(extraArgs, "--simnet")
 	case wire.ObtcMainNet:
 		extraArgs = append(extraArgs, "--obtcmainnet")
+	case wire.ObtcMainNet72h:
+		extraArgs = append(extraArgs, "--obtcmainnet72h")
 	case wire.ObtcTestNet:
 		extraArgs = append(extraArgs, "--obtctestnet")
 	case wire.ObtcRegNet:

@@ -242,3 +242,45 @@ func TestHarnessTearDownAllFailures(t *testing.T) {
 	}
 	require.NoError(t, TearDownAll())
 }
+
+func TestHarnessNetworkArgs(t *testing.T) {
+	// Construct configs only. No process or connection is needed.
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	for _, params := range []*chaincfg.Params{nil, {}} {
+		h, err := New(params, nil, nil, exe)
+		require.Error(t, err)
+		require.Nil(t, h)
+	}
+	for _, tc := range []struct {
+		net  *chaincfg.Params
+		flag string
+	}{
+		{&chaincfg.MainNetParams, ""},
+		{&chaincfg.TestNet3Params, "--testnet"},
+		{&chaincfg.TestNet4Params, "--testnet4"},
+		{&chaincfg.RegressionNetParams, "--regtest"},
+		{&chaincfg.SimNetParams, "--simnet"},
+		{&chaincfg.ObtcMainNetParams, "--obtcmainnet"},
+		{&chaincfg.ObtcMainNet72hParams, "--obtcmainnet72h"},
+		{&chaincfg.ObtcTestNetParams, "--obtctestnet"},
+		{&chaincfg.ObtcRegTestParams, "--obtcregtest"},
+	} {
+		t.Run(tc.net.Name, func(t *testing.T) {
+			args := []string{"--nolisten", "untouched", "spare"}
+			h, err := New(tc.net, nil, args[:1], exe)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, h.TearDown()) })
+			require.Equal(t, []string{"--nolisten", "untouched", "spare"}, args)
+			args[0] = "--other"
+			want := []string{"--nolisten"}
+			if tc.flag != "" {
+				want = append(want, tc.flag)
+			}
+			extra := h.node.config.extra
+			require.Len(t, extra, len(want)+1)
+			require.Equal(t, want, extra[:len(want)])
+			require.Contains(t, extra[len(want)], "--miningaddr=")
+		})
+	}
+}
