@@ -101,6 +101,10 @@ check-python-tests:
 check-go-modules:
 	python3 scripts/go_modules_test.py
 
+#? check-btcutil: Exercise block caches through the node and replay module imports
+check-btcutil:
+	bash scripts/check_btcutil.sh
+
 #? check-go-workspace: Test local modules together with shuffled test order
 check-go-workspace:
 	bash scripts/check_go_workspace.sh
@@ -235,6 +239,7 @@ tidy-module:
 	check \
 	check-python-tests \
 	check-go-modules \
+	check-btcutil \
 	check-go-workspace \
 	check-local-rpctest \
 	check-ci-runner \
