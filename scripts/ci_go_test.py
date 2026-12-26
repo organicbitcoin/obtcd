@@ -106,6 +106,8 @@ def main():
         return run_tagged(args.run_tag)
     missing = set(args.require)
     observed = Counter()
+    top_level = set()
+    subtest_parents = set()
     running = set()
     passed = subtests = skipped = failed = 0
     modules = {}
@@ -153,7 +155,12 @@ def main():
             # outcome separately from a test omitted by the runner.
             missing.discard(name)
             if "/" not in name:
+                top_level.add(key)
                 observed[(module or ".", package, name.split("#", 1)[0])] += 1
+            else:
+                # A slash may also be part of a subtest name. Only
+                # the top-level test is guaranteed to be an event.
+                subtest_parents.add((key[0], package, name.split("/", 1)[0]))
         if action == "fail":
             print(f"Failed {package}.{name}", file=sys.stderr)
         elif action == "skip":
@@ -197,6 +204,9 @@ def main():
             seen = {pkg for mod, pkg, _ in observed if mod == directory}
             empty.extend(sorted(set(packages) - seen))
 
+    for directory, package, name in sorted(subtest_parents - top_level, key=str):
+        print(f"Subtest without parent result for {package}.{name} in module {directory}", file=sys.stderr)
+        failed += 1
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)

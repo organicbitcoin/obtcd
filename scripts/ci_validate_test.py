@@ -471,6 +471,24 @@ class GoTestReport(unittest.TestCase):
         run, _ = self.invoke(parallel)
         self.assertEqual(run.returncode, 0, run.stdout)
 
+    def test_required_subtest_matches_its_parent_run(self):
+        parent = self.completed("pass", "TestRecovery", "store")
+        part = self.completed("pass", "TestRecovery/cache/flush", "store")
+        # A single t.Run can include slashes in its name.
+        options = ("--require", "TestRecovery/cache/flush")
+        run, _ = self.invoke([part, parent], *options)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        for lines in (
+            [parent, self.completed("pass", "TestRecovery/cache/flush", "other")],
+            [parent, "Go module child", self.completed("pass", "TestB", "store"), part],
+            [parent, self.completed("pass", "TestRecovery#01/cache/flush", "store")],
+        ):
+            with self.subTest(lines=lines):
+                run, summary = self.invoke(lines, *options)
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("Subtest without parent result", run.stdout)
+                self.assertIn("Go test run failed", summary)
+
     def test_running_tests_with_the_same_name_in_two_packages(self):
         events = []
         for action, name in (("start", None), ("run", "TestA"),
