@@ -4,6 +4,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -105,6 +106,14 @@ func TestNodePaidFeeRestart(t *testing.T) {
 		checkRestartIndexes(t, s, paid, blockActive)
 		checkRestartRate(t, s, want)
 		require.True(t, s.txMemPool.IsEmpty())
+	})
+	// Rebuilding from the persisted UTXO table must exclude the spent
+	// coinbase and preserve the payment, its fee sample and its location.
+	rebuild := append(slices.Clone(args), "--reindex-expiry")
+	withRestartNode(t, rebuild, func(s *server) {
+		checkRestartRate(t, s, want)
+		require.Equal(t, after, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, paid, blockActive)
 	})
 	withRestartNode(t, args, func(s *server) {
 		checkRestartRate(t, s, want)

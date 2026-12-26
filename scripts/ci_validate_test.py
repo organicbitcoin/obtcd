@@ -227,7 +227,7 @@ class RunnerTests(unittest.TestCase):
                      "TestGetTxOutSameBlockSpend", "TestProcessBlockFinalMembership",
                      "TestBlockLocationIdentity", "TestPendingBlockBufferReuse", "TestStoreBlockAfterBufferReuse",
                      "TestGetTxOutInterruptedRead", "TestGetBlockInterruptedRead", "TestAddressQueryStopsBetweenParents",
-                     "TestVerifyChainTipChange", "TestRPCBlockLookupIdentity", "TestNodeFeeWindowRestart", "TestFeeWindowTip",
+                     "TestVerifyChainTipChange", "TestRPCBlockLookupIdentity", "TestNodeFeeWindowRestart", "TestNodePaidFeeRestart", "TestFeeWindowTip",
                      "TestOfflineForkMappings", "TestRebuildRechecksNodeSnapshotOnPublish",
                      "TestPruneInfoTipMappings", "TestChainInfoWaitingForWriter",
                      "TestAddBlockCLISmoke", "TestImportResume", "TestFindCheckpointCandidates",

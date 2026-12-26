@@ -108,7 +108,7 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestGetTxOutSameBlockSpend --require TestProcessBlockFinalMembership \
         --require TestBlockLocationIdentity --require TestPendingBlockBufferReuse --require TestStoreBlockAfterBufferReuse \
         --require TestGetTxOutInterruptedRead --require TestGetBlockInterruptedRead --require TestAddressQueryStopsBetweenParents \
-        --require TestVerifyChainTipChange --require TestRPCBlockLookupIdentity --require TestNodeFeeWindowRestart --require TestFeeWindowTip \
+        --require TestVerifyChainTipChange --require TestRPCBlockLookupIdentity --require TestNodeFeeWindowRestart --require TestNodePaidFeeRestart --require TestFeeWindowTip \
         --require TestOfflineForkMappings --require TestRebuildRechecksNodeSnapshotOnPublish \
         --require TestPruneInfoTipMappings --require TestChainInfoWaitingForWriter \
         --require TestAddBlockCLISmoke --require TestImportResume --require TestFindCheckpointCandidates \
