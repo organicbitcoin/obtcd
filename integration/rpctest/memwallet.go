@@ -8,12 +8,14 @@ package rpctest
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"sync"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -269,6 +271,8 @@ func (m *memWallet) syncedThrough(height int32, hash *chainhash.Hash) bool {
 // SetRPCClient saves the passed rpc connection to btcd as the wallet's
 // personal rpc connection.
 func (m *memWallet) SetRPCClient(rpcClient walletRPC) {
+	m.Lock()
+	defer m.Unlock()
 	m.rpc = rpcClient
 }
 
@@ -577,12 +581,7 @@ func (m *memWallet) fundTx(tx *wire.MsgTx, amt btcutil.Amount,
 func (m *memWallet) SendOutputs(outputs []*wire.TxOut,
 	feeRate btcutil.Amount) (*chainhash.Hash, error) {
 
-	tx, err := m.CreateTransaction(outputs, feeRate, true)
-	if err != nil {
-		return nil, err
-	}
-
-	return m.rpc.SendRawTransaction(tx, true)
+	return m.sendOutputs(outputs, feeRate, true)
 }
 
 // SendOutputsWithoutChange creates and sends a transaction that pays to the
@@ -591,12 +590,33 @@ func (m *memWallet) SendOutputs(outputs []*wire.TxOut,
 func (m *memWallet) SendOutputsWithoutChange(outputs []*wire.TxOut,
 	feeRate btcutil.Amount) (*chainhash.Hash, error) {
 
-	tx, err := m.CreateTransaction(outputs, feeRate, false)
+	return m.sendOutputs(outputs, feeRate, false)
+}
+
+func (m *memWallet) sendOutputs(outputs []*wire.TxOut, feeRate btcutil.Amount,
+	change bool) (*chainhash.Hash, error) {
+
+	m.RLock()
+	rpc := m.rpc
+	m.RUnlock()
+	if rpc == nil {
+		return nil, fmt.Errorf("wallet RPC client is not connected")
+	}
+
+	tx, err := m.CreateTransaction(outputs, feeRate, change)
 	if err != nil {
 		return nil, err
 	}
 
-	return m.rpc.SendRawTransaction(tx, true)
+	id, err := rpc.SendRawTransaction(tx, true)
+	// Release the inputs only when the node explicitly declined the
+	// transaction. A lost reply can also follow a successful submission.
+	var rpcErr *btcjson.RPCError
+	if errors.As(err, &rpcErr) && (rpcErr.Code == btcjson.ErrRPCTxRejected ||
+		rpcErr.Code == btcjson.ErrRPCTxError) {
+		m.UnlockOutputs(tx.TxIn)
+	}
+	return id, err
 }
 
 // CreateTransaction returns a fully signed transaction paying to the specified

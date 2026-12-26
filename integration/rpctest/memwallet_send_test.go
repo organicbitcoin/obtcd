@@ -6,8 +6,10 @@ package rpctest
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -66,4 +68,60 @@ func TestMemWalletFilterRetry(t *testing.T) {
 	require.Equal(t, rpc.filters[1], w.addrs[1])
 	require.EqualValues(t, 2, w.hdIndex)
 	require.Zero(t, w.ConfirmedBalance())
+}
+
+func TestMemWalletPaymentResult(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		err   error
+		retry bool
+	}{
+		{"policy", &btcjson.RPCError{Code: btcjson.ErrRPCTxRejected}, true},
+		{"not accepted", &btcjson.RPCError{Code: btcjson.ErrRPCTxError}, true},
+		{"confirmed", &btcjson.RPCError{Code: btcjson.ErrRPCTxAlreadyInChain}, false},
+		{"response unavailable", errors.New("connection closed"), false},
+	} {
+		for _, change := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/change=%v", test.name, change), func(t *testing.T) {
+				w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+				w.currentHeight = 120
+				addTestUTXO(t, w, 0, 100_000, 1, 100)
+				addTestUTXO(t, w, 0, 100_000, 2, 101)
+				out := []*wire.TxOut{newTestOutput(t, w.coinbaseAddr, 150_000)}
+				send := w.SendOutputsWithoutChange
+				if change {
+					send = w.SendOutputs
+				}
+				rpc := &testWalletRPC{sendErr: test.err}
+				w.SetRPCClient(rpc)
+				id, err := send(out, 10)
+				require.ErrorIs(t, err, test.err)
+				require.Nil(t, id)
+				require.Len(t, rpc.submitted.TxIn, 2)
+				if !test.retry {
+					require.Zero(t, w.ConfirmedBalance())
+					return
+				}
+				require.EqualValues(t, 200_000, w.ConfirmedBalance())
+				rpc.sendErr = nil
+				id, err = send(out, 10)
+				require.NoError(t, err)
+				require.Equal(t, rpc.submitted.TxHash(), *id)
+				require.Zero(t, w.ConfirmedBalance())
+			})
+		}
+	}
+}
+
+func TestMemWalletPaymentBeforeSetup(t *testing.T) {
+	w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+	w.currentHeight = 120
+	addTestUTXO(t, w, 0, 100_000, 1, 100)
+	out := []*wire.TxOut{newTestOutput(t, w.coinbaseAddr, 50_000)}
+	_, err := w.SendOutputsWithoutChange(out, 10)
+	require.Error(t, err)
+	require.EqualValues(t, 100_000, w.ConfirmedBalance())
+	_, err = w.SendOutputs(out, 10)
+	require.Error(t, err)
+	require.EqualValues(t, 100_000, w.ConfirmedBalance())
 }
