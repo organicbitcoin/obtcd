@@ -250,8 +250,14 @@ func (m *memWallet) SetRPCClient(rpcClient *rpcclient.Client) {
 // connected to the main chain. It queues the update for the chain syncer,
 // calling the private version in sequential order.
 func (m *memWallet) IngestBlock(height int32, header *wire.BlockHeader, filteredTxns []*btcutil.Tx) {
+	// The caller's callback can reuse the transaction slice and its
+	// contents as soon as we return. The syncer consumes them later.
+	txs := make([]*btcutil.Tx, len(filteredTxns))
+	for i, tx := range filteredTxns {
+		txs[i] = btcutil.NewTx(tx.MsgTx().Copy())
+	}
 	m.queueUpdate(&chainUpdate{
-		blockHeight: height, filteredTxns: filteredTxns, isConnect: true,
+		blockHeight: height, filteredTxns: txs, isConnect: true,
 	})
 }
 

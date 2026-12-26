@@ -109,3 +109,30 @@ func TestMemWalletConcurrentStop(t *testing.T) {
 	require.Positive(t, w.SyncedHeight())
 	require.Len(t, w.reorgJournal, int(w.SyncedHeight()))
 }
+
+func TestHarnessWalletOwnsQueuedTransactions(t *testing.T) {
+	handlers := &rpcclient.NotificationHandlers{
+		OnFilteredBlockConnected: func(_ int32, _ *wire.BlockHeader, txs []*btcutil.Tx) {
+			out := txs[0].MsgTx().TxOut[0]
+			out.Value = 0
+			clear(out.PkScript)
+			txs[0] = btcutil.NewTx(wire.NewMsgTx(2))
+		},
+	}
+	h, err := New(&chaincfg.ObtcRegTestParams, handlers, nil, os.Args[0])
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.TearDown()) })
+
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: 1}, nil, nil))
+	tx.AddTxOut(newTestOutput(t, h.wallet.coinbaseAddr, 12345))
+	op := wire.OutPoint{Hash: tx.TxHash()}
+	// Start processing only after the external callback has reused
+	// the input. This makes the ownership check independent of timing.
+	h.handlers.OnFilteredBlockConnected(1, nil, []*btcutil.Tx{btcutil.NewTx(tx)})
+	require.Zero(t, tx.TxOut[0].Value)
+	h.wallet.Start()
+	h.wallet.Stop()
+	require.Contains(t, h.wallet.utxos, op)
+	require.EqualValues(t, 12345, h.ConfirmedBalance())
+}
