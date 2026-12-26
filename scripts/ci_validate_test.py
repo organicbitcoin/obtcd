@@ -172,6 +172,7 @@ class RunnerTests(unittest.TestCase):
                      "TestExpiringRowOrder", "TestRPCExportExpiryKeyCounts",
                      "TestInterruptedClearReadFailure", "TestExpirySchemaUpgradeRecovery",
                      "TestFastRebuildSourceAtReset", "TestExpiryClearMarkerIntegrity",
+                     "TestNodeExpiryTipRecovery", "TestNodeExpiryBatchRestart",
                      "TestExpiryRebuildRestart/publication", "TestExpiryRebuildSameSizeRetry",
                      "TestExpiryRebuildWriterStop/publish_writer", "TestExpiryRebuildReplaced/shadow/cleanup",
                      "TestIncrementalCatchUpCommit/commit_failed", "TestIncrementalCatchUpRequiresEmptyParent/partial_rows",
