@@ -18,7 +18,6 @@ import (
 	"github.com/btcsuite/btcd/btcutil/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -108,6 +107,12 @@ type undoEntry struct {
 	utxosCreated   []wire.OutPoint
 }
 
+// walletRPC is the portion of the harness connection used for payments.
+type walletRPC interface {
+	LoadTxFilter(bool, []btcutil.Address, []wire.OutPoint) error
+	SendRawTransaction(*wire.MsgTx, bool) (*chainhash.Hash, error)
+}
+
 // memWallet is a simple in-memory wallet whose purpose is to provide basic
 // wallet functionality to the harness. The wallet uses a hard-coded HD key
 // hierarchy which promotes reproducibility between harness test runs.
@@ -147,7 +152,7 @@ type memWallet struct {
 
 	net *chaincfg.Params
 
-	rpc *rpcclient.Client
+	rpc walletRPC
 
 	sync.RWMutex
 }
@@ -263,7 +268,7 @@ func (m *memWallet) syncedThrough(height int32, hash *chainhash.Hash) bool {
 
 // SetRPCClient saves the passed rpc connection to btcd as the wallet's
 // personal rpc connection.
-func (m *memWallet) SetRPCClient(rpcClient *rpcclient.Client) {
+func (m *memWallet) SetRPCClient(rpcClient walletRPC) {
 	m.rpc = rpcClient
 }
 
@@ -451,6 +456,10 @@ func (m *memWallet) unwindBlock(update *chainUpdate) {
 // loads the address into the RPC client's transaction filter to ensure any
 // transactions that involve it are delivered via the notifications.
 func (m *memWallet) newAddress() (btcutil.Address, error) {
+	if m.rpc == nil {
+		return nil, fmt.Errorf("wallet RPC client is not connected")
+	}
+
 	index := m.hdIndex
 
 	childKey, err := m.hdRoot.Derive(index)
