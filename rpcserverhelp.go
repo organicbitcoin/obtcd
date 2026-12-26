@@ -557,7 +557,7 @@ var helpDescsEnUS = map[string]string{
 	"searchrawtransactions--condition0": "verbose=0",
 	"searchrawtransactions--condition1": "verbose=1",
 	"searchrawtransactions-skip":        "The number of leading transactions to leave out of the final response",
-	"searchrawtransactions-count":       "The maximum number of transactions to return. Count and skip use 32-bit unsigned ranges.",
+	"searchrawtransactions-count":       "The maximum number of transactions to return. Zero returns an empty array. Count and skip use 32-bit unsigned ranges.",
 	"searchrawtransactions-vinextra":    "Specify that extra data from previous output will be returned in vin",
 	"searchrawtransactions-reverse":     "Return newest first. Unconfirmed transactions use local admission order and come before blocks when reversed.",
 	"searchrawtransactions-filteraddrs": "In verbose mode, include only inputs and outputs matching these addresses on the active network.",
@@ -769,6 +769,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetExpiryIndexStatsCmd result help.
 	"expiryindexstatsresult-disabled":          "Whether the expiry index is disabled",
+	"expiryindexstatsresult-tip_hash":          "Block hash at the indexed height, omitted until the index has a published tip",
 	"expiryindexstatsresult-tip_height":        "Current tip height indexed",
 	"expiryindexstatsresult-total_utxos":       "Total number of UTXOs tracked in the index",
 	"expiryindexstatsresult-total_expiry_keys": "Total number of unique expiry heights",
@@ -783,6 +784,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetReapPlanCmd result help.
 	"getreapplanresult-height":       "Next block height the plan is computed for",
+	"getreapplanresult-parent_hash":  "Block hash at height minus one for this preview (optional)",
 	"getreapplanresult-enabled":      "True when expiry index and OBTC params are available",
 	"getreapplanresult-active":       "True when REAP enforcement is active at the next block height",
 	"getreapplanresult-reason":       "Human-readable explanation when enabled or active is false (optional)",

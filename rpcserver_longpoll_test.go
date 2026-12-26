@@ -270,42 +270,112 @@ func TestGBTRejectedRequests(t *testing.T) {
 // A long poll has one deadline check. If that check finds no changes, a
 // single later pool notification still needs to wake it on the same tip.
 func TestGBTLongPollAfterDeadline(t *testing.T) {
-	s, source := newLongPollRPC(t)
-	state := s.gbtValueState
-	state.Lock()
-	if err := state.updateBlockTemplate(s, true); err != nil {
-		state.Unlock()
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{"normal", time.Minute},
+		{"equal wall time", 0},
+		{"clock stepped back", -time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, source := newLongPollRPC(t)
+			state := s.gbtValueState
+			state.Lock()
+			if err := state.updateBlockTemplate(s, true); err != nil {
+				state.Unlock()
+				t.Fatal(err)
+			}
+			generated := time.Now().Add(-(gbtRegenerateSeconds + 1) * time.Second)
+			state.lastGenerated = generated
+			state.regenerateAt = generated.Add(gbtRegenerateSeconds * time.Second)
+			id := encodeTemplateID(state.prevHash, state.lastGenerated, true)
+			state.Unlock()
+			start := source.reads.Load()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			var result interface{}
+			var pollErr error
+			go func() {
+				defer close(done)
+				result, pollErr = handleGetBlockTemplateLongPoll(s, id, true, ctx.Done())
+			}()
+			// One read during registration and one by the expired timer. Both
+			// observed the unchanged pool before we publish the update below.
+			require.Eventually(t, func() bool { return source.reads.Load() >= start+2 }, 2*time.Second, time.Millisecond)
+			select {
+			case <-done:
+				t.Fatal("deadline alone returned unchanged work")
+			default:
+			}
+			// A clock correction can place a newer pool update at or
+			// before the wall time stamped on an existing template.
+			updated := generated.Add(tc.offset)
+			source.updated.Store(updated.UnixNano())
+			state.NotifyMempoolTx(updated)
+			<-done
+			require.NoError(t, pollErr)
+			work := result.(*btcjson.GetBlockTemplateResult)
+			require.NotEqual(t, id, work.LongPollID)
+			require.NotNil(t, work.SubmitOld)
+			require.True(t, *work.SubmitOld)
+			require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), work.PreviousHash)
+		})
 	}
-	state.lastGenerated = time.Now().Add(-(gbtRegenerateSeconds + 1) * time.Second)
-	id := encodeTemplateID(state.prevHash, state.lastGenerated, true)
-	state.Unlock()
-	start := source.reads.Load()
+}
+
+// A template can become too far ahead of the adjusted clock while a
+// client waits for a new parent. Every path out of long polling must
+// reject that work and leave the template lock available for a retry.
+func TestGBTLongPollClockRecovery(t *testing.T) {
+	s, _ := newLongPollRPC(t)
+	state := s.gbtValueState
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	request := func(id string) (interface{}, error) {
+		return handleGetBlockTemplateRequest(s, &btcjson.TemplateRequest{LongPollID: id}, ctx.Done())
+	}
+	initial, err := request("")
+	require.NoError(t, err)
+	id := initial.(*btcjson.GetBlockTemplateResult).LongPollID
 	done := make(chan struct{})
 	defer func() { cancel(); <-done }()
 	var result interface{}
 	var pollErr error
 	go func() {
 		defer close(done)
-		result, pollErr = handleGetBlockTemplateLongPoll(s, id, true, ctx.Done())
+		result, pollErr = request(id)
 	}()
-	// One read during registration and one by the expired timer. Both
-	// observed the unchanged pool before we publish the update below.
-	require.Eventually(t, func() bool { return source.reads.Load() >= start+2 }, 2*time.Second, time.Millisecond)
-	select {
-	case <-done:
-		t.Fatal("deadline alone returned unchanged work")
-	default:
-	}
-	updated := time.Now()
-	source.updated.Store(updated.UnixNano())
-	state.NotifyMempoolTx(updated)
+	require.Eventually(t, func() bool {
+		state.Lock()
+		defer state.Unlock()
+		return len(state.notifyMap) == 1
+	}, 2*time.Second, time.Millisecond)
+	state.Lock()
+	clock := state.timeSource
+	state.timeSource = fixedGBTClock{clock, clock.AdjustedTime().Add(-24 * time.Hour)}
+	state.Unlock()
+	extendExpiryBranch(t, s, 9)
 	<-done
-	require.NoError(t, pollErr)
-	work := result.(*btcjson.GetBlockTemplateResult)
-	require.NotEqual(t, id, work.LongPollID)
-	require.NotNil(t, work.SubmitOld)
-	require.True(t, *work.SubmitOld)
-	require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), work.PreviousHash)
+	requireQueryCode(t, pollErr, btcjson.ErrRPCOutOfRange)
+	require.Nil(t, result)
+
+	for _, old := range []string{"", "old-format", id} {
+		got, err := request(old)
+		requireQueryCode(t, err, btcjson.ErrRPCOutOfRange)
+		require.Nil(t, got)
+	}
+	state.Lock()
+	state.timeSource = clock
+	remaining := len(state.notifyMap)
+	state.Unlock()
+	require.Zero(t, remaining)
+	got, err := request(id)
+	require.NoError(t, err)
+	recovered := got.(*btcjson.GetBlockTemplateResult)
+	require.NotEqual(t, id, recovered.LongPollID)
+	require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), recovered.PreviousHash)
+	require.LessOrEqual(t, recovered.CurTime, recovered.MaxTime)
+	require.NotNil(t, recovered.SubmitOld)
+	require.False(t, *recovered.SubmitOld)
 }

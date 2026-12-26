@@ -5,7 +5,7 @@
 """Check the Go module entry points without building or editing a checkout."""
 
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 import shutil
 import subprocess
@@ -96,13 +96,26 @@ class CoverageProfiles(unittest.TestCase):
                     statements(path, {"pkg/x.go:1.1,2.1": 1})
 
 
+class ModuleInventory(unittest.TestCase):
+    def test_windows_module_names_match_shell_markers(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("ci_go_test.Path", PureWindowsPath), \
+                patch("ci_go_test.subprocess.check_output",
+                      return_value="go.mod\0btcutil/psbt/go.mod\0scripts/validation/go.mod\0"):
+            root = Path(temp)
+            (root / ".git").touch()
+            self.assertEqual(module_directories(root), {".", "btcutil/psbt", "scripts/validation"})
+
+
 class ModuleCommands(unittest.TestCase):
-    tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
-                    "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
+    tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync", "TestExpiryValidatorCLI",
+                    "TestOperatorRunbookRPCExamples", "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
                     "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
                     "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
                     "TestOBTCListExpiringOrderingAndCursorContract")
-    tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
+    tagged_subtests = ("TestOBTCExpiryBranchSync/same_height", "TestOBTCMempoolCounters/empty_address_page",
+                       "TestOperatorRunbookRPCExamples/getexpiryindexstats", "TestOperatorRunbookRPCExamples/getreapplan",
+                       "TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
                        "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 
     def setUp(self):
@@ -134,8 +147,13 @@ if [[ " $* " == *" -list "* ]]; then
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
     echo '{"Action":"start","Package":"sample"}'
-    for name in $TEST_TAGGED_SUBTESTS $TEST_TAGGED_NAMES; do
+    for name in $TEST_TAGGED_NAMES; do
         printf '{"Action":"run","Test":"%s","Package":"sample"}\\n' "$name"
+        for child in $TEST_TAGGED_SUBTESTS; do
+            [[ "$child" == "$name/"* ]] || continue
+            printf '{"Action":"run","Test":"%s","Package":"sample"}\\n' "$child"
+            printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$child"
+        done
         printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$name"
     done
     echo '{"Action":"pass","Package":"sample"}'
@@ -161,12 +179,36 @@ fi
             TEST_TAGGED_SUBTESTS=" ".join(self.tagged_subtests),
             TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
         )
+        # The generated test events include deliberate failures. Keep them
+        # in the subprocess log and out of the parent job's Actions summary.
+        env.pop("GITHUB_STEP_SUMMARY", None)
         result = subprocess.run(
             command, cwd=self.root, env=env, text=True, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=15,
         )
         visits = [str(Path(p).relative_to(self.root)) for p in self.log.read_text().splitlines()]
         return result, visits
+
+    def test_operator_inventory(self):
+        required = {"test_monitor_mainnet72h_sync.sh", "test_run_mainnet72h_observation.sh"}
+        names = {path.name for path in (ROOT / "scripts/phase6").glob("test_*.sh")}
+        self.assertFalse(required - names)
+        names.add("test_extra.sh")
+        folder = self.root / "scripts/phase6"
+        folder.mkdir()
+        for name in names:
+            (folder / name).write_text(
+                'echo "$0" >> "$TEST_ROOT/operators"\n'
+                'if [[ "$0" == "$FAIL_AT" ]]; then exit 23; fi\n'
+            )
+        suites = ["scripts/phase6/" + name for name in sorted(names)]
+        for failure in ("", suites[0], suites[-1]):
+            with self.subTest(failure=failure):
+                log = self.root / "operators"
+                log.write_text("")
+                result, _ = self.invoke(["make", "check-operator-tests"], failure)
+                self.assertEqual(result.returncode == 0, not failure, result.stdout)
+                self.assertCountEqual(log.read_text().splitlines(), suites)
 
     def test_exactly_once(self):
         for command in (["make", "unit"], ["make", "unit-cover"], ["make", "unit-race"],
@@ -177,11 +219,42 @@ fi
                 self.assertCountEqual(visits, self.modules)
 
     def test_first_failure(self):
-        for command in (["make", "unit-race"], ["bash", "scripts/tidy_modules.sh"]):
+        for command in (["make", "unit"], ["bash", "scripts/tidy_modules.sh"]):
             with self.subTest(command=command):
                 result, visits = self.invoke(command, str(self.root / "btcutil/psbt"))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(visits[-1], "btcutil/psbt")
+
+    def test_ci_completes_the_inventory_after_failure(self):
+        runner = ["bash", "scripts/for_each_go_module.sh", "--keep-going"]
+        for command in (runner + ["go", "test"], ["make", "unit-race"], ["make", "unit-cover"]):
+            with self.subTest(command=command):
+                result, visits = self.invoke(command, str(self.root / "scripts/validation"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("scripts/validation (exit 23)", result.stdout)
+                self.assertCountEqual(visits, self.modules)
+                if command[0] == "bash":
+                    self.assertEqual(result.returncode, 23)
+        (self.root / "btcutil/psbt/go.mod").unlink()
+        result, visits = self.invoke(runner + ["go", "test"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual(visits, self.modules - {"btcutil/psbt"})
+        self.assertIn("Missing module manifest btcutil/psbt/go.mod", result.stdout)
+
+    def test_keep_going_retains_first_status_and_honors_interrupts(self):
+        runner = ["bash", "scripts/for_each_go_module.sh", "--keep-going", "bash", "-c"]
+        for code in (17, 130):
+            with self.subTest(code=code):
+                result, visits = self.invoke(runner + [
+                    'echo "$PWD" >> "$TEST_LOG"; case "$PWD" in '
+                    f'*/btcec) exit {code} ;; */btcutil) exit 23 ;; esac'
+                ])
+                self.assertEqual(result.returncode, code)
+                if code == 130:
+                    self.assertEqual(visits, [".", "btcec"])
+                else:
+                    self.assertCountEqual(visits, self.modules)
+                    self.assertIn("btcutil (exit 23)", result.stdout)
 
     def test_unit_includes_default_and_tagged_tests(self):
         result, visits = self.invoke(["make", "unit"])
@@ -195,6 +268,19 @@ fi
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "tagged").exists())
+
+    def test_fixtures_preserve_actions_summary(self):
+        outer = self.root / "job-summary.md"
+        outer.write_text("real results\n", encoding="utf-8")
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(outer)):
+            result, _ = self.invoke(["make", "unit-rpctest"])
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Verified", result.stdout)
+            self.tagged_subtests = self.tagged_subtests[:-1]
+            result, _ = self.invoke(["make", "unit-rpctest-race"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Go test run failed", result.stdout)
+        self.assertEqual(outer.read_text(encoding="utf-8"), "real results\n")
 
     def test_tagged_runner_failure_after_passes(self):
         for target in ("unit-rpctest", "unit-rpctest-race"):
@@ -213,7 +299,7 @@ fi
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("Missing required tests " + missing, result.stdout)
 
-    def test_tagged_snapshot_requires_both_outcomes(self):
+    def test_tagged_runner_requires_each_subtest(self):
         cases = self.tagged_subtests
         for i, missing in enumerate(cases):
             with self.subTest(missing=missing):

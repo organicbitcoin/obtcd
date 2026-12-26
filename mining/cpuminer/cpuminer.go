@@ -112,12 +112,17 @@ type CPUMiner struct {
 func (m *CPUMiner) speedMonitor() {
 	log.Tracef("CPU miner speed monitor started")
 
-	var hashesPerSec float64
-	var totalHashes uint64
+	defer m.wg.Done()
+	start := time.Now()
 	ticker := time.NewTicker(time.Second * hpsUpdateSecs)
 	defer ticker.Stop()
+	m.trackHashRate(start, ticker.C)
+	log.Tracef("CPU miner speed monitor done")
+}
 
-out:
+func (m *CPUMiner) trackHashRate(previous time.Time, ticks <-chan time.Time) {
+	var hashesPerSec float64
+	var totalHashes uint64
 	for {
 		select {
 		// Periodic updates from the workers with how many hashes they
@@ -126,8 +131,15 @@ out:
 			totalHashes += numHashes
 
 		// Time to update the hashes per second.
-		case <-ticker.C:
-			curHashesPerSec := float64(totalHashes) / hpsUpdateSecs
+		case now := <-ticks:
+			// A ticker may drop updates when the process is paused.
+			// Divide by the elapsed interval before smoothing the rate.
+			elapsed := now.Sub(previous)
+			if elapsed <= 0 {
+				continue
+			}
+			previous = now
+			curHashesPerSec := float64(totalHashes) / elapsed.Seconds()
 			if hashesPerSec == 0 {
 				hashesPerSec = curHashesPerSec
 			}
@@ -143,12 +155,9 @@ out:
 			// Nothing to do.
 
 		case <-m.speedMonitorQuit:
-			break out
+			return
 		}
 	}
-
-	m.wg.Done()
-	log.Tracef("CPU miner speed monitor done")
 }
 
 // errStaleBlock indicates that the parent changed before submission.

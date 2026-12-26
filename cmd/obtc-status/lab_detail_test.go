@@ -29,7 +29,7 @@ func labDetailFixture(t *testing.T, h int32, override labOverride) (*testnetLabS
 	responses["getblockheader"] = btcjson.GetBlockHeaderVerboseResult{Hash: labTipID, Height: h, Time: time.Now().Unix()}
 	responses["getchaintips"] = []*btcjson.GetChainTipsResult{{Height: h, Status: "active", Hash: labTipID}}
 	responses["getexpiryindexstats"] = btcjson.ExpiryIndexStatsResult{TipHeight: h, NetworkParams: &btcjson.ExpiryParamsResult{WindowBlocks: 144}}
-	responses["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: h, TipHash: labTipID}
+	responses["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: h, TipHash: labTipID}
 	if h < math.MaxInt32 {
 		responses["getreapplan"] = btcjson.GetReapPlanResult{Enabled: true, Height: h + 1}
 	}
@@ -110,7 +110,7 @@ func TestLabCommitmentLagAvailability(t *testing.T) {
 		{"unreachable", nil, nil, false, false, 0},
 		{"index behind", btcjson.ExpiryIndexStatsResult{TipHeight: 140}, nil, true, false, 4},
 		{"on tip", btcjson.ExpiryIndexStatsResult{TipHeight: 144},
-			btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: labTipID}, true, true, 0},
+			btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: 144, TipHash: labTipID}, true, true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, node := labDetailFixture(t, 144, func(method string, _ int, _ []json.RawMessage, val any) any {

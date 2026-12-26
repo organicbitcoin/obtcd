@@ -472,14 +472,14 @@ func (c *dbCache) Snapshot() (*dbCacheSnapshot, error) {
 	return cacheSnapshot, nil
 }
 
-// updateDB invokes the passed function in the context of a managed leveldb
+// updateLevelDB invokes the passed function in the context of a managed leveldb
 // transaction.  Any errors returned from the user-supplied function will cause
 // the transaction to be rolled back and are returned from this function.
 // Otherwise, the transaction is committed when the user-supplied function
 // returns a nil error.
-func (c *dbCache) updateDB(fn func(ldbTx *leveldb.Transaction) error) error {
+func updateLevelDB(ldb *leveldb.DB, fn func(ldbTx *leveldb.Transaction) error) error {
 	// Start a leveldb transaction.
-	ldbTx, err := c.ldb.OpenTransaction()
+	ldbTx, err := ldb.OpenTransaction()
 	if err != nil {
 		return convertErr("failed to open ldb transaction", err)
 	}
@@ -509,7 +509,7 @@ type TreapForEacher interface {
 // updates to the underlying database.
 func (c *dbCache) commitTreaps(pendingKeys, pendingRemove TreapForEacher) error {
 	// Perform all leveldb updates using an atomic transaction.
-	return c.updateDB(func(ldbTx *leveldb.Transaction) error {
+	return updateLevelDB(c.ldb, func(ldbTx *leveldb.Transaction) error {
 		var innerErr error
 		pendingKeys.ForEach(func(k, v []byte) bool {
 			if dbErr := ldbTx.Put(k, v, nil); dbErr != nil {

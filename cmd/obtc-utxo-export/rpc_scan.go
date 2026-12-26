@@ -38,7 +38,7 @@ func checkExportTip(info *btcjson.GetBlockChainInfoResult, network string) error
 // The exporter never requests min_amount_sat, so the last scanned item
 // must also be the last returned item. Requiring strict order across page
 // boundaries ensures that every continuation advances.
-func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlGzipWriter) error {
+func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlGzipWriter, window uint64) error {
 	var previous *utxoRow
 	var cursor *string
 	start, end, limit := m.StartHeight, m.EndHeight, m.PageSize
@@ -74,6 +74,11 @@ func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlG
 		for i, item := range page.ExpiringUTXOs {
 			if !validHash(item.TxID) {
 				return fmt.Errorf("invalid listexpiring row %d on page %d", i+1, m.Pages)
+			}
+			// A moving chain can change the remaining block count, but
+			// never the window between creation and expiry.
+			if item.ExpiryHeight < window || item.ExpiryHeight-window != item.CreateHeight {
+				return fmt.Errorf("inconsistent expiry window on listexpiring page %d row %d", m.Pages, i+1)
 			}
 			row := utxoRow{
 				TxID:           item.TxID,

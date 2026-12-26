@@ -28,7 +28,10 @@ once if the tip moves. A network mismatch, a missing active tip or an
 inconsistent retry fails the snapshot. An unavailable index, commitment or
 REAP plan is reported separately. Use the section's `available` flag before
 interpreting its values. A lagging index can return statistics even when
-its tip differs from the node's. If the node omits the header height or
+its tip differs from the node's. When the index supplies a block hash
+at the same height, it must match the node's tip. A different hash marks
+the counters unavailable and stops the Lab expiry preview. Older nodes
+can omit this field. If the node omits the header height or
 reports it as unknown, `chain.headers` is `-1`. Interpret `header_lag`
 only when the header height is nonnegative.
 

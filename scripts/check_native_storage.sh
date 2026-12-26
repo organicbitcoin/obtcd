@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Windows runs the entire root module with Git Bash. Linux and macOS
-# include nested modules with POSIX-only validation wrapper fixtures.
+# Include every Go module on each host. Go selects the platform-specific
+# fixtures and the inventory check rejects skipped or omitted tests.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
@@ -8,17 +8,32 @@ export PYTHONUTF8=1
 
 if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
     python=python
-    command=(go test -mod=readonly -json -count=1 -timeout=20m ./...)
-    inventory=(--check-packages ./... --require TestRetryReplace)
+    required=(--require TestRetryReplace)
 else
     python=python3
-    command=(bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./...)
-    inventory=(--check-modules default)
+    required=(--require TestQuickWrapperBuildAndExit --require TestDevnetManifestPublication
+              --require TestSmokeSharedExpiryHeight)
 fi
-"${command[@]}" |
-    "$python" -u scripts/ci_go_test.py "${inventory[@]}" \
+bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -count=1 -timeout=20m ./... |
+    "$python" -u scripts/ci_go_test.py --check-modules default "${required[@]}" \
+        --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus --require TestOfflineDirectoryIsLiteral \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
+        --require TestCacheMetadataInitializationRetry --require TestCacheMetadataWriteErrors/commit \
+        --require TestCacheBlockWriteRetry/cached_rows_across_rollover --require TestCacheCloseAtCapacity/rollover \
+        --require TestUtxoCacheStaleFlush --require TestUtxoCacheFlushBase/missing --require TestUtxoRecoveryTarget/replay \
+        --require TestNodeMainDirectoryRetry --require TestNodeStartupListenerRetry/rpc \
+        --require TestOBTCSubsidySchedule/obtcmainnet --require TestCoinbaseHeightRoundTrip/32768 \
+        --require TestSolveBlockFinalNonce/cross_signed_boundary --require TestSolveBlockFinalNonce/offset_wraps \
+        --require TestCacheRangeAcrossFlush --require TestCursorDeleteAcrossLayers/gfedcba \
+        --require TestNodeMainProfileDirectoryRetry/network --require TestNodeMainDatabaseProfileRetry/linked_block \
+        --require TestRestoredBranchSelection/ancestor --require TestRestoredBranchSelection/live_parent \
+        --require TestBranchStatusWriteFailure/reconsider --require TestScheduledShutdownWriteRecovery/UTXO_flush \
+        --require TestScheduledShutdownWriteRecovery/fee_estimator --require TestFeeWindowColdRestart \
+        --require TestPublishedStatsRetry/outputs_without_keys --require TestLegacyStatsMappingAudit/short_expiry/Init \
+        --require TestHashRateIntervals --require TestGBTGenerationClockRollback \
+        --require TestGBTLongPollAfterDeadline/clock_stepped_back --require TestGBTLongPollClockRecovery \
+        --require TestGBTLongPollReadRetry/value_true --require TestGBTLongPollReadRetry/value_false \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
         --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
         --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \
@@ -44,10 +59,22 @@ fi
         --require TestRawTransactionDuringConfirmation --require TestAddressHistoryDuringConfirmation \
         --require TestTransactionQueriesDuringBranchChange --require TestAddressPageIndexFailure \
         --require TestBatchTransactionIdentity --require TestExpiryIndexStatsReplies --require TestRawTransactionReads \
+        --require TestExpiryStatsWithTip --require TestExpiryRPCStatsReportedTip \
+        --require TestExpiryIndexStatsBlockIdentity --require TestRPCExportStatisticsBranch \
+        --require TestStatusIndexBlock/other_branch --require TestIndexStatisticsBlock/different_branch \
+        --require TestNodeMainDatabaseProfileRetry/block_file --require TestNodeMainGenerationRestart \
         --require TestExpiringRequestBounds --require TestExpiringCursorProgress \
         --require TestExpiringRowOrder --require TestRPCExportExpiryKeyCounts \
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
         --require TestFastRebuildSourceAtReset --require TestExpiryClearMarkerIntegrity \
+        --require TestNodeExpiryTipRecovery --require TestNodeExpiryBatchRestart \
+        --require TestNodeExpiryTipRecovery/missing_version --require TestExpiryMissingSchema/only_mappings/create \
+        --require TestRebuildAmountSourceBranch/same_height --require TestExpiryCreateBeforeReindexShutdown \
+        --require TestExpiryRebuildRestart/publication --require TestExpiryRebuildSameSizeRetry \
+        --require TestExpiryRebuildWriterStop/publish_writer --require TestExpiryRebuildReplaced/shadow/cleanup \
+        --require TestExpiryRebuildMetadataChange/partial_counters --require TestExpiryRebuildBatchBoundaries \
+        --require TestIncrementalCatchUpCommit/commit_failed --require TestIncrementalCatchUpRequiresEmptyParent/partial_rows \
+        --require TestExpiryIndexTipPair/missing_height --require TestShadowRechecksDestination/cleanup_clear \
         --require TestExpiryResumeMarkerChanged --require TestExpiryClearDeleteRetry \
         --require TestExpiryClearMetadataRetry --require TestExpiryClearStopDuringReset \
         --require TestExpiryResumeMarkerChanged/counter_restored --require TestExpiryBenchmarkBlocks \
@@ -107,6 +134,8 @@ fi
         --require TestFinishOutputFile --require TestPublishPairRollback \
         --require TestDirectExportCloseFailure --require TestExportManifestFailure \
         --require TestPreviewSummaryFailure --require TestExportOutputFailure --require TestRPCExportIntermediateTip \
+        --require TestShadowHistoricalSource --require TestExportCommand \
+        --require TestRPCExportExpiryWindow/second_page --require TestReportedExpiryWindow/later_row \
         --require TestRehearsalCLI --require TestShadowCommand --require TestSingleCause \
         --require TestHarnessNodeFailure --require TestHarnessChildIgnoresInterrupt \
         --require TestHarnessRegistryWhileDraining/single --require TestHarnessRegistryWhileDraining/all \

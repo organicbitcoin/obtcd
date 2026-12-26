@@ -22,8 +22,21 @@ var expiryDataBuckets = [][]byte{
 	bktOutpoint2ReapStrict,
 }
 
+// A schema upgrade installs the current version in prepareExpiryReset.
+// Subsequent writers must still see that layout before removing any data.
+func checkResetVersion(tx database.Tx) error {
+	version, err := checkedIndexVersion(tx)
+	if err != nil {
+		return err
+	}
+	if version != CurrentIndexVersion {
+		return fmt.Errorf("expiry index version changed during reset: got %d, want %d", version, CurrentIndexVersion)
+	}
+	return nil
+}
+
 func resetExpiryIndexMetadata(dbTx database.Tx) error {
-	if _, err := checkedIndexVersion(dbTx); err != nil {
+	if err := checkResetVersion(dbTx); err != nil {
 		return err
 	}
 	if err := dbPutAccumulatorState(dbTx, NewMuHash()); err != nil {
@@ -36,7 +49,10 @@ func resetExpiryIndexMetadata(dbTx database.Tx) error {
 	if err := dbPutTipHeightIndexed(dbTx, -1); err != nil {
 		return fmt.Errorf("failed to reset indexed tip height: %w", err)
 	}
-	return dbPutBIP30Stage(dbTx, -1)
+	if err := dbPutBIP30Stage(dbTx, -1); err != nil {
+		return err
+	}
+	return dbTx.Metadata().Bucket(bktExpiryMeta).Delete(keyRebuildWriter)
 }
 
 // clearExpiryIndexBuckets clears all expiry index data while preserving the
@@ -95,6 +111,12 @@ func clearExpiryIndexBucketsBatched(db database.DB, interrupt <-chan struct{}) e
 func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 	interrupt <-chan struct{}, batchSize int) error {
 
+	writer := rebuildWriter{db: db, interrupt: interrupt}
+	return writer.fastClear(batchSize)
+}
+
+func (w *rebuildWriter) fastClear(batchSize int) error {
+	db := w.db
 	if db == nil {
 		return fmt.Errorf("db is nil")
 	}
@@ -105,20 +127,37 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 	// A fresh rebuild can repair an incomplete layout. Establish it
 	// atomically with the reset before allowing any deletion batches.
 	if err := db.Update(func(tx database.Tx) error {
+		// A snapshot can still retain the last good tip here. A
+		// standalone clear deliberately invalidates it before stopping.
+		if w.id != nil && isInterruptRequested(w.interrupt) {
+			return ErrRebuildInterrupted
+		}
 		if err := resetExpiryIndexMetadata(tx); err != nil {
 			return err
 		}
-		return createExpiryIndexBuckets(tx)
+		if err := createExpiryIndexBuckets(tx); err != nil {
+			return err
+		}
+		if w.id != nil && isInterruptRequested(w.interrupt) {
+			return ErrRebuildInterrupted
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	return clearExpiryDataBatches(db, interrupt, batchSize, false)
+	return w.clearBatches(batchSize, false)
 }
 
 // clearExpiryDataBatches deletes rows only after the caller has invalidated
 // the published tip. Explicit resets commit a marker before the first
 // batch. A fast rebuild keeps the prior counters until its first delete.
 func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize int, marked bool) error {
+	writer := rebuildWriter{db: db, interrupt: interrupt}
+	return writer.clearBatches(batchSize, marked)
+}
+
+func (w *rebuildWriter) clearBatches(batchSize int, marked bool) error {
+	db, interrupt := w.db, w.interrupt
 	if isInterruptRequested(interrupt) {
 		return ErrRebuildInterrupted
 	}
@@ -135,8 +174,15 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 			}
 			// A prior view does not authorize another batch if a different
 			// writer has since finished or changed the reset.
-			if _, err := checkedIndexVersion(dbTx); err != nil {
+			if err := checkResetVersion(dbTx); err != nil {
 				return err
+			}
+			if err := w.checkDestination(dbTx); err != nil {
+				return err
+			}
+			meta := dbTx.Metadata().Bucket(bktExpiryMeta)
+			if meta.Get(keyRebuildWriter) != nil {
+				return fmt.Errorf("expiry index reset changed before clear batch")
 			}
 			if marked || totalDeleted != 0 {
 				_, _, err := dbGetIndexStats(dbTx)
@@ -146,11 +192,8 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 				if err != errIndexClearing {
 					return err
 				}
-			} else {
-				meta := dbTx.Metadata().Bucket(bktExpiryMeta)
-				if !hasResetTip(meta) || meta.Get(keyStatsClearing) != nil {
-					return fmt.Errorf("expiry index reset changed before first clear batch")
-				}
+			} else if !hasResetTip(meta) || meta.Get(keyStatsClearing) != nil {
+				return fmt.Errorf("expiry index reset changed before first clear batch")
 			}
 			var err error
 			deleted, err = deleteExpiryRows(dbTx, batchSize, interrupt)
@@ -159,6 +202,9 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 			}
 			if deleted < batchSize {
 				err = finishClearingStats(dbTx)
+				if err == nil && w.id != nil {
+					err = meta.Put(keyRebuildWriter, w.id)
+				}
 			} else if !marked && totalDeleted == 0 {
 				// Bucket-by-bucket deletion temporarily breaks the forward and
 				// reverse mapping invariant. Hide counters until clearing finishes.
@@ -279,6 +325,12 @@ func (idx *ExpiryIndex) resetFromChain() error {
 // has a tip. Create the current layout and mark it unavailable in one
 // transaction for both explicit resets and schema upgrades.
 func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}, check func(database.Tx) error) error {
+	writer := rebuildWriter{db: db, interrupt: interrupt}
+	return writer.reset(check)
+}
+
+func (w *rebuildWriter) reset(check func(database.Tx) error) error {
+	db, interrupt := w.db, w.interrupt
 	if isInterruptRequested(interrupt) {
 		return ErrRebuildInterrupted
 	}
@@ -287,6 +339,9 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}, check
 	if err := db.Update(func(tx database.Tx) error {
 		if isInterruptRequested(interrupt) {
 			return ErrRebuildInterrupted
+		}
+		if err := w.checkDestination(tx); err != nil {
+			return err
 		}
 		if check != nil {
 			if err := check(tx); err != nil {
@@ -308,7 +363,7 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}, check
 	}); err != nil {
 		return err
 	}
-	if err := clearExpiryDataBatches(db, interrupt, defaultClearBatchSize, true); err != nil {
+	if err := w.clearBatches(defaultClearBatchSize, true); err != nil {
 		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
 	}
 	return nil

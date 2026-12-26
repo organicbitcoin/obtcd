@@ -23,7 +23,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 )
 
 type rpcCaller interface {
@@ -202,6 +202,7 @@ type reapPlanStatus struct {
 	Enabled     bool   `json:"enabled"`
 	Active      bool   `json:"active"`
 	Height      int32  `json:"height"`
+	ParentHash  string `json:"parent_hash,omitempty"`
 	Picked      int    `json:"picked"`
 	TaxTotal    int64  `json:"tax_total"`
 	RefundTotal int64  `json:"refund_total"`
@@ -416,36 +417,55 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 	return snapshot, nil
 }
 
-// The typed RPC results store feature flags as plain booleans. Check for
-// explicit values in these small responses before decoding the full result.
-// A disabled feature may omit its activation flags.
+// A zero height, amount or count can be meaningful. Check that enabled
+// features explicitly supplied these values before displaying them.
 func (c *statusCollector) readFeature(ctx context.Context, method string, result any) error {
 	var raw json.RawMessage
 	if err := c.rpc.Call(ctx, method, nil, &raw); err != nil {
 		return err
 	}
-	var flags struct {
-		Disabled *bool `json:"disabled"`
-		Enabled  *bool `json:"enabled"`
-		Active   *bool `json:"active"`
-		Next     *bool `json:"active_at_next_height"`
-	}
-	if err := json.Unmarshal(raw, &flags); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
-	switch {
-	case method == "getexpiryindexstats":
-		if flags.Disabled == nil {
-			return fmt.Errorf("%s: missing disabled flag", method)
-		}
-	case flags.Enabled == nil:
-		return fmt.Errorf("%s: missing enabled flag", method)
-	case *flags.Enabled && flags.Active == nil:
-		return fmt.Errorf("%s: missing active flag", method)
-	case *flags.Enabled && method == "getexpirycommitment" && flags.Next == nil:
-		return fmt.Errorf("%s: missing active_at_next_height flag", method)
+	if err := json.Unmarshal(raw, result); err != nil {
+		return err
 	}
-	return json.Unmarshal(raw, result)
+	required := []string{"enabled"}
+	switch v := result.(type) {
+	case *btcjson.ExpiryIndexStatsResult:
+		required = []string{"disabled"}
+		if !v.Disabled {
+			required = append(required, "tip_height", "total_utxos", "total_expiry_keys")
+		}
+		tip, err := rpcwire.OptionalBlockHash(fields["tip_hash"])
+		if err != nil || (v.Disabled && tip != "") {
+			return fmt.Errorf("%s: invalid index block hash", method)
+		}
+		v.TipHash = tip
+	case *btcjson.GetExpiryCommitmentResult:
+		if v.Enabled {
+			required = append(required, "active", "active_at_next_height", "tip_height", "enable_at_height")
+			if _, err := checkedBlockHash(v.Root); err != nil {
+				return fmt.Errorf("%s: invalid commitment root", method)
+			}
+		}
+	case *btcjson.GetReapPlanResult:
+		parent, err := rpcwire.OptionalBlockHash(fields["parent_hash"])
+		if err != nil || (!v.Enabled && parent != "") {
+			return fmt.Errorf("%s: invalid parent block hash", method)
+		}
+		v.ParentHash = parent
+		if v.Enabled {
+			required = append(required, "active", "height", "picked", "tax_total", "refund_total", "est_weight")
+		}
+	}
+	for _, name := range required {
+		if value := fields[name]; len(value) == 0 || bytes.Equal(value, []byte("null")) {
+			return fmt.Errorf("%s: missing %s", method, name)
+		}
+	}
+	return nil
 }
 
 func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *statusSnapshot) {
@@ -461,6 +481,10 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	} else if stats.TipHeight < -1 || !stats.ValidCounts() {
 		snapshot.ExpiryIndex.Error = "missing or invalid expiry index counters"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
+	} else if stats.TipHash != "" && (stats.TipHeight < 0 ||
+		stats.TipHeight == snapshot.Chain.Blocks && !strings.EqualFold(stats.TipHash, snapshot.Chain.BestBlockHash)) {
+		snapshot.ExpiryIndex.Error = "expiry index block does not match the chain tip"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
 	} else {
 		snapshot.ExpiryIndex = expiryIndexStatus{Available: true, ExpiryIndexStatsResult: stats}
 		if stats.TipHeight != snapshot.Chain.Blocks {
@@ -472,7 +496,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.readFeature(ctx, "getexpirycommitment", &commitment); err != nil {
 		snapshot.ExpiryCommitment.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpirycommitment failed")
-	} else if commitment.EnableAtHeight < 0 || !commitment.Enabled && (commitment.Active || commitment.ActiveAtNextHeight) {
+	} else if !commitment.ValidActivation() {
 		snapshot.ExpiryCommitment.Error = "inconsistent expiry commitment activation"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
 	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || !strings.EqualFold(commitment.TipHash, snapshot.Chain.BestBlockHash)) {
@@ -481,7 +505,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	} else {
 		snapshot.ExpiryCommitment.Available = true
 		snapshot.ExpiryCommitment.Enabled = commitment.Enabled
-		snapshot.ExpiryCommitment.Root = commitment.Root
+		snapshot.ExpiryCommitment.Root = strings.ToLower(commitment.Root)
 		snapshot.ExpiryCommitment.TipHeight = commitment.TipHeight
 		snapshot.ExpiryCommitment.TipHash = strings.ToLower(commitment.TipHash)
 		snapshot.ExpiryCommitment.EnableAtHeight = commitment.EnableAtHeight
@@ -493,14 +517,18 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.readFeature(ctx, "getreapplan", &reapPlan); err != nil {
 		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getreapplan failed")
-	} else if !validReapTotals(&reapPlan) {
-		snapshot.ReapPlan.Error = "inconsistent REAP activation or preview totals"
+	} else if err := reapPlan.ValidateSummary(); err != nil {
+		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
 	} else if reapPlan.Enabled && int64(reapPlan.Height) != int64(snapshot.Chain.Blocks)+1 {
 		snapshot.ReapPlan.Error = "REAP plan does not match the next block height"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
+	} else if reapPlan.ParentHash != "" && reapPlan.ParentHash != snapshot.Chain.BestBlockHash {
+		snapshot.ReapPlan.Error = "REAP plan parent does not match the chain tip"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
 	} else {
 		snapshot.ReapPlan.Available = true
+		snapshot.ReapPlan.ParentHash = reapPlan.ParentHash
 		snapshot.ReapPlan.Enabled = reapPlan.Enabled
 		snapshot.ReapPlan.Active = reapPlan.Active
 		snapshot.ReapPlan.Height = reapPlan.Height
@@ -511,15 +539,6 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ReapPlan.MarkerHash = reapPlan.MarkerHash
 		snapshot.ReapPlan.Reason = reapPlan.Reason
 	}
-}
-
-func validReapTotals(plan *btcjson.GetReapPlanResult) bool {
-	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
-		return false
-	}
-	// Avoid adding two untrusted amounts before validating the total.
-	return plan.Picked >= 0 && plan.EstWeight >= 0 && plan.TaxTotal >= 0 && plan.RefundTotal >= 0 &&
-		plan.TaxTotal <= btcutil.MaxSatoshi-plan.RefundTotal
 }
 
 type statusServer struct {
@@ -661,6 +680,9 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
     {{end}}
     {{if .Snapshot.ExpiryIndex.HasStats}}
     <tr><th>Tip Height</th><td>{{.Snapshot.ExpiryIndex.TipHeight}}</td></tr>
+    {{with .Snapshot.ExpiryIndex.TipHash}}
+    <tr><th>Index Block Hash</th><td>{{.}}</td></tr>
+    {{end}}
     <tr><th>Total UTXOs</th><td>{{.Snapshot.ExpiryIndex.TotalUTXOs}}</td></tr>
     <tr><th>Total Expiry Keys</th><td>{{.Snapshot.ExpiryIndex.TotalExpiryKeys}}</td></tr>
     {{end}}
@@ -691,6 +713,7 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
     {{if .Snapshot.ReapPlan.HasPlan}}
     <tr><th>Active</th><td>{{.Snapshot.ReapPlan.Active}}</td></tr>
     <tr><th>Next Height</th><td>{{.Snapshot.ReapPlan.Height}}</td></tr>
+    {{if .Snapshot.ReapPlan.ParentHash}}<tr><th>Parent Block Hash</th><td>{{.Snapshot.ReapPlan.ParentHash}}</td></tr>{{end}}
     <tr><th>Picked</th><td>{{.Snapshot.ReapPlan.Picked}}</td></tr>
     <tr><th>Tax Total</th><td>{{.Snapshot.ReapPlan.TaxTotal}}</td></tr>
     <tr><th>Refund Total</th><td>{{.Snapshot.ReapPlan.RefundTotal}}</td></tr>

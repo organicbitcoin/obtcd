@@ -1647,7 +1647,10 @@ var testnetLabExpiryIndexTemplate = template.Must(template.New("testnet-lab-expi
 
   <h2>REAP Strict Preview</h2>
   <table>
+    {{if .ReapPlan.HasPlan}}
     <tr><th>Next Block</th><td>{{.ReapPlan.Height}}</td><th>Plan Picked</th><td>{{.ReapPlan.Picked}}</td></tr>
+    {{if .ReapPlan.ParentHash}}<tr><th>Parent Block Hash</th><td colspan="3">{{.ReapPlan.ParentHash}}</td></tr>{{end}}
+    {{else}}<tr><th>Next Block</th><td colspan="3">Unavailable</td></tr>{{end}}
     <tr><th>Preview Picked</th><td>{{.PreviewPicked}}</td><th>Normal / Dust Input Limits</th><td>{{.PreviewMaxInputs}} / {{.PreviewDustMaxInputs}}</td></tr>
     <tr><th>Weight Budget</th><td>{{.PreviewWeightBudget}}</td><th>Strict Order</th><td>{{.StrictOrderDescription}}</td></tr>
   </table>

@@ -4,6 +4,14 @@
 
 package btcjson
 
+import (
+	"encoding/hex"
+	"errors"
+
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+)
+
 // ExpiringUTXOResult represents a UTXO that is scheduled to expire.
 type ExpiringUTXOResult struct {
 	// TxID is the transaction ID of the UTXO
@@ -60,6 +68,10 @@ type ExpiryIndexStatsResult struct {
 	// TipHeight is the current tip height indexed
 	TipHeight int32 `json:"tip_height"`
 
+	// TipHash identifies the block behind both counters. Older nodes,
+	// disabled indexes and unpublished snapshots omit it.
+	TipHash string `json:"tip_hash,omitempty"`
+
 	// TotalUTXOs is the total number of UTXOs tracked in the index
 	TotalUTXOs int `json:"total_utxos"`
 
@@ -100,6 +112,9 @@ type GetReapPlanResult struct {
 	// Height is the next block height the plan is computed for.
 	Height int32 `json:"height"`
 
+	// ParentHash identifies the branch at Height-1. Older nodes omit it.
+	ParentHash string `json:"parent_hash,omitempty"`
+
 	// Enabled is true when an expiry index is available and OBTC params are set.
 	Enabled bool `json:"enabled"`
 
@@ -124,6 +139,37 @@ type GetReapPlanResult struct {
 	// MarkerHash is the hex-encoded SHA-256 commitment digest over the ordered
 	// REAP inputs; empty when Picked == 0.
 	MarkerHash string `json:"marker_hash,omitempty"`
+}
+
+// ValidateSummary checks the consistency of a REAP preview without
+// retrieving the underlying outputs. Both amounts share the same supply.
+func (p GetReapPlanResult) ValidateSummary() error {
+	if p.Height < 0 || p.Picked < 0 || p.TaxTotal < 0 || p.RefundTotal < 0 || p.EstWeight < 0 {
+		return errors.New("negative height or totals in REAP preview")
+	}
+	if p.Active && !p.Enabled || p.Picked > 0 && !p.Active {
+		return errors.New("inconsistent REAP preview status")
+	}
+	if p.TaxTotal > btcutil.MaxSatoshi-p.RefundTotal {
+		return errors.New("REAP preview amounts exceed the total supply")
+	}
+	if p.Picked == 0 {
+		if p.EstWeight != 0 || p.TaxTotal != 0 || p.RefundTotal != 0 || p.MarkerHash != "" {
+			return errors.New("nonempty REAP preview without selected inputs")
+		}
+		return nil
+	}
+	if p.EstWeight == 0 {
+		return errors.New("missing weight for selected REAP inputs")
+	}
+	var marker [chainhash.HashSize]byte
+	if len(p.MarkerHash) != hex.EncodedLen(len(marker)) {
+		return errors.New("invalid REAP marker length")
+	}
+	if _, err := hex.Decode(marker[:], []byte(p.MarkerHash)); err != nil {
+		return errors.New("invalid REAP marker encoding")
+	}
+	return nil
 }
 
 // GetExpiryCommitmentResult models the data returned from the
@@ -152,4 +198,21 @@ type GetExpiryCommitmentResult struct {
 	// ActiveAtNextHeight is true when expiry commitments will be required at
 	// TipHeight+1 (the next block to be mined).
 	ActiveAtNextHeight bool `json:"active_at_next_height"`
+}
+
+// ValidActivation reports whether the two activation flags agree with the
+// indexed height and the configured commitment activation height.
+func (r GetExpiryCommitmentResult) ValidActivation() bool {
+	if r.TipHeight < -1 || r.EnableAtHeight < 0 {
+		return false
+	}
+	if !r.Enabled {
+		return !r.Active && !r.ActiveAtNextHeight
+	}
+	// A server without network parameters reports no activation metadata.
+	if r.EnableAtHeight == 0 && !r.Active && !r.ActiveAtNextHeight {
+		return true
+	}
+	return r.Active == (r.TipHeight >= r.EnableAtHeight) &&
+		r.ActiveAtNextHeight == (int64(r.TipHeight)+1 >= int64(r.EnableAtHeight))
 }

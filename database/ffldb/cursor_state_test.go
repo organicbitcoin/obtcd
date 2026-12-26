@@ -20,28 +20,30 @@ func cursorStore(t testing.TB) *db {
 	return raw.(*db)
 }
 
+func addCursorNames(t *testing.T, b database.Bucket, entries, children string) {
+	t.Helper()
+	for _, k := range []byte(entries) {
+		require.NoError(t, b.Put([]byte{k}, []byte{k, k}))
+	}
+	for _, k := range []byte(children) {
+		child, err := b.CreateBucket([]byte{k})
+		require.NoError(t, err)
+		require.NoError(t, child.Put([]byte("row"), []byte{k}))
+	}
+}
+
 func TestCursorMixedBucketOrder(t *testing.T) {
 	db := cursorStore(t)
 	name := []byte("parent")
-	add := func(b database.Bucket, entries, children string) {
-		t.Helper()
-		for _, k := range []byte(entries) {
-			require.NoError(t, b.Put([]byte{k}, []byte{k, k}))
-		}
-		for _, k := range []byte(children) {
-			_, err := b.CreateBucket([]byte{k})
-			require.NoError(t, err)
-		}
-	}
 	require.NoError(t, db.Update(func(tx database.Tx) error {
 		b, err := tx.Metadata().CreateBucket(name)
 		require.NoError(t, err)
-		add(b, "be", "ad")
+		addCursorNames(t, b, "be", "ad")
 		return nil
 	}))
 	require.NoError(t, db.cache.flush())
 	require.NoError(t, db.Update(func(tx database.Tx) error {
-		add(tx.Metadata().Bucket(name), "f", "c")
+		addCursorNames(t, tx.Metadata().Bucket(name), "f", "c")
 		return nil
 	}))
 	check := func(b database.Bucket) {
@@ -81,7 +83,7 @@ func TestCursorMixedBucketOrder(t *testing.T) {
 	}
 	require.NoError(t, db.Update(func(tx database.Tx) error {
 		b := tx.Metadata().Bucket(name)
-		add(b, "h", "g")
+		addCursorNames(t, b, "h", "g")
 		check(b)
 		return nil
 	}))
@@ -276,4 +278,69 @@ func TestCursorTurnsAcrossPendingChanges(t *testing.T) {
 		checkCursorTurns(t, tx.Metadata().Bucket(name).Cursor(), keys, values)
 		return nil
 	}))
+}
+
+// Cursor.Delete is the one mutation that must leave the cursor usable.
+// Walk a mix of on-disk, cached and pending values interleaved with buckets.
+func TestCursorDeleteAcrossLayers(t *testing.T) {
+	for _, order := range []string{"abcdefg", "gfedcba"} {
+		t.Run(order, func(t *testing.T) {
+			db := cursorStore(t)
+			name := []byte("coins")
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				b, err := tx.Metadata().CreateBucket(name)
+				require.NoError(t, err)
+				addCursorNames(t, b, "ag", "b")
+				return nil
+			}))
+			require.NoError(t, db.cache.flush())
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				addCursorNames(t, tx.Metadata().Bucket(name), "c", "f")
+				return nil
+			}))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				b := tx.Metadata().Bucket(name)
+				addCursorNames(t, b, "e", "d")
+				c := b.Cursor()
+				start, step := c.First, c.Next
+				if order[0] == 'g' {
+					start, step = c.Last, c.Prev
+				}
+				ok := start()
+				for _, k := range []byte(order) {
+					require.True(t, ok)
+					require.Equal(t, []byte{k}, c.Key())
+					if k == 'b' || k == 'd' || k == 'f' {
+						require.Nil(t, c.Value())
+						requireRegionError(t, c.Delete(), database.ErrIncompatibleValue)
+						require.Equal(t, []byte{k}, c.Key())
+					} else {
+						require.Equal(t, []byte{k, k}, c.Value())
+						require.NoError(t, c.Delete())
+						require.Nil(t, b.Get([]byte{k}))
+					}
+					ok = step()
+				}
+				require.False(t, ok)
+				require.False(t, c.Next())
+				require.False(t, c.Prev())
+				requireRegionError(t, c.Delete(), database.ErrIncompatibleValue)
+				return nil
+			}))
+			require.NoError(t, db.cache.flush())
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				b := tx.Metadata().Bucket(name)
+				var kept []byte
+				c := b.Cursor()
+				for ok := c.First(); ok; ok = c.Next() {
+					key := c.Key()
+					require.Nil(t, c.Value())
+					require.Equal(t, key, b.Bucket(key).Get([]byte("row")))
+					kept = append(kept, key...)
+				}
+				require.Equal(t, []byte("bdf"), kept)
+				return nil
+			}))
+		})
+	}
 }

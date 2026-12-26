@@ -350,3 +350,33 @@ func TestAddressQueryStopsBetweenParents(t *testing.T) {
 		require.Equal(t, want, got)
 	}
 }
+
+func TestAddressRPCPageDefaults(t *testing.T) {
+	s, addr, all := addressRPCFixture(t)
+	for _, reverse := range []bool{false, true} {
+		cmd := &btcjson.SearchRawTransactionsCmd{
+			Address: addr.String(), Verbose: btcjson.Int(0), Reverse: &reverse,
+			Skip: btcjson.Int(-3), Count: btcjson.Int(-1),
+		}
+		page, err := handleSearchRawTransactions(s, cmd, nil)
+		require.NoError(t, err)
+		tx := all[0]
+		if reverse {
+			tx = all[len(all)-1]
+		}
+		want, err := messageToHex(tx.MsgTx())
+		require.NoError(t, err)
+		require.Equal(t, []string{want}, page)
+	}
+
+	// A zero-sized page still has an array result. It needs no DB read.
+	s.cfg.DB = nil
+	cmd := &btcjson.SearchRawTransactionsCmd{Address: addr.String(), Count: btcjson.Int(0)}
+	page, err := handleSearchRawTransactions(s, cmd, nil)
+	require.NoError(t, err)
+	require.Equal(t, []btcjson.SearchRawTransactionsResult{}, page)
+	cmd.Verbose = btcjson.Int(0)
+	page, err = handleSearchRawTransactions(s, cmd, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{}, page)
+}

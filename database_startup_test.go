@@ -232,6 +232,31 @@ func TestNodeMainReuseMaintenance(t *testing.T) {
 	})
 	require.NoError(t, db.Close())
 	require.NoError(t, err)
+	// The profile preflight must use the same path as the database
+	// opener when the rehearsal shares an existing mainnet directory.
+	blockFile := filepath.Join(path, "000000000.fdb")
+	original, err := os.ReadFile(blockFile)
+	require.NoError(t, err)
+	require.NotEmpty(t, original)
+	baseArgs := os.Args
+	untouched := filepath.Join(defaultHomeDir, "previous.cpu")
+	require.NoError(t, os.WriteFile(untouched, []byte("previous"), 0600))
+	for _, flags := range [][]string{
+		{"--cpuprofile=" + blockFile},
+		{"--memprofile=" + blockFile},
+		{"--cpuprofile=" + untouched, "--traceprofile=" + blockFile},
+	} {
+		os.Args = append(slices.Clone(baseArgs), flags...)
+		require.ErrorContains(t, btcdMain(nil), "block database")
+		require.Nil(t, logRotator)
+		data, err := os.ReadFile(blockFile)
+		require.NoError(t, err)
+		require.Equal(t, original, data)
+		data, err = os.ReadFile(untouched)
+		require.NoError(t, err)
+		require.Equal(t, "previous", string(data))
+	}
+	os.Args = baseArgs
 	for range 2 {
 		require.ErrorContains(t, btcdMain(nil), "below fork anchor")
 		require.Nil(t, logRotator)

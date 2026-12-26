@@ -131,7 +131,6 @@ fi
 
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/obtc-ci.XXXXXX")"
 go_cache_root="${OBTC_GO_CACHE_ROOT:-${TMPDIR:-/tmp}/obtc-go-cache}"
-validate_file="${tmp_root}/validate_obtc_local.go"
 
 export GOCACHE="${GOCACHE:-${go_cache_root}/build}"
 export GOTMPDIR="${GOTMPDIR:-${go_cache_root}/tmp}"
@@ -180,6 +179,7 @@ job_unit_race() {
 }
 
 job_recovery() {
+    local result=0
     print_status "Running full chain reorganization and expiry rollback"
     make check-chain-recovery GOTEST='go test -json' |
         python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
@@ -187,76 +187,44 @@ job_recovery() {
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
-            --require TestNodeRefundHistoryRestart/rounds-70 || return 1
-    run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || return 1
+            --require TestNodeRefundHistoryRestart/rounds-70 || result=1
+    run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || result=1
+    return "${result}"
 }
 
 job_obtc_tests() {
-    run_cmd "Running OBTC network tests" go test ./chaincfg ./wire -v -run "OBTC" || return 1
-
-    run_cmd "Running OBTC fork height tests" go test ./chaincfg -v -run "Fork" || return 1
-
-    print_status "Validating OBTC parameters"
-    cat > "${validate_file}" <<'EOF' || return 1
-package main
-
-import (
-	"fmt"
-
-	"github.com/btcsuite/btcd/chaincfg"
-)
-
-func main() {
-	if !chaincfg.IsOBTC(&chaincfg.ObtcMainNetParams) {
-		panic("OBTC MainNet not properly registered")
-	}
-	if !chaincfg.IsOBTC(&chaincfg.ObtcTestNetParams) {
-		panic("OBTC TestNet not properly registered")
-	}
-	if !chaincfg.IsOBTC(&chaincfg.ObtcRegTestParams) {
-		panic("OBTC RegTest not properly registered")
-	}
-
-	mainnetFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcMainNetParams)
-	testnetFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcTestNetParams)
-	regtestFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcRegTestParams)
-
-	// Testnet is an independent chain, so height 0 is valid there.
-	if mainnetFork <= 0 || testnetFork < 0 || regtestFork <= 0 {
-		panic("Invalid fork heights detected")
-	}
-
-	fmt.Println("OBTC parameters validated successfully")
-	fmt.Printf(
-		"Fork heights - MainNet: %d, TestNet: %d, RegTest: %d\n",
-		mainnetFork,
-		testnetFork,
-		regtestFork,
-	)
-}
-EOF
-    go run "${validate_file}" || return 1
+    local result=0
+    print_status "Checking network registration, fork heights and wire parameters"
+    go test -mod=readonly -json -count=1 ./chaincfg ./wire |
+        python3 -u scripts/ci_go_test.py --check-packages ./chaincfg ./wire \
+            --require TestIsOBTC --require TestOBTCForkHeights --require TestOBTCForkHeightValues \
+            --require TestOBTCNetworkMagic --require TestBitcoinNetStringer || result=1
 
     local target
-    for target in check-doc-links check-obtc-parameters check-obtc-parameters-tests \
-        check-go-modules check-ci-runner check-operator-tests; do
-        run_cmd "Running make ${target}" make "${target}" || return 1
+    for target in check-doc-links check-obtc-parameters check-python-tests check-operator-tests; do
+        run_cmd "Running make ${target}" make "${target}" || result=1
     done
 
-    run_cmd "Checking script entrypoints" bash scripts/check_script_entrypoints.sh || return 1
+    run_cmd "Checking script entrypoints" bash scripts/check_script_entrypoints.sh || result=1
+    return "${result}"
 }
 
 job_rpctest() {
     run_cmd "Building btcd for rpctest harness" go build -o btcd . || return 1
 
-    run_cmd "Running rpctest integration suite" make unit-rpctest || return 1
-    run_cmd "Running rpctest with instrumented nodes" make unit-rpctest-race || return 1
+    local result=0
+    run_cmd "Running rpctest integration suite" make unit-rpctest || result=1
+    run_cmd "Running rpctest with instrumented nodes" make unit-rpctest-race || result=1
+    return "${result}"
 }
 
 job_quality() {
-    local unformatted
+    local unformatted result=0
 
-    run_cmd "Vetting all Go modules" bash scripts/for_each_go_module.sh go vet -mod=readonly ./... || return 1
+    run_cmd "Vetting all Go modules" bash scripts/for_each_go_module.sh \
+        --keep-going go vet -mod=readonly ./... || result=1
+    run_cmd "Vetting the rpctest build" bash scripts/for_each_go_module.sh \
+        --keep-going go vet -mod=readonly -tags=rpctest ./... || result=1
 
     print_status "Checking gofmt -s -l ."
     unformatted="$(gofmt -s -l .)" || return 1
@@ -265,15 +233,16 @@ job_quality() {
         echo "${unformatted}"
         return 1
     fi
+    return "${result}"
 }
 
 job_build_matrix() {
-    local build_dir target os arch suffix
+    local build_dir target os arch suffix result=0
     build_dir="${tmp_root}/build-matrix"
     mkdir -p "${build_dir}" || return 1
 
     print_status "Checking the default Go build and native node recovery on this host"
-    bash scripts/check_native_storage.sh || return 1
+    bash scripts/check_native_storage.sh || result=1
 
     for target in linux/amd64 windows/amd64 darwin/amd64 darwin/arm64; do
         os="${target%/*}"
@@ -284,11 +253,12 @@ job_build_matrix() {
         fi
 
         print_status "Cross-building btcd for ${target}"
-        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcd-${os}-${arch}${suffix}" . || return 1
+        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcd-${os}-${arch}${suffix}" . || result=1
 
         print_status "Cross-building btcctl for ${target}"
-        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcctl-${os}-${arch}${suffix}" ./cmd/btcctl || return 1
+        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcctl-${os}-${arch}${suffix}" ./cmd/btcctl || result=1
     done
+    return "${result}"
 }
 
 job_release_docker() {

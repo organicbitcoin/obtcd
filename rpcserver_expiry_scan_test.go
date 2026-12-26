@@ -356,6 +356,7 @@ func TestExpiryRPCStatsRecovery(t *testing.T) {
 	before, err := get()
 	require.NoError(t, err)
 	stats := before.(*btcjson.ExpiryIndexStatsResult)
+	require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), stats.TipHash)
 	require.Positive(t, stats.TotalUTXOs)
 	require.Positive(t, stats.TotalExpiryKeys)
 
@@ -363,6 +364,7 @@ func TestExpiryRPCStatsRecovery(t *testing.T) {
 		name, key string
 		value     []byte
 	}{
+		{"zero tip hash", "accumulator-tip-hash", make([]byte, 32)},
 		{"missing height groups", "stats-total-expiry-keys", make([]byte, 8)},
 		{"too many height groups", "stats-total-expiry-keys", binary.LittleEndian.AppendUint64(nil, uint64(stats.TotalUTXOs)+1)},
 		{"unrepresentable count", "stats-total-utxos", binary.LittleEndian.AppendUint64(nil, math.MaxUint64)},
@@ -379,4 +381,34 @@ func TestExpiryRPCStatsRecovery(t *testing.T) {
 			require.Equal(t, before, after)
 		})
 	}
+}
+
+// The index can be behind the chain while an operator diagnoses a node.
+// Report the actual indexed block instead of copying the best block hash.
+func TestExpiryRPCStatsReportedTip(t *testing.T) {
+	s := newPreviewRPC(t, 3, 1)
+	get := func() *btcjson.ExpiryIndexStatsResult {
+		t.Helper()
+		value, err := handleGetExpiryIndexStats(s, &btcjson.GetExpiryIndexStatsCmd{}, nil)
+		require.NoError(t, err)
+		return value.(*btcjson.ExpiryIndexStatsResult)
+	}
+	before := get()
+	best := s.cfg.Chain.BestSnapshot()
+	require.Equal(t, best.Hash.String(), before.TipHash)
+	block, err := s.cfg.Chain.BlockByHeight(best.Height)
+	require.NoError(t, err)
+	spent, err := s.cfg.Chain.FetchSpendJournal(block)
+	require.NoError(t, err)
+	require.NoError(t, s.cfg.DB.Update(func(tx database.Tx) error {
+		return s.cfg.ExpiryIndex.DisconnectBlock(tx, block, spent)
+	}))
+	behind := get()
+	require.Equal(t, best.Height-1, behind.TipHeight)
+	require.Equal(t, block.MsgBlock().Header.PrevBlock.String(), behind.TipHash)
+	require.NotEqual(t, best.Hash.String(), behind.TipHash)
+	require.NoError(t, s.cfg.DB.Update(func(tx database.Tx) error {
+		return s.cfg.ExpiryIndex.ConnectBlock(tx, block, spent)
+	}))
+	require.Equal(t, before, get())
 }

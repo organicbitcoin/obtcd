@@ -15,9 +15,6 @@ import (
 // catch-up can change it. An interrupted rebuild has height -1 and can
 // legitimately contain partial batches. Only published tips come here.
 func checkPublishedState(tx database.Tx) error {
-	if _, err := dbGetAccumulatorTipHash(tx); err != nil {
-		return err
-	}
 	if _, err := dbGetAccumulatorState(tx); err != nil {
 		return database.Error{ErrorCode: database.ErrCorruption,
 			Description: "invalid expiry accumulator state", Err: err}
@@ -26,14 +23,14 @@ func checkPublishedState(tx database.Tx) error {
 	if err != nil {
 		return err
 	}
+	return checkMappingPresence(tx, stats, found)
+}
 
-	// All four mappings have one row per indexed output. Check only for
-	// emptiness here. AuditStats performs the full consistency scan.
+// All four mappings have one row per indexed output. A single seek per
+// bucket checks their emptiness at startup and between rebuild batches.
+// AuditStats performs the full consistency scan.
+func checkMappingPresence(tx database.Tx, stats persistedIndexStats, found bool) error {
 	nonempty := stats.totalUTXOs != 0
-	if nonempty && stats.totalExpiryKeys == 0 {
-		return database.Error{ErrorCode: database.ErrCorruption,
-			Description: "published expiry index has outputs but no expiry keys"}
-	}
 	for _, name := range expiryDataBuckets {
 		bucket := tx.Metadata().Bucket(name)
 		if bucket == nil {

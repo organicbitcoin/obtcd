@@ -2,6 +2,8 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
+//go:build !windows
+
 package main
 
 import (
@@ -9,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -17,9 +18,6 @@ import (
 // Extract only the manifest writer. Starting or resuming a devnet is
 // deliberately outside the scope of this filesystem test.
 func TestDevnetManifestPublication(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses Bash and POSIX file modes")
-	}
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("manifest writer requires python3")
 	}

@@ -166,6 +166,11 @@ func dbGetIndexVersion(dbTx database.Tx) (uint16, error) {
 	return version, nil
 }
 
+var errMissingIndexVersion = database.Error{
+	ErrorCode:   database.ErrCorruption,
+	Description: "missing or zero expiry index version, preserve the database and verify the indexed history",
+}
+
 // A downgrade cannot assume the layout or reset rules of a future
 // schema. Leave it intact for a compatible node to reopen.
 func checkedIndexVersion(tx database.Tx) (uint16, error) {
@@ -224,18 +229,15 @@ func statsForUpdate(tx database.Tx) (persistedIndexStats, error) {
 	if stats.totalUTXOs == 0 {
 		return stats, checkEmptyMappings(tx)
 	}
-	if stats.totalExpiryKeys == 0 {
-		return stats, database.Error{ErrorCode: database.ErrCorruption, Description: "expiry index has outputs but no expiry keys"}
-	}
 	return stats, nil
 }
 
-// checkCounts also applies between removal and insertion during a
-// replacement. Re-inserting an output can mask an impossible key count.
+// Enforce the same count constraints on reads, writes and the intermediate
+// state of a replacement. Reinserting an output can mask a missing key.
 func (stats persistedIndexStats) checkCounts() error {
 	if stats.totalUTXOs != 0 && stats.totalExpiryKeys == 0 {
 		return database.Error{ErrorCode: database.ErrCorruption,
-			Description: "cannot store expiry index outputs without expiry keys"}
+			Description: "expiry index has outputs but no expiry keys"}
 	}
 	if stats.totalExpiryKeys > stats.totalUTXOs {
 		return database.Error{ErrorCode: database.ErrCorruption,
@@ -315,9 +317,8 @@ func dbGetIndexStats(dbTx database.Tx) (persistedIndexStats, bool, error) {
 	if err != nil {
 		return stats, false, err
 	}
-	if stats.totalExpiryKeys > stats.totalUTXOs {
-		return stats, false, fmt.Errorf("invalid persisted expiry index stats: expiry keys %d exceed UTXOs %d",
-			stats.totalExpiryKeys, stats.totalUTXOs)
+	if err := stats.checkCounts(); err != nil {
+		return stats, false, err
 	}
 
 	return stats, true, nil

@@ -32,7 +32,7 @@ type heightOnlyChain struct{ ChainAccessor }
 
 // Identical MuHash roots do not imply identical amount ordering.
 func TestRebuildHeightOnlySourceNeedsJournals(t *testing.T) {
-	_, idx := snapshotIndex(t)
+	db, idx := snapshotIndex(t)
 	genesis, tip := createTestBlock(t, 0), createTestBlock(t, 1)
 	tip.MsgBlock().Header.PrevBlock = *genesis.Hash()
 	tx := tip.MsgBlock().Transactions[0]
@@ -56,6 +56,7 @@ func TestRebuildHeightOnlySourceNeedsJournals(t *testing.T) {
 	require.EqualValues(t, 800, rows[1].Amount)
 	require.Equal(t, []int32{0, 1}, mock.spendJournalRequests)
 	require.Zero(t, mock.forEachCalls)
+	require.NotContains(t, readExpiryRecords(t, db)[string(bktExpiryMeta)], string(keyRebuildWriter))
 }
 
 func TestRebuildRejectsImpossibleSnapshots(t *testing.T) {
@@ -579,6 +580,52 @@ func TestFastRebuildSourceAtReset(t *testing.T) {
 			require.Equal(t, before, readExpiryRecords(t, db))
 			require.NoError(t, idx.tryFastRebuildOrFallback(0))
 			require.Equal(t, before, readExpiryRecords(t, db))
+		})
+	}
+}
+
+// An amount-aware source without ForEachUTXOAtTip does not return the
+// block used for the scan. The same height may change while we iterate.
+func TestRebuildAmountSourceBranch(t *testing.T) {
+	for _, test := range []string{"same height", "missing before scan", "missing after scan"} {
+		t.Run(test, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			before := readExpiryRecords(t, db)
+			source := oneRowSnapshot(t)
+			idx.chain = source
+			newBlock := createTestBlock(t, 5)
+			newBlock.MsgBlock().Header.Nonce++
+			require.NotEqual(t, *source.blocks[5].Hash(), *newBlock.Hash())
+			unavailable := errors.New("tip no longer available")
+			hide := func() { source.blockErrors = map[int32]error{5: unavailable} }
+			switch test {
+			case "same height":
+				source.forEachAfter = func(int) { source.blocks[5] = newBlock }
+			case "missing before scan":
+				hide()
+			case "missing after scan":
+				source.forEachAfter = func(int) { hide() }
+			}
+
+			err := idx.tryFastRebuildOrFallback(5)
+			require.ErrorIs(t, err, errRebuildSnapshot)
+			require.Empty(t, source.spendJournalRequests)
+			if test != "same height" {
+				require.ErrorIs(t, err, unavailable)
+			}
+			if test == "missing before scan" {
+				require.Zero(t, source.forEachCalls)
+				require.Equal(t, before, readExpiryRecords(t, db))
+			} else {
+				require.Equal(t, 1, source.forEachCalls)
+				stats, err := idx.AuditStats()
+				require.NoError(t, err)
+				require.EqualValues(t, -1, stats.TipHeight)
+				require.Zero(t, stats.TotalUTXOs)
+			}
+			source.blockErrors, source.forEachAfter = nil, nil
+			require.NoError(t, idx.tryFastRebuildOrFallback(5))
+			require.NoError(t, idx.CheckReapParent(*source.blocks[5].Hash(), 5))
 		})
 	}
 }

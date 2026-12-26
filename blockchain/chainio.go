@@ -1495,6 +1495,18 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 				return corruptBlockIndex("block header index key disagrees with block %s at height %d", node.hash, node.height)
 			}
 			node.status = status
+
+			// A restored branch can predate propagation of its parent's
+			// invalidation. Walk in height order so even a pending repair
+			// is inherited by every descendant. Preserve independent
+			// failures and publish all changes only after the active
+			// chain has passed its consistency checks.
+			if parent != nil && (parent.status.KnownInvalid() || repairs[parent].KnownInvalid()) {
+				inherited := (status | statusInvalidAncestor) &^ statusValid
+				if inherited != status {
+					repairs[node] = inherited
+				}
+			}
 			b.index.addNode(node)
 
 			lastNode = node

@@ -365,3 +365,179 @@ func TestExpiringCursorProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryIndexStatsBlockIdentity(t *testing.T) {
+	id := strings.Repeat("3a", 32)
+	for _, tc := range []struct {
+		name            string
+		hash            string
+		height          int32
+		disabled, valid bool
+	}{
+		{"genesis", id, 0, false, true},
+		{"uppercase", strings.ToUpper(id), 124, false, true},
+		{"empty", "", 5, false, false},
+		{"abbreviated", id[:62], 5, false, false},
+		{"oversized", "00" + id, 5, false, false},
+		{"nonhex", "xx" + id[2:], 5, false, false},
+		{"zero", strings.Repeat("0", 64), 5, false, false},
+		{"unpublished", id, -1, false, false},
+		{"disabled", id, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := fmt.Sprintf(`{"disabled":%t,"tip_height":%d,"tip_hash":%q,"total_utxos":0,"total_expiry_keys":0}`, tc.disabled, tc.height, tc.hash)
+			result, err := FutureGetExpiryIndexStatsResult(snapshotResult(data)).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, id, result.TipHash)
+			require.Equal(t, tc.height, result.TipHeight)
+		})
+	}
+}
+
+func TestCommitmentTipAndActivation(t *testing.T) {
+	id := strings.Repeat("ab", 32)
+	empty := strings.Repeat("0", 64)
+	for _, tc := range []struct {
+		name                string
+		height, activation  int32
+		hash                string
+		active, next, valid bool
+	}{
+		{"unpublished", -1, 100, empty, false, false, true},
+		{"unpublished with block", -1, 100, id, false, false, false},
+		{"genesis without block", 0, 100, empty, false, false, false},
+		{"unknown activation", 0, 0, id, false, false, true},
+		{"negative activation", 50, -1, id, true, true, false},
+		{"before", 98, 100, id, false, false, true},
+		{"next too early", 98, 100, id, false, true, false},
+		{"active next", 99, 100, id, false, true, true},
+		{"missing next", 99, 100, id, false, false, false},
+		{"active too soon", 99, 100, id, true, true, false},
+		{"at activation", 100, 100, id, true, true, true},
+		{"active too late", 100, 100, id, false, true, false},
+		{"inactive next", 100, 100, id, true, false, false},
+		{"last height", math.MaxInt32, math.MaxInt32, id, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := &btcjson.GetExpiryCommitmentResult{
+				Enabled: true, TipHeight: tc.height, TipHash: tc.hash, Root: id,
+				EnableAtHeight: tc.activation, Active: tc.active, ActiveAtNextHeight: tc.next,
+			}
+			got, err := FutureGetExpiryCommitmentResult(snapshotResult(replyJSON(t, want))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestReapSummaryConsistency(t *testing.T) {
+	id := strings.Repeat("a1", 32)
+	for _, tc := range []struct {
+		name                string
+		picked              int
+		weight, tax, refund int64
+		marker              string
+		valid               bool
+	}{
+		{"empty", 0, 0, 0, 0, "", true},
+		{"empty with tax", 0, 0, 1, 0, "", false},
+		{"empty with refund", 0, 0, 0, 1, "", false},
+		{"empty with weight", 0, 400, 0, 0, "", false},
+		{"empty with marker", 0, 0, 0, 0, id, false},
+		{"zero value output", 1, 400, 0, 0, id, true},
+		{"missing weight", 1, 0, 1, 1, id, false},
+		{"total supply", 1, 400, 1, btcutil.MaxSatoshi - 1, id, true},
+		{"over supply", 1, 400, 1, btcutil.MaxSatoshi, id, false},
+		{"sum out of range", 2, 900, math.MaxInt64, math.MaxInt64, id, false},
+		{"invalid marker encoding", 1, 400, 1, 1, strings.Repeat("P", 64), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := &btcjson.GetReapPlanResult{
+				Enabled: true, Height: 145, Active: true, Picked: tc.picked,
+				TaxTotal: tc.tax, RefundTotal: tc.refund, EstWeight: tc.weight, MarkerHash: tc.marker,
+			}
+			got, err := FutureGetReapPlanResult(snapshotResult(replyJSON(t, want))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestReapPlanParent(t *testing.T) {
+	id := strings.Repeat("AB", 32)
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		height  int32
+		parent  string
+		valid   bool
+	}{
+		{"older node", true, 1, "", true},
+		{"before activation", true, 1, id, true},
+		{"disabled", false, 1, id, false},
+		{"no parent at genesis", true, 0, id, false},
+		{"zero", true, 1, strings.Repeat("0", 64), false},
+		{"short", true, 1, "ab", false},
+		{"nonhex", true, 1, strings.Repeat("z", 64), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := btcjson.GetReapPlanResult{Enabled: tc.enabled, Height: tc.height, ParentHash: tc.parent}
+			got, err := FutureGetReapPlanResult(snapshotResult(replyJSON(t, plan))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, strings.ToLower(tc.parent), got.ParentHash)
+		})
+	}
+}
+
+// Older nodes omit these fields. A returned field, including on an
+// empty page, must identify a real block before tools can use it.
+func TestExpiryOptionalBlockHashes(t *testing.T) {
+	for _, tc := range []struct {
+		name, field, body string
+		read              func(string) (any, error)
+	}{
+		{"page", "tip_hash", `"start_height":1,"end_height":2,"total_results":0,"expiring_utxos":[]`,
+			func(data string) (any, error) {
+				return FutureListExpiringResult(snapshotResult(data)).Receive()
+			}},
+		{"statistics", "tip_hash", `"disabled":false,"tip_height":1,"total_utxos":0,"total_expiry_keys":0`,
+			func(data string) (any, error) {
+				return FutureGetExpiryIndexStatsResult(snapshotResult(data)).Receive()
+			}},
+		{"plan", "parent_hash", `"enabled":true,"height":2,"active":false,"picked":0,"tax_total":0,"refund_total":0,"est_weight":0`,
+			func(data string) (any, error) {
+				return FutureGetReapPlanResult(snapshotResult(data)).Receive()
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, err := tc.read("{" + tc.body + "}")
+			require.NoError(t, err)
+			require.NotNil(t, old)
+			for _, value := range []string{"null", `""`, "0", `"` + strings.Repeat("0", 64) + `"`} {
+				result, err := tc.read(fmt.Sprintf(`{%s,%q:%s}`, tc.body, tc.field, value))
+				require.Error(t, err, value)
+				require.Nil(t, result)
+			}
+		})
+	}
+}

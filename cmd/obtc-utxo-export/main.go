@@ -49,21 +49,26 @@ type config struct {
 }
 
 func main() {
-	cfg, err := parseConfig(os.Args[1:])
-	if errors.Is(err, flag.ErrHelp) {
-		return
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		os.Exit(2)
-	}
-	if err := run(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "obtc-utxo-export: %v\n", err)
-		os.Exit(1)
-	}
+	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func parseConfig(args []string) (*config, error) {
+func command(args []string, stdout, stderr io.Writer) int {
+	cfg, err := parseFlags(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "configuration error: %v\n", err)
+		return 2
+	}
+	if err := runWithOutput(cfg, stdout); err != nil {
+		fmt.Fprintf(stderr, "obtc-utxo-export: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func parseFlags(args []string, stderr io.Writer) (*config, error) {
 	cfg := &config{
 		Network:     "obtcmainnet",
 		Source:      "rpc",
@@ -74,6 +79,7 @@ func parseConfig(args []string) (*config, error) {
 		StartHeight: 0,
 	}
 	fs := flag.NewFlagSet("obtc-utxo-export", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	fs.StringVar(&cfg.Network, "network", cfg.Network, "network: obtcmainnet|obtcmainnet72h|obtctestnet|obtcregtest")
 	fs.StringVar(&cfg.Source, "source", cfg.Source, "export source: rpc|btcd-db")
 	fs.StringVar(&cfg.RPCServer, "rpcserver", "", "RPC server host:port")
@@ -158,10 +164,6 @@ func parseConfig(args []string) (*config, error) {
 	return cfg, nil
 }
 
-func run(cfg *config) error {
-	return runWithOutput(cfg, os.Stdout)
-}
-
 func runWithOutput(cfg *config, out io.Writer) error {
 	params, err := resolveParams(cfg.Network)
 	if err != nil {
@@ -179,7 +181,7 @@ func runWithOutput(cfg *config, out io.Writer) error {
 	var manifest *exportManifest
 	switch cfg.Source {
 	case "rpc":
-		utxoPath, manifest, err = exportOnline(cfg)
+		utxoPath, manifest, err = exportOnline(cfg, chaincfg.GetExpiryParams(params).WindowBlocks)
 	case "btcd-db":
 		utxoPath, manifest, err = exportBTCDDB(cfg, params)
 	default:
@@ -212,7 +214,7 @@ func movedTipError(m *exportManifest) error {
 		m.SnapshotHeight, m.SnapshotHash, m.FinalHeight, m.FinalHash)
 }
 
-func exportOnline(cfg *config) (string, *exportManifest, error) {
+func exportOnline(cfg *config, window uint64) (string, *exportManifest, error) {
 	client, err := rpcClient(cfg)
 	if err != nil {
 		return "", nil, err
@@ -239,6 +241,15 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	}
 	if stats.TipHeight != chainInfo.Blocks {
 		return "", nil, fmt.Errorf("expiry index tip %d does not match chain height %d", stats.TipHeight, chainInfo.Blocks)
+	}
+	if stats.TipHash != "" && stats.TipHash != chainInfo.BestBlockHash {
+		return "", nil, fmt.Errorf("expiry index block %s differs from chain tip %s at height %d",
+			stats.TipHash, chainInfo.BestBlockHash, chainInfo.Blocks)
+	}
+
+	if p := stats.NetworkParams; p != nil && p.WindowBlocks != 0 && p.WindowBlocks != window {
+		return "", nil, fmt.Errorf("RPC expiry window %d differs from %s window %d",
+			p.WindowBlocks, cfg.Network, window)
 	}
 
 	pageSize := cfg.PageSize
@@ -281,7 +292,7 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 		OutputFile:           utxoPath,
 	}
 
-	if err := scanExpiryPages(client, manifest, writer); err != nil {
+	if err := scanExpiryPages(client, manifest, writer, window); err != nil {
 		return "", nil, err
 	}
 

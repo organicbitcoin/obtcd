@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
@@ -121,6 +123,8 @@ func TestREAPPreviewDuringTipChange(t *testing.T) {
 	require.NoError(t, err)
 	plan := result.(*btcjson.GetReapPlanResult)
 	require.Equal(t, int32(109), plan.Height)
+	require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), plan.ParentHash)
+	require.NotEqual(t, original.Hash.String(), plan.ParentHash)
 	require.True(t, plan.Enabled)
 	require.False(t, plan.Active)
 	quit := make(chan struct{})
@@ -336,6 +340,70 @@ func TestListExpiringTipRetry(t *testing.T) {
 			stable, err := query()
 			require.NoError(t, err)
 			require.Equal(t, result, stable)
+		})
+	}
+}
+
+// A read failure after a tip notification must release the waiter without
+// serving the old template. The same client ID can retry once the data is
+// available again.
+func TestGBTLongPollReadRetry(t *testing.T) {
+	for _, value := range []bool{true, false} {
+		t.Run(fmt.Sprintf("value_%t", value), func(t *testing.T) {
+			s, _ := newLimitedGBTServer(t)
+			s.gbtValueState = newGbtWorkState(s.cfg.TimeSource)
+			s.gbtTxnState = newGbtWorkState(s.cfg.TimeSource)
+			s.cfg.SyncMgr = currentGBTChain{}
+			state := s.templateState(value)
+			req := &btcjson.TemplateRequest{}
+			if !value {
+				req.Capabilities = []string{"coinbasetxn"}
+			}
+			first, err := handleGetBlockTemplateRequest(s, req, nil)
+			require.NoError(t, err)
+			old := first.(*btcjson.GetBlockTemplateResult)
+			req.LongPollID = old.LongPollID
+			readErr := database.Error{ErrorCode: database.ErrDriverSpecific,
+				Description: "temporarily unavailable expiry snapshot"}
+			s.cfg.Generator.SetExpiryCommitmentSource(templateSnapshotFunc(func() (expiryindex.AccumulatorSnapshot, error) {
+				return expiryindex.AccumulatorSnapshot{}, readErr
+			}))
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			done := make(chan struct{})
+			defer func() { cancel(); <-done }()
+			var response interface{}
+			var pollErr error
+			go func() {
+				defer close(done)
+				response, pollErr = handleGetBlockTemplateRequest(s, req, ctx.Done())
+			}()
+			require.Eventually(t, func() bool {
+				state.Lock()
+				defer state.Unlock()
+				return len(state.notifyMap) == 1
+			}, 2*time.Second, time.Millisecond)
+			chain := s.cfg.Chain
+			require.NoError(t, chain.InvalidateBlock(&chain.BestSnapshot().Hash))
+			state.notifyTipChanged(chain)
+			<-done
+			require.Nil(t, response)
+			requireQueryCode(t, pollErr, btcjson.ErrRPCInternal.Code)
+			require.ErrorContains(t, pollErr, readErr.Description)
+			require.Nil(t, state.prevHash)
+			require.Empty(t, state.notifyMap)
+
+			s.cfg.Generator.SetExpiryCommitmentSource(s.cfg.ExpiryIndex)
+			result, err := handleGetBlockTemplateRequest(s, req, ctx.Done())
+			require.NoError(t, err)
+			reply := result.(*btcjson.GetBlockTemplateResult)
+			require.Equal(t, chain.BestSnapshot().Hash.String(), reply.PreviousHash)
+			require.NotEqual(t, old.PreviousHash, reply.PreviousHash)
+			require.NotEqual(t, old.LongPollID, reply.LongPollID)
+			require.NotNil(t, reply.SubmitOld)
+			require.False(t, *reply.SubmitOld)
+			require.Equal(t, value, reply.CoinbaseValue != nil)
+			require.Equal(t, !value, reply.CoinbaseTxn != nil)
 		})
 	}
 }

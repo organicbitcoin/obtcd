@@ -46,6 +46,7 @@ func TestPoolRPCOrphanPromotion(t *testing.T) {
 		state.Lock()
 		state.prevHash = &tip
 		state.lastGenerated = time.Now().Add(-(gbtRegenerateSeconds + 1) * time.Second)
+		state.regenerateAt = state.lastGenerated.Add(gbtRegenerateSeconds * time.Second)
 		waiters = append(waiters, state.templateUpdateChan(&tip, state.lastGenerated.UnixNano()))
 		state.Unlock()
 	}

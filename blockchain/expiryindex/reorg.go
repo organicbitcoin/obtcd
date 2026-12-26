@@ -25,12 +25,26 @@ func (idx *ExpiryIndex) CheckIndexTip(tx database.Tx, hash chainhash.Hash, heigh
 	if err != nil {
 		return err
 	}
-	tip, err := dbGetAccumulatorTipHash(tx)
+	tip, err := checkedTipHash(tx, indexed)
 	if err != nil {
 		return err
 	}
 	if height != indexed || hash != tip {
 		return fmt.Errorf("expiry index at %d/%v, expected %d/%v", indexed, tip, height, hash)
+	}
+	if height == -1 {
+		// A partial rebuild also has a zero tip. It must not be used
+		// as the empty parent for a new genesis replay.
+		if tx.Metadata().Bucket(bktExpiryMeta).Get(keyRebuildWriter) != nil {
+			return fmt.Errorf("expiry index rebuild in progress")
+		}
+		stats, err := statsForUpdate(tx)
+		if err != nil {
+			return err
+		}
+		if stats.totalUTXOs != 0 {
+			return fmt.Errorf("unpublished expiry index contains %d outputs", stats.totalUTXOs)
+		}
 	}
 	return nil
 }

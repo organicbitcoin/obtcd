@@ -230,3 +230,62 @@ func TestNodeStartupInterruptResult(t *testing.T) {
 		})
 	}
 }
+
+// A service manager may retry a node after another local process releases
+// a port. Retain every bind error if nothing starts, and keep a working
+// address when just one configured listener is temporarily unavailable.
+func TestNodeStartupListenerRetry(t *testing.T) {
+	for _, kind := range []string{"peer", "rpc"} {
+		t.Run(kind, func(t *testing.T) {
+			db := startupDB(t)
+			saved := writeEstimate(t, db, 0)
+			first, second := startupListener(t), startupListener(t)
+			defer first.Close()
+			defer second.Close()
+			a, b := first.Addr().String(), second.Addr().String()
+			peer := startupAddress(t)
+			start := func() (*server, error) {
+				addrs := []string{a, b}
+				if kind == "rpc" {
+					cfg.RPCListeners = addrs
+					addrs = []string{peer}
+				}
+				return newServer(addrs, nil, nil, db, activeNetParams.Params, nil)
+			}
+			s, err := start()
+			require.Nil(t, s)
+			var op *net.OpError
+			require.ErrorAs(t, err, &op)
+			require.Equal(t, "listen", op.Op)
+			require.ErrorContains(t, err, a)
+			require.ErrorContains(t, err, b)
+			require.Equal(t, saved, storedEstimate(t, db))
+			if kind == "rpc" {
+				checkReleased(t, peer)
+			}
+
+			for _, release := range []net.Listener{second, first} {
+				require.NoError(t, release.Close())
+				s, err := start()
+				require.NoError(t, err)
+				s.Start()
+				err = s.Stop()
+				s.WaitForShutdown()
+				require.NoError(t, err)
+				checkReleased(t, b)
+			}
+			checkReleased(t, a)
+		})
+	}
+}
+
+func TestNodeStartupRequiresPeerListener(t *testing.T) {
+	db := startupDB(t)
+	saved := writeEstimate(t, db, 0)
+	for _, addrs := range [][]string{nil, {"127.0.0.1:0", "[::1"}} {
+		s, err := newServer(addrs, nil, nil, db, activeNetParams.Params, nil)
+		require.Error(t, err)
+		require.Nil(t, s)
+		require.Equal(t, saved, storedEstimate(t, db))
+	}
+}

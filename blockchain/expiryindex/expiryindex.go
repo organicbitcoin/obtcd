@@ -210,7 +210,7 @@ func (idx *ExpiryIndex) IndexTip() (*chainhash.Hash, int32, error) {
 		if err != nil {
 			return err
 		}
-		tipHash, err = dbGetAccumulatorTipHash(dbTx)
+		tipHash, err = checkedTipHash(dbTx, tipHeight)
 		return err
 	})
 	if err != nil {
@@ -239,10 +239,20 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 		return fmt.Errorf("failed to read index version: %w", err)
 	}
 	if version == 0 {
+		// Only a genuinely new index can acquire a version here. The
+		// manager may have lost its tip while the index still has rows.
+		if dbTx.Metadata().Bucket(bktExpiryMeta).Cursor().First() ||
+			checkEmptyMappings(dbTx) != nil {
+			if idx.reindexOnInit {
+				// Defer to Init so it can verify the source before reset.
+				return nil
+			}
+			return errMissingIndexVersion
+		}
 		if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
 			return fmt.Errorf("failed to store index version: %w", err)
 		}
-	} else if version != CurrentIndexVersion {
+	} else if version != CurrentIndexVersion || idx.reindexOnInit {
 		return nil
 	}
 	_, statsInitialized, err := dbGetIndexStats(dbTx)
@@ -276,6 +286,14 @@ func (idx *ExpiryIndex) Init() error {
 		return fmt.Errorf("expiry parameters not available for network")
 	}
 
+	// Validate the source before an explicit reset or a schema upgrade
+	// can invalidate a previously published index.
+	if idx.chain != nil {
+		if err := checkRebuildHeight(idx.chain.BestHeight()); err != nil {
+			return err
+		}
+	}
+
 	if idx.reindexOnInit {
 		if err := idx.requireChain(); err != nil {
 			return err
@@ -296,6 +314,9 @@ func (idx *ExpiryIndex) Init() error {
 		if err != nil {
 			return fmt.Errorf("failed to get index version: %w", err)
 		}
+		if version == 0 {
+			return errMissingIndexVersion
+		}
 		storedVersion = version
 
 		// Get the current tip height
@@ -303,10 +324,15 @@ func (idx *ExpiryIndex) Init() error {
 		if err != nil {
 			return fmt.Errorf("failed to get tip height: %w", err)
 		}
-		if storedVersion == CurrentIndexVersion && indexTipHeight >= 0 {
+		if storedVersion != CurrentIndexVersion {
+			return nil
+		}
+		if _, err := checkedTipHash(dbTx, indexTipHeight); err != nil {
+			return err
+		}
+		if indexTipHeight >= 0 {
 			return checkPublishedState(dbTx)
 		}
-
 		return nil
 	})
 
@@ -314,7 +340,7 @@ func (idx *ExpiryIndex) Init() error {
 		return err
 	}
 
-	if storedVersion != 0 && storedVersion != CurrentIndexVersion {
+	if storedVersion != CurrentIndexVersion {
 		// An incompatible schema cannot be audited safely. Do not discard
 		// a potentially committed root without an operator decision.
 		if idx.params.Net == wire.ObtcMainNet && indexTipHeight >= 0 &&
@@ -992,7 +1018,7 @@ func (idx *ExpiryIndex) GetAccumulatorSnapshot() (AccumulatorSnapshot, error) {
 		if err != nil {
 			return err
 		}
-		snapshot.TipHash, err = dbGetAccumulatorTipHash(dbTx)
+		snapshot.TipHash, err = checkedTipHash(dbTx, snapshot.TipHeight)
 		if err != nil {
 			return err
 		}
@@ -1238,16 +1264,35 @@ func findOutPointStartIndex(outpoints []*wire.OutPoint, startAfter *wire.OutPoin
 // GetStats returns statistics about the expiry index using persisted counters.
 // The read cost is constant regardless of the number of indexed UTXOs.
 func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
+	stats, _, err := idx.readStats(false)
+	return stats, err
+}
+
+// GetStatsWithTip reads the counters and their block hash from one
+// database snapshot. Disabled and unpublished indexes have no block hash.
+// GetStats remains available for offline inspection of the counters alone.
+func (idx *ExpiryIndex) GetStatsWithTip() (*ExpiryIndexStats, chainhash.Hash, error) {
+	return idx.readStats(true)
+}
+
+func (idx *ExpiryIndex) readStats(includeHash bool) (*ExpiryIndexStats, chainhash.Hash, error) {
 	if idx.disabled {
-		return &ExpiryIndexStats{Disabled: true}, nil
+		return &ExpiryIndexStats{Disabled: true}, chainhash.Hash{}, nil
 	}
 
 	var stats ExpiryIndexStats
+	var tip chainhash.Hash
 
 	err := idx.db.View(func(dbTx database.Tx) error {
 		tipHeight, err := checkedTipHeight(dbTx)
 		if err != nil {
 			return err
+		}
+		if includeHash {
+			tip, err = checkedTipHash(dbTx, tipHeight)
+			if err != nil {
+				return err
+			}
 		}
 		persisted, initialized, err := dbGetIndexStats(dbTx)
 		if err != nil {
@@ -1261,9 +1306,9 @@ func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
 	})
 
 	if err != nil {
-		return nil, err
+		return nil, chainhash.Hash{}, err
 	}
-	return &stats, nil
+	return &stats, tip, nil
 }
 
 // AuditStats performs a full scan of the index and verifies that the persisted
@@ -1470,9 +1515,20 @@ type ExpiryIndexStats struct {
 	TotalExpiryKeys int
 }
 
+// The only allowed negative source height is the empty-chain marker.
+func checkRebuildHeight(height int32) error {
+	if height < -1 {
+		return fmt.Errorf("%w: invalid source height %d", errRebuildSnapshot, height)
+	}
+	return nil
+}
+
 // smartRebuild determines the optimal strategy for building/updating the index
 func (idx *ExpiryIndex) smartRebuild(indexTipHeight int32) error {
 	chainTipHeight := idx.getChainTipHeight()
+	if err := checkRebuildHeight(chainTipHeight); err != nil {
+		return err
+	}
 
 	// Calculate the lag between index and chain
 	lag := int64(chainTipHeight) - int64(indexTipHeight)
@@ -1525,7 +1581,8 @@ func (idx *ExpiryIndex) tryFastRebuildOrFallback(chainTipHeight int32) error {
 	}
 	// A tip of -1 can coexist with committed batches from a partial build.
 	// Never replay over those mappings if clearing the index failed.
-	if errors.Is(err, ErrRebuildInterrupted) || errors.Is(err, errRebuildReset) || errors.Is(err, errRebuildSnapshot) {
+	if chainTipHeight < 0 || errors.Is(err, ErrRebuildInterrupted) ||
+		errors.Is(err, errRebuildReset) || errors.Is(err, errRebuildSnapshot) {
 		return err
 	}
 
@@ -1582,6 +1639,13 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		return ErrRebuildInterrupted
 	}
 
+	if err := checkRebuildHeight(chainTipHeight); err != nil {
+		return err
+	}
+	if best := idx.chain.BestHeight(); best != chainTipHeight {
+		return fmt.Errorf("%w: source height %d changed to %d", errRebuildSnapshot, chainTipHeight, best)
+	}
+
 	startTime := time.Now()
 	processed := 0
 	expiryKeys := make(map[uint64]struct{})
@@ -1589,15 +1653,21 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	log.Infof("ExpiryIndex: Starting fast rebuild from UTXO set")
 
 	snapshot, pinned := idx.chain.(snapshotChainAccessor)
+	amounts, haveAmounts := idx.chain.(amountAwareChainAccessor)
+	if !pinned && !haveAmounts {
+		// Prepare a clean genesis replay without claiming a snapshot
+		// writer. A height-only source cannot populate ordered amounts.
+		if err := clearExpiryIndexBucketsBatched(idx.db, idx.interrupt); err != nil {
+			return rebuildFailure(errRebuildReset, err)
+		}
+		idx.curTipHeight = -1
+		return fmt.Errorf("fast expiry rebuild requires UTXO amounts")
+	}
 
+	writer := newRebuildWriter(idx.db, idx.interrupt, false)
 	resetToEmpty := func(logPrefix string, cause error) error {
 		log.Warnf("%s: %v", logPrefix, cause)
-		var clearErr error
-		if errors.Is(cause, ErrRebuildInterrupted) {
-			clearErr = idx.db.Update(resetExpiryIndexMetadata)
-		} else {
-			clearErr = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
-		}
+		clearErr := writer.discard(errors.Is(cause, ErrRebuildInterrupted))
 		if clearErr != nil {
 			return fmt.Errorf("%w: %w (original rebuild error: %w)", errRebuildReset, clearErr, cause)
 		}
@@ -1608,25 +1678,31 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// If repopulation fails partway through, we re-clear the index so that
 	// the next startup triggers a clean full rebuild rather than leaving a
 	// partially-populated index that looks valid.
+	// Amount-only accessors cannot identify a scan's tip themselves.
+	// Capture it before clearing the old index and check it again after
+	// the scan. A pinned accessor supplies the exact tip it walked.
+	var snapshotHash chainhash.Hash
 	var err error
+	if pinned || chainTipHeight >= 0 {
+		snapshotHash, err = idx.rebuildTip(chainTipHeight)
+		if err != nil {
+			return rebuildFailure(errRebuildSnapshot, err)
+		}
+	}
 	if pinned {
 		// Check the node checkpoint in the same writer that invalidates
 		// the index. A read before waiting for that writer can go stale.
-		hash, tipErr := idx.rebuildTip(chainTipHeight)
-		if tipErr != nil {
-			return rebuildFailure(errRebuildSnapshot, tipErr)
-		}
-		err = resetExpiryIndexForRebuild(idx.db, idx.interrupt, func(tx database.Tx) error {
+		err = writer.reset(func(tx database.Tx) error {
 			if !blockchain.HasChainState(tx) {
 				return nil
 			}
-			if err := blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, hash); err != nil {
+			if err := blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, snapshotHash); err != nil {
 				return rebuildFailure(errRebuildSnapshot, err)
 			}
 			return nil
 		})
 	} else {
-		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+		err = writer.fastClear(defaultClearBatchSize)
 	}
 	if err != nil {
 		if errors.Is(err, errRebuildSnapshot) {
@@ -1639,36 +1715,11 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// Iterate all UTXOs and add qualifying entries, building the
 	// MuHash accumulator in memory alongside the index.
 	mh := NewMuHash()
-	type rebuildBatchEntry struct {
-		outpoint  wire.OutPoint
-		expiryKey uint64
-		amount    int64
-	}
 	batch := make([]rebuildBatchEntry, 0, DefaultBatchSize)
 	flushBatch := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		if idx.interruptRequested() {
-			return ErrRebuildInterrupted
-		}
-
-		if err := idx.db.Update(func(dbTx database.Tx) error {
-			for i := range batch {
-				entry := batch[i]
-				if err := putTxOutMappingWithoutStats(dbTx, &entry.outpoint, entry.expiryKey,
-					entry.amount); err != nil {
-					return fmt.Errorf("failed to add UTXO %v: %w", entry.outpoint, err)
-				}
-			}
-			return dbPutIndexStats(dbTx, persistedIndexStats{
-				totalUTXOs:      uint64(processed),
-				totalExpiryKeys: uint64(len(expiryKeys)),
-			})
-		}); err != nil {
+		if err := writer.appendBatch(batch, len(expiryKeys)); err != nil {
 			return err
 		}
-
 		batch = batch[:0]
 		return nil
 	}
@@ -1715,20 +1766,15 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		}
 		return visitErr
 	}
-	var snapshotHash chainhash.Hash
 	if pinned {
 		snapshotHash, populateErr = snapshot.ForEachUTXOAtTip(chainTipHeight, visit)
 		populateErr = scanResult(visitErr, populateErr)
 		if populateErr != nil {
 			populateErr = rebuildFailure(errRebuildSnapshot, populateErr)
 		}
-	} else if amounts, ok := idx.chain.(amountAwareChainAccessor); ok {
+	} else {
 		populateErr = amounts.ForEachUTXOWithAmount(visit)
 		populateErr = scanResult(visitErr, populateErr)
-	} else {
-		// The index has been cleared, so incremental replay can safely
-		// recover the amounts which determine the strict REAP order.
-		return fmt.Errorf("fast expiry rebuild requires UTXO amounts")
 	}
 	if populateErr == nil && idx.interruptRequested() {
 		populateErr = ErrRebuildInterrupted
@@ -1751,20 +1797,14 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	if chainTipHeight >= 0 {
 		tipHash, err = idx.rebuildTip(chainTipHeight)
 		if err != nil {
-			if pinned {
-				err = rebuildFailure(errRebuildSnapshot, err)
-			}
-			return resetToEmpty("ExpiryIndex: cannot load rebuild tip", err)
+			return resetToEmpty("ExpiryIndex: cannot load rebuild tip", rebuildFailure(errRebuildSnapshot, err))
 		}
-		if pinned && snapshotHash != tipHash {
+		if snapshotHash != tipHash {
 			return resetToEmpty("ExpiryIndex: chain changed during rebuild", errRebuildSnapshot)
 		}
 	}
 	// Mark index as complete and store the accumulator.
-	err = idx.db.Update(func(dbTx database.Tx) error {
-		if idx.interruptRequested() {
-			return ErrRebuildInterrupted
-		}
+	err = writer.publish(func(dbTx database.Tx) error {
 		// A node index shares its DB with the UTXO source. Check
 		// again in this write transaction to cover the time between
 		// reading the tip and publishing the accumulator.
@@ -1783,7 +1823,9 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			return fmt.Errorf("failed to update tip height: %w", err)
 		}
 		if idx.params.Net == wire.ObtcMainNet {
-			return dbPutBIP30Stage(dbTx, chainTipHeight)
+			if err := dbPutBIP30Stage(dbTx, chainTipHeight); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -1850,6 +1892,9 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 		if err != nil {
 			return fmt.Errorf("failed to get spent txouts for height %d: %w", height, err)
 		}
+		// ConnectBlock updates its receiver before the surrounding
+		// transaction commits. Keep that tentative height private.
+		pending := *idx
 		err = idx.db.Update(func(dbTx database.Tx) error {
 			if idx.interruptRequested() {
 				return ErrRebuildInterrupted
@@ -1859,11 +1904,18 @@ func (idx *ExpiryIndex) incrementalCatchUp(fromHeight, toHeight int32) error {
 			if err := idx.CheckIndexTip(dbTx, *parent, height-1); err != nil {
 				return err
 			}
-			return idx.ConnectBlock(dbTx, block, stxos)
+			if err := pending.ConnectBlock(dbTx, block, stxos); err != nil {
+				return err
+			}
+			if idx.interruptRequested() {
+				return ErrRebuildInterrupted
+			}
+			return nil
 		})
 		if err != nil {
 			return fmt.Errorf("failed to connect block %d: %w", height, err)
 		}
+		idx.curTipHeight = height
 		parent = block.Hash()
 
 		// Log progress periodically

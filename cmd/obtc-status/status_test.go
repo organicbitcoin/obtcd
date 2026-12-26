@@ -77,7 +77,7 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 			},
 			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{
 				Enabled:            true,
-				Root:               "root",
+				Root:               strings.Repeat("ab", 32),
 				TipHeight:          120,
 				TipHash:            hash,
 				EnableAtHeight:     100,
@@ -92,7 +92,7 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 				TaxTotal:    1000,
 				RefundTotal: 2000,
 				EstWeight:   800,
-				MarkerHash:  "marker",
+				MarkerHash:  strings.Repeat("cd", 32),
 			},
 		},
 	}
@@ -119,7 +119,7 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 	if !snapshot.ExpiryIndex.Available || snapshot.ExpiryIndex.TotalUTXOs != 42 {
 		t.Fatalf("unexpected expiry index status: %+v", snapshot.ExpiryIndex)
 	}
-	if !snapshot.ExpiryCommitment.Available || snapshot.ExpiryCommitment.Root != "root" {
+	if !snapshot.ExpiryCommitment.Available || snapshot.ExpiryCommitment.Root != strings.Repeat("ab", 32) {
 		t.Fatalf("unexpected expiry commitment status: %+v", snapshot.ExpiryCommitment)
 	}
 	if !snapshot.ReapPlan.Available || snapshot.ReapPlan.Picked != 3 {

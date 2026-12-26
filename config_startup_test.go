@@ -369,3 +369,57 @@ func TestNodeConfigNetworkIsolation(t *testing.T) {
 		require.Same(t, original.Params, sigNetParams.Params)
 	})
 }
+
+func TestNodeConfigMiningDestinations(t *testing.T) {
+	address := func(network *chaincfg.Params, value byte) string {
+		t.Helper()
+		var output [20]byte
+		output[0] = value
+		addr, err := btcutil.NewAddressWitnessPubKeyHash(output[:], network)
+		require.NoError(t, err)
+		return addr.EncodeAddress()
+	}
+	first := address(&chaincfg.ObtcRegTestParams, 1)
+	second := address(&chaincfg.ObtcRegTestParams, 2)
+	other := address(&chaincfg.ObtcTestNetParams, 1)
+	for _, tc := range []struct {
+		name, ini, problem string
+		args               []string
+	}{
+		{"missing destination", "", "no mining addresses", []string{"--generate"}},
+		{"missing in file", "generate=1\n", "no mining addresses", nil},
+		{"invalid encoding", "", "failed to decode", []string{"--miningaddr=not-an-address"}},
+		{"mixed networks", "miningaddr=" + first + "\nminingaddr=" + other + "\n", "wrong network", nil},
+		{"invalid second", "generate=1\n", "failed to decode", []string{"--miningaddr=" + first, "--miningaddr=bad"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := activeNetParams
+			got, network, err := startupConfig(t, tc.ini, append([]string{"--obtcregtest"}, tc.args...)...)
+			require.ErrorContains(t, err, tc.problem)
+			require.Same(t, before, network)
+			require.Nil(t, got)
+		})
+	}
+	// The command line takes precedence over the complete file list.
+	// Within each source, all destinations retain their configured order.
+	ini := "generate=1\nminingaddr=" + first + "\nminingaddr=" + second + "\n"
+	for _, tc := range []struct {
+		name       string
+		args, want []string
+	}{
+		{"file", nil, []string{first, second}},
+		{"single override", []string{"--miningaddr=" + strings.ToUpper(second)}, []string{second}},
+		{"multiple overrides", []string{"--miningaddr=" + second, "--miningaddr=" + first}, []string{second, first}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, network, err := startupConfig(t, ini, append([]string{"--obtcregtest"}, tc.args...)...)
+			require.NoError(t, err)
+			require.True(t, got.Generate)
+			require.Same(t, &obtcRegTestParams, network)
+			require.Len(t, got.miningAddrs, len(tc.want))
+			for i, want := range tc.want {
+				require.Equal(t, want, got.miningAddrs[i].EncodeAddress())
+			}
+		})
+	}
+}

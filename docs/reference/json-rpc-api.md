@@ -15,11 +15,11 @@ It does not switch off the consensus commitment requirements when omitted.
 | Method | Arguments | Interpret the response |
 |---|---|---|
 | `getblockchaininfo` | None | Compare `chain`, `blocks` and `bestblockhash` with the expected tip. The `softforks` object reports deployments by name. |
-| `getexpiryindexstats` | None | Check `disabled` first. Compare `tip_height` with the best block. Counters and `network_params` describe the enabled index. |
+| `getexpiryindexstats` | None | Check `disabled` first. Compare `tip_height` and `tip_hash` with the best block. Counters and `network_params` describe the enabled index. |
 | `listexpiring` | Optional positional `start_height`, `end_height`, `max_results`, `start_after`, `min_amount_sat` | Scans an inclusive range of expiry heights. The default begins at the tip and goes 144 blocks ahead. The requested page defaults to 1,000 scanned rows and is bounded by the network batch limit. |
 | `getexpirycommitment` | None | Compare `tip_hash` and `tip_height` before comparing `root`. Distinguish `active` at this tip from `active_at_next_height`. |
 | `getblocktemplate` | Optional request object with `mode` and `capabilities` | Use the [custom coinbase instructions](../../MINER_OPERATOR_REAP_NOTES.md#building-a-custom-coinbase). When active, `default_expiry_commitment` contains the complete hex script for the template parent. A returned `coinbasetxn` already contains that script. |
-| `getreapplan` | None | A read-only next-block projection. Inspect `enabled`, `active`, `reason`, `height`, `picked`, `tax_total`, `refund_total`, `est_weight` and optional `marker_hash`. Totals are in satoshis. |
+| `getreapplan` | None | A read-only next-block projection. When enabled, `height` is the proposed block height and `parent_hash` identifies the block it would extend. Older nodes may omit `parent_hash`. Inspect `active`, `reason`, `picked`, `tax_total`, `refund_total`, `est_weight` and optional `marker_hash`. Totals are in satoshis. |
 
 `getblockchaininfo` reports `chainwork` as the cumulative work through
 `bestblockhash` in hexadecimal. The block, work and deployment states
@@ -60,7 +60,20 @@ identifies the last visible row. With a filter it can identify a later
 row. The Go client rejects repeated or decreasing positions and checks
 the explicit bounds, result limit and minimum amount on each reply.
 
-For `getexpiryindexstats`, an empty index has both counters at zero.
+`getexpiryindexstats` reads the index height, block hash and counts in a
+single database snapshot. Compare `tip_hash` with `bestblockhash` from
+`getblockchaininfo` to detect different branches at the same height.
+The indexed block can lag behind the chain tip. The field is absent on
+older nodes, when the index is disabled or while the tip is unpublished
+(height −1).
+
+When present, the optional `tip_hash` in `listexpiring` and
+`getexpiryindexstats` and the `parent_hash` in `getreapplan` must each
+identify a block with 64 hexadecimal digits. The Go client rejects
+`null`, an empty string and the all-zero hash. It accepts a missing
+field for compatibility with older nodes.
+
+An empty index has both counters at zero.
 Otherwise `total_expiry_keys` counts distinct heights and ranges from
 one to `total_utxos`. Several outputs can share a height. When an RPC
 export covers the complete index at a stable tip, `obtc-utxo-export`

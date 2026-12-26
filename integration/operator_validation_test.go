@@ -51,7 +51,7 @@ func validationNode(t *testing.T) (*rpctest.Harness, []string) {
 
 func TestExpiryValidatorCLI(t *testing.T) {
 	tool := buildValidationTool(t, "validator", "./scripts/validation/utxo_expiry_validator.go")
-	_, args := validationNode(t)
+	h, args := validationNode(t)
 	report := filepath.Join(t.TempDir(), "validation.json")
 	out := runCLI(t, tool, append(args, "-start=145", "-end=288", "-max=3", "-output="+report)...)
 	require.Contains(t, out, "completed successfully")
@@ -79,6 +79,9 @@ func TestExpiryValidatorCLI(t *testing.T) {
 	for _, result := range parsed.Results {
 		byName[result.Name] = result.Details
 	}
+	tip, err := h.Client.GetBestBlockHash()
+	require.NoError(t, err)
+	require.Equal(t, tip.String(), byName["index_availability"]["tip_hash"])
 	require.EqualValues(t, 144, byName["index_availability"]["tip_height"])
 	require.EqualValues(t, 3, byName["basic_query"]["total_results"])
 	require.EqualValues(t, 1, byName["pagination"]["total_results"])
@@ -277,6 +280,21 @@ func TestOperatorRunbookRPCExamples(t *testing.T) {
 
 	require.Equal(t, "144", call("getblockcount"))
 	require.Equal(t, "0", call("getconnectioncount"))
+	require.Contains(t, section, "obtc_reg_ctl getbestblockhash\n")
+	require.Contains(t, section, "obtc_reg_ctl getblocktemplate\n")
+	parent := call("getbestblockhash")
+	tip, height, err := h.Client.GetBestBlock()
+	require.NoError(t, err)
+	require.Equal(t, tip.String(), parent)
+	require.EqualValues(t, 144, height)
+	var template struct {
+		Parent string `json:"previousblockhash"`
+		Height int32  `json:"height"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(call("getblocktemplate")), &template))
+	require.Equal(t, parent, template.Parent)
+	require.Equal(t, height+1, template.Height)
+
 	for i, method := range []string{"getexpiryindexstats", "getreapplan"} {
 		t.Run(method, func(t *testing.T) {
 			require.Contains(t, section, "obtc_reg_ctl "+method+"\n")
@@ -295,6 +313,11 @@ func TestOperatorRunbookRPCExamples(t *testing.T) {
 					require.Len(t, data, 32)
 				}
 				delete(want, "marker_hash")
+				require.Equal(t, parent, got["parent_hash"])
+				require.EqualValues(t, template.Height, got["height"])
+			} else {
+				require.Equal(t, parent, got["tip_hash"])
+				require.EqualValues(t, height, got["tip_height"])
 			}
 			require.Subset(t, got, want)
 		})

@@ -26,14 +26,22 @@ def test_files(module, tag):
 
 def tagged_packages(tag):
     """Include nested modules even when they have no default test files."""
+    selected = {}
+    status = 0
     for module in sorted(module_directories(Path.cwd())):
-        default = test_files(module, "")
-        packages = sorted(
-            path for path, files in test_files(module, tag).items()
-            if files - default.get(path, set())
-        )
+        try:
+            default = test_files(module, "")
+            tagged = test_files(module, tag)
+        except subprocess.CalledProcessError as error:
+            if error.returncode < 0:
+                raise
+            print(f"Cannot discover {tag} tests in module {module}", file=sys.stderr)
+            status = status or error.returncode
+            continue
+        packages = sorted(path for path, files in tagged.items() if files - default.get(path, set()))
         if packages:
-            yield module, packages
+            selected[module] = packages
+    return selected, status
 
 
 def module_directories(root):
@@ -45,26 +53,28 @@ def module_directories(root):
         manifests = [Path(p) for p in tracked.split("\0") if p]
     else:
         manifests = [p.relative_to(root) for p in root.rglob("go.mod")]
+    # Match the slash-separated module labels emitted by Bash on every OS.
     return {
-        str(p.parent) for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
+        p.parent.as_posix() for p in manifests if not {"testdata", "vendor"}.intersection(p.parts)
     }
 
 
 def run_tagged(tag):
     """Run node harness packages serially and stream a module-labelled report."""
-    found = False
-    for module, packages in tagged_packages(tag):
-        found = True
+    selected, status = tagged_packages(tag)
+    for module, packages in selected.items():
         print("Go module", module, flush=True)
         command = ["go", "test", "-mod=readonly", "-p", "1", "-tags=" + tag,
                    "-count=1", "-timeout=20m", "-json", *packages]
         result = subprocess.run(command, cwd=module)
-        if result.returncode:
-            return result.returncode
-    if not found:
+        if result.returncode < 0:
+            return 128 - result.returncode
+        if result.returncode and not status:
+            status = result.returncode
+    if not selected:
         print("No test packages found for tag", tag, file=sys.stderr)
         return 1
-    return 0
+    return status
 
 
 def listed_tests(module, packages, *flags):
@@ -106,14 +116,12 @@ def main():
         return run_tagged(args.run_tag)
     missing = set(args.require)
     observed = Counter()
-    top_level = set()
-    subtest_parents = set()
     tested_packages = set()
     running = set()
     passed = subtests = skipped = failed = 0
     modules = {}
     module = None
-    for line in sys.stdin:
+    for number, line in enumerate(sys.stdin, 1):
         # Keep make diagnostics and the per-module markers in the job log.
         if not line.startswith("{"):
             sys.stdout.write(line)
@@ -125,7 +133,23 @@ def main():
                 modules[module] = 0
             continue
 
-        event = json.loads(line)
+        # Drain the entire pipe even after a truncated record. Exiting early
+        # can stop the upstream go test process and hide later modules.
+        try:
+            event = json.loads(line)
+            if not event.get("Action") or any(
+                not isinstance(event[field], str)
+                for field in ("Action", "Output", "Package", "Test") if field in event
+            ):
+                raise ValueError("missing action or invalid event fields")
+            # Build output can use ImportPath instead. Test lifecycle
+            # events need a package to identify the run they belong to.
+            if event["Action"] in ("start", "run", "pass", "fail", "skip") and not event.get("Package"):
+                raise ValueError("missing test package")
+        except ValueError as err:
+            print(f"Invalid Go test event on line {number}: {err}", file=sys.stderr)
+            failed += 1
+            continue
         if "Output" in event:
             sys.stdout.write(event["Output"])
         action = event.get("Action")
@@ -138,11 +162,16 @@ def main():
             if package_key not in running:
                 print(f"Test outside package run for {package}.{name} in module {key[0]}", file=sys.stderr)
                 failed += 1
+            # A single t.Run can include slashes in its name. Only
+            # the top-level test is guaranteed to have its own events.
+            if "/" in name and (key[0], package, name.split("/", 1)[0]) not in running:
+                print(f"Subtest outside parent run for {package}.{name} in module {key[0]}", file=sys.stderr)
+                failed += 1
         if action == "skip" and not name and package_key in tested_packages:
             print(f"Package with test results was skipped: {package} in module {key[0]}", file=sys.stderr)
             failed += 1
         if action in ("start", "run"):
-            if not package or (action == "run") != bool(name):
+            if (action == "run") != bool(name):
                 print("Invalid Go test start", package, name, file=sys.stderr)
                 failed += 1
             # A second start before the first result must not collapse
@@ -158,6 +187,9 @@ def main():
                       "in module", key[0], file=sys.stderr)
                 failed += 1
             running.discard(key)
+            if not name and any(item[:2] == key[:2] for item in running):
+                print(f"Package ended with unfinished tests: {package} in module {key[0]}", file=sys.stderr)
+                failed += 1
         if action in ("fail", "build-fail"):
             failed += 1
         # The Go tool also reports a skip for packages with no test files.
@@ -168,12 +200,7 @@ def main():
             # outcome separately from a test omitted by the runner.
             missing.discard(name)
             if "/" not in name:
-                top_level.add(key)
                 observed[(module or ".", package, name.split("#", 1)[0])] += 1
-            else:
-                # A slash may also be part of a subtest name. Only
-                # the top-level test is guaranteed to be an event.
-                subtest_parents.add((key[0], package, name.split("/", 1)[0]))
         if action == "fail":
             print(f"Failed {package}.{name}", file=sys.stderr)
         elif action == "skip":
@@ -190,44 +217,52 @@ def main():
     report = f"Passed {passed} top-level tests and {subtests} subtests. Skipped {skipped}."
     empty = [name for name, count in modules.items() if not count]
     expected = Counter()
+    unlisted = set()
+
+    def include_tests(directory, packages, *flags):
+        try:
+            tests = listed_tests(directory, packages, *flags)
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+            print(f"Cannot list tests in module {directory}: {error}", file=sys.stderr)
+            unlisted.add(directory)
+            return
+        if not tests:
+            print("No tests listed for", *packages, "in module", directory, file=sys.stderr)
+            empty.append(directory)
+        expected.update(tests)
+
     if args.check_modules:
         directories = module_directories(Path.cwd())
         if not directories or directories != set(modules):
             print("Go module mismatch. Expected", sorted(directories),
                   "but ran", sorted(modules), file=sys.stderr)
-            return 1
+            failed += 1
         flags = [] if args.check_modules == "default" else ["-" + args.check_modules]
         for directory in sorted(directories):
-            tests = listed_tests(directory, ["./..."], *flags)
-            if not tests:
-                empty.append(directory)
-            expected.update(tests)
+            include_tests(directory, ["./..."], *flags)
     if args.check_packages:
-        expected.update(listed_tests(".", args.check_packages))
-        if not expected:
-            print("No tests listed for", *args.check_packages, file=sys.stderr)
-            return 1
+        include_tests(".", args.check_packages)
     if args.check_tag:
-        selected = dict(tagged_packages(args.check_tag))
+        selected, discovery_status = tagged_packages(args.check_tag)
+        failed += bool(discovery_status)
         if not selected:
             print("No test packages found for tag", args.check_tag, file=sys.stderr)
-            return 1
+            failed += 1
         for directory, packages in selected.items():
-            expected.update(listed_tests(directory, packages, "-tags=" + args.check_tag))
+            include_tests(directory, packages, "-tags=" + args.check_tag)
             seen = {pkg for mod, pkg, _ in observed if mod == directory}
             empty.extend(sorted(set(packages) - seen))
 
-    for directory, package, name in sorted(subtest_parents - top_level, key=str):
-        print(f"Subtest without parent result for {package}.{name} in module {directory}", file=sys.stderr)
-        failed += 1
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
     verifying = args.check_modules or args.check_tag or args.check_packages
     unexpected = observed - expected if verifying else Counter()
     for directory, package, name in sorted(unexpected):
+        if directory in unlisted:
+            continue
         print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
-    incomplete = failed or skipped or missing or omitted or unexpected or empty or running or not passed
+    incomplete = failed or skipped or missing or omitted or unexpected or empty or running or unlisted or not passed
     if incomplete:
         report += " Go test run failed. See the job log for details."
     elif expected:

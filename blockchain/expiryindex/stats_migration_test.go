@@ -56,6 +56,15 @@ func TestLegacyStatsMappingAudit(t *testing.T) {
 		{"different expiry", bktOutpoint2Expiry, func(b database.Bucket, key, value []byte) error {
 			return b.Put(key, encodeExpiryKey(999999))
 		}, "inconsistent expiry mapping"},
+		{"short outpoint", bktOutpoint2Expiry, func(b database.Bucket, key, value []byte) error {
+			if err := b.Delete(key); err != nil {
+				return err
+			}
+			return b.Put(key[:len(key)-1], value)
+		}, "invalid outpoint key length"},
+		{"short expiry", bktOutpoint2Expiry, func(b database.Bucket, key, value []byte) error {
+			return b.Put(key, value[:len(value)-1])
+		}, "invalid outpoint expiry value length"},
 	} {
 		// Init migrates on a normal reopen. Create can migrate first
 		// when the index manager needs to recreate its own tip.
@@ -110,6 +119,7 @@ func TestPublishedStatsRetry(t *testing.T) {
 		{"short output count", keyStatsTotalUTXOs, []byte{1}, "invalid total UTXO"},
 		{"long expiry count", keyStatsTotalExpiryKeys, make([]byte, 9), "invalid total expiry"},
 		{"impossible pair", keyStatsTotalExpiryKeys, encodeStatsCounter(4), "exceed UTXOs"},
+		{"outputs without keys", keyStatsTotalExpiryKeys, encodeStatsCounter(0), "no expiry keys"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, idx := publishedStatsFixture(t)
@@ -124,6 +134,17 @@ func TestPublishedStatsRetry(t *testing.T) {
 				}
 				return meta.Put(tc.key, tc.value)
 			}))
+			// Live RPC reads and the offline audit must agree with the
+			// next startup and never return a partial result.
+			got, tip, err := idx.GetStatsWithTip()
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, got)
+			require.Zero(t, tip)
+			for _, read := range []func() (*ExpiryIndexStats, error){idx.GetStats, idx.AuditStats} {
+				got, err := read()
+				require.ErrorContains(t, err, tc.want)
+				require.Nil(t, got)
+			}
 			restarted, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
 			require.NoError(t, err)
 			require.ErrorContains(t, restarted.Init(), tc.want)
@@ -181,6 +202,16 @@ func TestLegacyStatsCreateAndAudit(t *testing.T) {
 	want, err := idx.AuditStats()
 	require.NoError(t, err)
 	require.NoError(t, db.Update(removePersistedStats))
+	// A diagnostic read must not start a migration or return a default
+	// count while the legacy database is waiting for initialization.
+	data := readExpiryRecords(t, db)
+	for _, read := range []func() (*ExpiryIndexStats, error){idx.GetStats, idx.AuditStats} {
+		got, err := read()
+		require.ErrorContains(t, err, "not initialized")
+		require.Nil(t, got)
+	}
+	require.Equal(t, data, readExpiryRecords(t, db))
+
 	next, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
 	require.NoError(t, err)
 	require.NoError(t, db.Update(next.Create))
@@ -190,14 +221,30 @@ func TestLegacyStatsCreateAndAudit(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
-// Losing a REAP bucket after migration must still fail a full audit.
-func TestExpiryAuditMissingStrictBucket(t *testing.T) {
-	for _, name := range [][]byte{bktReapStrictCandidates, bktOutpoint2ReapStrict} {
-		t.Run(string(name), func(t *testing.T) {
+// Counters alone cannot detect a lost bucket after migration.
+func TestExpiryAuditMissingBucket(t *testing.T) {
+	for _, tc := range []struct {
+		name []byte
+		want string
+	}{
+		{bktOutpoint2Expiry, "outpoint-to-expiry bucket does not exist"},
+		{bktExpiry2Outpoints, "expiry-to-outpoints bucket does not exist"},
+		{bktReapStrictCandidates, "incomplete expiry index buckets"},
+		{bktOutpoint2ReapStrict, "incomplete expiry index buckets"},
+	} {
+		t.Run(string(tc.name), func(t *testing.T) {
 			db, idx := publishedStatsFixture(t)
-			require.NoError(t, db.Update(func(tx database.Tx) error { return tx.Metadata().DeleteBucket(name) }))
-			_, err := idx.AuditStats()
-			require.ErrorContains(t, err, "incomplete expiry index buckets")
+			before, err := idx.GetStats()
+			require.NoError(t, err)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().DeleteBucket(tc.name)
+			}))
+			got, err := idx.AuditStats()
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, got)
+			after, err := idx.GetStats()
+			require.NoError(t, err)
+			require.Equal(t, before, after)
 		})
 	}
 }

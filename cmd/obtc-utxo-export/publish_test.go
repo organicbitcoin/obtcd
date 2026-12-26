@@ -186,7 +186,7 @@ func TestRPCExportWriteRetry(t *testing.T) {
 	defer w.Abort()
 	require.NoError(t, w.file.Close())
 	first := start
-	require.ErrorIs(t, scanExpiryPages(client, &first, w), os.ErrClosed)
+	require.ErrorIs(t, scanExpiryPages(client, &first, w, 144), os.ErrClosed)
 	w.Abort()
 	checkPreviousSnapshot(t, path)
 
@@ -194,7 +194,7 @@ func TestRPCExportWriteRetry(t *testing.T) {
 	require.NoError(t, err)
 	defer retry.Abort()
 	m := start
-	require.NoError(t, scanExpiryPages(client, &m, retry))
+	require.NoError(t, scanExpiryPages(client, &m, retry, 144))
 	require.EqualValues(t, 1, m.RowCount)
 	require.EqualValues(t, 1, m.ScannedExpiryKeys)
 	require.EqualValues(t, 3, m.SumAmountSat)

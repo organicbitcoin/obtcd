@@ -128,9 +128,11 @@ func TestRPCExportPagination(t *testing.T) {
 	page := exportPage(0, 151, true, a, b)
 	last := exportPage(144, 151, false, c)
 	page.TipHash, last.TipHash = tip.BestBlockHash, tip.BestBlockHash
+	stats := exportStats(3, 2)
+	stats.TipHash = tip.BestBlockHash
 	cfg := exportConfig(t, true, []exportReply{
 		{"getblockchaininfo", "", tip},
-		{"getexpiryindexstats", "", exportStats(3, 2)},
+		{"getexpiryindexstats", "", stats},
 		{"listexpiring", "[0,151,2]", page},
 		{"listexpiring", fmt.Sprintf("[144,151,2,%q]", *page.NextOutpoint), last},
 		{"getblockchaininfo", "", tip},
@@ -562,6 +564,89 @@ func TestRPCExportExpiryKeyCounts(t *testing.T) {
 			if m.ScannedExpiryKeys != int64(tc.keys) || m.StatsTotalExpiryKeys != tc.keys || m.RowCount != 2 {
 				t.Fatalf("wrong counts: %+v", m)
 			}
+		})
+	}
+}
+
+// A moving-tip sample still has to start from a single identified block.
+// Equal heights and counters on a different branch cannot anchor a scan.
+func TestRPCExportStatisticsBranch(t *testing.T) {
+	tip := testExportTip(7)
+	stats := exportStats(5, 2)
+	stats.TipHash = strings.Repeat("3a", 32)
+	for _, moving := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moving=%t", moving), func(t *testing.T) {
+			cfg := exportConfig(t, false, []exportReply{
+				{"getblockchaininfo", "", tip},
+				{"getexpiryindexstats", "", stats},
+			}, "--no-preview")
+			cfg.AllowMovingTip = moving
+			path := utxoPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+			if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(cfg); err == nil || !strings.Contains(err.Error(), "expiry index block") {
+				t.Errorf("expected a mismatched statistics block, got %v", err)
+			}
+			checkPreviousSnapshot(t, path)
+		})
+	}
+}
+
+func TestRPCExportExpiryWindow(t *testing.T) {
+	tip := testExportTip(7)
+	for _, name := range []string{"statistics", "first row", "second page", "legacy row", "legacy valid"} {
+		t.Run(name, func(t *testing.T) {
+			stats := exportStats(1, 1)
+			row := testExportRow(148, 1, 20)
+			row.CreateHeight--
+			switch name {
+			case "statistics":
+				stats.NetworkParams.WindowBlocks++
+			case "second page":
+				stats = exportStats(2, 2)
+			case "legacy row", "legacy valid":
+				stats.NetworkParams = nil
+				if name == "legacy valid" {
+					row.CreateHeight++
+				}
+			}
+			replies := []exportReply{
+				{"getblockchaininfo", "", tip},
+				{"getexpiryindexstats", "", stats},
+			}
+			var start int32
+			if name == "second page" {
+				start = 145
+				replies = append(replies, exportReply{"listexpiring", "", exportPage(0, 151, true, testExportRow(145, 0, 10))})
+			}
+			if name != "statistics" {
+				replies = append(replies, exportReply{"listexpiring", "", exportPage(start, 151, false, row)})
+			}
+			if name == "legacy valid" {
+				replies = append(replies, exportReply{"getblockchaininfo", "", tip})
+			}
+			cfg := exportConfig(t, false, replies, "--end-height=151", "--no-preview", "--allow-moving-tip")
+			path := utxoPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+			if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := runWithOutput(cfg, &bytes.Buffer{})
+			if name == "legacy valid" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				var m exportManifest
+				readReport(t, manifestPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash), &m)
+				if !m.PartialRange || m.RowCount != 1 {
+					t.Fatalf("unexpected legacy export: %+v", m)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "expiry window") {
+				t.Fatalf("expected a window mismatch, got %v", err)
+			}
+			checkPreviousSnapshot(t, path)
 		})
 	}
 }

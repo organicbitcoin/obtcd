@@ -5,6 +5,7 @@
 package rpcclient
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -22,12 +24,12 @@ import (
 // explicitly so a partial row never turns into a different outpoint or
 // a synthetic zero amount. Decode the whole page in one pass.
 type expiryPage struct {
-	TipHash      *string `json:"tip_hash"`
-	Start        *int32  `json:"start_height"`
-	End          *int32  `json:"end_height"`
-	Total        *int    `json:"total_results"`
-	NextHeight   *int32  `json:"next_height"`
-	NextOutpoint *string `json:"next_outpoint"`
+	TipHash      json.RawMessage `json:"tip_hash"`
+	Start        *int32          `json:"start_height"`
+	End          *int32          `json:"end_height"`
+	Total        *int            `json:"total_results"`
+	NextHeight   *int32          `json:"next_height"`
+	NextOutpoint *string         `json:"next_outpoint"`
 	Outputs      []struct {
 		TxID      string  `json:"txid"`
 		Vout      *uint32 `json:"vout"`
@@ -131,13 +133,9 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 			return nil, errors.New("expiry page exceeds requested limit")
 		}
 	}
-	var tipHash string
-	if page.TipHash != nil {
-		tip, err := decodeChainHash(*page.TipHash)
-		if err != nil {
-			return nil, fmt.Errorf("invalid expiry page tip: %w", err)
-		}
-		tipHash = tip.String()
+	tipHash, err := rpcwire.OptionalBlockHash(page.TipHash)
+	if err != nil {
+		return nil, fmt.Errorf("invalid expiry page tip: %w", err)
 	}
 	last, err := expiryStart(*page.Start, query)
 	if err != nil {
@@ -221,14 +219,27 @@ type FutureGetExpiryIndexStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns the expiry
 // index statistics.
 func (r FutureGetExpiryIndexStatsResult) Receive() (*btcjson.ExpiryIndexStatsResult, error) {
-	stats, err := receiveJSON[*btcjson.ExpiryIndexStatsResult](r,
+	// Distinguish older responses without a block identity from a
+	// present but incomplete hash. The index may lag the active chain.
+	type reply struct {
+		btcjson.ExpiryIndexStatsResult
+		Hash json.RawMessage `json:"tip_hash"`
+	}
+	result, err := receiveJSON[reply](r,
 		"disabled", "tip_height", "total_utxos", "total_expiry_keys")
 	if err != nil {
 		return nil, err
 	}
-	// An initialized but empty index may report a tip height of -1.
+	stats := &result.ExpiryIndexStatsResult
 	if stats.TipHeight < -1 || !stats.ValidCounts() {
 		return nil, errors.New("invalid expiry index height or counters")
+	}
+	stats.TipHash, err = rpcwire.OptionalBlockHash(result.Hash)
+	if err != nil {
+		return nil, fmt.Errorf("invalid expiry index tip: %w", err)
+	}
+	if stats.TipHash != "" && (stats.Disabled || stats.TipHeight < 0) {
+		return nil, errors.New("inconsistent expiry index tip hash")
 	}
 	return stats, nil
 }
@@ -257,21 +268,25 @@ type FutureGetReapPlanResult chan *Response
 // Receive waits for the Response promised by the future and returns the REAP
 // dry-run plan.
 func (r FutureGetReapPlanResult) Receive() (*btcjson.GetReapPlanResult, error) {
-	plan, err := receiveJSON[*btcjson.GetReapPlanResult](r, "height", "enabled", "active",
+	type reply struct {
+		btcjson.GetReapPlanResult
+		Parent json.RawMessage `json:"parent_hash"`
+	}
+	result, err := receiveJSON[reply](r, "height", "enabled", "active",
 		"picked", "tax_total", "refund_total", "est_weight")
 	if err != nil {
 		return nil, err
 	}
-	if plan.Height < 0 || plan.Picked < 0 || plan.TaxTotal < 0 || plan.RefundTotal < 0 || plan.EstWeight < 0 {
-		return nil, errors.New("negative height or totals in REAP preview")
+	plan := &result.GetReapPlanResult
+	plan.ParentHash, err = rpcwire.OptionalBlockHash(result.Parent)
+	if err != nil {
+		return nil, fmt.Errorf("invalid REAP parent: %w", err)
 	}
-	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
-		return nil, errors.New("inconsistent REAP preview status")
+	if plan.ParentHash != "" && (!plan.Enabled || plan.Height <= 0) {
+		return nil, errors.New("inconsistent REAP parent")
 	}
-	if plan.Picked > 0 || plan.MarkerHash != "" {
-		if _, err := decodeChainHash(plan.MarkerHash); err != nil {
-			return nil, fmt.Errorf("invalid REAP marker: %w", err)
-		}
+	if err := plan.ValidateSummary(); err != nil {
+		return nil, err
 	}
 	return plan, nil
 }
@@ -306,15 +321,19 @@ func (r FutureGetExpiryCommitmentResult) Receive() (*btcjson.GetExpiryCommitment
 	if err != nil {
 		return nil, err
 	}
-	if tip.TipHeight < -1 || !tip.Enabled && (tip.Active || tip.ActiveAtNextHeight) {
+	if !tip.ValidActivation() {
 		return nil, errors.New("inconsistent expiry commitment status")
 	}
 	if tip.Enabled {
 		if _, err := decodeChainHash(tip.Root); err != nil {
 			return nil, fmt.Errorf("invalid expiry commitment root: %w", err)
 		}
-		if _, err := decodeChainHash(tip.TipHash); err != nil {
+		hash, err := decodeChainHash(tip.TipHash)
+		if err != nil {
 			return nil, fmt.Errorf("invalid expiry commitment tip: %w", err)
+		}
+		if (tip.TipHeight == -1) != (*hash == (chainhash.Hash{})) {
+			return nil, errors.New("inconsistent expiry commitment tip hash")
 		}
 	}
 	return tip, nil

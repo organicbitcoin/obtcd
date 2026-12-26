@@ -23,6 +23,26 @@ with each completed batch. During a batched clear, stats are unavailable while
 the mapping buckets are partially deleted. Startup resumes an interrupted clear
 before publishing empty counters.
 
+## Restart and recovery
+
+A published index has a nonnegative height and a nonzero block hash.
+`getexpiryindexstats` reads both in the same transaction as the counters.
+Compare `tip_hash` as well as `tip_height` when checking which branch these
+counts describe. Older nodes can omit the hash.
+
+During a rebuild, height `-1` means that no tip is published. Counters can
+describe a partial scan. The final clear transaction records a temporary
+`rebuild-writer` value for the scan. Each new batch verifies that it still
+owns the index. The transaction that publishes the accumulator, block hash
+and height also removes this value. After interruption, startup clears the
+unpublished rows before scanning again.
+
+An index with missing version information or inconsistent publication
+records needs investigation. Preserve the stopped database and check the
+chain state before using `--reindex-expiry`. This option replaces the index
+from the node's recovered UTXO snapshot. A newer index version requires a
+compatible node, even when reindexing is requested.
+
 ## Operational Notes
 
 `--expiryindex` enables scan and observability RPC features. Expiry commitment

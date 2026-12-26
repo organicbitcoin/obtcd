@@ -166,3 +166,59 @@ func TestNodeConfigFirstRun(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeDirectoryExpansion(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("OBTC_TEST_MISSING_DIR", "")
+	require.NoError(t, os.Unsetenv("OBTC_TEST_MISSING_DIR"))
+	t.Setenv("OBTC_TEST_EMPTY_DIR", "")
+	t.Setenv("OBTC_TEST_BASE_DIR", root)
+	for _, opt := range []string{"datadir", "logdir"} {
+		for _, tc := range []struct{ name, path string }{
+			{"empty path", ""},
+			{"unset", "$OBTC_TEST_MISSING_DIR"},
+			{"empty", "$OBTC_TEST_EMPTY_DIR"},
+			{"absolute", "${OBTC_TEST_BASE_DIR}/${OBTC_TEST_MISSING_DIR}/other"},
+			{"relative", "relative/$OBTC_TEST_EMPTY_DIR/db"},
+			{"unclosed", "relative/${OBTC_TEST_BASE_DIR/db"},
+			{"empty name", "relative/${}/db"},
+		} {
+			t.Run(opt+"/"+tc.name, func(t *testing.T) {
+				before := activeNetParams
+				config, network, err := startupConfig(t, "", "--obtcregtest", "--"+opt+"="+tc.path)
+				require.ErrorContains(t, err, opt)
+				require.Nil(t, config)
+				require.Same(t, before, network)
+			})
+		}
+	}
+	require.NoDirExists(t, filepath.Join(root, "other"))
+	require.NoDirExists(t, filepath.Join(root, "relative"))
+	require.NoDirExists(t, filepath.Join(root, netName(&obtcRegTestParams)))
+	// An explicit relative path and a corrected variable remain supported.
+	t.Setenv("OBTC_TEST_EMPTY_DIR", "archive")
+	c, network, err := startupConfig(t, "", "--obtcregtest", "--datadir=.",
+		"--logdir=$OBTC_TEST_BASE_DIR/$OBTC_TEST_EMPTY_DIR/../logs")
+	require.NoError(t, err)
+	require.Equal(t, netName(network), c.DataDir)
+	require.Equal(t, filepath.Join(root, "logs", netName(network)), c.LogDir)
+}
+
+func TestNodeDirectoryLiteralBase(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("OBTC_TEST_PATH", "subfolder")
+	old := defaultHomeDir
+	t.Cleanup(func() { defaultHomeDir = old })
+	appBase := filepath.Join(root, "cash$OBTC_TEST_PATH", "Application Support")
+	defaultHomeDir = filepath.Join(appBase, "Btcd")
+	for _, tc := range []struct{ input, want string }{
+		{"~", appBase},
+		{"~/data/$OBTC_TEST_PATH", filepath.Join(appBase, "data", "subfolder")},
+		{"./$OBTC_TEST_PATH/../logs", "logs"},
+	} {
+		got, err := cleanAndExpandPath(tc.input)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+}

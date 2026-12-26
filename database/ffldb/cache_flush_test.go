@@ -10,6 +10,7 @@ import (
 
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 func TestCacheFlushIncludesIncomingTransaction(t *testing.T) {
@@ -91,4 +92,74 @@ func TestCacheFlushRetriesAfterSyncFailure(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, k, got)
 	}
+}
+
+// A long range scan may cross a cache flush and a second commit. Its
+// LevelDB view, cached replacements and tombstones must stay together.
+func TestCacheRangeAcrossFlush(t *testing.T) {
+	db := cursorStore(t)
+	name := []byte("coins")
+	seedCursorRows(t, db, name)
+	var id [4]byte
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		id = tx.Metadata().Bucket(name).(*bucket).id
+		return nil
+	}))
+	key := func(k byte) []byte { return bucketizedKey(id, []byte{k}) }
+	bounds := &util.Range{Start: key(2), Limit: key(10)}
+	old, err := db.cache.Snapshot()
+	require.NoError(t, err)
+	defer old.Release()
+	iter := old.NewIterator(bounds)
+	defer iter.Release()
+	at := func(ok bool, k, v byte) {
+		t.Helper()
+		require.True(t, ok)
+		require.Equal(t, key(k), iter.Key())
+		require.Equal(t, []byte{v}, iter.Value())
+	}
+	exhausted := func() {
+		t.Helper()
+		require.False(t, iter.Valid())
+		require.False(t, iter.Next())
+		require.False(t, iter.Prev())
+		require.Nil(t, iter.Key())
+		require.Nil(t, iter.Value())
+		require.NoError(t, iter.Error())
+	}
+	exhausted()
+	at(iter.First(), 2, 2)
+	at(iter.Next(), 4, 14)
+
+	require.NoError(t, db.cache.flush())
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b := tx.Metadata().Bucket(name)
+		require.NoError(t, b.Delete([]byte{2}))
+		require.NoError(t, b.Put([]byte{4}, []byte{24}))
+		return b.Put([]byte{6}, []byte{26})
+	}))
+	require.NoError(t, db.cache.flush())
+
+	at(iter.Next(), 5, 15)
+	at(iter.Next(), 8, 8)
+	at(iter.Prev(), 5, 15)
+	at(iter.Next(), 8, 8)
+	at(iter.Next(), 9, 19)
+	require.False(t, iter.Next())
+	exhausted()
+	at(iter.Seek(key(6)), 8, 8)
+	at(iter.Prev(), 5, 15)
+	at(iter.Prev(), 4, 14)
+	at(iter.Prev(), 2, 2)
+	require.False(t, iter.Prev())
+	exhausted()
+	at(iter.Last(), 9, 19)
+	require.False(t, old.Has(key(6)))
+	require.Equal(t, []byte{14}, old.Get(key(4)))
+	require.NoError(t, old.err())
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		checkCursorTurns(t, tx.Metadata().Bucket(name).Cursor(),
+			[]byte{1, 4, 5, 6, 8, 9, 10}, []byte{11, 24, 15, 26, 8, 19, 10})
+		return nil
+	}))
 }

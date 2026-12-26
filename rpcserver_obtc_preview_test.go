@@ -122,7 +122,8 @@ func TestREAPPreviewMatchesTemplate(t *testing.T) {
 	}
 	if len(inputs) != 201 || inputs[0].Index != count-1 ||
 		got.Picked != len(inputs) || got.MarkerHash != reap.MarkerDigest(inputs) ||
-		got.Height != template.Height || !got.Enabled || !got.Active ||
+		got.Height != template.Height || got.ParentHash != template.Block.Header.PrevBlock.String() ||
+		!got.Enabled || !got.Active ||
 		got.TaxTotal != template.Fees[1] || got.TaxTotal != 60_001 ||
 		got.RefundTotal != 140_000 || got.EstWeight <= 0 {
 		t.Fatalf("preview %+v differs from strict template with %d inputs", got, len(inputs))

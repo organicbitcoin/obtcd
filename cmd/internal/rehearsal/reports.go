@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/btcsuite/btcd/cmd/internal/outputfile"
+	"github.com/btcsuite/btcd/internal/pathutil"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -35,78 +36,32 @@ func DBNet(network string) (wire.BitcoinNet, error) {
 	}
 }
 
-// Resolve existing ancestors too, since an output directory can be new
-// and its parent can be a symlink into the source database.
-func resolvedPath(path string) (string, error) {
-	p, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	var suffix string
-	for {
-		_, err := os.Lstat(p)
-		if err == nil {
-			real, err := filepath.EvalSymlinks(p)
-			if err != nil {
-				return "", err
-			}
-			return filepath.Join(real, suffix), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(p) == p {
-			return "", err
-		}
-		suffix = filepath.Join(filepath.Base(p), suffix)
-		p = filepath.Dir(p)
-	}
-}
-
-func containsPath(parent, child string) bool {
-	rel, err := filepath.Rel(parent, child)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return true
-	}
-	// Paths with different spelling can denote the same directory on a
-	// case-insensitive filesystem.
-	root, err := os.Stat(parent)
-	if err != nil {
-		return false
-	}
-	for p := child; ; p = filepath.Dir(p) {
-		if info, err := os.Stat(p); err == nil && os.SameFile(root, info) {
-			return true
-		}
-		if p == filepath.Dir(p) {
-			return false
-		}
-	}
-}
-
 // ValidateStorage checks the report and optional shadow destination
 // before opening the source database or writing any output.
 func ValidateStorage(sourcePath, shadowPath, reportPath string) error {
-	source, err := resolvedPath(sourcePath)
+	source, err := pathutil.Resolve(sourcePath)
 	if err != nil {
 		return fmt.Errorf("resolve source path: %w", err)
 	}
 	var shadow string
 	if shadowPath != "" {
-		shadow, err = resolvedPath(shadowPath)
+		shadow, err = pathutil.Resolve(shadowPath)
 		if err != nil {
 			return fmt.Errorf("resolve shadow path: %w", err)
 		}
-		if containsPath(source, shadow) || containsPath(shadow, source) {
+		if pathutil.Overlap(source, shadow) {
 			return errors.New("source and shadow database directories must be disjoint")
 		}
 	}
 	if reportPath == "" {
 		return nil
 	}
-	out, err := resolvedPath(reportPath)
+	out, err := pathutil.Resolve(reportPath)
 	if err != nil {
 		return fmt.Errorf("resolve report path: %w", err)
 	}
-	if containsPath(source, out) || containsPath(out, source) ||
-		(shadow != "" && (containsPath(shadow, out) || containsPath(out, shadow))) {
+	if pathutil.Overlap(source, out) ||
+		(shadow != "" && pathutil.Overlap(shadow, out)) {
 		return errors.New("report path must be outside database directories")
 	}
 	parent, err := os.Stat(filepath.Dir(reportPath))

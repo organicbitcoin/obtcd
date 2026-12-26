@@ -593,9 +593,87 @@ func TestBranchStatusWriteFailure(t *testing.T) {
 			assertBestRecord(t, chain)
 			require.Equal(t, statusDataStored, diskBranchStatus(t, chain, next))
 
+			// A repeated operator action can find the rejection already
+			// in memory. It still has to make that decision durable.
+			err = chain.InvalidateBlock(next.Hash())
+			require.ErrorIs(t, err, cause)
+			require.Equal(t, statusDataStored, diskBranchStatus(t, chain, next))
 			chain.index.db = db
-			require.NoError(t, chain.index.flushToDB())
+			require.NoError(t, chain.InvalidateBlock(next.Hash()))
 			assertBranchStatus(t, chain, next, true)
+			reopened, err := reloadChainIndex(chain, db)
+			require.NoError(t, err)
+			assertBranchStatus(t, reopened, next, true)
+			require.Equal(t, *active[3].Hash(), reopened.bestChain.Tip().hash)
+		})
+	}
+}
+
+// A restored side branch can retain a recorded invalidation at its root
+// while its descendants still carry their earlier status. Selecting a new
+// tip must account for the entire ancestry and keep other branches usable.
+func TestRestoredBranchSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		root    int
+		restart bool
+	}{
+		{"parent", 7, true},
+		{"ancestor", 2, true},
+		{"live parent", 7, false},
+		{"live ancestor", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 12, 1)
+			long := branchBlocks(t, chain, active[0], 9, 2)
+			other := branchBlocks(t, chain, active[0], 8, 3)
+			root := long[tc.root]
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			require.NoError(t, chain.InvalidateBlock(root.Hash()))
+			// Restore the earlier child flags. Cover both startup and
+			// discovery during live branch selection.
+			for _, block := range long[tc.root+1:] {
+				node := chain.index.LookupNode(block.Hash())
+				require.NotZero(t, chain.index.NodeStatus(node)&statusInvalidAncestor)
+				chain.index.UnsetStatusFlags(node, statusInvalidAncestor)
+				chain.index.SetStatusFlags(node, statusValid)
+			}
+			require.NoError(t, chain.index.flushToDB())
+
+			reload := func() *BlockChain {
+				t.Helper()
+				next, err := New(&Config{DB: chain.db, ChainParams: p,
+					TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+				require.NoError(t, err)
+				return next
+			}
+			if tc.restart {
+				chain = reload()
+				require.Equal(t, *active[11].Hash(), chain.BestSnapshot().Hash)
+				for i, block := range long {
+					assertBranchStatus(t, chain, block, i >= tc.root)
+				}
+			}
+			require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
+			require.Equal(t, *other[7].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			for i, block := range long {
+				assertBranchStatus(t, chain, block, i >= tc.root)
+			}
+			for _, block := range other {
+				assertBranchStatus(t, chain, block, false)
+			}
+
+			chain = reload()
+			require.Equal(t, *other[7].Hash(), chain.BestSnapshot().Hash)
+			require.NoError(t, chain.ReconsiderBlock(root.Hash()))
+			require.Equal(t, *long[8].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			for _, block := range long {
+				assertBranchStatus(t, chain, block, false)
+			}
 		})
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/btcsuite/btcd/addrmgr"
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
 
 // serveProfile owns the listener until shutdown. Keep the redirect local
@@ -81,6 +82,41 @@ func sameProfileEntry(output, node string) bool {
 	}
 	other, err := os.Stat(filepath.Dir(node))
 	return err == nil && os.SameFile(parent, other)
+}
+
+// A profile is opened before the block database. Keep the entire ffldb
+// directory available for block and metadata files, including files that
+// will only be created on the next flush.
+func checkProfileDatabase(c *config, dbDir string) error {
+	if c.CPUProfile == "" && c.MemoryProfile == "" && c.TraceProfile == "" {
+		return nil
+	}
+	db, err := pathutil.Resolve(dbDir)
+	if err != nil {
+		return fmt.Errorf("resolve block database %q: %w", dbDir, err)
+	}
+	for _, path := range []string{c.CPUProfile, c.MemoryProfile, c.TraceProfile} {
+		if path == "" {
+			continue
+		}
+		output, err := pathutil.Resolve(path)
+		if err != nil {
+			return fmt.Errorf("resolve profile %q: %w", path, err)
+		}
+		// Check both directions. On the first startup the output could
+		// occupy an as-yet missing parent of the database directory.
+		if sameProfileEntry(path, dbDir) || pathutil.Overlap(output, db) {
+			return fmt.Errorf("profile %q uses the block database %q", path, dbDir)
+		}
+		linked, err := pathutil.LinkedWithin(db, output)
+		if err != nil {
+			return fmt.Errorf("check profile %q against block database: %w", path, err)
+		}
+		if linked {
+			return fmt.Errorf("profile %q is linked to a file in the block database %q", path, dbDir)
+		}
+	}
+	return nil
 }
 
 // Open all destinations before truncating any. Comparing the open files

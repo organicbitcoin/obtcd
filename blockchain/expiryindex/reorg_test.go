@@ -23,6 +23,7 @@ func TestExpiryReorgViewIsolation(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Update(idx.Create))
 	block := createTestBlock(t, 1)
+	block.MsgBlock().Header.PrevBlock = *idx.params.GenesisHash
 	require.NoError(t, db.Update(func(tx database.Tx) error {
 		return idx.ConnectBlock(tx, block, nil)
 	}))

@@ -291,7 +291,7 @@ func TestExpiryIndexConnectDisconnectReconnectRestoresRootAndScan(t *testing.T) 
 	db, idx, teardown := setupSafetyIndex(t)
 	defer teardown()
 
-	var genesisHash chainhash.Hash
+	genesisHash := *idx.params.GenesisHash
 	seedSafetyTip(t, db, idx, 0, genesisHash)
 	before, err := idx.GetAccumulatorSnapshot()
 	if err != nil {

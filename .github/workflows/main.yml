@@ -130,6 +130,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -146,6 +147,7 @@ jobs:
               --require TestNodeRefundHistoryRestart/rounds-70
 
       - name: Check expiry benchmark fixtures and repeated block connections
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-expiry-benchmarks
 
   test-obtc:
@@ -158,78 +160,39 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
 
-      - name: Run OBTC Network Tests
+      - name: Check network registration, fork heights and wire parameters
+        shell: bash
         run: |
-          echo "Running OBTC-specific tests..."
-          go test ./chaincfg ./wire -v -run "OBTC"
-
-      - name: Run OBTC Fork Height Tests
-        run: |
-          echo "Running OBTC fork height tests..."
-          go test ./chaincfg -v -run "Fork"
-
-      - name: Validate OBTC Parameters
-        run: |
-          echo "Validating OBTC network parameters..."
-          cat > validate_obtc.go << 'EOF'
-          package main
-          import (
-            "fmt"
-            "github.com/btcsuite/btcd/chaincfg"
-          )
-          func main() {
-            // Verify OBTC networks are registered
-            if !chaincfg.IsOBTC(&chaincfg.ObtcMainNetParams) {
-              panic("OBTC MainNet not properly registered")
-            }
-            if !chaincfg.IsOBTC(&chaincfg.ObtcTestNetParams) {
-              panic("OBTC TestNet not properly registered")
-            }
-            if !chaincfg.IsOBTC(&chaincfg.ObtcRegTestParams) {
-              panic("OBTC RegTest not properly registered")
-            }
-            
-            // Verify fork heights
-            mainnetFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcMainNetParams)
-            testnetFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcTestNetParams)
-            regtestFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcRegTestParams)
-            
-            // Testnet is an independent chain, so height 0 is valid there.
-            if mainnetFork <= 0 || testnetFork < 0 || regtestFork <= 0 {
-              panic("Invalid fork heights detected")
-            }
-            
-            fmt.Println("✅ All OBTC parameters validated successfully")
-            fmt.Printf("Fork heights - MainNet: %d, TestNet: %d, RegTest: %d\n", 
-              mainnetFork, testnetFork, regtestFork)
-          }
-          EOF
-          go run validate_obtc.go
+          go test -mod=readonly -json -count=1 ./chaincfg ./wire |
+            python3 -u scripts/ci_go_test.py --check-packages ./chaincfg ./wire \
+              --require TestIsOBTC --require TestOBTCForkHeights --require TestOBTCForkHeightValues \
+              --require TestOBTCNetworkMagic --require TestBitcoinNetStringer
 
       - name: Check local documentation links
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-doc-links
 
       - name: Check OBTC Parameter Consistency
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           echo "Checking OBTC parameter consistency..."
           make check-obtc-parameters
 
-      - name: Check OBTC Parameter Checker Tests
-        run: |
-          echo "Running the parameter and public-doc drift checker tests..."
-          make check-obtc-parameters-tests
-
-      - name: Check module coverage and local CI failure reporting
-        run: make check-go-modules check-ci-runner
+      - name: Run all Python tests for parameters, public docs and CI tools
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: make check-python-tests
 
       - name: Check DevNet, validation and Phase6 scripts
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: bash scripts/check_script_entrypoints.sh
 
       - name: Run offline operator tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-operator-tests
 
   test-rpctest:
@@ -248,6 +211,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Build btcd (for harness)
+        id: harness
         run: go build -o btcd .
 
       - name: Run rpctest integration
@@ -255,6 +219,7 @@ jobs:
         run: make unit-rpctest
 
       - name: Run rpctest with the race detector in the tests and nodes
+        if: ${{ !cancelled() && steps.harness.outcome == 'success' }}
         run: make unit-rpctest-race
 
   vet:
@@ -267,14 +232,20 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
 
       - name: Go Vet (all modules)
-        run: bash scripts/for_each_go_module.sh go vet -mod=readonly ./...
+        run: bash scripts/for_each_go_module.sh --keep-going go vet -mod=readonly ./...
+
+      - name: Go Vet (rpctest build)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: bash scripts/for_each_go_module.sh --keep-going go vet -mod=readonly -tags=rpctest ./...
 
       - name: Go Fmt Check
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           unformatted=$(gofmt -s -l .) || exit 1
           if [ -n "$unformatted" ]; then
@@ -300,24 +271,31 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go-version }}
 
       - name: Build OBTCD
+        id: node
         run: go build
 
       - name: Build btcctl
+        id: cli
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           cd cmd/btcctl
           go build
 
-      - name: Run default tests in all modules on Linux and macOS and the entire root module on Windows
+      - name: Run and verify default tests in all Go modules
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: bash scripts/check_native_storage.sh
 
       - name: Build for Apple Silicon and check both macOS architectures
-        if: runner.os == 'macOS'
+        if: >-
+          ${{ !cancelled() && runner.os == 'macOS' &&
+              steps.node.outcome == 'success' && steps.cli.outcome == 'success' }}
         shell: bash
         run: |
           arm="$RUNNER_TEMP/arm64"

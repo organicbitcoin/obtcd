@@ -41,7 +41,7 @@ func TestGBTEarlyMempoolUpdate(t *testing.T) {
 		require.NoError(t, state.updateBlockTemplate(s, true))
 		// Move the template close to the ordinary one-minute deadline.
 		deadline := time.Now().Add(250 * time.Millisecond)
-		state.lastGenerated = deadline.Add(-gbtRegenerateSeconds * time.Second)
+		state.regenerateAt = deadline
 		id := encodeTemplateID(state.prevHash, state.lastGenerated, true)
 		state.Unlock()
 
@@ -87,11 +87,45 @@ func TestGBTUnchangedEmptySource(t *testing.T) {
 	state := newGbtWorkState(s.cfg.TimeSource)
 	s.gbtValueState = state
 	require.NoError(t, state.updateBlockTemplate(s, true))
-	state.lastGenerated = time.Now().Add(-(gbtRegenerateSeconds + 1) * time.Second)
+	state.regenerateAt = time.Now().Add(-time.Second)
 	id := encodeTemplateID(state.prevHash, state.lastGenerated, true)
 	closed := make(chan struct{})
 	close(closed)
 	_, err := handleGetBlockTemplateLongPoll(s, id, true, closed)
 	require.ErrorIs(t, err, ErrClientQuit)
 	require.Equal(t, id, encodeTemplateID(state.prevHash, state.lastGenerated, true))
+}
+
+// A new template on the same parent must retire earlier work even when
+// the clock now reads earlier than the previous generation timestamp.
+func TestGBTGenerationClockRollback(t *testing.T) {
+	s, _ := newLongPollRPC(t)
+	for _, value := range []bool{true, false} {
+		state := s.templateState(value)
+		state.Lock()
+		defer state.Unlock()
+		require.NoError(t, state.updateBlockTemplate(s, value))
+		previous := time.Now().Add(time.Hour)
+		state.lastGenerated = previous
+		parent := *state.prevHash
+		wait := state.templateUpdateChan(&parent, previous.UnixNano())
+		state.prevHash = nil // Force a refresh without changing the parent.
+		start := time.Now()
+		require.NoError(t, state.updateBlockTemplate(s, value))
+		require.Equal(t, parent, *state.prevHash)
+		select {
+		case <-wait:
+		default:
+			t.Fatal("the previous generation still has a waiter")
+		}
+		require.Empty(t, state.notifyMap)
+		work, err := state.blockTemplateResult(value, nil)
+		require.NoError(t, err)
+		_, generation, err := decodeTemplateID(work.LongPollID, value)
+		require.NoError(t, err)
+		require.Greater(t, generation, previous.UnixNano())
+		interval := gbtRegenerateSeconds * time.Second
+		require.False(t, state.regenerateAt.Before(start.Add(interval)))
+		require.False(t, state.regenerateAt.After(time.Now().Add(interval)))
+	}
 }

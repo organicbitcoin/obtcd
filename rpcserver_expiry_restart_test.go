@@ -47,6 +47,7 @@ func readExpiryRPCState(t *testing.T, s *rpcServer) expiryRPCState {
 	// counters rather than just comparing consecutive calls to the handlers.
 	index := readExpiryForkState(t, s)
 	require.Equal(t, index.Snapshot.TipHeight, state.stats.TipHeight)
+	require.Equal(t, index.Snapshot.TipHash.String(), state.stats.TipHash)
 	require.Equal(t, index.Stats.TotalUTXOs, state.stats.TotalUTXOs)
 	require.Equal(t, index.Stats.TotalExpiryKeys, state.stats.TotalExpiryKeys)
 	require.Equal(t, index.Snapshot.TipHeight, state.commitment.TipHeight)

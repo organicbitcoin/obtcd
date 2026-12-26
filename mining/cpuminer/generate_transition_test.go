@@ -184,20 +184,22 @@ func TestGenerateRetriesChangedParent(t *testing.T) {
 	}
 }
 
-// Exercise the final header nonce at the largest extra-nonce offset. If
-// that last attempt misses, both the offset and header nonce wrap to zero.
+// A rollover at the last header nonce can cross the signed integer
+// boundary used by the coinbase script or wrap the offset back to zero.
 func TestSolveBlockFinalNonce(t *testing.T) {
-	h := setupMinerHarness(t, 1)
-	defer h.cleanup()
 	for _, tc := range []struct {
 		name     string
-		wrap     bool
+		offset   uint64
 		attempts uint64
 	}{
-		{"last nonce wins", false, 1},
-		{"offset wraps", true, 2},
+		{"last nonce wins", maxExtraNonce, 1},
+		{"offset wraps", maxExtraNonce, 2},
+		{"signed boundary", 1 << 63, 1},
+		{"cross signed boundary", (1 << 63) - 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			h := setupMinerHarness(t, 1)
+			defer h.cleanup()
 			tmpl, err := h.generator.NewBlockTemplate(h.minerAddr)
 			require.NoError(t, err)
 			block := tmpl.Block
@@ -215,8 +217,8 @@ func TestSolveBlockFinalNonce(t *testing.T) {
 			var found bool
 			for i := range 1024 {
 				block.Header.Timestamp = start.Add(time.Duration(i) * time.Second)
-				final := wins(maxExtraNonce, maxNonce)
-				if (!tc.wrap && final) || (tc.wrap && !final && wins(0, 0)) {
+				final := wins(tc.offset, maxNonce)
+				if (tc.attempts == 1 && final) || (tc.attempts == 2 && !final && wins(tc.offset+1, 0)) {
 					found = true
 					break
 				}
@@ -227,10 +229,16 @@ func TestSolveBlockFinalNonce(t *testing.T) {
 			m.updateHashes = make(chan uint64, 1)
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			require.True(t, m.solveBlockFrom(block, tmpl.Height, &time.Ticker{}, ctx.Done(), maxExtraNonce, maxNonce))
+			require.True(t, m.solveBlockFrom(block, tmpl.Height, &time.Ticker{}, ctx.Done(), tc.offset, maxNonce))
 			require.Equal(t, want, block.BlockHash())
 			require.Len(t, m.updateHashes, 1)
 			require.Equal(t, 2*tc.attempts, <-m.updateHashes)
+
+			active, orphan, err := h.chain.ProcessBlock(btcutil.NewBlock(block), blockchain.BFNone)
+			require.NoError(t, err)
+			require.True(t, active)
+			require.False(t, orphan)
+			require.Equal(t, want, h.chain.BestSnapshot().Hash)
 		})
 	}
 }

@@ -100,6 +100,12 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		}
 	}
 
+	if cfg.DbType == "ffldb" {
+		if err := checkProfileDatabase(cfg, blockDbPath(cfg.DbType)); err != nil {
+			btcdLog.Errorf("Unable to start profiling: %v", err)
+			return err
+		}
+	}
 	var profiles fileProfiles
 	defer func() {
 		if err := profiles.stop(); err != nil {

@@ -6,6 +6,8 @@ package expiryindex
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,6 +20,7 @@ import (
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 type rebuildMockChain struct {
@@ -149,7 +152,7 @@ func TestFastRebuildInterruptResetsPartialIndex(t *testing.T) {
 	interrupt := make(chan struct{})
 	mock := &rebuildMockChain{
 		bestHeight: 5,
-		blocks:     make(map[int32]*btcutil.Block),
+		blocks:     map[int32]*btcutil.Block{5: createTestBlock(t, 5)},
 		utxos:      utxos,
 		forEachAfter: func(processed int) {
 			if processed == DefaultBatchSize+1 {
@@ -177,9 +180,9 @@ func TestFastRebuildInterruptResetsPartialIndex(t *testing.T) {
 	if _, err := idx.AuditStats(); err != nil {
 		t.Fatalf("audit interrupted rebuild: %v", err)
 	}
-	if len(mock.blockRequests) != 0 {
-		t.Fatalf("interrupted fast rebuild fell back to blocks: %v", mock.blockRequests)
-	}
+	// Only the pre-scan tip was read. No block replay or finalization.
+	require.Equal(t, []int32{5}, mock.blockRequests)
+	require.Empty(t, mock.spendJournalRequests)
 	if err := clearExpiryIndexBucketsBatchedWithSize(db, nil, 10); err != nil {
 		t.Fatalf("clear interrupted rebuild in batches: %v", err)
 	}
@@ -192,159 +195,77 @@ func TestFastRebuildInterruptResetsPartialIndex(t *testing.T) {
 	}
 }
 
-// TestSmartRebuild tests the smart rebuild decision logic
+// Exactly 1000 missing blocks still uses incremental catch-up. A failed
+// read at the boundary must leave the entire prior snapshot in place.
 func TestSmartRebuild(t *testing.T) {
-	db, teardown, err := createRebuildTestDB()
-	if err != nil {
-		t.Fatalf("Failed to create test database: %v", err)
-	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		t.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Create and initialize index
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		t.Fatalf("Failed to create index: %v", err)
-	}
-
-	tests := []struct {
-		name           string
-		indexTipHeight int32
-		expectError    bool
-		shouldCallFast bool // Whether we expect fast rebuild to be attempted
-	}{
-		{
-			name:           "fresh index rebuild",
-			indexTipHeight: -1,    // Fresh index
-			expectError:    false, // Will fail due to missing blockchain methods but no logic error
-			shouldCallFast: true,
-		},
-		{
-			name:           "up to date index",
-			indexTipHeight: 200, // Assuming current chain tip is around this
-			expectError:    false,
-			shouldCallFast: false,
-		},
-		{
-			name:           "slightly behind index",
-			indexTipHeight: 190,
-			expectError:    false,
-			shouldCallFast: false,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Set the index tip height for testing
-			err = db.Update(func(dbTx database.Tx) error {
-				if test.indexTipHeight >= 0 {
-					return dbPutTipHeightIndexed(dbTx, test.indexTipHeight)
-				} else {
-					// For fresh index, don't put any tip height
-					return nil
-				}
-			})
-			if err != nil {
-				t.Fatalf("Failed to set tip height: %v", err)
+	for _, lag := range []int32{0, 1, 1000, 1001} {
+		t.Run(fmt.Sprintf("lag-%d", lag), func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			before := readExpiryRecords(t, db)
+			_, start, err := idx.IndexTip()
+			require.NoError(t, err)
+			height := start + lag
+			source := oneRowSnapshot(t)
+			source.bestHeight = height
+			source.blocks[height] = createTestBlock(t, height)
+			unavailable := errors.New("next block temporarily unavailable")
+			source.blockErrors = map[int32]error{start + 1: unavailable}
+			idx.chain = source
+			err = idx.smartRebuild(start)
+			switch lag {
+			case 0:
+				require.NoError(t, err)
+				require.Zero(t, source.forEachCalls)
+				require.Empty(t, source.blockRequests)
+				require.Equal(t, before, readExpiryRecords(t, db))
+			case 1, 1000:
+				require.ErrorIs(t, err, unavailable)
+				require.Zero(t, source.forEachCalls)
+				require.Equal(t, []int32{start + 1}, source.blockRequests)
+				require.Equal(t, before, readExpiryRecords(t, db))
+			case 1001:
+				require.NoError(t, err)
+				require.Equal(t, 1, source.forEachCalls)
+				require.NoError(t, idx.CheckReapParent(*source.blocks[height].Hash(), height))
+				stats, err := idx.AuditStats()
+				require.NoError(t, err)
+				require.Equal(t, &ExpiryIndexStats{TipHeight: height, TotalUTXOs: 1, TotalExpiryKeys: 1}, stats)
 			}
-
-			// Call smart rebuild
-			err = idx.smartRebuild(test.indexTipHeight)
-
-			// Note: This will likely fail due to missing blockchain integration,
-			// but we can test the logic paths
-			if test.expectError {
-				if err == nil {
-					t.Error("Expected error but got none")
-				}
-			} else {
-				// We expect some error due to missing blockchain methods,
-				// but we can check the error type to see if our logic is correct
-				if err != nil {
-					t.Logf("Expected error due to missing blockchain methods: %v", err)
-				}
-			}
+			require.Empty(t, source.spendJournalRequests)
 		})
 	}
 }
 
-// TestTryFastRebuildOrFallback tests the fast rebuild attempt logic
 func TestTryFastRebuildOrFallback(t *testing.T) {
-	db, teardown, err := createRebuildTestDB()
-	if err != nil {
-		t.Fatalf("Failed to create test database: %v", err)
-	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		t.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Create and initialize index
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		t.Fatalf("Failed to create index: %v", err)
-	}
-
-	tests := []struct {
-		name           string
-		chainTipHeight int32
-		expectError    bool
-	}{
-		{
-			name:           "reasonable chain tip",
-			chainTipHeight: 200,
-			expectError:    false, // Will fail due to missing methods but logic is sound
-		},
-		{
-			name:           "very high chain tip",
-			chainTipHeight: 1000000,
-			expectError:    false, // Should still attempt fast rebuild
-		},
-		{
-			name:           "zero chain tip",
-			chainTipHeight: 0,
-			expectError:    false,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Attempt fast rebuild
-			err = idx.tryFastRebuildOrFallback(test.chainTipHeight)
-
-			// We expect this to fail due to missing blockchain integration,
-			// but we can verify the error type
-			if err != nil {
-				t.Logf("Expected error due to missing blockchain integration: %v", err)
+	for _, height := range []int32{0, 200, 1_000_000, math.MaxInt32} {
+		t.Run(fmt.Sprintf("height-%d", height), func(t *testing.T) {
+			_, idx := snapshotIndex(t)
+			tip := createTestBlock(t, height)
+			op := makeOutPoint(12, 3)
+			source := &rebuildMockChain{
+				bestHeight: height, blocks: map[int32]*btcutil.Block{height: tip},
+				utxos: map[wire.OutPoint]int32{op: height}, amounts: map[wire.OutPoint]int64{op: 587},
 			}
-
-			// Verify index structure remains intact
-			err = db.View(func(dbTx database.Tx) error {
-				meta := dbTx.Metadata()
-				if meta.Bucket(bktOutpoint2Expiry) == nil {
-					t.Error("Outpoint bucket missing after rebuild attempt")
-				}
-				if meta.Bucket(bktExpiry2Outpoints) == nil {
-					t.Error("Expiry bucket missing after rebuild attempt")
-				}
-				if meta.Bucket(bktExpiryMeta) == nil {
-					t.Error("Meta bucket missing after rebuild attempt")
-				}
-				return nil
-			})
-
-			if err != nil {
-				t.Errorf("Index structure verification failed: %v", err)
+			idx.SetChainAccessor(source)
+			require.NoError(t, idx.tryFastRebuildOrFallback(height))
+			require.Equal(t, 1, source.forEachCalls)
+			require.Empty(t, source.spendJournalRequests)
+			require.NoError(t, idx.CheckReapParent(*tip.Hash(), height))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			want := &ExpiryIndexStats{TipHeight: height}
+			if height > 0 {
+				want.TotalUTXOs, want.TotalExpiryKeys = 1, 1
+			}
+			require.Equal(t, want, stats)
+			rows, more, err := idx.ScanExpiringUTXOsWithAmounts(0, math.MaxUint64, 10, nil, *tip.Hash())
+			require.NoError(t, err)
+			require.False(t, more)
+			require.Len(t, rows, want.TotalUTXOs)
+			if height > 0 {
+				require.Equal(t, op, rows[0].OutPoint)
+				require.EqualValues(t, 587, rows[0].Amount)
+				require.Equal(t, uint64(height)+idx.expiryParams.WindowBlocks, rows[0].ExpiryKey)
 			}
 		})
 	}
@@ -629,45 +550,41 @@ func TestClearIndexBuckets(t *testing.T) {
 	}
 }
 
-// TestRebuildErrorHandling tests error handling in rebuild functions
+// A failed source lookup must not erase a good index or persist a height
+// below the -1 marker used for an empty index.
 func TestRebuildErrorHandling(t *testing.T) {
-	db, teardown, err := createRebuildTestDB()
-	if err != nil {
-		t.Fatalf("Failed to create test database: %v", err)
-	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		t.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Test with uninitialized index (no buckets)
-	err = idx.smartRebuild(-1)
-	if err != nil {
-		t.Logf("Expected error for uninitialized index: %v", err)
-	} else {
-		t.Log("smartRebuild handled uninitialized index gracefully")
-	}
-
-	// Create index properly
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		t.Fatalf("Failed to create index: %v", err)
-	}
-
-	// Test with invalid chain tip height
-	err = idx.tryFastRebuildOrFallback(-100)
-	if err != nil {
-		t.Logf("Expected error for negative chain tip: %v", err)
-	} else {
-		t.Log("tryFastRebuildOrFallback handled negative tip gracefully")
+	for _, path := range []string{"startup", "explicit", "fast", "fallback", "changed height"} {
+		t.Run(path, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			before := readExpiryRecords(t, db)
+			source := &rebuildMockChain{bestHeight: math.MinInt32}
+			idx.chain = source
+			var err error
+			switch path {
+			case "startup":
+				err = idx.Init()
+			case "explicit":
+				idx.RequestReindex()
+				err = idx.Init()
+			case "fast":
+				err = idx.fastRebuildFromUTXO(source.bestHeight)
+			case "fallback":
+				err = idx.tryFastRebuildOrFallback(source.bestHeight)
+			case "changed height":
+				source.bestHeight = 13
+				err = idx.tryFastRebuildOrFallback(12)
+			}
+			require.ErrorIs(t, err, errRebuildSnapshot)
+			require.Zero(t, source.forEachCalls)
+			require.Empty(t, source.spendJournalRequests)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 3, stats.TotalUTXOs)
+		})
 	}
 }
 
-// TestIndexConsistencyAfterRebuild tests that index remains consistent after rebuild attempts
 func TestFastRebuildFromUTXODirect(t *testing.T) {
 	db, teardown, err := createRebuildTestDB()
 	if err != nil {
@@ -716,68 +633,16 @@ func TestIncrementalCatchUpDirect(t *testing.T) {
 }
 
 func TestIndexConsistencyAfterRebuild(t *testing.T) {
-	db, teardown, err := createRebuildTestDB()
-	if err != nil {
-		t.Fatalf("Failed to create test database: %v", err)
+	db, idx := publishedStatsFixture(t)
+	before := readExpiryRecords(t, db)
+	// A missing accessor cannot be treated as an empty successful
+	// fallback, including when there are no heights to replay.
+	for _, h := range []int32{-1, 0, 200} {
+		require.ErrorContains(t, idx.tryFastRebuildOrFallback(h), "chain accessor not set")
+		require.Equal(t, before, readExpiryRecords(t, db))
 	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		t.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Create and initialize index
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		t.Fatalf("Failed to create index: %v", err)
-	}
-
-	err = idx.Init()
-	if err != nil {
-		t.Fatalf("Failed to initialize index: %v", err)
-	}
-
-	// Get initial stats
-	initialStats, err := idx.GetStats()
-	if err != nil {
-		t.Fatalf("Failed to get initial stats: %v", err)
-	}
-
-	// Attempt rebuild (will fail but shouldn't corrupt)
-	idx.tryFastRebuildOrFallback(200)
-
-	// Verify index is still functional
-	finalStats, err := idx.GetStats()
-	if err != nil {
-		t.Fatalf("Index corrupted after rebuild attempt: %v", err)
-	}
-
-	// Basic consistency check
-	if finalStats.TipHeight < initialStats.TipHeight-1 {
-		t.Error("Index appears to have lost significant data")
-	}
-
-	// Verify buckets still exist and are accessible
-	err = db.View(func(dbTx database.Tx) error {
-		meta := dbTx.Metadata()
-
-		buckets := [][]byte{bktOutpoint2Expiry, bktExpiry2Outpoints, bktExpiryMeta}
-		for _, bucketName := range buckets {
-			bucket := meta.Bucket(bucketName)
-			if bucket == nil {
-				t.Errorf("Bucket %s missing after rebuild attempt", string(bucketName))
-			}
-		}
-
-		return nil
-	})
-
-	if err != nil {
-		t.Errorf("Bucket consistency check failed: %v", err)
-	}
+	require.ErrorContains(t, idx.smartRebuild(-1), "chain accessor not set")
+	require.Equal(t, before, readExpiryRecords(t, db))
 }
 
 func TestFastRebuildAccumulatorMatchesLiveIndexingBeforeEnableAtHeight(t *testing.T) {
@@ -1038,6 +903,7 @@ func TestFastRebuildFromUTXOLeavesCleanStateOnFailure(t *testing.T) {
 		prepareDB func(database.DB) error
 		mock      *rebuildMockChain
 		chainTip  int32
+		loseTip   bool
 	}{
 		{
 			name: "iterator error after partial population",
@@ -1053,12 +919,12 @@ func TestFastRebuildFromUTXOLeavesCleanStateOnFailure(t *testing.T) {
 		{
 			name: "finalization block lookup error",
 			mock: &rebuildMockChain{
-				bestHeight:  9,
-				blocks:      make(map[int32]*btcutil.Block),
-				utxos:       map[wire.OutPoint]int32{makeOutPoint(3, 0): 2},
-				blockErrors: map[int32]error{9: database.Error{ErrorCode: database.ErrBlockNotFound, Description: "missing tip block"}},
+				bestHeight: 9,
+				blocks:     map[int32]*btcutil.Block{9: createTestBlock(t, 9)},
+				utxos:      map[wire.OutPoint]int32{makeOutPoint(3, 0): 2},
 			},
 			chainTip: 9,
+			loseTip:  true,
 		},
 		{
 			name: "flush failure due to missing bucket",
@@ -1111,9 +977,15 @@ func TestFastRebuildFromUTXOLeavesCleanStateOnFailure(t *testing.T) {
 				}
 			}
 			idx.chain = test.mock
+			if test.loseTip {
+				test.mock.forEachAfter = func(int) { delete(test.mock.blocks, test.chainTip) }
+			}
 
-			if err := idx.fastRebuildFromUTXO(test.chainTip); err == nil {
-				t.Fatal("expected fast rebuild to fail")
+			err = idx.fastRebuildFromUTXO(test.chainTip)
+			require.Error(t, err)
+			if test.loseTip {
+				require.ErrorIs(t, err, errRebuildSnapshot)
+				require.Equal(t, []int32{test.chainTip, test.chainTip}, test.mock.blockRequests)
 			}
 
 			stats, err := idx.GetStats()

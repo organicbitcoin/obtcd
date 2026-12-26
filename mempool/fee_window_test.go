@@ -223,3 +223,56 @@ func TestFeeWindowTip(t *testing.T) {
 	noHistory.Reset(b)
 	require.False(t, noHistory.TracksTip(b.Height(), *b.Hash()))
 }
+
+// Resetting after a reorg beyond the rollback horizon must discard both
+// the cached estimates and observations without a known arrival height.
+func TestFeeWindowColdRestart(t *testing.T) {
+	ef := NewFeeEstimator(2, 2)
+	empty := ef.Save()
+	tester := estimateFeeTester{t: t, ef: ef, height: 100}
+	early := tester.testTx(50000)
+	ef.ObserveTransaction(early)
+	require.Equal(t, empty, ef.Save())
+	require.NoError(t, ef.RegisterBlock(feeWindowBlock(100, 1)))
+	cold, err := ef.EstimateFee(1)
+	require.ErrorContains(t, err, "not enough blocks")
+	require.Equal(t, BtcPerKilobyte(-1), cold)
+
+	desc := tester.testTx(0)
+	size := uint32(GetTxVirtualSize(desc.Tx))
+	desc.Fee = int64(size) * 3
+	ef.ObserveTransaction(desc)
+	state := ef.Save()
+	ef, err = RestoreFeeEstimator(state)
+	require.NoError(t, err)
+	require.NoError(t, ef.RegisterBlock(feeWindowBlock(101, 2, early.Tx.MsgTx(), desc.Tx.MsgTx())))
+	require.Len(t, ef.bin[0], 1)
+	rate := ef.bin[0][0].feeRate
+	require.Equal(t, SatoshiPerByte(3), rate)
+	require.Equal(t, btcutil.Amount(desc.Fee), rate.Fee(size))
+	require.Equal(t, btcutil.Amount(3000), rate.Fee(1000))
+	for _, target := range []uint32{1, MaxEstimateFeeTarget} {
+		got, err := ef.EstimateFee(target)
+		require.NoError(t, err)
+		require.InDelta(t, 0.00003, float64(got), 1e-14)
+	}
+	for _, target := range []uint32{0, MaxEstimateFeeTarget + 1, ^uint32(0)} {
+		got, err := ef.EstimateFee(target)
+		require.Error(t, err)
+		require.Equal(t, BtcPerKilobyte(-1), got)
+	}
+	require.Equal(t, BtcPerKilobyte(-1), SatoshiPerByte(-1).ToBtcPerKb())
+	require.Equal(t, btcutil.Amount(-1), SatoshiPerByte(-1).Fee(size))
+
+	ef.Reset(nil)
+	require.Equal(t, empty, ef.Save())
+	ef, err = RestoreFeeEstimator(ef.Save())
+	require.NoError(t, err)
+	require.EqualValues(t, mining.UnminedHeight, ef.LastKnownHeight())
+	ef.ObserveTransaction(desc)
+	require.NoError(t, ef.RegisterBlock(feeWindowBlock(105, 3)))
+	require.NoError(t, ef.RegisterBlock(feeWindowBlock(106, 4, desc.Tx.MsgTx())))
+	got, err := ef.EstimateFee(1)
+	require.NoError(t, err)
+	require.Zero(t, got)
+}

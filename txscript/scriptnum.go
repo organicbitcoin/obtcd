@@ -108,19 +108,21 @@ func (n scriptNum) Bytes() []byte {
 		return nil
 	}
 
-	// Take the absolute value and keep track of whether it was originally
-	// negative.
+	// The magnitude of the minimum int64 is one greater than the
+	// maximum signed value. Negate in unsigned arithmetic so all 64
+	// bits can be serialized before adding the sign bit.
 	isNegative := n < 0
+	magnitude := uint64(n)
 	if isNegative {
-		n = -n
+		magnitude = -magnitude
 	}
 
-	// Encode to little endian.  The maximum number of encoded bytes is 9
-	// (8 bytes for max int64 plus a potential byte for sign extension).
+	// Encode to little endian. The largest magnitude needs eight
+	// bytes plus a separate sign byte.
 	result := make([]byte, 0, 9)
-	for n > 0 {
-		result = append(result, byte(n&0xff))
-		n >>= 8
+	for magnitude > 0 {
+		result = append(result, byte(magnitude))
+		magnitude >>= 8
 	}
 
 	// When the most significant byte already has the high bit set, an

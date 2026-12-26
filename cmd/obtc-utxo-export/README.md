@@ -25,7 +25,10 @@ go build -o ./obtc-utxo-export ./cmd/obtc-utxo-export
 
 The command scans `listexpiring` from `0` to `snapshot_height + expiry_window`,
 using the node's configured batch limit unless `--page-size` is set.
-The node must report the requested OBTC network. Each unfiltered page must
+The node must report the requested OBTC network. The exporter checks
+the reported expiry window, when available, and verifies that every
+output expires exactly one network window after its creation height.
+This also applies with `--allow-moving-tip`. Each unfiltered page must
 be ordered by expiry height, transaction ID and numeric output index. A
 continuation must identify the last returned row.
 
@@ -36,8 +39,11 @@ row count against that value only for a stable, complete scan. Use a
 separate output directory for each range at a given snapshot, since the
 filenames use the snapshot height and hash.
 
-The exporter checks the chain tip before and after scanning and compares
-each nonempty page's height with the starting tip. It also checks the
+Before opening an output file, the exporter compares the height and
+optional `tip_hash` in `getexpiryindexstats` with the starting chain tip.
+A mismatch stops the export even with `--allow-moving-tip`. The exporter
+checks the chain tip again after scanning and compares each nonempty
+page's height with the starting tip. It also checks the
 index tip hash on every page, including empty pages, when the node reports
 it. In that case the manifest records `page_tip_hashes: true`. Older nodes
 omit this hash, so a temporary change at the same height may go undetected.

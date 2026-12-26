@@ -92,6 +92,29 @@ func dbGetAccumulatorTipHash(dbTx database.Tx) (chainhash.Hash, error) {
 	return hash, nil
 }
 
+// checkedTipHash verifies the pair as stored in one transaction. Raw
+// metadata readers allow a missing height on a new index, but a published
+// hash must never be treated as an invitation to rebuild from scratch.
+func checkedTipHash(tx database.Tx, height int32) (chainhash.Hash, error) {
+	hash, err := dbGetAccumulatorTipHash(tx)
+	if err != nil {
+		return chainhash.Hash{}, err
+	}
+	if (height == -1) != (hash == (chainhash.Hash{})) {
+		return chainhash.Hash{}, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: fmt.Sprintf("inconsistent expiry tip hash %v at height %d", hash, height),
+		}
+	}
+	if height >= 0 && tx.Metadata().Bucket(bktExpiryMeta).Get(keyRebuildWriter) != nil {
+		return chainhash.Hash{}, database.Error{
+			ErrorCode:   database.ErrCorruption,
+			Description: "published expiry tip has an unfinished rebuild",
+		}
+	}
+	return hash, nil
+}
+
 func dbPutAccumulatorTipHash(dbTx database.Tx, hash *chainhash.Hash) error {
 	if hash == nil {
 		return dbPutIndexMeta(dbTx, keyAccumulatorTipHash, make([]byte, chainhash.HashSize))

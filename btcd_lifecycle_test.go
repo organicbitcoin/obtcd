@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btclog"
 	"github.com/stretchr/testify/require"
 )
@@ -257,4 +258,154 @@ func TestNodeMainPeerProfileRetry(t *testing.T) {
 	data, err := os.ReadFile(peers)
 	require.NoError(t, err)
 	require.Equal(t, "previous", string(data))
+}
+
+// An isolated node with generation enabled waits for a peer. It must still
+// report its state, accept worker changes and stop without a readiness event.
+func TestNodeMainGenerationRestart(t *testing.T) {
+	args := restartMiningArgs(t)
+	var previous *server
+	for _, start := range [][]string{append(args, "--generate"), args} {
+		withRestartNode(t, start, func(s *server) {
+			rpc := &rpcServer{cfg: rpcserverConfig{
+				Chain: s.chain, ChainParams: s.chainParams, CPUMiner: s.cpuMiner, TxMemPool: s.txMemPool,
+			}}
+			check := func(running bool) {
+				t.Helper()
+				got, err := handleGetGenerate(rpc, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, running, got)
+				speed, err := handleGetHashesPerSec(rpc, nil, nil)
+				require.NoError(t, err)
+				require.EqualValues(t, 0, speed)
+				result, err := handleGetMiningInfo(rpc, nil, nil)
+				require.NoError(t, err)
+				info := result.(*btcjson.GetMiningInfoResult)
+				require.Equal(t, running, info.Generate)
+				require.Equal(t, s.cpuMiner.NumWorkers(), info.GenProcLimit)
+				require.Zero(t, info.Blocks)
+				require.Zero(t, info.PooledTx)
+				require.Zero(t, info.HashesPerSec)
+			}
+			check(previous == nil)
+			workers := 0
+			_, err := handleSetGenerate(rpc, btcjson.NewSetGenerateCmd(true, &workers), nil)
+			require.NoError(t, err)
+			check(false)
+			workers = 1
+			_, err = handleSetGenerate(rpc, btcjson.NewSetGenerateCmd(true, &workers), nil)
+			require.NoError(t, err)
+			check(true)
+			require.EqualValues(t, 1, s.cpuMiner.NumWorkers())
+			previous = s
+		})
+		require.False(t, previous.cpuMiner.IsMining())
+		require.Zero(t, previous.cpuMiner.HashesPerSecond())
+	}
+}
+
+// Profiling starts before the database opens, even for an index command.
+// Pointing an output at storage must not truncate an existing block file
+// or create a file where ffldb expects to create a directory.
+func TestNodeMainDatabaseProfileRetry(t *testing.T) {
+	for _, path := range []string{"database root", "block file", "linked block", "metadata", "new block file"} {
+		t.Run(path, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			data := filepath.Join(defaultHomeDir, "data", netName(&obtcRegTestParams))
+			require.NoError(t, os.MkdirAll(data, 0700))
+			root := filepath.Join(data, "blocks_ffldb")
+			output := root
+			var before []byte
+			if path != "database root" {
+				runMaintenanceNode(t, append(args, "--expiryindex"))
+				switch path {
+				case "block file":
+					output = filepath.Join(root, "000000000.fdb")
+				case "linked block":
+					output = filepath.Join(data, "saved-block")
+					require.NoError(t, os.Link(filepath.Join(root, "000000000.fdb"), output))
+				case "metadata":
+					output = filepath.Join(root, "metadata", "CURRENT")
+				case "new block file":
+					output = filepath.Join(root, "000000001.fdb")
+				}
+				if path != "new block file" {
+					var err error
+					before, err = os.ReadFile(output)
+					require.NoError(t, err)
+				}
+			}
+			os.Args = append(args, "--dropcfindex", "--memprofile="+output)
+			err := btcdMain(nil)
+			require.Nil(t, logRotator)
+			if before == nil {
+				require.NoFileExists(t, output)
+			} else {
+				after, err := os.ReadFile(output)
+				require.NoError(t, err)
+				require.Equal(t, before, after)
+			}
+			require.ErrorContains(t, err, "block database")
+			profile := filepath.Join(data, "blocks_ffldb.heap")
+			os.Args = append(args, "--dropcfindex", "--memprofile="+profile)
+			require.NoError(t, btcdMain(nil))
+			checkProfileFile(t, profile)
+			require.DirExists(t, root)
+		})
+	}
+}
+
+// An operator may start the same node from a shell and then a service
+// with a different environment. Never create an unrelated chain in the
+// service's working directory when the data volume variable is missing.
+func TestNodeMainDirectoryRetry(t *testing.T) {
+	working := t.TempDir()
+	t.Chdir(working)
+	data := filepath.Join(t.TempDir(), "node state")
+	t.Setenv("OBTC_RESTART_VOLUME", data)
+	args := append(restartNodeArgs(t), "--datadir=${OBTC_RESTART_VOLUME}")
+	var want expiryForkState
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 4)
+		require.Equal(t, filepath.Join(data, netName(&obtcRegTestParams)), cfg.DataDir)
+		want = restartExpiryState(t, s)
+	})
+	require.NoError(t, os.Unsetenv("OBTC_RESTART_VOLUME"))
+	require.ErrorContains(t, requireNodeStartupError(t, args), "OBTC_RESTART_VOLUME")
+	files, err := os.ReadDir(working)
+	require.NoError(t, err)
+	require.Empty(t, files)
+
+	t.Setenv("OBTC_RESTART_VOLUME", data)
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, want, restartExpiryState(t, s))
+		generateRestartBlocks(t, s, 1)
+		require.EqualValues(t, 5, s.chain.BestSnapshot().Height)
+	})
+}
+
+func TestNodeMainProfileDirectoryRetry(t *testing.T) {
+	for _, name := range []string{"base", "network"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			base := filepath.Join(defaultHomeDir, "data")
+			network := filepath.Join(base, netName(&obtcRegTestParams))
+			output := base
+			if name == "network" {
+				require.NoError(t, os.Mkdir(base, 0700))
+				output = network
+			}
+			os.Args = append(args, "--dropcfindex", "--memprofile="+output)
+			err := btcdMain(nil)
+			_, statErr := os.Stat(output)
+			require.ErrorIs(t, statErr, os.ErrNotExist, "profile occupied the data directory after %v", err)
+			require.ErrorContains(t, err, "block database")
+			// A corrected retry must not need manual cleanup.
+			profile := filepath.Join(defaultHomeDir, "node.heap")
+			os.Args = append(args, "--dropcfindex", "--memprofile="+profile)
+			require.NoError(t, btcdMain(nil))
+			checkProfileFile(t, profile)
+			require.DirExists(t, filepath.Join(network, "blocks_ffldb"))
+		})
+	}
 }

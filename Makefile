@@ -93,6 +93,10 @@ release-install:
 #? check: Run `make unit`
 check: unit
 
+#? check-python-tests: Discover script tests and require complete, skip-free results
+check-python-tests:
+	python3 scripts/run_python_tests.py
+
 #? check-go-modules: Verify that all Go modules are tested and tidied
 check-go-modules:
 	python3 scripts/go_modules_test.py
@@ -114,8 +118,16 @@ check-expiry-benchmarks:
 
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
-	bash scripts/phase6/test_monitor_mainnet72h_sync.sh
-	bash scripts/phase6/test_run_mainnet72h_observation.sh
+	@status=0; \
+	for suite in scripts/phase6/test_*.sh; do \
+		echo "Running $$suite"; \
+		bash "$$suite" || { \
+			code=$$?; \
+			if [ "$$code" -ge 128 ]; then exit "$$code"; fi; \
+			if [ "$$status" -eq 0 ]; then status=$$code; fi; \
+		}; \
+	done; \
+	exit "$$status"
 
 #? check-doc-links: Check handbook links and section anchors without network access
 check-doc-links:
@@ -139,7 +151,10 @@ unit:
 
 # Share the required integration scenarios between native and race builds.
 RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
+	TestOBTCExpiryBranchSync/same_height TestExpiryValidatorCLI \
+	TestOperatorRunbookRPCExamples/getexpiryindexstats TestOperatorRunbookRPCExamples/getreapplan \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
+	TestOBTCMempoolCounters/empty_address_page \
 	TestHarness TestRPCNodeStop TestWalletReorgNotifications \
 	TestWaitForWalletReplacement TestWalletSyncSnapshot/growth \
 	TestWalletSyncSnapshot/empty_extension \
@@ -158,7 +173,7 @@ unit-rpctest-race:
 #? unit-cover: Run unit coverage tests
 unit-cover:
 	@$(call print, "Running unit coverage tests.")
-	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m $(COVER_FLAGS) ./...
+	$(EACH_MODULE) --keep-going $(GOTEST) -count=1 -timeout=20m $(COVER_FLAGS) ./...
 
 	# Only the Coveralls upload needs a repository-relative v2 path.
 	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/coveralls.txt
@@ -166,7 +181,7 @@ unit-cover:
 #? unit-race: Run unit race tests
 unit-race:
 	@$(call print, "Running unit race tests.")
-	$(EACH_MODULE) env CGO_ENABLED=1 GORACE="history_size=7 halt_on_error=1" $(GOTEST) -race -count=1 -test.timeout=20m ./...
+	$(EACH_MODULE) --keep-going env CGO_ENABLED=1 GORACE="history_size=7 halt_on_error=1" $(GOTEST) -race -count=1 -test.timeout=20m ./...
 
 # =========
 # UTILITIES
@@ -199,6 +214,7 @@ tidy-module:
 	default \
 	build \
 	check \
+	check-python-tests \
 	check-go-modules \
 	check-ci-runner \
 	check-chain-recovery \

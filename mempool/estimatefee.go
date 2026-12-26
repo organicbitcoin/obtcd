@@ -619,8 +619,8 @@ func (ef *FeeEstimator) estimates() []SatoshiPerByte {
 	return estimates
 }
 
-// EstimateFee estimates the fee per byte to have a tx confirmed a given
-// number of blocks from now.
+// EstimateFee estimates the fee in BTC per 1,000 virtual bytes for
+// confirmation within numBlocks blocks. It returns -1 on error.
 func (ef *FeeEstimator) EstimateFee(numBlocks uint32) (BtcPerKilobyte, error) {
 	ef.mtx.Lock()
 	defer ef.mtx.Unlock()

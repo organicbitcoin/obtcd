@@ -310,10 +310,14 @@ func TestStartupAtomicRecordRepair(t *testing.T) {
 	child := active[len(active)-1]
 	active = active[:len(active)-1]
 	childWork := chain.bestChain.Tip().workSum
+	fork := branchBlocks(t, chain, active[0], 3, 2)
+	require.NoError(t, chain.InvalidateBlock(fork[0].Hash()))
+	require.NoError(t, chain.InvalidateBlock(fork[1].Hash()))
 	require.NoError(t, chain.InvalidateBlock(child.Hash()))
 
-	// Older databases can need both the detached child's work corrected
-	// and missing active status flags restored on the same startup.
+	// Recover a detached child's work, missing active status flags,
+	// and stale side branch flags together. The middle block of the
+	// side branch also has its own independent failure.
 	var old []byte
 	require.NoError(t, chain.db.Update(func(tx database.Tx) error {
 		meta := tx.Metadata()
@@ -322,6 +326,15 @@ func TestStartupAtomicRecordRepair(t *testing.T) {
 			key := blockIndexKey(block.Hash(), uint32(block.Height()))
 			row := bytes.Clone(headers.Get(key))
 			row[blockHdrSize] &^= byte(statusValid)
+			if err := headers.Put(key, row); err != nil {
+				return err
+			}
+		}
+		for _, block := range fork[1:] {
+			key := blockIndexKey(block.Hash(), uint32(block.Height()))
+			row := bytes.Clone(headers.Get(key))
+			require.NotZero(t, row[blockHdrSize]&byte(statusInvalidAncestor))
+			row[blockHdrSize] &^= byte(statusInvalidAncestor)
 			if err := headers.Put(key, row); err != nil {
 				return err
 			}
@@ -343,6 +356,10 @@ func TestStartupAtomicRecordRepair(t *testing.T) {
 		for _, block := range active {
 			require.False(t, diskBranchStatus(t, chain, block).KnownValid())
 		}
+		for _, block := range fork[1:] {
+			require.Zero(t, diskBranchStatus(t, chain, block)&statusInvalidAncestor)
+		}
+		require.NotZero(t, diskBranchStatus(t, chain, fork[1])&statusValidateFailed)
 	}
 	for _, fault := range []string{"put " + string(chainStateKeyName), "valid status"} {
 		_, err := reloadChainIndex(chain, &recordFaultDB{DB: chain.db, fail: fault})
@@ -354,7 +371,7 @@ func TestStartupAtomicRecordRepair(t *testing.T) {
 	require.ErrorIs(t, err, ErrInterruptRequested)
 	require.Nil(t, stopped)
 	unchanged()
-	for _, row := range []int{1, len(active)} {
+	for row := 1; row <= len(active)+len(fork[1:]); row++ {
 		db := &startupStopDB{DB: chain.db, stop: make(chan struct{}), stopOnPut: row}
 		stopped, err := New(&Config{DB: db, ChainParams: p, TimeSource: NewMedianTime(),
 			Interrupt: db.stop, UtxoCacheMaxSize: 1 << 20})
@@ -371,6 +388,12 @@ func TestStartupAtomicRecordRepair(t *testing.T) {
 		require.True(t, reopened.index.NodeStatus(reopened.index.LookupNode(block.Hash())).KnownValid())
 	}
 	require.True(t, diskBranchStatus(t, reopened, child).KnownInvalid())
+	for _, block := range fork[1:] {
+		assertBranchStatus(t, reopened, block, true)
+		require.NotZero(t, diskBranchStatus(t, reopened, block)&statusInvalidAncestor)
+	}
+	require.NotZero(t, diskBranchStatus(t, reopened, fork[1])&statusValidateFailed)
+	require.Zero(t, diskBranchStatus(t, reopened, fork[2])&statusValidateFailed)
 	_, err = reloadChainIndex(chain, abortCacheDB{chain.db})
 	require.NoError(t, err)
 }

@@ -413,7 +413,8 @@ func rpcNoTxInfoError(txHash *chainhash.Hash) *btcjson.RPCError {
 type gbtWorkState struct {
 	sync.Mutex
 	lastTxUpdate  time.Time
-	lastGenerated time.Time
+	lastGenerated time.Time // Strictly increasing long poll generation.
+	regenerateAt  time.Time // Elapsed time deadline for a mempool refresh.
 	prevHash      *chainhash.Hash
 	minTimestamp  time.Time
 	template      *mining.BlockTemplate
@@ -1589,10 +1590,14 @@ func (state *gbtWorkState) NotifyMempoolTx(lastUpdated time.Time) {
 			return
 		}
 
-		if !time.Now().Before(state.lastGenerated.Add(time.Second *
-			gbtRegenerateSeconds)) {
+		// The pool advances its own revision even if the clock steps
+		// backwards. Compare it to the revision in the template, never
+		// to the wall time at which we generated that template.
+		if lastUpdated.After(state.lastTxUpdate) &&
+			!time.Now().Before(state.regenerateAt) {
 
-			state.notifyLongPollers(state.prevHash, lastUpdated)
+			// Include waiters on the current generation in the cutoff.
+			state.notifyLongPollers(state.prevHash, state.lastGenerated.Add(time.Nanosecond))
 		}
 	}()
 }
@@ -1677,8 +1682,7 @@ func (state *gbtWorkState) tryBlockTemplate(s *rpcServer, useCoinbaseValue bool)
 		template.ValidPayAddress != wantPayAddress ||
 		!state.prevHash.IsEqual(latestHash) ||
 		(!state.lastTxUpdate.Equal(lastTxUpdate) &&
-			!time.Now().Before(state.lastGenerated.Add(time.Second*
-				gbtRegenerateSeconds))) {
+			!time.Now().Before(state.regenerateAt)) {
 
 		// Reset the previous best hash the block template was generated
 		// against so any errors below cause the next invocation to try
@@ -1716,7 +1720,16 @@ func (state *gbtWorkState) tryBlockTemplate(s *rpcServer, useCoinbaseValue bool)
 		// Update work state to ensure another block template isn't
 		// generated until needed.
 		state.template = template
-		state.lastGenerated = time.Now()
+		// Keep long poll IDs ordered across equal timestamps and clock
+		// corrections. Use the actual generation time for the deadline,
+		// so a step backwards never delays the next eligible refresh.
+		now := time.Now()
+		state.regenerateAt = now.Add(gbtRegenerateSeconds * time.Second)
+		if !state.lastGenerated.IsZero() && now.UnixNano() <= state.lastGenerated.UnixNano() {
+			state.lastGenerated = state.lastGenerated.Add(time.Nanosecond)
+		} else {
+			state.lastGenerated = now
+		}
 		state.lastTxUpdate = lastTxUpdate
 		state.prevHash = latestHash
 		state.minTimestamp = minTimestamp
@@ -1989,7 +2002,7 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 	// the caller.
 	longPollChan := state.templateUpdateChan(prevHash, lastGenerated)
 	lastUpdate := state.lastTxUpdate
-	refreshAt := state.lastGenerated.Add(gbtRegenerateSeconds * time.Second)
+	refreshAt := state.regenerateAt
 	state.Unlock()
 
 	// A pool update before the regeneration deadline cannot wake clients
@@ -2109,10 +2122,9 @@ func handleGetBlockTemplateRequest(s *rpcServer, request *btcjson.TemplateReques
 
 	// Get and return a block template.  A new block template will be
 	// generated when the current best block has changed or the transactions
-	// in the memory pool have been updated and it has been at least five
-	// seconds since the last template was generated.  Otherwise, the
-	// timestamp for the existing block template is updated (and possibly
-	// the difficulty on testnet per the consesus rules).
+	// in the memory pool have been updated and the regeneration deadline
+	// has passed. Otherwise, update the cached template's timestamp and
+	// adjust the difficulty if required by the network.
 	if err := state.updateBlockTemplate(s, useCoinbaseValue); err != nil {
 		return nil, err
 	}
@@ -3331,7 +3343,11 @@ func searchRawTransactions(s *rpcServer, c *btcjson.SearchRawTransactionsCmd,
 		}
 	}
 	if numRequested == 0 {
-		return nil, nil
+		// Both search result types are arrays, including a zero-sized page.
+		if verbose {
+			return []btcjson.SearchRawTransactionsResult{}, nil
+		}
+		return []string{}, nil
 	}
 
 	// Override the default number of entries to skip if needed.
@@ -4358,7 +4374,7 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
-	stats, err := s.cfg.ExpiryIndex.GetStats()
+	stats, tip, err := s.cfg.ExpiryIndex.GetStatsWithTip()
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
@@ -4374,6 +4390,9 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 		TipHeight:       stats.TipHeight,
 		TotalUTXOs:      stats.TotalUTXOs,
 		TotalExpiryKeys: stats.TotalExpiryKeys,
+	}
+	if !stats.Disabled && stats.TipHeight >= 0 {
+		result.TipHash = tip.String()
 	}
 	if !result.ValidCounts() {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
@@ -4425,12 +4444,14 @@ func reapPlanAtTip(s *rpcServer, best *blockchain.BestState,
 	closeChan <-chan struct{}) (interface{}, error) {
 
 	nextHeight := int32(0)
+	var parentHash string
 	if best != nil {
 		if best.Height == math.MaxInt32 {
 			return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 				"REAP preview exceeds the maximum block height")
 		}
 		nextHeight = best.Height + 1
+		parentHash = best.Hash.String()
 	}
 
 	// Index must be present.
@@ -4465,10 +4486,11 @@ func reapPlanAtTip(s *rpcServer, best *blockchain.BestState,
 	// Check activation.
 	if nextHeight < expiryParams.EnableAtHeight {
 		return &btcjson.GetReapPlanResult{
-			Height:  nextHeight,
-			Enabled: true,
-			Active:  false,
-			Reason:  fmt.Sprintf("REAP not yet active; activates at height %d", expiryParams.EnableAtHeight),
+			Height:     nextHeight,
+			ParentHash: parentHash,
+			Enabled:    true,
+			Active:     false,
+			Reason:     fmt.Sprintf("REAP not yet active; activates at height %d", expiryParams.EnableAtHeight),
 		}, nil
 	}
 
@@ -4498,7 +4520,7 @@ func reapPlanAtTip(s *rpcServer, best *blockchain.BestState,
 			"chain or expiry index tip changed, retry the REAP preview")
 	}
 	return &btcjson.GetReapPlanResult{
-		Height: nextHeight, Enabled: true, Active: true,
+		Height: nextHeight, ParentHash: parentHash, Enabled: true, Active: true,
 		Picked: summary.Picked, TaxTotal: summary.TaxTotal,
 		RefundTotal: summary.RefundTotal, EstWeight: summary.EstWeight,
 		MarkerHash: summary.MarkerHash,

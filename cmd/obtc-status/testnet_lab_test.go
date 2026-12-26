@@ -299,7 +299,7 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 		case "getexpirycommitment":
 			result = map[string]interface{}{
 				"enabled":               true,
-				"root":                  "abc123",
+				"root":                  strings.Repeat("ab", 32),
 				"tip_height":            144,
 				"tip_hash":              "0000000000000000000000000000000000000000000000000000000000000144",
 				"enable_at_height":      100,
@@ -315,7 +315,7 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 				"tax_total":    10,
 				"refund_total": 90,
 				"est_weight":   500,
-				"marker_hash":  "marker",
+				"marker_hash":  strings.Repeat("cd", 32),
 			}
 		case "listexpiring":
 			result = map[string]interface{}{
@@ -482,7 +482,7 @@ func labTestRPCResult(t *testing.T, method string) interface{} {
 	case "getexpirycommitment":
 		return map[string]interface{}{
 			"enabled":               true,
-			"root":                  "abc123",
+			"root":                  strings.Repeat("ab", 32),
 			"tip_height":            120,
 			"tip_hash":              "0000000000000000000000000000000000000000000000000000000000000120",
 			"enable_at_height":      100,
@@ -491,12 +491,12 @@ func labTestRPCResult(t *testing.T, method string) interface{} {
 		}
 	case "getreapplan":
 		return map[string]interface{}{
-			"height":      121,
-			"enabled":     true,
-			"active":      true,
-			"picked":      0,
-			"est_weight":  0,
-			"marker_hash": "marker",
+			"height":     121,
+			"enabled":    true,
+			"active":     true,
+			"picked":     0,
+			"est_weight": 0,
+			"tax_total":  0, "refund_total": 0,
 		}
 	case "getinfo":
 		return map[string]interface{}{"blocks": 120}

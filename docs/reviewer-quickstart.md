@@ -101,6 +101,7 @@ Run focused checks that do not require a full external network:
 
 ```bash
 go test ./chaincfg ./wire -count=1
+go test ./blockchain/expiryindex -run 'ExpiryRebuild|IncrementalCatchUp|ExpiryIndexTipPair|ShadowRechecksDestination' -count=1
 go test ./mempool -run 'REAP|RejectREAPSystemTxFromMempool' -count=1
 go test ./mining -run 'REAP|Accounting|Witness' -count=1
 ```
@@ -114,11 +115,13 @@ on those systems.
 
 To run the inventory checks individually, use Bash, Python 3 and a Go
 toolchain that supports the race detector. The RPC tests start temporary
-nodes on loopback.
+nodes on loopback. Use the `*_test.py` convention under `scripts/` for Python
+tests. CI discovers these files, checks for the existing suites, and fails
+if any test is skipped.
 
 ```bash
 set -eo pipefail
-make check-go-modules check-ci-runner check-operator-tests
+make check-python-tests check-operator-tests
 make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 python3 scripts/ci_coverage.py
 make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
@@ -131,7 +134,18 @@ The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,
 skips (including subtests) and unfinished runs fail the job. Every start
 must have one matching completion within the same package run. Each
-subtest also needs its top-level result in that package and module.
+subtest must start and finish while its top-level test is running in
+the same package and module.
+The coverage, race and native jobs continue through the remaining
+modules after a test failure and still report the failure. A failed
+binary build does not suppress the platform's module tests. The tagged
+runner also continues through modules with additional integration tests.
+The offline operator job runs every `scripts/phase6/test_*.sh` fixture
+and reports a failed run even when a later fixture passes.
+Both the local CI runner and Actions run `go vet` in every module with
+the default build and with `-tags=rpctest`. A failure in either build
+still allows the remaining modules and formatting check to run.
+
 The normal Go run includes fuzz seeds and examples with expected output.
 Run performance measurements and sustained fuzzing separately.
 
@@ -146,8 +160,10 @@ The simulator fixture extends its chain with a coinbase-only block and checks
 that a missing transaction list leaves the previous snapshot unchanged. The
 `TestOBTCExpiryBranchSync` test compares a newly synchronized
 node with the two nodes that mined competing branches across the first
-REAP transaction. It checks every indexed output and the next REAP plan
-before and after the next block.
+REAP transaction. At height 146 the separate nodes report equal counts
+but different block hashes. After synchronization the test compares
+the indexed hashes, every live output and the next REAP plan, then
+repeats those checks after one more block.
 
 This focused check uses a single isolated node for expiry pagination.
 
@@ -159,7 +175,8 @@ The test compares pages of one, two and three scanned outputs with an
 unfiltered scan across four expiry heights. It checks every continuation,
 including cursors on pages where the amount filter hides every row.
 
-The RPC job repeats the tagged suite with `make unit-rpctest-race`.
+After the harness builds, the RPC job runs both tagged suites even if
+the ordinary run fails. The second run uses `make unit-rpctest-race`.
 This enables Go's race detector in the tests and the node executables
 they build. The harness verifies the node's build information. An
 unexpected node exit or a forced stop after the shutdown timeout fails
@@ -170,14 +187,13 @@ the same list of mandatory scenarios in the Makefile. They also check
 that the test wallet follows the active block hash and balance when a
 branch crosses the first REAP, disconnects, and becomes active again.
 
-The **Build Matrix** runs the default Go tests in every module on Linux
-and macOS without coverage or race instrumentation. Each host checks the
-results against its own Go test list. Windows runs every default
-test in the root module with Git Bash, including the status dashboard,
-node integration tests and command-line tools. The native job uses
-`./...` so new root packages enter the inventory automatically. The
-nested validation module includes POSIX shell fixtures that run on
-Linux and macOS.
+The **Build Matrix** runs the default Go tests in all seven modules on
+Linux, macOS and Windows without coverage or race instrumentation.
+Each host checks its results against its own Go test list. Git Bash
+runs the same module loop on Windows. The validation tools and replay
+audit run on all three hosts. Linux and macOS also require the POSIX
+wrapper, devnet manifest and smoke tests, which use Unix file modes
+and shell paths.
 
 These focused checks cover restarts, expiry rebuilds and RPC exports.
 
@@ -208,6 +224,29 @@ writer, while staging UTXO rows and while writing the checkpoint. Each
 retry starts at the last committed checkpoint. Normal shutdown still
 requires the final flush. The sync tests cover fatal storage errors
 while processing is paused or a block is already waiting in the queue.
+
+The storage tests run LevelDB transactions with table creation returning
+a disk-full error. They check rollback during initialization, retry cached
+and direct writes across a block file rollover, and reopen after a failed
+shutdown flush. The UTXO tests also check that a retry cannot overwrite a
+newer checkpoint. To repeat these cases locally, run
+
+```bash
+go test -count=3 -race ./database/ffldb -run '^TestCache(Metadata|BlockWriteRetry|CloseAtCapacity)'
+go test -count=3 -race ./blockchain -run '^Test(UtxoCache(StaleFlush|FlushBase)|UtxoRecoveryTarget)$'
+```
+
+The native jobs require a scheduled stop that fails to flush UTXOs
+and another that fails to save the fee estimator. Both cases restart
+the node, compare the selected branch and expiry counts, and mine the
+next block. The branch tests also restore older side-chain flags and
+interrupt a combined repair after each record. To run these cases with
+the race detector, use
+
+```bash
+go test -count=3 -race . -run '^TestScheduledShutdownWriteRecovery$'
+go test -count=3 -race ./blockchain -run '^Test(RestoredBranchSelection|StartupAtomicRecordRepair|BranchStatusWriteFailure)$'
+```
 
 Branch tests interrupt a two-block detach or reattach, restart the node
 and repeat the original operation. They check retained block data, UTXOs,

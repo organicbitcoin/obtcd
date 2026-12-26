@@ -4,10 +4,13 @@
 
 package main
 
-import "testing"
+import (
+	"io"
+	"testing"
+)
 
 func TestParseConfigRequiresPathsAndAnchor(t *testing.T) {
-	_, err := parseConfig([]string{
+	_, err := parseConfig(io.Discard, []string{
 		"--source-dbpath=/tmp/source",
 		"--index-dbpath=/tmp/index",
 		"--fork-height=100",
@@ -16,7 +19,7 @@ func TestParseConfigRequiresPathsAndAnchor(t *testing.T) {
 		t.Fatal("expected missing fork hash error")
 	}
 
-	cfg, err := parseConfig([]string{
+	cfg, err := parseConfig(io.Discard, []string{
 		"--source-dbpath=/tmp/source",
 		"--index-dbpath=/tmp/index",
 		"--fork-height=100",

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -187,7 +188,7 @@ func TestExpiryFieldPresence(t *testing.T) {
 		"expiring_utxos": nil, "total_results": 0, "start_height": 0, "end_height": 0,
 	}} {
 		ctx := fixtureContext(t, rpcStep{"listexpiring", "[]", reply})
-		if _, err := callListExpiring(ctx.client, nil, nil, nil); err == nil {
+		if _, err := ctx.expiringPage(nil, nil, nil, nil); err == nil {
 			t.Errorf("accepted incomplete default page %d", i)
 		}
 	}
@@ -221,7 +222,7 @@ func TestCursorRequiresRangeAndLimit(t *testing.T) {
 	ctx := fixtureContext(t)
 	cursor := fmt.Sprintf("%064x:0", 1)
 	start, end := int32(1), int32(7)
-	if page, err := callExpiringPage(ctx.client, &start, &end, nil, &cursor); err == nil || page != nil {
+	if page, err := ctx.expiringPage(&start, &end, nil, &cursor); err == nil || page != nil {
 		t.Errorf("missing limit returned page=%+v, err=%v", page, err)
 	}
 }
@@ -252,6 +253,44 @@ func TestPaginationConsistentTip(t *testing.T) {
 				rpcStep{"listexpiring", fmt.Sprintf("[5,7,3,%q]", *first.NextOutpoint), next})
 			if _, err := testPagination(ctx); (err != nil) != tc.wantErr {
 				t.Fatalf("pagination result %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestReportedExpiryWindow(t *testing.T) {
+	for _, stage := range []string{"valid", "first", "continuation", "later row", "unknown"} {
+		t.Run(stage, func(t *testing.T) {
+			a, b, c := sampleRow(145, 1, 0), sampleRow(146, 2, 0), sampleRow(147, 3, 0)
+			a.CreateHeight, b.CreateHeight, c.CreateHeight = 1, 2, 3
+			switch stage {
+			case "first":
+				a.CreateHeight++
+			case "continuation":
+				b.CreateHeight--
+			case "later row", "unknown":
+				c.CreateHeight++
+			}
+			first := samplePage(144, 151, true, a)
+			steps := []rpcStep{{"listexpiring", "[144,151,1]", first}}
+			if stage != "first" {
+				next := samplePage(145, 151, false, b, c)
+				steps = append(steps, rpcStep{"listexpiring", fmt.Sprintf("[145,151,3,%q]", *first.NextOutpoint), next})
+			}
+			ctx := fixtureContext(t, steps...)
+			ctx.config.StartSet, ctx.config.EndSet = true, true
+			ctx.config.StartHeight, ctx.config.EndHeight = 144, 151
+			ctx.expiryStats = &btcjson.ExpiryIndexStatsResult{}
+			if stage != "unknown" {
+				ctx.expiryStats.NetworkParams = &btcjson.ExpiryParamsResult{WindowBlocks: 144}
+			}
+			_, err := testPagination(ctx)
+			if stage == "valid" || stage == "unknown" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "expiry window") {
+				t.Fatalf("expected a window mismatch, got %v", err)
 			}
 		})
 	}
