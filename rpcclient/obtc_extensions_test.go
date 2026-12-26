@@ -439,3 +439,41 @@ func TestCommitmentTipAndActivation(t *testing.T) {
 		})
 	}
 }
+
+func TestReapSummaryConsistency(t *testing.T) {
+	id := strings.Repeat("a1", 32)
+	for _, tc := range []struct {
+		name                string
+		picked              int
+		weight, tax, refund int64
+		marker              string
+		valid               bool
+	}{
+		{"empty", 0, 0, 0, 0, "", true},
+		{"empty with tax", 0, 0, 1, 0, "", false},
+		{"empty with refund", 0, 0, 0, 1, "", false},
+		{"empty with weight", 0, 400, 0, 0, "", false},
+		{"empty with marker", 0, 0, 0, 0, id, false},
+		{"zero value output", 1, 400, 0, 0, id, true},
+		{"missing weight", 1, 0, 1, 1, id, false},
+		{"total supply", 1, 400, 1, btcutil.MaxSatoshi - 1, id, true},
+		{"over supply", 1, 400, 1, btcutil.MaxSatoshi, id, false},
+		{"sum out of range", 2, 900, math.MaxInt64, math.MaxInt64, id, false},
+		{"invalid marker encoding", 1, 400, 1, 1, strings.Repeat("P", 64), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := &btcjson.GetReapPlanResult{
+				Enabled: true, Height: 145, Active: true, Picked: tc.picked,
+				TaxTotal: tc.tax, RefundTotal: tc.refund, EstWeight: tc.weight, MarkerHash: tc.marker,
+			}
+			got, err := FutureGetReapPlanResult(snapshotResult(replyJSON(t, want))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}

@@ -278,16 +278,8 @@ func (r FutureGetReapPlanResult) Receive() (*btcjson.GetReapPlanResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if plan.Height < 0 || plan.Picked < 0 || plan.TaxTotal < 0 || plan.RefundTotal < 0 || plan.EstWeight < 0 {
-		return nil, errors.New("negative height or totals in REAP preview")
-	}
-	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
-		return nil, errors.New("inconsistent REAP preview status")
-	}
-	if plan.Picked > 0 || plan.MarkerHash != "" {
-		if _, err := decodeChainHash(plan.MarkerHash); err != nil {
-			return nil, fmt.Errorf("invalid REAP marker: %w", err)
-		}
+	if err := plan.ValidateSummary(); err != nil {
+		return nil, err
 	}
 	return plan, nil
 }
