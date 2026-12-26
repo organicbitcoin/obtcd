@@ -309,3 +309,57 @@ func TestExpiringRowOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiringCursorProgress(t *testing.T) {
+	id := strings.Repeat("0", 63) + "a"
+	for _, tc := range []struct {
+		name       string
+		row        int
+		next       string
+		nextHeight int32
+		limit      int
+		minimum    int64
+		valid      bool
+	}{
+		{"repeat start", 9, "", 0, 2, 0, false},
+		{"backwards", 8, "", 0, 2, 1, false},
+		{"cursor before row", 11, id + ":10", 2, 2, 1, false},
+		{"cursor skips output", 10, id + ":11", 2, 2, 0, false},
+		{"full filtered page", 10, id + ":11", 2, 1, 1, false},
+		{"empty unfiltered", -1, id + ":10", 2, 2, 0, false},
+		{"empty stationary", -1, id + ":9", 2, 2, 1, false},
+		{"empty earlier", -1, id + ":8", 2, 2, 1, false},
+		{"numeric advance", 10, strings.ToUpper(id) + ":10", 2, 1, 0, true},
+		{"hidden tail", 10, id + ":11", 2, 2, 1, true},
+		{"empty advance", -1, id + ":10", 2, 2, 1, true},
+		{"new height", -1, id + ":0", 3, 2, 1, true},
+		{"empty terminal", -1, "", 0, 2, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := btcjson.ListExpiringResult{StartHeight: 2, EndHeight: 3,
+				ExpiringUTXOs: []btcjson.ExpiringUTXOResult{}}
+			if tc.row >= 0 {
+				page.ExpiringUTXOs = append(page.ExpiringUTXOs, btcjson.ExpiringUTXOResult{
+					TxID: id, Vout: uint32(tc.row), ExpiryHeight: 2, AmountSat: 1,
+				})
+				page.TotalResults = 1
+			}
+			if tc.next != "" {
+				page.NextHeight, page.NextOutpoint = &tc.nextHeight, &tc.next
+			}
+			after := "A:9"
+			params := fmt.Sprintf(`[2,3,%d,"A:9",%d]`, tc.limit, tc.minimum)
+			client := scriptedRPC(t, rpcStep{"listexpiring", params, replyJSON(t, page)})
+			f := client.ListExpiringAsync(&page.StartHeight, &page.EndHeight, &tc.limit, &after, &tc.minimum)
+			after = "A:11"
+			got, err := f.Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &page, got)
+		})
+	}
+}

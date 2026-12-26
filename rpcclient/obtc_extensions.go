@@ -8,11 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // ---- listexpiring ----
@@ -55,25 +56,48 @@ func (pos expiryPosition) before(other expiryPosition) bool {
 	return pos.vout < other.vout
 }
 
-func (page *expiryPage) checkCursor(last uint64) error {
-	// The cursor refers to the last scanned output, which may have been
-	// removed by min_amount_sat even when the visible page is empty.
+func expiryStart(height int32, query *btcjson.ListExpiringCmd) (expiryPosition, error) {
+	start := expiryPosition{height: uint64(height)}
+	if query == nil || query.StartAfter == nil || *query.StartAfter == "" {
+		return start, nil
+	}
+	// The server accepts an abbreviated transaction ID on input only.
+	cursor := *query.StartAfter
+	id, _, ok := strings.Cut(cursor, ":")
+	if ok && len(id) > 0 && len(id) < chainhash.MaxHashStringSize {
+		cursor = strings.Repeat("0", chainhash.MaxHashStringSize-len(id)) + cursor
+	}
+	op, err := wire.NewOutPointFromString(cursor)
+	if err != nil {
+		return start, fmt.Errorf("invalid requested expiry cursor: %w", err)
+	}
+	start.txid, start.vout = op.Hash.String(), op.Index
+	return start, nil
+}
+
+func (page *expiryPage) checkCursor(last expiryPosition, query *btcjson.ListExpiringCmd) error {
 	if page.NextHeight == nil && page.NextOutpoint == nil {
 		return nil
 	}
-	if page.NextHeight == nil || page.NextOutpoint == nil || *page.NextHeight < 0 ||
-		uint64(*page.NextHeight) < last || *page.NextHeight > *page.End {
+	if page.NextHeight == nil || page.NextOutpoint == nil ||
+		*page.NextHeight < *page.Start || *page.NextHeight > *page.End {
 		return errors.New("incomplete or out-of-range expiry cursor")
 	}
-	txid, index, ok := strings.Cut(*page.NextOutpoint, ":")
-	if !ok {
-		return errors.New("missing output index in expiry cursor")
+	op, err := wire.NewOutPointFromString(*page.NextOutpoint)
+	if err != nil {
+		return fmt.Errorf("invalid expiry cursor: %w", err)
 	}
-	if _, err := decodeChainHash(txid); err != nil {
-		return fmt.Errorf("invalid expiry cursor transaction: %w", err)
+	next := expiryPosition{uint64(*page.NextHeight), op.Hash.String(), op.Index}
+	if next.before(last) || (len(page.Outputs) == 0 && next == last) {
+		return errors.New("expiry cursor does not advance past the requested range or cover all visible rows")
 	}
-	if _, err := strconv.ParseUint(index, 10, 32); err != nil {
-		return fmt.Errorf("invalid expiry cursor index: %w", err)
+	// Filtering happens after scanning. Only a filtered page with spare
+	// capacity may end on a hidden output, even when no rows are visible.
+	if query != nil && (query.MinAmountSat == nil || *query.MinAmountSat == 0 ||
+		(query.MaxResults != nil && len(page.Outputs) == *query.MaxResults)) {
+		if len(page.Outputs) == 0 || next != last {
+			return errors.New("expiry cursor differs from last scanned output")
+		}
 	}
 	return nil
 }
@@ -115,7 +139,10 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 		}
 		tipHash = tip.String()
 	}
-	last := expiryPosition{height: uint64(*page.Start)}
+	last, err := expiryStart(*page.Start, query)
+	if err != nil {
+		return nil, err
+	}
 	var pageHeight int64
 	rows := make([]btcjson.ExpiringUTXOResult, len(page.Outputs))
 	for i, row := range page.Outputs {
@@ -150,7 +177,7 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 			BlocksToExpiry: *row.Remaining, AmountSat: *row.Amount,
 		}
 	}
-	if err := page.checkCursor(last.height); err != nil {
+	if err := page.checkCursor(last, query); err != nil {
 		return nil, err
 	}
 	return &btcjson.ListExpiringResult{
