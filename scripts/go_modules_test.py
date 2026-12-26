@@ -195,7 +195,7 @@ fi
         visits = [str(Path(p).relative_to(self.root)) for p in self.log.read_text().splitlines()]
         return result, visits
 
-    def test_local_workspace(self):
+    def workspace_fixture(self):
         # Give every module a real test. One of them imports a sibling
         # that cannot be fetched, so independent module builds won't work.
         shutil.copy(ROOT / "scripts/check_go_workspace.sh", self.root / "scripts")
@@ -217,6 +217,10 @@ fi
         env = dict(os.environ, GOPROXY="off", GOWORK="off", TMPDIR=str(temp),
                    OBTC_TEST_SHUFFLE="431")
         env.pop("GITHUB_STEP_SUMMARY", None)
+        return env
+
+    def test_local_workspace(self):
+        env = self.workspace_fixture()
         for failure in (False, True):
             with self.subTest(failure=failure):
                 if failure:
@@ -232,6 +236,34 @@ fi
                     self.assertIn(f"Verified {len(self.modules)} top-level tests", result.stdout)
                 self.assertIn("-test.shuffle 431", result.stdout)
                 self.assertIn("example.org/v2transport", result.stdout)
+                self.assertEqual(list(self.root.rglob("go.work*")), [])
+
+    def test_local_rpc_workspace(self):
+        env = self.workspace_fixture()
+        (self.root / "node_test.go").write_text(
+            '//go:build rpctest\n\npackage sample\n'
+            'import ("testing"; "os/exec"; "path/filepath"; "strings"; dep "example.org/btcutil")\n'
+            'func TestLocalRPC(t *testing.T) {\n'
+            '  path, err := exec.Command("go", "list", "-f", "{{.Dir}}", "example.org/btcutil").CombinedOutput()\n'
+            '  want, _ := filepath.Abs("btcutil")\n'
+            '  if err != nil || strings.TrimSpace(string(path)) != want {t.Fatalf("node module: %s %v",path,err)}\n'
+            '  if dep.Value != 42 {t.Error("wrong node dependency")}\n'
+            '}\n'
+        )
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                if fail:
+                    (self.root / "btcutil/value.go").write_text("package sample\nconst Value = 41\n")
+                result = subprocess.run(
+                    ["make", "check-local-rpctest", "RPCTEST_REQUIRED=TestLocalRPC"],
+                    cwd=self.root, env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, timeout=120,
+                )
+                self.assertEqual(result.returncode == 0, not fail, result.stdout)
+                if fail:
+                    self.assertIn("wrong node dependency", result.stdout)
+                else:
+                    self.assertIn("Verified 2 top-level tests", result.stdout)
                 self.assertEqual(list(self.root.rglob("go.work*")), [])
 
     def test_operator_inventory(self):

@@ -105,6 +105,10 @@ check-go-modules:
 check-go-workspace:
 	bash scripts/check_go_workspace.sh
 
+#? check-local-rpctest: Build and run the RPC suites with sibling module sources
+check-local-rpctest:
+	bash scripts/check_go_workspace.sh --rpctest
+
 #? check-ci-runner: Exercise failure reporting in the local CI runner
 check-ci-runner:
 	python3 scripts/ci_validate_test.py
@@ -227,6 +231,7 @@ tidy-module:
 	check-python-tests \
 	check-go-modules \
 	check-go-workspace \
+	check-local-rpctest \
 	check-ci-runner \
 	check-chain-recovery \
 	check-expiry-benchmarks \
