@@ -354,3 +354,62 @@ func TestExpiryRebuildVersionChanges(t *testing.T) {
 		}
 	}
 }
+
+// A shadow build opens multiple writers. Node state can appear after
+// the first reset, including while a failed build is being cleaned up.
+func TestShadowRechecksDestination(t *testing.T) {
+	for _, step := range []struct {
+		name  string
+		at    int
+		abort bool
+	}{
+		{"clear", 2, false},
+		{"load", 3, false},
+		{"publish", 4, false},
+		{"cleanup reset", 4, true},
+		{"cleanup clear", 5, true},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			var before map[string]map[string]string
+			key := []byte("utxosetversion")
+			node := []byte{2, 0, 0, 0}
+			store := &rebuildStepDB{DB: db, at: step.at, before: func() {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return tx.Metadata().Put(key, node)
+				}))
+				before = readExpiryRecords(t, db)
+			}}
+			failure := errors.New("source closed")
+			source := func(add func(ShadowUTXO) error) error {
+				if err := add(ShadowUTXO{OutPoint: makeOutPoint(21, 3), CreateHeight: 2, Amount: 81}); err != nil {
+					return err
+				}
+				if step.abort {
+					return failure
+				}
+				return nil
+			}
+			opts := ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: &chainhash.Hash{17}, BatchSize: 1}
+			stats, err := BuildShadowIndexFromUTXO(store, idx.params, source, opts)
+			require.Nil(t, stats)
+			require.ErrorContains(t, err, "node database")
+			if step.abort {
+				require.ErrorIs(t, err, failure)
+			}
+			require.NotNil(t, before)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				require.Equal(t, node, tx.Metadata().Get(key))
+				return tx.Metadata().Delete(key)
+			}))
+			step.abort = false
+			stats, err = BuildShadowIndexFromUTXO(db, idx.params, source, opts)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, stats.IndexedUTXOs)
+			require.NoError(t, idx.CheckReapParent(*opts.ChainTipHash, 5))
+			_, err = idx.AuditStats()
+			require.NoError(t, err)
+		})
+	}
+}
