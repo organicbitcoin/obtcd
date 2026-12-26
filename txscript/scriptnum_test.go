@@ -73,6 +73,7 @@ func TestScriptNumBytes(t *testing.T) {
 		{-72057594037927935, hexToBytes("ffffffffffffff80")},
 		{9223372036854775807, hexToBytes("ffffffffffffff7f")},
 		{-9223372036854775807, hexToBytes("ffffffffffffffff")},
+		{-9223372036854775808, hexToBytes("000000000000008080")},
 	}
 
 	for _, test := range tests {
