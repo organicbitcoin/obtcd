@@ -159,28 +159,19 @@ func (b *Block) Transactions() []*Tx {
 		uint64(len(b.msgBlock.Transactions)),
 	)
 
-	// Generate and cache the wrapped transactions for all that haven't
-	// already been done.
+	// Tx may already have wrapped a sparse subset before Bytes was
+	// requested. Advance the offset for every transaction, including
+	// those existing wrappers, to keep later byte ranges aligned.
 	for i, tx := range b.transactions {
 		if tx == nil {
-			newTx := NewTx(b.msgBlock.Transactions[i])
-			newTx.SetIndex(i)
-
-			size := b.msgBlock.Transactions[i].SerializeSize()
-
-			// The block may not always have the serializedBlock.
-			if len(b.serializedBlock) > 0 {
-				// This allows for the reuse of the already
-				// serialized tx.
-				newTx.setBytes(
-					b.serializedBlock[offset : offset+size],
-				)
-
-				// Increment offset for this block.
-				offset += size
-			}
-
-			b.transactions[i] = newTx
+			tx = NewTx(b.msgBlock.Transactions[i])
+			tx.SetIndex(i)
+			b.transactions[i] = tx
+		}
+		if len(b.serializedBlock) > 0 {
+			end := offset + b.msgBlock.Transactions[i].SerializeSize()
+			tx.setBytes(b.serializedBlock[offset:end])
+			offset = end
 		}
 	}
 
