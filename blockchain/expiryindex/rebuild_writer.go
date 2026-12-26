@@ -57,12 +57,11 @@ func (w *rebuildWriter) check(tx database.Tx) error {
 	if err := w.checkDestination(tx); err != nil {
 		return err
 	}
-	version, err := checkedIndexVersion(tx)
-	if err != nil {
+	if err := checkResetVersion(tx); err != nil {
 		return err
 	}
 	meta := tx.Metadata().Bucket(bktExpiryMeta)
-	if version != CurrentIndexVersion || !hasResetTip(meta) || !bytes.Equal(meta.Get(keyRebuildWriter), w.id) {
+	if !hasResetTip(meta) || !bytes.Equal(meta.Get(keyRebuildWriter), w.id) {
 		return fmt.Errorf("expiry rebuild destination changed during scan")
 	}
 	stats, found, err := dbGetIndexStats(tx)

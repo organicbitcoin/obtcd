@@ -22,8 +22,21 @@ var expiryDataBuckets = [][]byte{
 	bktOutpoint2ReapStrict,
 }
 
+// A schema upgrade installs the current version in prepareExpiryReset.
+// Subsequent writers must still see that layout before removing any data.
+func checkResetVersion(tx database.Tx) error {
+	version, err := checkedIndexVersion(tx)
+	if err != nil {
+		return err
+	}
+	if version != CurrentIndexVersion {
+		return fmt.Errorf("expiry index version changed during reset: got %d, want %d", version, CurrentIndexVersion)
+	}
+	return nil
+}
+
 func resetExpiryIndexMetadata(dbTx database.Tx) error {
-	if _, err := checkedIndexVersion(dbTx); err != nil {
+	if err := checkResetVersion(dbTx); err != nil {
 		return err
 	}
 	if err := dbPutAccumulatorState(dbTx, NewMuHash()); err != nil {
@@ -161,7 +174,7 @@ func (w *rebuildWriter) clearBatches(batchSize int, marked bool) error {
 			}
 			// A prior view does not authorize another batch if a different
 			// writer has since finished or changed the reset.
-			if _, err := checkedIndexVersion(dbTx); err != nil {
+			if err := checkResetVersion(dbTx); err != nil {
 				return err
 			}
 			if err := w.checkDestination(dbTx); err != nil {

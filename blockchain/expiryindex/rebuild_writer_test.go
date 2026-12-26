@@ -306,3 +306,51 @@ func TestExpiryRebuildStopBeforeReset(t *testing.T) {
 		})
 	}
 }
+
+// A reset operates on the current layout. Seeing an older or missing
+// version after the initial view must stop it before data is removed.
+func TestExpiryRebuildVersionChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		step   int
+		shadow bool
+	}{
+		{"before reset", 1, false},
+		{"before first batch", 2, false},
+		{"before shadow deletion", 2, true},
+	} {
+		for _, kind := range []string{"older", "missing"} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				db, idx := publishedStatsFixture(t)
+				var changed map[string]map[string]string
+				store := &rebuildStepDB{DB: db, at: tc.step, before: func() {
+					require.NoError(t, db.Update(func(tx database.Tx) error {
+						if kind == "older" {
+							return dbPutIndexVersion(tx, CurrentIndexVersion-1)
+						}
+						return tx.Metadata().Bucket(bktExpiryMeta).Delete(keyIndexVersion)
+					}))
+					changed = readExpiryRecords(t, db)
+				}}
+				source := oneRowSnapshot(t)
+				var err error
+				if tc.shadow {
+					_, err = BuildShadowIndexFromUTXO(store, idx.params, func(func(ShadowUTXO) error) error {
+						return errors.New("source opened during invalid reset")
+					}, ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: source.blocks[5].Hash()})
+				} else {
+					idx.db, idx.chain = store, source
+					err = idx.fastRebuildFromUTXO(5)
+				}
+				require.ErrorContains(t, err, "version")
+				require.NotNil(t, changed)
+				require.Equal(t, changed, readExpiryRecords(t, db))
+				require.Zero(t, source.forEachCalls)
+				require.NoError(t, ReindexExpiryIndex(db))
+				stats, err := idx.AuditStats()
+				require.NoError(t, err)
+				require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+			})
+		}
+	}
+}
