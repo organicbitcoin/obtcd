@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/btcsuite/btcd/addrmgr"
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
 
 // serveProfile owns the listener until shutdown. Keep the redirect local
@@ -87,42 +88,25 @@ func sameProfileEntry(output, node string) bool {
 // directory available for block and metadata files, including files that
 // will only be created on the next flush.
 func checkProfileDatabase(c *config, dbDir string) error {
+	if c.CPUProfile == "" && c.MemoryProfile == "" && c.TraceProfile == "" {
+		return nil
+	}
+	db, err := pathutil.Resolve(dbDir)
+	if err != nil {
+		return fmt.Errorf("resolve block database %q: %w", dbDir, err)
+	}
 	for _, path := range []string{c.CPUProfile, c.MemoryProfile, c.TraceProfile} {
 		if path == "" {
 			continue
 		}
-		conflict := fmt.Errorf("profile %q uses the block database %q", path, dbDir)
-		// The database directory might not exist on a first startup.
-		if sameProfileEntry(path, dbDir) {
-			return conflict
-		}
-		db, err := os.Stat(dbDir)
-		if os.IsNotExist(err) {
-			continue
-		}
+		output, err := pathutil.Resolve(path)
 		if err != nil {
-			return err
+			return fmt.Errorf("resolve profile %q: %w", path, err)
 		}
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return err
-		}
-		if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
-			absolute = resolved
-		}
-		// Compare actual directories so an operator can use relative
-		// paths and a mounted data directory with different spellings.
-		for dir := filepath.Dir(absolute); ; dir = filepath.Dir(dir) {
-			info, err := os.Stat(dir)
-			if err != nil {
-				return err
-			}
-			if os.SameFile(info, db) {
-				return conflict
-			}
-			if filepath.Dir(dir) == dir {
-				break
-			}
+		// Check both directions. On the first startup the output could
+		// occupy an as-yet missing parent of the database directory.
+		if sameProfileEntry(path, dbDir) || pathutil.Overlap(output, db) {
+			return fmt.Errorf("profile %q uses the block database %q", path, dbDir)
 		}
 	}
 	return nil

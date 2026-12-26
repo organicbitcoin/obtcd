@@ -227,3 +227,20 @@ func TestProfileDistinctPeerDirectories(t *testing.T) {
 	require.Equal(t, "saved", string(data))
 	checkProfileFile(t, other)
 }
+
+func TestProfileNewFileInDatabase(t *testing.T) {
+	root := t.TempDir()
+	db := filepath.Join(root, "blocks_ffldb")
+	metadata := filepath.Join(db, "metadata")
+	require.NoError(t, os.MkdirAll(metadata, 0700))
+	alias := filepath.Join(root, "index")
+	require.NoError(t, os.Symlink(metadata, alias))
+	output := filepath.Join(alias, "new.trace")
+	cfg := &config{TraceProfile: output}
+	require.ErrorContains(t, checkProfileDatabase(cfg, db), "block database")
+	require.NoFileExists(t, output)
+
+	cfg.TraceProfile = filepath.Join(root, "blocks_ffldb.backup", "new.trace")
+	require.NoError(t, os.Mkdir(filepath.Dir(cfg.TraceProfile), 0700))
+	require.NoError(t, checkProfileDatabase(cfg, db))
+}

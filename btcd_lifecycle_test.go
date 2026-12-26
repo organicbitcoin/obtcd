@@ -380,3 +380,29 @@ func TestNodeMainDirectoryRetry(t *testing.T) {
 		require.EqualValues(t, 5, s.chain.BestSnapshot().Height)
 	})
 }
+
+func TestNodeMainProfileDirectoryRetry(t *testing.T) {
+	for _, name := range []string{"base", "network"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			base := filepath.Join(defaultHomeDir, "data")
+			network := filepath.Join(base, netName(&obtcRegTestParams))
+			output := base
+			if name == "network" {
+				require.NoError(t, os.Mkdir(base, 0700))
+				output = network
+			}
+			os.Args = append(args, "--dropcfindex", "--memprofile="+output)
+			err := btcdMain(nil)
+			_, statErr := os.Stat(output)
+			require.ErrorIs(t, statErr, os.ErrNotExist, "profile occupied the data directory after %v", err)
+			require.ErrorContains(t, err, "block database")
+			// A corrected retry must not need manual cleanup.
+			profile := filepath.Join(defaultHomeDir, "node.heap")
+			os.Args = append(args, "--dropcfindex", "--memprofile="+profile)
+			require.NoError(t, btcdMain(nil))
+			checkProfileFile(t, profile)
+			require.DirExists(t, filepath.Join(network, "blocks_ffldb"))
+		})
+	}
+}
