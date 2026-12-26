@@ -543,3 +543,55 @@ func TestFinalCheckpointStopsBranchChanges(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, tip.Hash(), state.UTXOStateHash)
 }
+
+// A scheduled shutdown runs Stop outside the node's main goroutine.
+// The service must still report the final write failure. A new node
+// should recover the selected tip and be able to extend it.
+func TestScheduledShutdownWriteRecovery(t *testing.T) {
+	for _, stage := range []string{"UTXO flush", "fee estimator"} {
+		t.Run(stage, func(t *testing.T) {
+			base := startupDB(t)
+			cfg.ExpiryIndex = true
+			db := &failNextUpdateDB{DB: base, err: syscall.ENOSPC}
+			if stage == "fee estimator" {
+				db.DB = &estimateFaultDB{base, "put", db.err}
+			}
+			s, _, wait := runStorageTestNode(t, db)
+			tip := generateRestartBlocks(t, s, 4)
+			before, hash, err := s.rpcServer.cfg.ExpiryIndex.GetStatsWithTip()
+			require.NoError(t, err)
+			require.Equal(t, *tip.Hash(), hash)
+			db.fail.Store(stage == "UTXO flush")
+			s.ScheduleShutdown(0)
+			require.ErrorIs(t, wait(), db.err)
+			require.ErrorIs(t, s.Stop(), db.err)
+			require.False(t, db.fail.Load())
+			best, err := blockchain.BestSnapshotFromDB(base)
+			require.NoError(t, err)
+			require.Equal(t, hash, best.Hash)
+			if stage == "fee estimator" {
+				require.Equal(t, &hash, best.UTXOStateHash)
+				require.Empty(t, storedEstimate(t, base))
+			} else {
+				require.NotEqual(t, &hash, best.UTXOStateHash)
+				require.NotEmpty(t, storedEstimate(t, base))
+			}
+
+			next, stop, finish := runStorageTestNode(t, base)
+			require.Equal(t, hash, next.chain.BestSnapshot().Hash)
+			after, recovered, err := next.rpcServer.cfg.ExpiryIndex.GetStatsWithTip()
+			require.NoError(t, err)
+			require.Equal(t, hash, recovered)
+			require.Equal(t, before, after)
+			child := generateRestartBlocks(t, next, 1)
+			require.Equal(t, hash, child.MsgBlock().Header.PrevBlock)
+			stop()
+			require.NoError(t, finish())
+			best, err = blockchain.BestSnapshotFromDB(base)
+			require.NoError(t, err)
+			require.Equal(t, *child.Hash(), best.Hash)
+			require.Equal(t, child.Hash(), best.UTXOStateHash)
+			require.NotEmpty(t, storedEstimate(t, base))
+		})
+	}
+}
