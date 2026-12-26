@@ -140,11 +140,14 @@ func TestIndexStatisticsRequireExplicitCounters(t *testing.T) {
 		{"invalid height", btcjson.ExpiryIndexStatsResult{TipHeight: -2}, true},
 		{"negative outputs", btcjson.ExpiryIndexStatsResult{TotalUTXOs: -1}, true},
 		{"negative keys", btcjson.ExpiryIndexStatsResult{TotalExpiryKeys: -1}, true},
+		{"shared height", btcjson.ExpiryIndexStatsResult{TotalUTXOs: 3, TotalExpiryKeys: 1}, false},
+		{"missing height", btcjson.ExpiryIndexStatsResult{TotalUTXOs: 3}, true},
+		{"extra height", btcjson.ExpiryIndexStatsResult{TotalUTXOs: 1, TotalExpiryKeys: 2}, true},
 		{"unavailable", btcjson.NewRPCError(btcjson.ErrRPCMisc, "disabled"), true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := fixtureContext(t, rpcStep{"getexpiryindexstats", "[]", test.result})
-			stats, err := getExpiryStats(ctx.client)
+			stats, err := ctx.client.GetExpiryIndexStats()
 			if (err != nil) != test.fail || (stats == nil) != test.fail {
 				t.Fatalf("stats %+v, error %v", stats, err)
 			}
@@ -257,7 +260,11 @@ func TestParameterProbeReportsUnexpectedSuccess(t *testing.T) {
 }
 
 func TestUnavailableIndexStatistics(t *testing.T) {
-	for _, result := range []any{btcjson.NewRPCError(btcjson.ErrRPCMisc, "missing index"), map[string]any{"disabled": "no"}} {
+	for _, result := range []any{
+		btcjson.NewRPCError(btcjson.ErrRPCMisc, "missing index"), map[string]any{"disabled": "no"},
+		btcjson.ExpiryIndexStatsResult{TipHeight: 7, TotalUTXOs: 3},
+		btcjson.ExpiryIndexStatsResult{TipHeight: 7, TotalUTXOs: 1, TotalExpiryKeys: 2},
+	} {
 		ctx := fixtureContext(t, rpcStep{"getexpiryindexstats", "[]", result})
 		details, err := testIndexAvailability(ctx)
 		if err == nil || !strings.Contains(err.Error(), "expiry index not available") || details != nil || ctx.expiryStats != nil {

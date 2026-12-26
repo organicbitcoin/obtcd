@@ -313,7 +313,7 @@ func testConnectivity(ctx *testContext) (map[string]interface{}, error) {
 }
 
 func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
-	stats, err := getExpiryStats(ctx.client)
+	stats, err := ctx.client.GetExpiryIndexStats()
 	if err != nil {
 		return nil, fmt.Errorf("expiry index not available: %w", err)
 	}
@@ -611,32 +611,6 @@ func resolveRange(ctx *testContext) (int32, int32) {
 		start = 0
 	}
 	return start, ctx.tipHeight
-}
-
-func getExpiryStats(client *rpcclient.Client) (*btcjson.ExpiryIndexStatsResult, error) {
-	result, err := client.RawRequest("getexpiryindexstats", nil)
-	if err != nil {
-		return nil, err
-	}
-
-	var reply struct {
-		Disabled *bool                       `json:"disabled"`
-		Tip      *int32                      `json:"tip_height"`
-		Outputs  *int                        `json:"total_utxos"`
-		Keys     *int                        `json:"total_expiry_keys"`
-		Params   *btcjson.ExpiryParamsResult `json:"network_params"`
-	}
-	if err := json.Unmarshal(result, &reply); err != nil {
-		return nil, err
-	}
-	if reply.Disabled == nil || reply.Tip == nil || *reply.Tip < -1 ||
-		reply.Outputs == nil || *reply.Outputs < 0 || reply.Keys == nil || *reply.Keys < 0 {
-		return nil, errors.New("missing or invalid expiry index statistics")
-	}
-	return &btcjson.ExpiryIndexStatsResult{
-		Disabled: *reply.Disabled, TipHeight: *reply.Tip, TotalUTXOs: *reply.Outputs,
-		TotalExpiryKeys: *reply.Keys, NetworkParams: reply.Params,
-	}, nil
 }
 
 // Pointer fields distinguish a missing or null number from an explicit
