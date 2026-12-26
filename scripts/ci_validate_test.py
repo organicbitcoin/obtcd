@@ -423,6 +423,10 @@ class GoTestReport(unittest.TestCase):
         start = self.event("run" if name else "start", name, package)
         return start + "\n" + self.event(action, name, package)
 
+    def parent_run(self, name, *children, package="example"):
+        return "\n".join([self.event("run", name, package), *children,
+                          self.event("pass", name, package)])
+
     def package_run(self, *tests, package="example"):
         return "\n".join([self.event("start", package=package), *tests,
                           self.event("pass", package=package)])
@@ -450,7 +454,7 @@ class GoTestReport(unittest.TestCase):
     def test_module_progress_and_package_without_tests(self):
         lines = [
             "Go module .", self.completed("skip", package="empty"),
-            self.package_run(self.completed("pass", "TestA/case"), self.completed("pass", "TestA")),
+            self.package_run(self.parent_run("TestA", self.completed("pass", "TestA/case"))),
             "Go module nested",
             json.dumps({"Action": "output", "Output": "diagnostic\n"}),
             self.package_run(self.completed("pass", "TestB")),
@@ -464,9 +468,8 @@ class GoTestReport(unittest.TestCase):
         self.assertIn("Skipped 0", summary)
 
     def test_required_subtest(self):
-        parent = self.completed("pass", "TestRecovery")
         requirement = ("--require", "TestRecovery", "--require", "TestRecovery/long")
-        events = self.package_run(self.completed("pass", "TestRecovery/long"), parent)
+        events = self.package_run(self.parent_run("TestRecovery", self.completed("pass", "TestRecovery/long")))
         run, summary = self.invoke([events], *requirement)
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assertIn("1 top-level", summary)
@@ -475,7 +478,7 @@ class GoTestReport(unittest.TestCase):
             with self.subTest(action=action, name=name):
                 part = "TestRecovery/" + name
                 event = self.event("run", part) if action == "run" else self.completed(action, part)
-                run, _ = self.invoke([self.package_run(event, parent)], *requirement)
+                run, _ = self.invoke([self.package_run(self.parent_run("TestRecovery", event))], *requirement)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn("TestRecovery/long", run.stdout)
 
@@ -487,14 +490,14 @@ class GoTestReport(unittest.TestCase):
             ("no tests matched", [self.completed("pass")]),
             ("no tests in a module", ["Go module one", complete, "Go module two"]),
             ("test skipped", [self.package_run(passed, self.completed("skip", "TestB"))]),
-            ("subtest skipped", [self.package_run(self.completed("skip", "TestA/part"), passed)]),
+            ("subtest skipped", [self.package_run(self.parent_run("TestA", self.completed("skip", "TestA/part")))]),
             ("test failed", [self.package_run(self.completed("fail", "TestB"), passed)]),
             ("package failed", [self.event("start"), passed, self.event("fail")]),
             ("build failed", [self.event("build-fail"), complete]),
             ("incomplete json", [complete, '{"Action":']),
             ("missing package result", [self.event("start"), passed]),
             ("missing test result", [self.package_run(self.event("run", "TestB"), passed)]),
-            ("missing subtest result", [self.package_run(self.event("run", "TestA/part"), passed)]),
+            ("missing subtest result", [self.package_run(self.parent_run("TestA", self.event("run", "TestA/part")))]),
             ("repeated module", ["Go module .", complete, "Go module .", complete]),
             ("other module's unfinished package", [
                 "Go module .", self.event("start"), passed, "Go module child", complete,
@@ -549,7 +552,7 @@ class GoTestReport(unittest.TestCase):
         part = self.completed("pass", "TestRecovery/cache/flush", "store")
         # A single t.Run can include slashes in its name.
         options = ("--require", "TestRecovery/cache/flush")
-        run, _ = self.invoke([self.package_run(part, parent, package="store")], *options)
+        run, _ = self.invoke([self.package_run(self.parent_run("TestRecovery", part, package="store"), package="store")], *options)
         self.assertEqual(run.returncode, 0, run.stdout)
         for lines in (
             [self.package_run(parent, package="store"),
@@ -562,7 +565,24 @@ class GoTestReport(unittest.TestCase):
             with self.subTest(lines=lines):
                 run, summary = self.invoke(lines, *options)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
-                self.assertIn("Subtest without parent result", run.stdout)
+                self.assertIn("Subtest outside parent run", run.stdout)
+                self.assertIn("Go test run failed", summary)
+
+    def test_subtest_needs_live_parent(self):
+        begin = self.event("run", "TestA")
+        end = self.event("pass", "TestA")
+        child = self.completed("pass", "TestA/long")
+        for reason, events in (
+            ("early", [self.package_run(child, begin, end)]),
+            ("late", [self.package_run(begin, end, child)]),
+            ("new run", [self.package_run(begin, end), self.package_run(child)]),
+            ("crossed finish", [self.package_run(begin, self.event("run", "TestA/long"),
+                                                  end, self.event("pass", "TestA/long"))]),
+            ("reopened package", [self.package_run(begin), self.package_run(child, end)]),
+        ):
+            with self.subTest(reason=reason):
+                run, summary = self.invoke(events, "--require", "TestA/long")
+                self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn("Go test run failed", summary)
 
     def test_running_tests_with_the_same_name_in_two_packages(self):
@@ -608,10 +628,9 @@ func TestB(t *testing.T) {}
             fixture = root / "testdata" / "tool"
             fixture.mkdir(parents=True)
             (fixture / "go.mod").write_text("module fixture\n")
-            lines = ["Go module .", self.event("start", package="sample")] + [
-                self.completed("pass", name, "sample")
-                for name in ("TestA", "TestA/part", "TestB", "FuzzC", "Example")
-            ]
+            lines = ["Go module .", self.event("start", package="sample"),
+                     self.parent_run("TestA", self.completed("pass", "TestA/part", "sample"), package="sample")]
+            lines.extend(self.completed("pass", name, "sample") for name in ("TestB", "FuzzC", "Example"))
             lines.append(self.event("pass", package="sample"))
             extra = ["Go module extra", self.package_run(self.completed("pass", "TestB", "extra"), package="extra")]
             run, summary = self.invoke(lines + extra, "--check-modules", "default", cwd=temp)
@@ -701,8 +720,8 @@ func TestB(t *testing.T) {}
             for name, events in (
                 ("failed", [self.package_run(self.completed("fail", "TestA", "sample"), package="sample")]),
                 ("skipped", [self.package_run(self.completed("skip", "TestA", "sample"), package="sample")]),
-                ("subtest", [self.package_run(self.completed("skip", "TestA/part", "sample"), passed,
-                                              package="sample")]),
+                ("subtest", [self.package_run(self.parent_run(
+                    "TestA", self.completed("skip", "TestA/part", "sample"), package="sample"), package="sample")]),
                 ("package", [self.event("start", package="sample"), passed,
                              self.event("fail", package="sample")]),
                 ("unfinished", [self.event("start", package="sample"), passed]),

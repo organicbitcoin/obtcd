@@ -132,7 +132,8 @@ The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,
 skips (including subtests) and unfinished runs fail the job. Every start
 must have one matching completion within the same package run. Each
-subtest also needs its top-level result in that package and module.
+subtest must start and finish while its top-level test is running in
+the same package and module.
 The coverage, race and native jobs continue through the remaining
 modules after a test failure and still report the failure. The tagged
 runner does the same for modules with additional integration tests.

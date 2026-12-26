@@ -110,8 +110,6 @@ def main():
         return run_tagged(args.run_tag)
     missing = set(args.require)
     observed = Counter()
-    top_level = set()
-    subtest_parents = set()
     tested_packages = set()
     running = set()
     passed = subtests = skipped = failed = 0
@@ -142,6 +140,11 @@ def main():
             if package_key not in running:
                 print(f"Test outside package run for {package}.{name} in module {key[0]}", file=sys.stderr)
                 failed += 1
+            # A single t.Run can include slashes in its name. Only
+            # the top-level test is guaranteed to have its own events.
+            if "/" in name and (key[0], package, name.split("/", 1)[0]) not in running:
+                print(f"Subtest outside parent run for {package}.{name} in module {key[0]}", file=sys.stderr)
+                failed += 1
         if action == "skip" and not name and package_key in tested_packages:
             print(f"Package with test results was skipped: {package} in module {key[0]}", file=sys.stderr)
             failed += 1
@@ -162,6 +165,9 @@ def main():
                       "in module", key[0], file=sys.stderr)
                 failed += 1
             running.discard(key)
+            if not name and any(item[:2] == key[:2] for item in running):
+                print(f"Package ended with unfinished tests: {package} in module {key[0]}", file=sys.stderr)
+                failed += 1
         if action in ("fail", "build-fail"):
             failed += 1
         # The Go tool also reports a skip for packages with no test files.
@@ -172,12 +178,7 @@ def main():
             # outcome separately from a test omitted by the runner.
             missing.discard(name)
             if "/" not in name:
-                top_level.add(key)
                 observed[(module or ".", package, name.split("#", 1)[0])] += 1
-            else:
-                # A slash may also be part of a subtest name. Only
-                # the top-level test is guaranteed to be an event.
-                subtest_parents.add((key[0], package, name.split("/", 1)[0]))
         if action == "fail":
             print(f"Failed {package}.{name}", file=sys.stderr)
         elif action == "skip":
@@ -221,9 +222,6 @@ def main():
             seen = {pkg for mod, pkg, _ in observed if mod == directory}
             empty.extend(sorted(set(packages) - seen))
 
-    for directory, package, name in sorted(subtest_parents - top_level, key=str):
-        print(f"Subtest without parent result for {package}.{name} in module {directory}", file=sys.stderr)
-        failed += 1
     omitted = expected - observed
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)

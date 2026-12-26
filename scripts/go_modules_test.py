@@ -142,8 +142,13 @@ if [[ " $* " == *" -list "* ]]; then
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
     echo '{"Action":"start","Package":"sample"}'
-    for name in $TEST_TAGGED_SUBTESTS $TEST_TAGGED_NAMES; do
+    for name in $TEST_TAGGED_NAMES; do
         printf '{"Action":"run","Test":"%s","Package":"sample"}\\n' "$name"
+        for child in $TEST_TAGGED_SUBTESTS; do
+            [[ "$child" == "$name/"* ]] || continue
+            printf '{"Action":"run","Test":"%s","Package":"sample"}\\n' "$child"
+            printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$child"
+        done
         printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$name"
     done
     echo '{"Action":"pass","Package":"sample"}'
