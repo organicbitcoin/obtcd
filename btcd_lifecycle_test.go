@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -493,6 +494,46 @@ func TestNodeRegressionConfigRetry(t *testing.T) {
 			})
 			checkLegacyFile(t, moved, settings)
 			require.DirExists(t, db)
+		})
+	}
+}
+
+func TestNodePeerConfigRetry(t *testing.T) {
+	for _, name := range []string{"same path", "linked path"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			dir := filepath.Join(defaultHomeDir, "data", netName(&obtcRegTestParams))
+			peers := filepath.Join(dir, "peers.json")
+			const settings = "maxpeers=3\n"
+			legacyFile(t, peers, settings)
+			input := peers
+			fixed := filepath.Join(defaultHomeDir, "node.conf")
+			if name == "linked path" {
+				require.NoError(t, os.Link(peers, fixed))
+				input = fixed
+			}
+			os.Args = append(args, "--configfile="+input)
+			t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
+			_, _, err := loadConfig()
+			require.ErrorContains(t, err, "peer snapshot")
+			require.ErrorContains(t, err, "configuration")
+			require.Nil(t, logRotator)
+			require.NoDirExists(t, filepath.Join(dir, "blocks_ffldb"))
+			checkLegacyFile(t, input, settings)
+
+			if name == "same path" {
+				require.NoError(t, os.Rename(peers, fixed))
+			} else {
+				require.NoError(t, os.Remove(peers))
+			}
+			withRestartNode(t, append(args, "--configfile="+fixed), func(s *server) {
+				require.Equal(t, 3, cfg.MaxPeers)
+				require.Zero(t, s.chain.BestSnapshot().Height)
+			})
+			checkLegacyFile(t, fixed, settings)
+			data, err := os.ReadFile(peers)
+			require.NoError(t, err)
+			require.True(t, json.Valid(data))
 		})
 	}
 }

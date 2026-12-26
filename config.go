@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/btcsuite/btcd/addrmgr"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
@@ -1372,16 +1373,10 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Legacy regtest removes the database file or directory on startup.
-	// Keep the configuration used to start the node outside that reset.
-	if cfg.RegressionTest {
-		db := cfg.blockDbPath(cfg.DbType, selectedNet)
-		if err := checkDatabaseOutputs(db, "configuration", cfg.ConfigFile); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
+	if err := cfg.checkConfigPath(selectedNet); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
 	}
-
 	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
 	if err := checkLogFile(&cfg, selectedNet, logFile); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -1408,6 +1403,28 @@ func loadConfig() (*config, []string, error) {
 
 	activeNetParams = selectedNet
 	return &cfg, remainingArgs, nil
+}
+
+// checkConfigPath runs before the first log, database or peer write.
+func (c *config) checkConfigPath(network *params) error {
+	// Legacy regtest removes the database file or directory on startup.
+	if c.RegressionTest {
+		db := c.blockDbPath(c.DbType, network)
+		if err := checkDatabaseOutputs(db, "configuration", c.ConfigFile); err != nil {
+			return err
+		}
+	}
+
+	// An INI file at peers.json would leave the address manager without
+	// a usable snapshot for the entire run. Detect aliases before startup.
+	input, err := os.Stat(c.ConfigFile)
+	if err == nil {
+		peers, err := os.Stat(filepath.Join(c.DataDir, addrmgr.PeersFileName))
+		if err == nil && os.SameFile(input, peers) {
+			return fmt.Errorf("configuration %q is also the peer snapshot", c.ConfigFile)
+		}
+	}
+	return nil
 }
 
 var errConfigSampleMissing = errors.New("configuration sample is not installed")
