@@ -144,14 +144,7 @@ func TestProfileRuntime(t *testing.T) {
 	require.NoError(t, p.stop())
 	require.False(t, trace.IsEnabled())
 	for _, path := range []string{c.CPUProfile, c.MemoryProfile} {
-		data, err := os.ReadFile(path)
-		require.NoError(t, err)
-		reader, err := gzip.NewReader(bytes.NewReader(data))
-		require.NoError(t, err)
-		profile, err := io.ReadAll(reader)
-		require.NoError(t, reader.Close())
-		require.NoError(t, err)
-		require.NotEmpty(t, profile)
+		checkProfileFile(t, path)
 	}
 	data, err := os.ReadFile(c.TraceProfile)
 	require.NoError(t, err)
@@ -186,4 +179,16 @@ func TestProfileNodeFiles(t *testing.T) {
 			require.ErrorContains(t, err, target)
 		})
 	}
+}
+
+func checkProfileFile(t *testing.T, path string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	profile, err := io.ReadAll(reader)
+	require.NoError(t, reader.Close())
+	require.NoError(t, err)
+	require.NotEmpty(t, profile)
 }

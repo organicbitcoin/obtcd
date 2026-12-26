@@ -333,3 +333,36 @@ func TestNodeMainBlockFileFlushFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, complete, got)
 }
+
+func TestNodeMainUpgradeRetry(t *testing.T) {
+	args := nodeMainArgs(t)
+	p := legacyFixture(t)
+	legacyFile(t, defaultConfigFile, "maxpeers=17\n")
+	src := filepath.Join(p.db, "btcd.db")
+	dst := filepath.Join(p.data, "mainnet", "blocks_sqlite.db")
+	aside := filepath.Join(p.root, "aside")
+	legacyFile(t, src, "original")
+	legacyFile(t, dst, "existing")
+	heap := filepath.Join(p.root, "heap.gz")
+	os.Args = append(args, "--datadir="+p.data, "--configfile="+defaultConfigFile,
+		"--memprofile="+heap, "--dropcfindex")
+	require.ErrorIs(t, btcdMain(nil), os.ErrExist)
+	require.Nil(t, logRotator)
+	checkProfileFile(t, heap)
+	checkLegacyFile(t, src, "original")
+	checkLegacyFile(t, dst, "existing")
+	require.NoDirExists(t, blockDbPath(cfg.DbType))
+
+	// Resume the same command after the operator moves the conflicting
+	// destination. The new heap profile must replace the prior stream.
+	require.NoError(t, os.Rename(dst, aside))
+	require.NoError(t, os.WriteFile(heap, make([]byte, 1<<20), 0600))
+	require.NoError(t, btcdMain(nil))
+	require.Nil(t, logRotator)
+	checkProfileFile(t, heap)
+	require.Equal(t, 17, cfg.MaxPeers)
+	require.NoFileExists(t, src)
+	checkLegacyFile(t, aside, "existing")
+	checkLegacyFile(t, dst, "original")
+	require.DirExists(t, blockDbPath(cfg.DbType))
+}
