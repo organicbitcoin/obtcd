@@ -302,3 +302,42 @@ func TestConcurrentFilterUpdates(t *testing.T) {
 	require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
 	require.Len(t, points, 4)
 }
+
+func TestRescanFilterSnapshot(t *testing.T) {
+	s, db := newRescanViewRPC(t, 0)
+	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), s.cfg.ChainParams)
+	require.NoError(t, err)
+	var blocks []string
+	var want []btcjson.RescannedBlock
+	for range 2 {
+		tpl, err := s.cfg.Generator.NewBlockTemplate(addr)
+		require.NoError(t, err)
+		processExpiryBlock(t, s, tpl.Block, true)
+		hash := tpl.Block.BlockHash().String()
+		blocks = append(blocks, hash)
+		want = append(want, btcjson.RescannedBlock{
+			Hash: hash, Transactions: []string{txHexString(tpl.Block.Transactions[0])},
+		})
+	}
+	client := &wsClient{server: s, quit: make(chan struct{})}
+	_, err = handleLoadTxFilter(client, btcjson.NewLoadTxFilterCmd(true, nil, nil))
+	require.NoError(t, err)
+
+	// A wallet adds an address while the second block is being read.
+	// Both blocks pay that address. A partial match is never correct.
+	db.after = func() {
+		db.after = func() {
+			_, err := handleLoadTxFilter(client, btcjson.NewLoadTxFilterCmd(false, []string{addr.String()}, nil))
+			require.NoError(t, err)
+		}
+	}
+	cmd := btcjson.NewRescanBlocksCmd(blocks)
+	first, err := handleRescanBlocks(client, cmd)
+	require.NoError(t, err)
+	require.Empty(t, *first.(*[]btcjson.RescannedBlock))
+	require.Empty(t, client.filterData.unspent)
+	second, err := handleRescanBlocks(client, cmd)
+	require.NoError(t, err)
+	require.Equal(t, want, *second.(*[]btcjson.RescannedBlock))
+	require.Len(t, client.filterData.unspent, 2)
+}

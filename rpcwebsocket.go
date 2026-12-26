@@ -316,6 +316,21 @@ func newWSClientFilter(addresses []btcutil.Address, unspentOutPoints []*wire.Out
 	return filter
 }
 
+// rescanSnapshot keeps the set of watches stable across every block in
+// one request without holding the live filter lock over database reads.
+func (f *wsClientFilter) rescanSnapshot() *wsClientFilter {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &wsClientFilter{
+		pubKeyHashes:        maps.Clone(f.pubKeyHashes),
+		scriptHashes:        maps.Clone(f.scriptHashes),
+		compressedPubKeys:   maps.Clone(f.compressedPubKeys),
+		uncompressedPubKeys: maps.Clone(f.uncompressedPubKeys),
+		otherAddresses:      maps.Clone(f.otherAddresses),
+		unspent:             maps.Clone(f.unspent),
+	}
+}
+
 // addAddress adds an address to a wsClientFilter, treating it correctly based
 // on the type of address passed as an argument.
 //
@@ -2570,7 +2585,14 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		blockHashes[i] = hash
 	}
 
+	if wsc.notificationsStopped() {
+		return nil, ErrClientQuit
+	}
 	discoveredData := make([]btcjson.RescannedBlock, 0, len(blockHashes))
+	if len(blockHashes) == 0 {
+		return &discoveredData, nil
+	}
+	watches := filter.rescanSnapshot()
 
 	// Iterate over each block in the request and rescan.  When a block
 	// contains relevant transactions, add it to the response.
@@ -2602,7 +2624,7 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		}
 		lastBlockHash = blockHashes[i]
 
-		transactions := rescanBlockFilter(filter, matches, block, params)
+		transactions := rescanBlockFilter(watches, matches, block, params)
 		if len(transactions) != 0 {
 			discoveredData = append(discoveredData, btcjson.RescannedBlock{
 				Hash:         cmd.BlockHashes[i],
