@@ -234,8 +234,14 @@ func (f *rpcDevnetBlockFetcher) FetchBlock(ctx context.Context, node devnetNode,
 	if err != nil {
 		return nil, err
 	}
-	if ref.hash == tip.hash && pos.height >= 0 && pos.height != tip.height {
-		return nil, fmt.Errorf("inconsistent height for tip %s", tip.hash)
+	if ref.hash == tip.hash {
+		if pos.height >= 0 && pos.height != tip.height {
+			return nil, fmt.Errorf("inconsistent height for tip %s", tip.hash)
+		}
+		pos.height = tip.height
+	}
+	if err := pos.checkGenesis(ref.hash, params); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(hash) == "" {
 		active := tip.hash
@@ -308,6 +314,10 @@ func walkRecentBlocks(ctx context.Context, caller rpcCaller, params *chaincfg.Pa
 		if err != nil {
 			return err
 		}
+		pos := blockPosition{height: ref.height, parent: parent}
+		if err := pos.checkGenesis(ref.hash, params); err != nil {
+			return err
+		}
 		if _, repeat := seen[parent]; repeat {
 			return fmt.Errorf("repeated block %s in recent history", parent)
 		}
@@ -368,6 +378,24 @@ func resolveBlock(ctx context.Context, caller rpcCaller, height, hash string) (b
 type blockPosition struct {
 	height int64 // Raw blocks do not contain a height. Use -1 if unknown.
 	parent string
+}
+
+// A window can stop at height one without fetching genesis itself.
+// Raw blocks requested by ID may have no known height, but their parent
+// still distinguishes the genesis block from a regular block.
+func (p blockPosition) checkGenesis(hash string, params *chaincfg.Params) error {
+	genesis := params.GenesisHash.String()
+	noParent := p.parent == "" || p.parent == (chainhash.Hash{}).String()
+	if noParent != (hash == genesis) {
+		return fmt.Errorf("inconsistent genesis for block %s on %s", hash, params.Name)
+	}
+	if p.height < 0 {
+		return nil
+	}
+	if (p.height == 0) != noParent || (p.height == 1) != (p.parent == genesis) {
+		return fmt.Errorf("inconsistent parent at height %d on %s", p.height, params.Name)
+	}
+	return nil
 }
 
 // fetchPrettyBlockJSON returns the rendered body and its chain position.
