@@ -131,3 +131,42 @@ func TestChainTipsSnapshot(t *testing.T) {
 		require.Error(t, decode(active, strings.Replace(fork, `"branchlen":2`, `"branchlen":`+length, 1)))
 	}
 }
+
+func TestStatisticsRequestIdentity(t *testing.T) {
+	id := chainhash.Hash{0xab}
+	hash := replyJSON(t, id.String())
+	upper := strings.ToUpper(hash)
+	other := replyJSON(t, chainhash.Hash{0xcd}.String())
+	window := `{"time":2,"txcount":123,"window_block_count":1`
+	c := scriptedRPC(t,
+		rpcStep{"getblockstats", "[" + hash + "]", `{"height":0,"blockhash":` + other + "}"},
+		rpcStep{"getblockstats", "[" + upper + "]", `{"height":0,"blockhash":` + hash + "}"},
+		rpcStep{"getblockstats", "[" + hash + "]", `{}`},
+		rpcStep{"getblockstats", "[" + hash + `,["blockhash"]]`, `{"blockhash":""}`},
+		rpcStep{"getblockstats", "[" + hash + `,["avgfee"]]`, `{"avgfee":null}`},
+		rpcStep{"getblockstats", "[" + hash + `,["avgfee"]]`, `{"avgfee":0}`},
+		rpcStep{"getchaintxstats", "[1," + hash + "]", window + `,"window_final_block_hash":` + other + "}"},
+		rpcStep{"getchaintxstats", "[1," + hash + "]", window + "}"},
+	)
+	_, err := c.GetBlockStats(id, nil)
+	require.ErrorContains(t, err, "different block")
+	_, err = c.GetBlockStats(strings.ToUpper(id.String()), nil)
+	require.NoError(t, err)
+	for _, fields := range []*[]string{nil, {"blockhash"}, {"avgfee"}} {
+		got, err := c.GetBlockStats(id, fields)
+		require.Error(t, err)
+		require.Nil(t, got)
+	}
+	fields := []string{"avgfee"}
+	future := c.GetBlockStatsAsync(id, &fields)
+	fields[0] = "height"
+	got, err := future.Receive()
+	require.NoError(t, err)
+	require.Zero(t, got.AverageFee)
+	stats, err := c.GetChainTxStatsNBlocksBlockHash(1, id)
+	require.ErrorContains(t, err, "different block")
+	require.Nil(t, stats)
+	// Older backends omit the optional final block identifier.
+	_, err = c.GetChainTxStatsNBlocksBlockHash(1, id)
+	require.NoError(t, err)
+}

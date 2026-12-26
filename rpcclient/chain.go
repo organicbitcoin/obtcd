@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -179,7 +180,7 @@ func checkBlockResultHash(value, requested string) error {
 	if err != nil {
 		return err
 	}
-	if requested != "" && hash.String() != requested {
+	if requested != "" && !strings.EqualFold(hash.String(), requested) {
 		return fmt.Errorf("received a different block than %s", requested)
 	}
 	return nil
@@ -397,12 +398,16 @@ type FutureGetChainTxStatsResult chan *Response
 
 // Receive waits for the Response promised by the future and returns transaction statistics
 func (r FutureGetChainTxStatsResult) Receive() (*btcjson.GetChainTxStatsResult, error) {
-	stats, err := receiveJSON[*btcjson.GetChainTxStatsResult](r, "time", "txcount", "window_block_count")
+	reply, err := receiveResponse(r)
+	if err != nil {
+		return nil, err
+	}
+	stats, err := decodeJSON[*btcjson.GetChainTxStatsResult](reply.result, "time", "txcount", "window_block_count")
 	if err != nil {
 		return nil, err
 	}
 	if stats.WindowFinalBlockHash != "" {
-		if _, err := decodeChainHash(stats.WindowFinalBlockHash); err != nil {
+		if err := checkBlockResultHash(stats.WindowFinalBlockHash, reply.requestedHash); err != nil {
 			return nil, err
 		}
 	}
@@ -1170,14 +1175,14 @@ func (r FutureRescanBlocksResult) Receive() ([]btcjson.RescannedBlock, error) {
 	if err != nil {
 		return nil, err
 	}
-	remaining := reply.rescanHashes
+	remaining := reply.selection
 	for i, block := range blocks {
 		if _, err := decodeChainHash(block.Hash); err != nil {
 			return nil, fmt.Errorf("rescanblocks entry %d: %w", i, err)
 		}
 		// The node omits blocks without matches, so results must form
 		// an ordered subsequence of the original request.
-		if reply.rescanHashes != nil {
+		if reply.selection != nil {
 			for len(remaining) > 0 && !strings.EqualFold(remaining[0], block.Hash) {
 				remaining = remaining[1:]
 			}
@@ -1346,13 +1351,18 @@ type FutureGetBlockStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns statistics
 // of a block at a certain height.
 func (r FutureGetBlockStatsResult) Receive() (*btcjson.GetBlockStatsResult, error) {
-	// A stats selection can omit every field, including blockhash.
-	result, err := receiveJSON[*btcjson.GetBlockStatsResult](r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	if result.Hash != "" {
-		if _, err := decodeChainHash(result.Hash); err != nil {
+	// A selection can omit the block hash. Missing requested fields,
+	// however, must not look like legitimate zero statistics.
+	result, err := decodeJSON[*btcjson.GetBlockStatsResult](reply.result, reply.selection...)
+	if err != nil {
+		return nil, err
+	}
+	if result.Hash != "" || slices.Contains(reply.selection, "blockhash") {
+		if err := checkBlockResultHash(result.Hash, reply.requestedHash); err != nil {
 			return nil, err
 		}
 	}

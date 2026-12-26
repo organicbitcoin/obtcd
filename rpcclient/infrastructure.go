@@ -333,7 +333,7 @@ type Response struct {
 // reply order. Raw requests continue to receive the original JSON.
 type replyContext struct {
 	requestedHash string
-	rescanHashes  []string
+	selection     []string // Ordered block hashes or explicitly requested statistics.
 	singleHeader  bool
 	proposal      bool
 }
@@ -707,7 +707,18 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 	switch query := cmd.(type) {
 	case *btcjson.RescanBlocksCmd:
 		// A non-nil empty slice denotes an explicitly empty scan.
-		req.rescanHashes = append([]string{}, query.BlockHashes...)
+		req.selection = append([]string{}, query.BlockHashes...)
+	case *btcjson.GetBlockStatsCmd:
+		req.requestedHash, _ = query.HashOrHeight.Value.(string)
+		if query.Stats == nil {
+			req.selection = []string{"blockhash", "height"}
+		} else {
+			req.selection = append([]string{}, (*query.Stats)...)
+		}
+	case *btcjson.GetChainTxStatsCmd:
+		if query.BlockHash != nil {
+			req.requestedHash = *query.BlockHash
+		}
 	case *btcjson.GetHeadersCmd:
 		req.singleHeader = len(query.BlockLocators) == 0
 		req.requestedHash = query.HashStop
