@@ -67,6 +67,9 @@ func (m *Manager) offlineAddressInputs(chain *blockchain.BlockChain,
 	missing := make(map[chainhash.Hash][]reference)
 	var spent []blockchain.SpentTxOut
 	for _, tx := range block.MsgBlock().Transactions[1:] {
+		if interruptRequested(interrupt) {
+			return nil, errInterruptRequested
+		}
 		for _, in := range tx.TxIn {
 			op := in.PreviousOutPoint
 			missing[op.Hash] = append(missing[op.Hash], reference{len(spent), op.Index})
@@ -99,6 +102,9 @@ func (m *Manager) offlineAddressInputs(chain *blockchain.BlockChain,
 		if err != nil {
 			return nil, err
 		}
+		if interruptRequested(interrupt) {
+			return nil, errInterruptRequested
+		}
 		if tx != nil {
 			if err := resolve(tx); err != nil {
 				return nil, err
@@ -113,6 +119,9 @@ func (m *Manager) offlineAddressInputs(chain *blockchain.BlockChain,
 			return nil, errInterruptRequested
 		}
 		for _, tx := range block.Transactions() {
+			if interruptRequested(interrupt) {
+				return nil, errInterruptRequested
+			}
 			if err := resolve(tx); err != nil {
 				return nil, err
 			}
@@ -130,6 +139,9 @@ func (m *Manager) offlineAddressInputs(chain *blockchain.BlockChain,
 		if err != nil {
 			return nil, err
 		}
+	}
+	if interruptRequested(interrupt) {
+		return nil, errInterruptRequested
 	}
 	return spent, nil
 }

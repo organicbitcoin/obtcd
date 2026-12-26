@@ -103,6 +103,23 @@ func TestOfflineAddressInputOrder(t *testing.T) {
 	require.Nil(t, got)
 	require.Equal(t, 1, interrupted.views)
 
+	// The final successful lookup may also be interrupted. Do not
+	// return a set of scripts that the manager will immediately discard.
+	hit := makeTestBlock(*first.Hash(), 26, 2, makeCoinbaseTx(2, scripts[5], 1000),
+		makeSpendTx(indexed.TxHash(), 1, scripts[4], 300))
+	interrupted = &interruptAfterLookupDB{DB: db, stop: make(chan struct{})}
+	got, err = NewManager(interrupted, nil).offlineInputs(chain, addr, hit, interrupted.stop)
+	require.ErrorIs(t, err, errInterruptRequested)
+	require.Nil(t, got)
+	require.Equal(t, 1, interrupted.views)
+	got, err = m.offlineInputs(chain, addr, hit, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, scripts[1], got[0].PkScript)
+	got, err = m.offlineInputs(chain, addr, first, interrupted.stop)
+	require.ErrorIs(t, err, errInterruptRequested)
+	require.Nil(t, got)
+
 	// A missing former ancestor must propagate its database error. An
 	// invalid output number on a recoverable ancestor is index corruption.
 	for _, missing := range []bool{false, true} {
