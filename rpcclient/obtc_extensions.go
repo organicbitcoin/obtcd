@@ -66,13 +66,27 @@ type FutureListExpiringResult chan *Response
 // Receive waits for the Response promised by the future and returns the list
 // of expiring UTXOs.
 func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error) {
-	page, err := receiveJSON[expiryPage](r)
+	reply, err := receiveResponse(r)
+	if err != nil {
+		return nil, err
+	}
+	page, err := decodeJSON[expiryPage](reply.result)
 	if err != nil {
 		return nil, err
 	}
 	if page.Start == nil || page.End == nil || *page.Start < 0 || *page.End < *page.Start ||
 		page.Total == nil || page.Outputs == nil || *page.Total != len(page.Outputs) {
 		return nil, errors.New("incomplete or inconsistent expiry page")
+	}
+	query := reply.expiry
+	if query != nil {
+		if (query.StartHeight != nil && *page.Start != *query.StartHeight) ||
+			(query.EndHeight != nil && *page.End != *query.EndHeight) {
+			return nil, errors.New("expiry page differs from requested height range")
+		}
+		if query.MaxResults != nil && *page.Total > *query.MaxResults {
+			return nil, errors.New("expiry page exceeds requested limit")
+		}
 	}
 	var tipHash string
 	if page.TipHash != nil {
@@ -93,6 +107,9 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 			row.Remaining == nil || row.Amount == nil || *row.Amount < 0 ||
 			*row.Expiry < last || *row.Expiry > uint64(*page.End) || *row.Created > *row.Expiry {
 			return nil, fmt.Errorf("incomplete or inconsistent expiry output %d", i)
+		}
+		if query != nil && query.MinAmountSat != nil && *row.Amount < *query.MinAmountSat {
+			return nil, fmt.Errorf("expiry output %d below requested minimum", i)
 		}
 		last = *row.Expiry
 		// All rows on one page come from the same index read. Check the

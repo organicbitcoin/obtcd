@@ -332,12 +332,23 @@ type Response struct {
 // Keep the values needed for typed decoding independent of transport and
 // reply order. Raw requests continue to receive the original JSON.
 type replyContext struct {
+	expiry          *btcjson.ListExpiringCmd
 	requestedHash   string
 	requestedCount  *int64
 	requestedHeight *int64
 	selection       []string // Ordered block hashes or explicitly requested statistics.
 	singleHeader    bool
 	proposal        bool
+}
+
+// snapshotParam preserves the value sent by an asynchronous request
+// even when the caller reuses the variable for its next query.
+func snapshotParam[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func (r *jsonRequest) deliver(response *Response) {
@@ -707,6 +718,12 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		responseChan:   make(chan *Response, 1),
 	}
 	switch query := cmd.(type) {
+	case *btcjson.ListExpiringCmd:
+		req.expiry = btcjson.NewListExpiringCmd(
+			snapshotParam(query.StartHeight), snapshotParam(query.EndHeight),
+			snapshotParam(query.MaxResults), snapshotParam(query.StartAfter),
+			snapshotParam(query.MinAmountSat),
+		)
 	case *btcjson.GenerateCmd:
 		n := int64(query.NumBlocks)
 		req.requestedCount = &n

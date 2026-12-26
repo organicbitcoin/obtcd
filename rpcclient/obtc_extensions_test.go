@@ -7,6 +7,7 @@ package rpcclient
 import (
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -224,4 +225,46 @@ func TestExpiringPageHeight(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExpiringRequestBounds(t *testing.T) {
+	id := strings.Repeat("12", 32)
+	page := btcjson.ListExpiringResult{
+		StartHeight: 5, EndHeight: 8, TotalResults: 2,
+		ExpiringUTXOs: []btcjson.ExpiringUTXOResult{
+			{TxID: id, Vout: 0, ExpiryHeight: 6, AmountSat: 10},
+			{TxID: id, Vout: 1, ExpiryHeight: 6, AmountSat: 11},
+		},
+	}
+	raw := replyJSON(t, page)
+	c := newPostClient(t, true, func(req *http.Request) (*http.Response, error) {
+		var replies []string
+		for i := 5; i > 0; i-- {
+			replies = append(replies, fmt.Sprintf(`{"id":%d,"result":%s}`, i, raw))
+		}
+		return postResponse("[" + strings.Join(replies, ",") + "]"), nil
+	})
+	start, end, limit, minimum := int32(5), int32(8), 2, int64(10)
+	good := c.ListExpiringAsync(&start, &end, &limit, nil, &minimum)
+	start, end, limit, minimum = 4, 9, 1, 11
+	wrongStart := c.ListExpiringAsync(&start, nil, nil, nil)
+	wrongEnd := c.ListExpiringAsync(nil, &end, nil, nil)
+	tooMany := c.ListExpiringAsync(nil, nil, &limit, nil)
+	tooSmall := c.ListExpiringAsync(nil, nil, nil, nil, &minimum)
+	start, end, limit, minimum = 5, 8, 2, 10
+	require.NoError(t, c.Send())
+	for _, tc := range []struct {
+		future FutureListExpiringResult
+		want   string
+	}{
+		{wrongStart, "height range"}, {wrongEnd, "height range"},
+		{tooMany, "limit"}, {tooSmall, "minimum"},
+	} {
+		got, err := tc.future.Receive()
+		require.ErrorContains(t, err, tc.want)
+		require.Nil(t, got)
+	}
+	got, err := good.Receive()
+	require.NoError(t, err)
+	require.Equal(t, &page, got)
 }
