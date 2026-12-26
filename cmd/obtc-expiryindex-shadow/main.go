@@ -69,7 +69,7 @@ func main() {
 }
 
 func command(args []string, stdout, stderr io.Writer) int {
-	cfg, err := parseConfig(args)
+	cfg, err := parseConfig(stderr, args)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
 	}
@@ -77,7 +77,7 @@ func command(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "configuration error: %v\n", err)
 		return 2
 	}
-	res, err := run(cfg)
+	res, err := run(stderr, cfg)
 	if err == nil {
 		err = rehearsal.Publish(cfg.OutPath, res, stdout)
 	}
@@ -88,7 +88,7 @@ func command(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func parseConfig(args []string) (*config, error) {
+func parseConfig(stderr io.Writer, args []string) (*config, error) {
 	cfg := &config{
 		DBType:        "ffldb",
 		DBNet:         "mainnet",
@@ -99,6 +99,7 @@ func parseConfig(args []string) (*config, error) {
 		ListLimit:     10000,
 	}
 	fs := flag.NewFlagSet("obtc-expiryindex-shadow", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	fs.StringVar(&cfg.SourceDBPath, "source-dbpath", "", "path to synced BTC blocks database directory")
 	fs.StringVar(&cfg.IndexDBPath, "index-dbpath", "", "path for the independent shadow expiryindex database")
 	fs.StringVar(&cfg.DBType, "dbtype", cfg.DBType, "database backend")
@@ -146,7 +147,7 @@ func parseConfig(args []string) (*config, error) {
 	return cfg, nil
 }
 
-func run(cfg *config) (report *result, err error) {
+func run(stderr io.Writer, cfg *config) (report *result, err error) {
 	if err := validateStorage(cfg); err != nil {
 		return nil, err
 	}
@@ -236,7 +237,7 @@ func run(cfg *config) (report *result, err error) {
 			BatchSize:        cfg.BatchSize,
 			ProgressInterval: cfg.ProgressEvery,
 			OnProgress: func(p expiryindex.ShadowBuildProgress) {
-				fmt.Fprintf(os.Stderr, "progress seen=%d indexed=%d elapsed=%s rate=%.0f/s\n",
+				fmt.Fprintf(stderr, "progress seen=%d indexed=%d elapsed=%s rate=%.0f/s\n",
 					p.SeenUTXOs, p.IndexedUTXOs, p.Elapsed.Round(time.Second), p.RatePerSec)
 			},
 		})

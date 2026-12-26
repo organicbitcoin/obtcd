@@ -33,7 +33,7 @@ func shadowFixture(t *testing.T, mutate func(database.Tx) error) *config {
 		require.NoError(t, db.Update(mutate))
 	}
 	require.NoError(t, db.Close())
-	cfg, err := parseConfig([]string{
+	cfg, err := parseConfig(io.Discard, []string{
 		"--dbnet=regtest", "--source-dbpath=" + path,
 		"--index-dbpath=" + filepath.Join(root, "index"),
 		"--fork-height=0", "--fork-hash=" + params.GenesisHash.String(),
@@ -66,7 +66,7 @@ func TestShadowSourceCheckpoint(t *testing.T) {
 				}
 				return tx.Metadata().Put(key, []byte{1})
 			})
-			_, err := run(cfg)
+			_, err := run(io.Discard, cfg)
 			require.Error(t, err)
 			_, err = os.Stat(cfg.IndexDBPath)
 			require.ErrorIs(t, err, os.ErrNotExist)
@@ -79,7 +79,7 @@ func TestShadowRefusesUnrelatedDestination(t *testing.T) {
 	require.NoError(t, os.MkdirAll(cfg.IndexDBPath, 0700))
 	keep := filepath.Join(cfg.IndexDBPath, "keep")
 	require.NoError(t, os.WriteFile(keep, []byte("untouched"), 0600))
-	_, err := run(cfg)
+	_, err := run(io.Discard, cfg)
 	require.Error(t, err)
 	files, err := os.ReadDir(cfg.IndexDBPath)
 	require.NoError(t, err)
@@ -140,16 +140,16 @@ func TestShadowResolvesAliases(t *testing.T) {
 func TestShadowRebuildKeepsFiles(t *testing.T) {
 	cfg := shadowFixture(t, nil)
 	cfg.OutPath = filepath.Join(filepath.Dir(cfg.IndexDBPath), "report.json")
-	first, err := run(cfg)
+	first, err := run(io.Discard, cfg)
 	require.NoError(t, err)
 	require.EqualValues(t, 0, first.Build.ChainTipHeight)
 	require.Equal(t, cfg.ForkHash, first.Build.ChainTipHash)
 	keep := filepath.Join(cfg.IndexDBPath, "keep")
 	require.NoError(t, os.WriteFile(keep, []byte("untouched"), 0600))
-	_, err = run(cfg)
+	_, err = run(io.Discard, cfg)
 	require.ErrorContains(t, err, "--reset-index")
 	cfg.ResetIndex = true
-	second, err := run(cfg)
+	second, err := run(io.Discard, cfg)
 	require.NoError(t, err)
 	require.Equal(t, first.SourceBestHash, second.SourceBestHash)
 	require.Equal(t, first.Build.IndexedUTXOs, second.Build.IndexedUTXOs)
@@ -173,7 +173,7 @@ func TestShadowResetRefusesUnrelatedDestination(t *testing.T) {
 	cfg.IndexDBPath = t.TempDir()
 	keep := filepath.Join(cfg.IndexDBPath, "keep")
 	require.NoError(t, os.WriteFile(keep, []byte("content"), 0600))
-	_, err := run(cfg)
+	_, err := run(io.Discard, cfg)
 	require.ErrorContains(t, err, "unrecognized shadow")
 	data, err := os.ReadFile(keep)
 	require.NoError(t, err)
@@ -187,10 +187,10 @@ func TestShadowRejectsNodeDatabaseEvenWithMarker(t *testing.T) {
 	source.ResetIndex = true
 	marker := filepath.Join(source.IndexDBPath, shadowMarker)
 	require.NoError(t, os.WriteFile(marker, nil, 0600))
-	_, err := run(source)
+	_, err := run(io.Discard, source)
 	require.ErrorContains(t, err, "node database")
 	// The second node database is still a usable source.
-	_, err = run(other)
+	_, err = run(io.Discard, other)
 	require.NoError(t, err)
 }
 
@@ -199,7 +199,7 @@ func TestShadowHeightBounds(t *testing.T) {
 		"--fork-height=2147483648", "--fork-height=2147483647",
 		"--benchmark-height=-1", "--benchmark-height=2147483648",
 	} {
-		_, err := parseConfig([]string{
+		_, err := parseConfig(io.Discard, []string{
 			"--source-dbpath=source", "--index-dbpath=index", "--fork-height=0",
 			"--fork-hash=" + chaincfg.RegressionNetParams.GenesisHash.String(), opt,
 		})
@@ -209,7 +209,7 @@ func TestShadowHeightBounds(t *testing.T) {
 
 func TestShadowResetDuringSourceMigration(t *testing.T) {
 	cfg := shadowFixture(t, nil)
-	first, err := run(cfg)
+	first, err := run(io.Discard, cfg)
 	require.NoError(t, err)
 	cfg.ResetIndex = true
 	net := chaincfg.RegressionNetParams.Net
@@ -223,7 +223,7 @@ func TestShadowResetDuringSourceMigration(t *testing.T) {
 		require.NoError(t, db.Close())
 	}
 	setVersion(1)
-	report, err := run(cfg)
+	report, err := run(io.Discard, cfg)
 	require.ErrorContains(t, err, "migration")
 	require.Nil(t, report)
 	db, err := database.Open(cfg.DBType, cfg.IndexDBPath, net)
@@ -236,7 +236,7 @@ func TestShadowResetDuringSourceMigration(t *testing.T) {
 	require.Equal(t, first.SourceBestHash, hash.String())
 	require.Zero(t, height)
 	setVersion(2)
-	report, err = run(cfg)
+	report, err = run(io.Discard, cfg)
 	require.NoError(t, err)
 	require.Equal(t, first.SourceBestHash, report.SourceBestHash)
 }

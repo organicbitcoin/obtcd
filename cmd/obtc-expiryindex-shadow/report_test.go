@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ func TestShadowPreflight(t *testing.T) {
 	args := []string{"--dbnet=regtest", "--source-dbpath=x", "--index-dbpath=y", "--fork-height=0", "--fork-hash=" + chaincfg.RegressionNetParams.GenesisHash.String()}
 	for _, flag := range []string{"extra", "--batch-size=0", "--progress-every=-1", "--list-limit=0", "--reap-limit=0", "--unknown", "--fork-height=-1", "--index-dbpath=", "--source-dbpath="} {
 		t.Run(flag, func(t *testing.T) {
-			_, err := parseConfig(append(args, flag))
+			_, err := parseConfig(io.Discard, append(args, flag))
 			require.Error(t, err)
 		})
 	}
@@ -43,7 +44,7 @@ func TestShadowPreflight(t *testing.T) {
 			local := *cfg
 			local.IndexDBPath = filepath.Join(filepath.Dir(cfg.IndexDBPath), name)
 			change(&local)
-			_, err := run(&local)
+			_, err := run(io.Discard, &local)
 			require.Error(t, err)
 			_, err = os.Stat(local.IndexDBPath)
 			require.ErrorIs(t, err, os.ErrNotExist)
@@ -54,7 +55,7 @@ func TestShadowPreflight(t *testing.T) {
 func TestShadowSizeAfterClose(t *testing.T) {
 	cfg := shadowFixture(t, nil)
 	cfg.BenchmarkHeight = 1
-	r, err := run(cfg)
+	r, err := run(io.Discard, cfg)
 	require.NoError(t, err)
 	size, err := dirSize(cfg.IndexDBPath)
 	require.NoError(t, err)
@@ -109,6 +110,9 @@ func TestShadowQueryLimits(t *testing.T) {
 func TestShadowCommand(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	require.Zero(t, command([]string{"--help"}, &stdout, &stderr))
+	require.Contains(t, stderr.String(), "Usage of obtc-expiryindex-shadow")
+	require.Empty(t, stdout.String())
+	stderr.Reset()
 	require.Equal(t, 2, command(nil, &stdout, &stderr))
 	require.Contains(t, stderr.String(), "configuration error")
 	cfg := shadowFixture(t, nil)
