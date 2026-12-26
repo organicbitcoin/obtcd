@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -267,4 +268,44 @@ func TestExpiringRequestBounds(t *testing.T) {
 	got, err := good.Receive()
 	require.NoError(t, err)
 	require.Equal(t, &page, got)
+}
+
+func TestExpiringRowOrder(t *testing.T) {
+	id := strings.Repeat("ab", 32)
+	lower, higher := "9"+id[1:], "c"+id[1:]
+	for _, tc := range []struct {
+		name, txid string
+		vout       uint32
+		height     uint64
+		amount     int64
+		valid      bool
+	}{
+		{"duplicate", strings.ToUpper(id), 9, 4, 1, false},
+		{"earlier output", id, 8, 4, 1, false},
+		{"earlier transaction", lower, math.MaxUint32, 4, 1, false},
+		{"earlier height", higher, 0, 3, 1, false},
+		{"amount outside supply", id, 10, 4, btcutil.MaxSatoshi + 1, false},
+		{"numeric output", strings.ToUpper(id), 10, 4, btcutil.MaxSatoshi, true},
+		{"later transaction", strings.ToUpper(higher), 0, 4, 0, true},
+		{"next height", lower, 0, 5, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := btcjson.ListExpiringResult{
+				StartHeight: 3, EndHeight: 5, TotalResults: 2,
+				ExpiringUTXOs: []btcjson.ExpiringUTXOResult{
+					{TxID: id, Vout: 9, ExpiryHeight: 4, BlocksToExpiry: 1},
+					{TxID: tc.txid, Vout: tc.vout, ExpiryHeight: tc.height,
+						BlocksToExpiry: int64(tc.height) - 3, AmountSat: tc.amount},
+				},
+			}
+			got, err := FutureListExpiringResult(snapshotResult(replyJSON(t, page))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &page, got)
+		})
+	}
 }

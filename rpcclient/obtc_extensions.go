@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 )
 
 // ---- listexpiring ----
@@ -34,6 +35,24 @@ type expiryPage struct {
 		Remaining *int64  `json:"blocks_to_expiry"`
 		Amount    *int64  `json:"amount_sat"`
 	} `json:"expiring_utxos"`
+}
+
+// expiryPosition mirrors the index order: height, displayed transaction
+// ID (full width, lowercase), then the numeric output index.
+type expiryPosition struct {
+	height uint64
+	txid   string
+	vout   uint32
+}
+
+func (pos expiryPosition) before(other expiryPosition) bool {
+	if pos.height != other.height {
+		return pos.height < other.height
+	}
+	if pos.txid != other.txid {
+		return pos.txid < other.txid
+	}
+	return pos.vout < other.vout
 }
 
 func (page *expiryPage) checkCursor(last uint64) error {
@@ -96,7 +115,7 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 		}
 		tipHash = tip.String()
 	}
-	last := uint64(*page.Start)
+	last := expiryPosition{height: uint64(*page.Start)}
 	var pageHeight int64
 	rows := make([]btcjson.ExpiringUTXOResult, len(page.Outputs))
 	for i, row := range page.Outputs {
@@ -105,19 +124,23 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 		}
 		if row.Vout == nil || row.Created == nil || row.Expiry == nil ||
 			row.Remaining == nil || row.Amount == nil || *row.Amount < 0 ||
-			*row.Expiry < last || *row.Expiry > uint64(*page.End) || *row.Created > *row.Expiry {
+			*row.Amount > btcutil.MaxSatoshi || *row.Expiry > uint64(*page.End) || *row.Created > *row.Expiry {
 			return nil, fmt.Errorf("incomplete or inconsistent expiry output %d", i)
 		}
 		if query != nil && query.MinAmountSat != nil && *row.Amount < *query.MinAmountSat {
 			return nil, fmt.Errorf("expiry output %d below requested minimum", i)
 		}
-		last = *row.Expiry
+		current := expiryPosition{*row.Expiry, strings.ToLower(row.TxID), *row.Vout}
+		if !last.before(current) {
+			return nil, fmt.Errorf("out-of-order expiry output %d", i)
+		}
+		last = current
 		// All rows on one page come from the same index read. Check the
 		// offset before subtracting it, including already expired outputs.
-		if *row.Remaining > int64(last) || *row.Remaining < int64(last)-math.MaxInt32 {
+		if *row.Remaining > int64(last.height) || *row.Remaining < int64(last.height)-math.MaxInt32 {
 			return nil, fmt.Errorf("invalid blocks to expiry for output %d", i)
 		}
-		height := int64(last) - *row.Remaining
+		height := int64(last.height) - *row.Remaining
 		if *row.Created > uint64(height) || (i != 0 && height != pageHeight) {
 			return nil, fmt.Errorf("inconsistent expiry page height at output %d", i)
 		}
@@ -127,7 +150,7 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 			BlocksToExpiry: *row.Remaining, AmountSat: *row.Amount,
 		}
 	}
-	if err := page.checkCursor(last); err != nil {
+	if err := page.checkCursor(last.height); err != nil {
 		return nil, err
 	}
 	return &btcjson.ListExpiringResult{
