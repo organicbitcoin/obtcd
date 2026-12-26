@@ -51,6 +51,11 @@ selected file still cannot be read, even when its path matches the default.
 On a fresh installation without the sample, `btcd.conf` is optional when
 you omit `--configfile` and its short form `-C`.
 
+First-run configuration creation uses a hard link in the configuration
+directory to publish the complete file without replacing an existing one.
+On a filesystem without hard links, prepare the configuration file before
+starting the node or `btcctl`.
+
 Choose a [local regtest lab](../RUN_LOCAL_DEMO.md) or
 [public testnet configuration](testnet-join.md). The testnet guide includes
 explicit peers and [node troubleshooting](testnet-join.md#node-troubleshooting). Use the [OBTC handbook](index.md) for wallet pairing, service

@@ -115,14 +115,15 @@ on those systems.
 
 To run the inventory checks individually, use Bash, Python 3 and a Go
 toolchain that supports the race detector. The RPC tests start temporary
-nodes on loopback. Use the `*_test.py` convention under `scripts/` for Python
-tests. CI discovers these files, checks for the existing suites, and fails
-if any test is skipped.
+nodes on loopback. CI discovers both `*_test.py` and `test_*.py` under
+`scripts/`, including nested directories without an `__init__.py`. It
+checks for the existing suites and fails if any test is skipped.
 
 ```bash
 set -eo pipefail
 make check-python-tests check-operator-tests
 make check-go-workspace
+make check-local-rpctest
 make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 python3 scripts/ci_coverage.py
 make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
@@ -137,9 +138,11 @@ the node also runs against the sibling modules in this checkout. It
 builds with `-trimpath`, shuffles the test order and prints the seed for
 each package. To repeat a failure, run
 `OBTC_TEST_SHUFFLE=<seed> make check-go-workspace` using the seed from
-the failing package.
+the failing package. The independent `make check-local-rpctest` step
+uses the same workspace setup for the tagged integration tests and their
+node subprocesses. Both commands remove their temporary workspace on exit.
 
-For native, coverage, race, recovery and workspace jobs, `--compact`
+For native, coverage, race, recovery and default workspace runs, `--compact`
 keeps package progress and shuffle seeds visible while buffering the full
 Go output. A failure, skip or incomplete report replays the output for
 diagnosis. This keeps slow console writes out of timed shutdown tests.
@@ -196,10 +199,17 @@ they build. The harness verifies the node's build information. An
 unexpected node exit or a forced stop after the shutdown timeout fails
 the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
 separate regtest nodes. It checks each reply, exit status, UTXO
-checkpoint and expiry index tip before any restart. The two RPC runs use
+checkpoint and expiry index tip before any restart. All three RPC runs use
 the same list of mandatory scenarios in the Makefile. They also check
 that the test wallet follows the active block hash and balance when a
 branch crosses the first REAP, disconnects, and becomes active again.
+
+To isolate an individual RPC scenario, use the subtest name from the log.
+
+```bash
+go test -tags=rpctest -count=1 -run '^TestRpcServer$/^batch_blocks$' ./integration
+go test -tags=rpctest -count=1 -run '^TestHarness$/^wallet_reorg$' ./integration/rpctest
+```
 
 The **Build Matrix** runs the default Go tests in all seven modules on
 Linux, macOS and Windows without coverage or race instrumentation.
