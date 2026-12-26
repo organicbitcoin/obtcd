@@ -471,6 +471,23 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn(name, run.stdout)
                 self.assertIn("  - OBTC smoke", run.stdout)
 
+    def test_syntax_discovers_nested_scripts_without_running_them(self):
+        names = ["new tool/check with spaces.sh", "another/nested/test_example.sh"]
+        sentinel = self.root / "ran-extra-script"
+        for name in names:
+            self.install(self.scripts / name, 'touch ran-extra-script\n')
+        run = self.invoke()
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertFalse(sentinel.exists())
+        for name in names:
+            self.assertIn(f"Checking scripts/{name}", run.stdout)
+            self.install(self.scripts / name, "if then\n")
+        run = self.invoke()
+        self.assertNotEqual(run.returncode, 0)
+        for name in names:
+            self.assertIn(f"Checking scripts/{name}", run.stdout)
+        self.assertIn("  - OBTC smoke", run.stdout)
+
     def test_script_modes_are_not_rewritten(self):
         path = self.scripts / "validation/testnet_smoke.sh"
         path.chmod(0o600)
