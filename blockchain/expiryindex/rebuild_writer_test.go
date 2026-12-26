@@ -4,9 +4,11 @@
 package expiryindex
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -98,5 +100,59 @@ func TestExpiryRebuildWriterStop(t *testing.T) {
 			require.Equal(t, &ExpiryIndexStats{TipHeight: 5, TotalUTXOs: 1, TotalExpiryKeys: 1}, stats)
 			require.NoError(t, retry.CheckReapParent(*source.blocks[5].Hash(), 5))
 		})
+	}
+}
+
+// A reader can finish after a replacement build has already committed. The
+// previous scan must not append to, publish over, or clean up that snapshot.
+func TestExpiryRebuildReplaced(t *testing.T) {
+	for _, path := range []string{"fast", "shadow"} {
+		for _, stage := range []string{"batch", "publish", "cleanup", "empty"} {
+			t.Run(path+"/"+stage, func(t *testing.T) {
+				db, idx := snapshotIndex(t)
+				source := oneRowSnapshot(t)
+				store := &rebuildStepDB{DB: db, at: 3}
+				if stage == "publish" {
+					store.at = 4
+				}
+				if stage == "empty" {
+					source.utxos = nil
+				}
+				if stage == "cleanup" {
+					source.forEachErr = errors.New("snapshot reader failed")
+				}
+				var replacement map[string]map[string]string
+				store.before = func() {
+					_, err := BuildShadowIndexFromUTXO(db, idx.params, func(add func(ShadowUTXO) error) error {
+						return add(ShadowUTXO{OutPoint: makeOutPoint(19, 1), CreateHeight: 3, Amount: 789})
+					}, ShadowBuildOptions{ChainTipHeight: 8, ChainTipHash: &chainhash.Hash{8}})
+					require.NoError(t, err)
+					replacement = readExpiryRecords(t, db)
+				}
+				var err error
+				if path == "fast" {
+					idx.db = store
+					idx.SetChainAccessor(source)
+					err = idx.Init()
+					require.False(t, idx.initialized)
+					require.Empty(t, source.spendJournalRequests)
+				} else {
+					_, err = BuildShadowIndexFromUTXO(store, idx.params, func(add func(ShadowUTXO) error) error {
+						return source.ForEachUTXOWithAmount(func(op wire.OutPoint, h int32, amount int64) error {
+							return add(ShadowUTXO{OutPoint: op, CreateHeight: h, Amount: amount})
+						})
+					}, ShadowBuildOptions{ChainTipHeight: 5, ChainTipHash: source.blocks[5].Hash()})
+				}
+				require.Error(t, err)
+				if stage == "cleanup" {
+					require.ErrorIs(t, err, source.forEachErr)
+				}
+				require.NotNil(t, replacement)
+				require.Equal(t, replacement, readExpiryRecords(t, db))
+				stats, err := idx.AuditStats()
+				require.NoError(t, err)
+				require.Equal(t, &ExpiryIndexStats{TipHeight: 8, TotalUTXOs: 1, TotalExpiryKeys: 1}, stats)
+			})
+		}
 	}
 }

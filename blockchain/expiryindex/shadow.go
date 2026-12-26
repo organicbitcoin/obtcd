@@ -105,30 +105,10 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 
 	mh := NewMuHash()
 	expiryKeys := make(map[uint64]struct{})
-	type batchEntry struct {
-		outpoint  wire.OutPoint
-		expiryKey uint64
-		amount    int64
-	}
-	batch := make([]batchEntry, 0, min(batchSize, DefaultBatchSize))
+	writer := rebuildWriter{db: db, shadow: true}
+	batch := make([]rebuildBatchEntry, 0, min(batchSize, DefaultBatchSize))
 	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		err := db.Update(func(dbTx database.Tx) error {
-			for i := range batch {
-				entry := batch[i]
-				if err := putTxOutMappingWithoutStats(dbTx, &entry.outpoint, entry.expiryKey,
-					entry.amount); err != nil {
-					return err
-				}
-			}
-			return dbPutIndexStats(dbTx, persistedIndexStats{
-				totalUTXOs:      uint64(stats.IndexedUTXOs),
-				totalExpiryKeys: uint64(len(expiryKeys)),
-			})
-		})
-		if err != nil {
+		if err := writer.appendBatch(batch, len(expiryKeys)); err != nil {
 			return err
 		}
 		batch = batch[:0]
@@ -158,7 +138,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		expiryKey := expiryParams.CalculateExpiryKey(utxo.CreateHeight)
 		expiryKeys[expiryKey] = struct{}{}
 		mh.Add(computeEntryData(&utxo.OutPoint, expiryKey))
-		batch = append(batch, batchEntry{
+		batch = append(batch, rebuildBatchEntry{
 			outpoint:  utxo.OutPoint,
 			expiryKey: expiryKey,
 			amount:    utxo.Amount,
@@ -198,7 +178,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 	}
 
 	abort := func(cause error) error {
-		if err := resetShadowIndex(db); err != nil {
+		if err := writer.discard(false); err != nil {
 			return errors.Join(cause, fmt.Errorf("reset incomplete shadow index: %w", err))
 		}
 		return cause
@@ -211,7 +191,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		return nil, abort(err)
 	}
 
-	err := db.Update(func(dbTx database.Tx) error {
+	err := writer.update(func(dbTx database.Tx) error {
 		if err := dbPutAccumulatorState(dbTx, mh); err != nil {
 			return err
 		}

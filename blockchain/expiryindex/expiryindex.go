@@ -1590,14 +1590,10 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 
 	snapshot, pinned := idx.chain.(snapshotChainAccessor)
 
+	writer := rebuildWriter{db: idx.db, interrupt: idx.interrupt}
 	resetToEmpty := func(logPrefix string, cause error) error {
 		log.Warnf("%s: %v", logPrefix, cause)
-		var clearErr error
-		if errors.Is(cause, ErrRebuildInterrupted) {
-			clearErr = idx.db.Update(resetExpiryIndexMetadata)
-		} else {
-			clearErr = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
-		}
+		clearErr := writer.discard(errors.Is(cause, ErrRebuildInterrupted))
 		if clearErr != nil {
 			return fmt.Errorf("%w: %w (original rebuild error: %w)", errRebuildReset, clearErr, cause)
 		}
@@ -1639,46 +1635,11 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// Iterate all UTXOs and add qualifying entries, building the
 	// MuHash accumulator in memory alongside the index.
 	mh := NewMuHash()
-	type rebuildBatchEntry struct {
-		outpoint  wire.OutPoint
-		expiryKey uint64
-		amount    int64
-	}
 	batch := make([]rebuildBatchEntry, 0, DefaultBatchSize)
 	flushBatch := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		if idx.interruptRequested() {
-			return ErrRebuildInterrupted
-		}
-
-		if err := idx.db.Update(func(dbTx database.Tx) error {
-			// The writer may have been busy when shutdown began.
-			for i := range batch {
-				if idx.interruptRequested() {
-					return ErrRebuildInterrupted
-				}
-				entry := batch[i]
-				if err := putTxOutMappingWithoutStats(dbTx, &entry.outpoint, entry.expiryKey,
-					entry.amount); err != nil {
-					return fmt.Errorf("failed to add UTXO %v: %w", entry.outpoint, err)
-				}
-			}
-			if err := dbPutIndexStats(dbTx, persistedIndexStats{
-				totalUTXOs:      uint64(processed),
-				totalExpiryKeys: uint64(len(expiryKeys)),
-			}); err != nil {
-				return err
-			}
-			if idx.interruptRequested() {
-				return ErrRebuildInterrupted
-			}
-			return nil
-		}); err != nil {
+		if err := writer.appendBatch(batch, len(expiryKeys)); err != nil {
 			return err
 		}
-
 		batch = batch[:0]
 		return nil
 	}
@@ -1771,10 +1732,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		}
 	}
 	// Mark index as complete and store the accumulator.
-	err = idx.db.Update(func(dbTx database.Tx) error {
-		if idx.interruptRequested() {
-			return ErrRebuildInterrupted
-		}
+	err = writer.update(func(dbTx database.Tx) error {
 		// A node index shares its DB with the UTXO source. Check
 		// again in this write transaction to cover the time between
 		// reading the tip and publishing the accumulator.
@@ -1796,11 +1754,6 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 			if err := dbPutBIP30Stage(dbTx, chainTipHeight); err != nil {
 				return err
 			}
-		}
-		// A stop during checkpoint verification or the final metadata
-		// writes must not publish the in-progress snapshot.
-		if idx.interruptRequested() {
-			return ErrRebuildInterrupted
 		}
 		return nil
 	})
