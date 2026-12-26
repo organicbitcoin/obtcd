@@ -118,6 +118,8 @@ class RunnerTests(unittest.TestCase):
         workflow_text = workflow.read_text(encoding="utf-8")
         for scenario in ("TestFullBlocks/reorg-1088",
                          "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000",
+                         "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages",
+                         "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order",
                          "TestNodeRefundHistoryRestart/rounds-70"):
             self.assertIn("--require " + scenario, calls)
             self.assertIn("--require " + scenario, workflow_text)

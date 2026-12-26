@@ -185,6 +185,8 @@ job_recovery() {
         python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
             --require TestNodeRefundHistoryRestart --require TestFullBlocks/reorg-1088 \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
+            --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
+            --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
             --require TestNodeRefundHistoryRestart/rounds-70 || return 1
 }
 

@@ -231,7 +231,9 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=1 python3 scripts/ci_coverage.py
 ```
 
 Run `make check-chain-recovery` separately to exercise the 1,088-block
-competing branch and an expiry bucket with 100,000 outputs. It also
+competing branch and an expiry bucket with 100,000 outputs. The bucket
+check compares every paginated amount and ordered REAP candidate to the
+original transaction, including output indexes above 65,535. It also
 extends the node restart test from three to 70 refund rounds. The node
 mines to height 10,081 on OBTC regtest, detaches 9,937 blocks and restores
 them after a restart. This crosses the point where the regtest subsidy
