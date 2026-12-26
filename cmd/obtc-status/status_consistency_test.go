@@ -24,7 +24,7 @@ func statusFixture(hash string) *fakeRPCCaller {
 			"getchaintips":        []*btcjson.GetChainTipsResult{{Height: 144, Status: "active", Hash: hash}},
 			"getpeerinfo":         []btcjson.GetPeerInfoResult{},
 			"getmempoolinfo":      btcjson.GetMempoolInfoResult{Size: 1},
-			"getexpiryindexstats": btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 123},
+			"getexpiryindexstats": btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 123, TotalExpiryKeys: 24},
 			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: hash},
 			"getreapplan":         btcjson.GetReapPlanResult{Enabled: true, Height: 145},
 		}, errs: make(map[string]error),

@@ -209,3 +209,82 @@ func TestBlockTransactionEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockTransactionDetails(t *testing.T) {
+	block := chainhash.Hash{0xab}.String()
+	tx := rpcTransaction(true)
+	other := tx.Copy()
+	other.TxOut[0].Value++
+	id := tx.TxHash().String()
+	valid := fmt.Sprintf(`{"txid":%q,"hex":%q,"blockhash":%q}`, id, encodeTxHex(t, tx), block)
+	for _, field := range []string{"tx", "rawtx"} {
+		t.Run(field, func(t *testing.T) {
+			for _, bad := range []string{
+				fmt.Sprintf(`{"txid":%q,"hex":%q}`, id, encodeTxHex(t, other)),
+				fmt.Sprintf(`{"txid":%q,"hex":"00"}`, id),
+				fmt.Sprintf(`{"txid":%q,"blockhash":%q}`, id, chainhash.Hash{2}.String()),
+			} {
+				raw := fmt.Sprintf(`{"hash":%q,%q:[%s,%s]}`, block, field, valid, bad)
+				result, err := (FutureGetBlockVerboseTxResult{hash: block, Response: snapshotResult(raw)}).Receive()
+				require.ErrorContains(t, err, "transaction 1")
+				require.Nil(t, result)
+			}
+			raw := fmt.Sprintf(`{"hash":%q,%q:[%s]}`, strings.ToUpper(block), field, valid)
+			result, err := (FutureGetBlockVerboseTxResult{hash: block, Response: snapshotResult(raw)}).Receive()
+			require.NoError(t, err)
+			require.NotNil(t, result)
+		})
+	}
+}
+
+func headerPage(t *testing.T, headers ...wire.BlockHeader) string {
+	t.Helper()
+	page := make([]string, len(headers))
+	for i := range headers {
+		var buf bytes.Buffer
+		require.NoError(t, headers[i].Serialize(&buf))
+		page[i] = hex.EncodeToString(buf.Bytes())
+	}
+	return replyJSON(t, page)
+}
+
+func TestHeaderPageContinuity(t *testing.T) {
+	first := chaincfg.ObtcRegTestParams.GenesisBlock.Header
+	second := wire.BlockHeader{PrevBlock: first.BlockHash()}
+	third := wire.BlockHeader{PrevBlock: second.BlockHash()}
+	page := headerPage(t, first, second, third)
+	headers, err := FutureGetHeadersResult(snapshotResult(page)).Receive()
+	require.NoError(t, err)
+	require.Len(t, headers, 3)
+	require.Equal(t, third.BlockHash(), headers[2].BlockHash())
+	for _, raw := range []string{
+		headerPage(t, first, third),
+		headerPage(t, second, first),
+		headerPage(t, first, second, second),
+	} {
+		got, err := FutureGetHeadersResult(snapshotResult(raw)).Receive()
+		require.ErrorContains(t, err, "entry")
+		require.Nil(t, got)
+	}
+	full := make([]wire.BlockHeader, wire.MaxBlockHeadersPerMsg)
+	full[0] = first
+	for i := 1; i < len(full); i++ {
+		full[i].PrevBlock = full[i-1].BlockHash()
+	}
+	headers, err = FutureGetHeadersResult(snapshotResult(headerPage(t, full...))).Receive()
+	require.NoError(t, err)
+	require.Len(t, headers, len(full))
+	extra := wire.BlockHeader{PrevBlock: full[len(full)-1].BlockHash()}
+	headers, err = FutureGetHeadersResult(snapshotResult(headerPage(t, append(full, extra)...))).Receive()
+	require.ErrorContains(t, err, "limit")
+	require.Nil(t, headers)
+}
+
+func TestMempoolSnapshotOrderAndMultiplicity(t *testing.T) {
+	a, b := chainhash.Hash{0xab}, chainhash.Hash{1}
+	ids := []string{a.String(), b.String(), strings.ToUpper(a.String())}
+	client := scriptedRPC(t, rpcStep{"getrawmempool", "[false]", replyJSON(t, ids)})
+	got, err := client.GetRawMempool()
+	require.NoError(t, err)
+	require.Equal(t, []*chainhash.Hash{&a, &b, &a}, got)
+}

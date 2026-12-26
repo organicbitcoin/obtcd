@@ -70,6 +70,15 @@ type ExpiryIndexStatsResult struct {
 	NetworkParams *ExpiryParamsResult `json:"network_params,omitempty"`
 }
 
+// ValidCounts reports whether each live output could belong to exactly
+// one expiry height. Multiple outputs can share the same height.
+func (s ExpiryIndexStatsResult) ValidCounts() bool {
+	if s.TotalUTXOs == 0 {
+		return s.TotalExpiryKeys == 0
+	}
+	return s.TotalExpiryKeys > 0 && s.TotalExpiryKeys <= s.TotalUTXOs
+}
+
 // ExpiryParamsResult contains network-specific expiry parameters.
 type ExpiryParamsResult struct {
 	// WindowBlocks is the expiry window in blocks

@@ -120,7 +120,7 @@ func TestExpiryIndexPublishedLegacyStats(t *testing.T) {
 }
 
 func TestNewerExpirySchemaPreserved(t *testing.T) {
-	for _, op := range []string{"create", "init", "reindex"} {
+	for _, op := range []string{"create", "init", "reindex", "fast clear", "single clear"} {
 		t.Run(op, func(t *testing.T) {
 			db, idx := publishedStatsFixture(t)
 			require.NoError(t, db.Update(func(tx database.Tx) error {
@@ -133,6 +133,10 @@ func TestNewerExpirySchemaPreserved(t *testing.T) {
 				err = db.Update(idx.Create)
 			case "reindex":
 				err = ReindexExpiryIndex(db)
+			case "fast clear":
+				err = clearExpiryIndexBucketsBatched(db, nil)
+			case "single clear":
+				err = db.Update(idx.clearIndexBuckets)
 			case "init":
 				err = idx.Init()
 				require.False(t, idx.initialized)

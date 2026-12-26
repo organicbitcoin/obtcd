@@ -251,7 +251,9 @@ func TestRescanFilterMatchesWithinRequest(t *testing.T) {
 	three.AddTxOut(wire.NewTxOut(3000, []byte{txscript.OP_RETURN}))
 	scan := func(txs ...*wire.MsgTx) []string {
 		block := btcutil.NewBlock(&wire.MsgBlock{Transactions: txs})
-		return rescanBlockFilter(filter, matches, block, params)
+		got, err := rescanBlockFilter(filter, matches, block, params, nil)
+		require.NoError(t, err)
+		return got
 	}
 	require.Equal(t, []string{txHexString(one), txHexString(two)}, scan(one, two))
 	require.Equal(t, []string{txHexString(three)}, scan(three))
@@ -301,4 +303,86 @@ func TestConcurrentFilterUpdates(t *testing.T) {
 	require.ErrorAs(t, err, &rpcErr)
 	require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
 	require.Len(t, points, 4)
+}
+
+func TestRescanFilterSnapshot(t *testing.T) {
+	s, db := newRescanViewRPC(t, 0)
+	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), s.cfg.ChainParams)
+	require.NoError(t, err)
+	var blocks []string
+	var want []btcjson.RescannedBlock
+	for range 2 {
+		tpl, err := s.cfg.Generator.NewBlockTemplate(addr)
+		require.NoError(t, err)
+		processExpiryBlock(t, s, tpl.Block, true)
+		hash := tpl.Block.BlockHash().String()
+		blocks = append(blocks, hash)
+		want = append(want, btcjson.RescannedBlock{
+			Hash: hash, Transactions: []string{txHexString(tpl.Block.Transactions[0])},
+		})
+	}
+	client := &wsClient{server: s, quit: make(chan struct{})}
+	_, err = handleLoadTxFilter(client, btcjson.NewLoadTxFilterCmd(true, nil, nil))
+	require.NoError(t, err)
+
+	// A wallet adds an address while the second block is being read.
+	// Both blocks pay that address. A partial match is never correct.
+	db.after = func() {
+		db.after = func() {
+			_, err := handleLoadTxFilter(client, btcjson.NewLoadTxFilterCmd(false, []string{addr.String()}, nil))
+			require.NoError(t, err)
+		}
+	}
+	cmd := btcjson.NewRescanBlocksCmd(blocks)
+	first, err := handleRescanBlocks(client, cmd)
+	require.NoError(t, err)
+	require.Empty(t, *first.(*[]btcjson.RescannedBlock))
+	require.Empty(t, client.filterData.unspent)
+	second, err := handleRescanBlocks(client, cmd)
+	require.NoError(t, err)
+	require.Equal(t, want, *second.(*[]btcjson.RescannedBlock))
+	require.Len(t, client.filterData.unspent, 2)
+}
+
+func TestRescanFilterCancellation(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), params)
+	require.NoError(t, err)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	filter := newWSClientFilter([]btcutil.Address{addr}, nil)
+	for _, stage := range []string{"before first transaction", "inputs", "outputs", "next transaction"} {
+		t.Run(stage, func(t *testing.T) {
+			first, next := wire.NewMsgTx(1), wire.NewMsgTx(1)
+			for i := range 300 {
+				first.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: uint32(i)}, nil, nil))
+				first.AddTxOut(wire.NewTxOut(1000, script))
+			}
+			next.AddTxOut(wire.NewTxOut(500, script))
+			block := btcutil.NewBlock(&wire.MsgBlock{Transactions: []*wire.MsgTx{first, next}})
+			matches := make(map[wire.OutPoint]struct{})
+			calls := 0
+			stopped := func() bool {
+				calls++
+				switch stage {
+				case "inputs":
+					return calls > 1
+				case "outputs":
+					return len(matches) > 0
+				case "next transaction":
+					return len(matches) == len(first.TxOut)
+				default:
+					return true
+				}
+			}
+			got, err := rescanBlockFilter(filter.rescanSnapshot(), matches, block, params, stopped)
+			require.ErrorIs(t, err, ErrClientQuit)
+			require.Nil(t, got)
+			require.Empty(t, filter.unspent)
+			if stage == "outputs" {
+				require.NotEmpty(t, matches)
+				require.Less(t, len(matches), len(first.TxOut))
+			}
+		})
+	}
 }

@@ -333,3 +333,78 @@ func TestNodeMainBlockFileFlushFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, complete, got)
 }
+
+func TestNodeMainUpgradeRetry(t *testing.T) {
+	args := nodeMainArgs(t)
+	p := legacyFixture(t)
+	legacyFile(t, defaultConfigFile, "maxpeers=17\n")
+	src := filepath.Join(p.db, "btcd.db")
+	dst := filepath.Join(p.data, "mainnet", "blocks_sqlite.db")
+	aside := filepath.Join(p.root, "aside")
+	legacyFile(t, src, "original")
+	legacyFile(t, dst, "existing")
+	heap := filepath.Join(p.root, "heap.gz")
+	os.Args = append(args, "--datadir="+p.data, "--configfile="+defaultConfigFile,
+		"--memprofile="+heap, "--dropcfindex")
+	require.ErrorIs(t, btcdMain(nil), os.ErrExist)
+	require.Nil(t, logRotator)
+	checkProfileFile(t, heap)
+	checkLegacyFile(t, src, "original")
+	checkLegacyFile(t, dst, "existing")
+	require.NoDirExists(t, blockDbPath(cfg.DbType))
+
+	// Resume the same command after the operator moves the conflicting
+	// destination. The new heap profile must replace the prior stream.
+	require.NoError(t, os.Rename(dst, aside))
+	require.NoError(t, os.WriteFile(heap, make([]byte, 1<<20), 0600))
+	require.NoError(t, btcdMain(nil))
+	require.Nil(t, logRotator)
+	checkProfileFile(t, heap)
+	require.Equal(t, 17, cfg.MaxPeers)
+	require.NoFileExists(t, src)
+	checkLegacyFile(t, aside, "existing")
+	checkLegacyFile(t, dst, "original")
+	require.DirExists(t, blockDbPath(cfg.DbType))
+}
+
+func TestNodeMainDropPreflight(t *testing.T) {
+	for _, target := range []string{"address", "transaction", "filter"} {
+		t.Run(target, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			startup := append(args, "--txindex", "--addrindex", "--expiryindex")
+			want := runMaintenanceNode(t, startup)
+			command := append(args, "--droptxindex", "--dropcfindex")
+			changeMarker := func(repair bool) {
+				t.Helper()
+				db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), blockDbNetwork())
+				require.NoError(t, err)
+				defer func() { require.NoError(t, db.Close()) }()
+				keys := map[string][]byte{
+					"address":     indexers.NewAddrIndex(db, activeNetParams.Params).Key(),
+					"transaction": indexers.NewTxIndex(db).Key(),
+					"filter":      indexers.NewCfIndex(db, activeNetParams.Params).Key(),
+				}
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					require.Equal(t, indexers.IndexState{TxIndex: true, AddrIndex: true, CfIndex: true},
+						indexers.InitializedIndexes(tx))
+					tips := tx.Metadata().Bucket([]byte("idxtips"))
+					marker := append([]byte{'d'}, keys[target]...)
+					if repair {
+						require.Equal(t, []byte("incomplete"), tips.Get(marker))
+						return tips.Delete(marker)
+					}
+					return tips.Put(marker, []byte("incomplete"))
+				}))
+			}
+			changeMarker(false)
+			os.Args = command
+			var damaged database.Error
+			require.ErrorAs(t, btcdMain(nil), &damaged)
+			require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+			require.Nil(t, logRotator)
+			changeMarker(true)
+			require.NoError(t, btcdMain(nil))
+			require.Equal(t, want, runMaintenanceNode(t, startup))
+		})
+	}
+}

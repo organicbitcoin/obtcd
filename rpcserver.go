@@ -4144,8 +4144,28 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 		}
 	}
 
-	// Get current chain tip
-	best := s.cfg.Chain.BestSnapshot()
+	// The default range and every blocks-to-expiry value depend on the
+	// same snapshot as the scanned amounts. Recompute the entire page
+	// if the chain changes while opening or reading the index.
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		best := s.cfg.Chain.BestSnapshot()
+		page, err := listExpiringAtTip(s, c, best, closeChan)
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			return page, err
+		}
+	}
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+		"chain tip changed, retry the expiry scan")
+}
+
+func listExpiringAtTip(s *rpcServer, c *btcjson.ListExpiringCmd, best *blockchain.BestState,
+	closeChan <-chan struct{}) (interface{}, error) {
 	currentHeight := best.Height
 
 	// Set default values for parameters
@@ -4232,10 +4252,9 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
-	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringUTXOsWithAmounts(
-		fromKey, toKey, maxResults, startAfter, best.Hash)
-	// The read transaction cannot be interrupted. Skip formatting the
-	// page if the caller left while the index was being read.
+	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringAtTip(
+		fromKey, toKey, maxResults, startAfter, best, func() bool { return s.requestInterrupted(closeChan) })
+	// Recheck after the transaction, including empty pages.
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
@@ -4355,6 +4374,10 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 		TipHeight:       stats.TipHeight,
 		TotalUTXOs:      stats.TotalUTXOs,
 		TotalExpiryKeys: stats.TotalExpiryKeys,
+	}
+	if !result.ValidCounts() {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+			"Inconsistent expiry index output and expiry height counts")
 	}
 
 	// Add network parameters if available

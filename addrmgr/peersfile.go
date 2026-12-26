@@ -168,7 +168,27 @@ func readPeerSnapshot(r io.ReadCloser) (*serializedAddrManager, error) {
 func (a *AddrManager) deserializePeers(filePath string) error {
 	info, err := os.Lstat(filePath)
 	if os.IsNotExist(err) {
-		return nil
+		// Windows can report a missing file even when an ancestor
+		// is a regular file. Only accept an absent snapshot below a
+		// directory, allowing as-yet uncreated subdirectories.
+		dir := filepath.Dir(filePath)
+		for {
+			parent, err := os.Lstat(dir)
+			if os.IsNotExist(err) && filepath.Dir(dir) != dir {
+				dir = filepath.Dir(dir)
+				continue
+			}
+			if err == nil && parent.Mode()&os.ModeSymlink != 0 {
+				parent, err = os.Stat(dir)
+			}
+			if err != nil {
+				return err
+			}
+			if !parent.IsDir() {
+				return fmt.Errorf("expected a peer directory at %q", dir)
+			}
+			return nil
+		}
 	}
 	if err != nil {
 		return err

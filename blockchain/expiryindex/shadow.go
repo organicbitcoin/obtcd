@@ -253,5 +253,5 @@ func resetShadowIndex(db database.DB) error {
 	}); err != nil {
 		return err
 	}
-	return clearExpiryDataBatches(db, nil, defaultClearBatchSize)
+	return clearExpiryDataBatches(db, nil, defaultClearBatchSize, true)
 }

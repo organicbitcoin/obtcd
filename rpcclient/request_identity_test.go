@@ -13,6 +13,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -147,4 +148,41 @@ func TestBatchTransactionIdentity(t *testing.T) {
 	bad, err := second.Receive()
 	require.Error(t, err)
 	require.Nil(t, bad)
+}
+
+func TestHeaderStopIdentity(t *testing.T) {
+	first := chaincfg.ObtcRegTestParams.GenesisBlock.Header
+	second := wire.BlockHeader{PrevBlock: first.BlockHash()}
+	third := wire.BlockHeader{PrevBlock: second.BlockHash()}
+	stop := second.BlockHash()
+	one := fmt.Sprintf("[[],%q]", stop.String())
+	rangeParams := fmt.Sprintf("[[%q],%q]", first.BlockHash().String(), stop.String())
+	client := scriptedRPC(t,
+		rpcStep{"getheaders", one, "[]"},
+		rpcStep{"getheaders", one, headerPage(t, second)},
+		rpcStep{"getheaders", one, headerPage(t, first)},
+		rpcStep{"getheaders", one, headerPage(t, first, second)},
+		rpcStep{"getheaders", rangeParams, headerPage(t, second, third)},
+		rpcStep{"getheaders", rangeParams, headerPage(t, second)},
+		rpcStep{"getheaders", fmt.Sprintf("[[%q],%q]", stop.String(), stop.String()), headerPage(t, third)},
+	)
+	unknown, err := client.GetHeaders(nil, &stop)
+	require.NoError(t, err)
+	require.Empty(t, unknown)
+	known, err := client.GetHeaders(nil, &stop)
+	require.NoError(t, err)
+	require.Len(t, known, 1)
+	require.Equal(t, stop, known[0].BlockHash())
+	locators := []chainhash.Hash{first.BlockHash()}
+	for _, loc := range [][]chainhash.Hash{nil, nil, locators} {
+		got, err := client.GetHeaders(loc, &stop)
+		require.ErrorContains(t, err, "stop header")
+		require.Nil(t, got)
+	}
+	for _, loc := range [][]chainhash.Hash{locators, {stop}} {
+		got, err := client.GetHeaders(loc, &stop)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, loc[0], got[0].PrevBlock)
+	}
 }

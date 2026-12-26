@@ -108,7 +108,7 @@ func setupSafetyIndex(t *testing.T) (database.DB, *ExpiryIndex, func()) {
 	return db, idx, teardown
 }
 
-func seedSafetyTip(t *testing.T, db database.DB, idx *ExpiryIndex, height int32,
+func seedSafetyTip(t testing.TB, db database.DB, idx *ExpiryIndex, height int32,
 	hash chainhash.Hash) {
 
 	t.Helper()

@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -40,17 +42,14 @@ func receiveHash(future chan *Response) (*chainhash.Hash, error) {
 	return decodeChainHash(value)
 }
 
-func receiveHashes(future chan *Response, method string) ([]*chainhash.Hash, error) {
-	ids, err := receiveJSON[[]string](future)
-	if err != nil {
-		return nil, err
-	}
+func decodeHashes(ids []string, method string) ([]*chainhash.Hash, error) {
 	hashes := make([]*chainhash.Hash, len(ids))
 	for i, id := range ids {
-		hashes[i], err = decodeChainHash(id)
+		hash, err := decodeChainHash(id)
 		if err != nil {
 			return nil, fmt.Errorf("%s entry %d: %w", method, i, err)
 		}
+		hashes[i] = hash
 	}
 	return hashes, nil
 }
@@ -178,7 +177,7 @@ func checkBlockResultHash(value, requested string) error {
 	if err != nil {
 		return err
 	}
-	if requested != "" && hash.String() != requested {
+	if requested != "" && !strings.EqualFold(hash.String(), requested) {
 		return fmt.Errorf("received a different block than %s", requested)
 	}
 	return nil
@@ -307,8 +306,11 @@ func (r FutureGetBlockVerboseTxResult) Receive() (*btcjson.GetBlockVerboseTxResu
 	}
 	for _, entries := range [][]btcjson.TxRawResult{blockResult.Tx, blockResult.RawTx} {
 		for i := range entries {
-			if _, err := decodeChainHash(entries[i].Txid); err != nil {
+			if err := checkTxDetails(&entries[i], ""); err != nil {
 				return nil, fmt.Errorf("getblock transaction %d: %w", i, err)
+			}
+			if parent := entries[i].BlockHash; parent != "" && !strings.EqualFold(parent, blockResult.Hash) {
+				return nil, fmt.Errorf("getblock transaction %d belongs to another block", i)
 			}
 		}
 	}
@@ -393,12 +395,23 @@ type FutureGetChainTxStatsResult chan *Response
 
 // Receive waits for the Response promised by the future and returns transaction statistics
 func (r FutureGetChainTxStatsResult) Receive() (*btcjson.GetChainTxStatsResult, error) {
-	stats, err := receiveJSON[*btcjson.GetChainTxStatsResult](r, "time", "txcount", "window_block_count")
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
+	stats, err := decodeJSON[*btcjson.GetChainTxStatsResult](reply.result, "time", "txcount", "window_block_count")
+	if err != nil {
+		return nil, err
+	}
+	if stats.TxCount < 0 || stats.WindowBlockCount < 0 || stats.WindowFinalBlockHeight < 0 ||
+		stats.WindowTxCount < 0 || int64(stats.WindowTxCount) > stats.TxCount {
+		return nil, errors.New("inconsistent chain transaction statistics")
+	}
+	if want := reply.requestedCount; want != nil && int64(stats.WindowBlockCount) != *want {
+		return nil, fmt.Errorf("received statistics for a %d-block window, requested %d", stats.WindowBlockCount, *want)
+	}
 	if stats.WindowFinalBlockHash != "" {
-		if _, err := decodeChainHash(stats.WindowFinalBlockHash); err != nil {
+		if err := checkBlockResultHash(stats.WindowFinalBlockHash, reply.requestedHash); err != nil {
 			return nil, err
 		}
 	}
@@ -724,17 +737,38 @@ type FutureGetChainTipsResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // data structure of all the chain tips the node is aware of.
 func (r FutureGetChainTipsResult) Receive() ([]*btcjson.GetChainTipsResult, error) {
-	tips, err := receiveItems[btcjson.GetChainTipsResult](r)
+	rows, err := receiveJSON[[]json.RawMessage](r)
 	if err != nil {
 		return nil, err
 	}
-	for i, tip := range tips {
-		if _, err := decodeChainHash(tip.Hash); err != nil {
+	tips := make([]*btcjson.GetChainTipsResult, len(rows))
+	seen := make(map[chainhash.Hash]struct{}, len(rows))
+	active := 0
+	for i, row := range rows {
+		tip, err := decodeJSON[*btcjson.GetChainTipsResult](row, "height", "branchlen")
+		if err != nil {
 			return nil, fmt.Errorf("chain tip %d: %w", i, err)
 		}
-		if tip.Height < 0 || tip.BranchLen < 0 || tip.Status == "" {
+		hash, err := decodeChainHash(tip.Hash)
+		if err != nil {
+			return nil, fmt.Errorf("chain tip %d: %w", i, err)
+		}
+		if _, ok := seen[*hash]; ok {
+			return nil, fmt.Errorf("duplicate chain tip %d", i)
+		}
+		seen[*hash] = struct{}{}
+		// Branch length measures the distance back to the active chain.
+		if tip.BranchLen < 0 || tip.BranchLen > tip.Height || tip.Status == "" ||
+			(tip.Status == "active") != (tip.BranchLen == 0) {
 			return nil, fmt.Errorf("invalid chain tip %d", i)
 		}
+		if tip.Status == "active" {
+			active++
+		}
+		tips[i] = tip
+	}
+	if active != 1 {
+		return nil, fmt.Errorf("getchaintips returned %d active tips", active)
 	}
 	return tips, nil
 }
@@ -841,7 +875,11 @@ type FutureGetRawMempoolResult chan *Response
 // Receive waits for the Response promised by the future and returns the hashes
 // of all transactions in the memory pool.
 func (r FutureGetRawMempoolResult) Receive() ([]*chainhash.Hash, error) {
-	return receiveHashes(r, "getrawmempool")
+	ids, err := receiveJSON[[]string](r)
+	if err != nil {
+		return nil, err
+	}
+	return decodeHashes(ids, "getrawmempool")
 }
 
 // GetRawMempoolAsync returns an instance of a type that can be used to get the
@@ -1137,15 +1175,30 @@ type FutureRescanBlocksResult chan *Response
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
 func (r FutureRescanBlocksResult) Receive() ([]btcjson.RescannedBlock, error) {
-	blocks, err := receiveJSON[[]btcjson.RescannedBlock](r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
+	blocks, err := decodeJSON[[]btcjson.RescannedBlock](reply.result)
+	if err != nil {
+		return nil, err
+	}
+	remaining := reply.selection
 	for i, block := range blocks {
 		if _, err := decodeChainHash(block.Hash); err != nil {
 			return nil, fmt.Errorf("rescanblocks entry %d: %w", i, err)
 		}
-		// A block without matches is omitted by the node.
+		// The node omits blocks without matches, so results must form
+		// an ordered subsequence of the original request.
+		if reply.selection != nil {
+			for len(remaining) > 0 && !strings.EqualFold(remaining[0], block.Hash) {
+				remaining = remaining[1:]
+			}
+			if len(remaining) == 0 {
+				return nil, fmt.Errorf("rescanblocks entry %d is outside the remaining scan range", i)
+			}
+			remaining = remaining[1:]
+		}
 		if len(block.Transactions) == 0 {
 			return nil, fmt.Errorf("rescanblocks entry %d has no transactions", i)
 		}
@@ -1306,13 +1359,24 @@ type FutureGetBlockStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns statistics
 // of a block at a certain height.
 func (r FutureGetBlockStatsResult) Receive() (*btcjson.GetBlockStatsResult, error) {
-	// A stats selection can omit every field, including blockhash.
-	result, err := receiveJSON[*btcjson.GetBlockStatsResult](r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
-	if result.Hash != "" {
-		if _, err := decodeChainHash(result.Hash); err != nil {
+	// A selection can omit the block hash. Missing requested fields,
+	// however, must not look like legitimate zero statistics.
+	result, err := decodeJSON[*btcjson.GetBlockStatsResult](reply.result, reply.selection...)
+	if err != nil {
+		return nil, err
+	}
+	if result.Height < 0 {
+		return nil, fmt.Errorf("invalid block statistics height %d", result.Height)
+	}
+	if h := reply.requestedHeight; h != nil && slices.Contains(reply.selection, "height") && result.Height != *h {
+		return nil, fmt.Errorf("received statistics for height %d, requested %d", result.Height, *h)
+	}
+	if result.Hash != "" || slices.Contains(reply.selection, "blockhash") {
+		if err := checkBlockResultHash(result.Hash, reply.requestedHash); err != nil {
 			return nil, err
 		}
 	}

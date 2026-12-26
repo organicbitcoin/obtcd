@@ -112,6 +112,9 @@ func TestExpiryIndexAvailabilityAndJSON(t *testing.T) {
 		{"initializing", btcjson.ExpiryIndexStatsResult{TipHeight: -1}, true, false, -1},
 		{"missing height", map[string]any{"total_utxos": 0, "total_expiry_keys": 0}, false, false, 0},
 		{"negative keys", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalExpiryKeys: -1}, false, false, 0},
+		{"outputs without keys", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 2}, false, false, 0},
+		{"keys without outputs", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalExpiryKeys: 1}, false, false, 0},
+		{"more keys than outputs", btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 1, TotalExpiryKeys: 2}, false, false, 0},
 		{"available", btcjson.ExpiryIndexStatsResult{TipHeight: 144}, true, false, 144},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

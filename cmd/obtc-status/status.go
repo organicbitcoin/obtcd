@@ -458,7 +458,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	} else if stats.Disabled {
 		snapshot.ExpiryIndex.Available = true
 		snapshot.ExpiryIndex.Disabled = true
-	} else if stats.TipHeight < -1 || stats.TotalUTXOs < 0 || stats.TotalExpiryKeys < 0 {
+	} else if stats.TipHeight < -1 || !stats.ValidCounts() {
 		snapshot.ExpiryIndex.Error = "missing or invalid expiry index counters"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
 	} else {

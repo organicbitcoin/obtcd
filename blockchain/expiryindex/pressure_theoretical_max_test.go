@@ -148,6 +148,44 @@ func testSingleExpiryKeyPressure(t *testing.T, theoreticalMaxOutputs, scanPageSi
 		}
 	}
 
+	t.Run("amount_pages", func(t *testing.T) {
+		var cursor *wire.OutPoint
+		for offset := 0; offset < len(rows); {
+			page, more, err := idx.ScanExpiringUTXOsWithAmounts(
+				expiryKey, expiryKey, scanPageSize, cursor, *block.Hash())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := min(scanPageSize, len(rows)-offset)
+			if len(page) != want || more != (offset+want < len(rows)) {
+				t.Fatalf("page %d: got %d rows, more=%t, want %d", offset, len(page), more, want)
+			}
+			for i, row := range page {
+				if row.ExpiringUTXO != *rows[offset+i] || row.Amount != 1 {
+					t.Fatalf("amount row %d: %+v", offset+i, row)
+				}
+			}
+			offset += len(page)
+			cursor = &page[len(page)-1].OutPoint
+		}
+	})
+	t.Run("candidate_order", func(t *testing.T) {
+		// With the same height, amount and transaction, numeric output
+		// index decides the order across all byte boundaries.
+		candidates, err := idx.ReapPrefixCandidates(int32(expiryKey), len(rows)+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(candidates) != len(rows) {
+			t.Fatalf("got %d candidates, want %d", len(candidates), len(rows))
+		}
+		for i, candidate := range candidates {
+			if candidate.OutPoint != rows[i].OutPoint || candidate.Amount != 1 || candidate.ExpiryKey != expiryKey {
+				t.Fatalf("candidate %d: %+v", i, candidate)
+			}
+		}
+	})
+
 	disconnectStart := time.Now()
 	if err := db.Update(func(dbTx database.Tx) error {
 		return idx.DisconnectBlock(dbTx, block, nil)

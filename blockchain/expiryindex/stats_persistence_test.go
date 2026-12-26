@@ -5,6 +5,7 @@
 package expiryindex
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -12,9 +13,10 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
-func newStatsTestIndex(t *testing.T) (database.DB, *ExpiryIndex, func()) {
+func newStatsTestIndex(t testing.TB) (database.DB, *ExpiryIndex, func()) {
 	t.Helper()
 	db, teardown, err := createCoreTestDB()
 	if err != nil {
@@ -309,5 +311,170 @@ func TestCreatePreservesExistingPersistedStats(t *testing.T) {
 	}
 	if stats.TotalUTXOs != 1 || stats.TotalExpiryKeys != 1 {
 		t.Fatalf("repeat create reset stats: %+v", stats)
+	}
+}
+
+func TestExpiryCounterUpdateBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		outputs, keys uint64
+	}{
+		{"outputs without keys", 1, 0},
+		{"overflow", math.MaxUint64, math.MaxUint64},
+		{"last key with remaining outputs", 2, 1},
+		{"missing pair", 0, 0},
+		{"zero count", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			op, next := makeOutPoint(1, 0), makeOutPoint(2, 0)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &op, 100, 10); err != nil {
+					return err
+				}
+				if tc.name == "missing pair" {
+					return removePersistedStats(tx)
+				}
+				if err := dbPutIndexMeta(tx, keyStatsTotalUTXOs, encodeStatsCounter(tc.outputs)); err != nil {
+					return err
+				}
+				return dbPutIndexMeta(tx, keyStatsTotalExpiryKeys, encodeStatsCounter(tc.keys))
+			}))
+			before := readExpiryRecords(t, db)
+			apply := func(tx database.Tx) error {
+				switch tc.name {
+				case "overflow", "outputs without keys":
+					return putTxOutMapping(tx, &next, 101, 20)
+				default:
+					return idx.disconnectTxOut(tx, &op)
+				}
+			}
+			require.Error(t, db.Update(apply))
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 1, totalExpiryKeys: 1})
+			}))
+			require.NoError(t, db.Update(apply))
+			_, err := idx.AuditStats()
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestExpiryZeroTransition(t *testing.T) {
+	for _, name := range []string{"before insert", "after removal"} {
+		t.Run(name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			a, b, c := makeOutPoint(1, 0), makeOutPoint(2, 0), makeOutPoint(3, 0)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &a, 100, 10); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &b, 101, 20); err != nil {
+					return err
+				}
+				if name == "before insert" {
+					return dbPutIndexStats(tx, persistedIndexStats{})
+				}
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 1, totalExpiryKeys: 1})
+			}))
+			before := readExpiryRecords(t, db)
+			err := db.Update(func(tx database.Tx) error {
+				if name == "before insert" {
+					return putTxOutMapping(tx, &c, 102, 30)
+				}
+				return idx.disconnectTxOut(tx, &a)
+			})
+			require.ErrorContains(t, err, "zero outputs")
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: 2}); err != nil {
+					return err
+				}
+				if err := idx.disconnectTxOut(tx, &a); err != nil {
+					return err
+				}
+				if err := idx.disconnectTxOut(tx, &b); err != nil {
+					return err
+				}
+				return putTxOutMapping(tx, &c, 102, 30)
+			}))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 1, stats.TotalUTXOs)
+		})
+	}
+}
+
+func TestExpiryReplacementUndercount(t *testing.T) {
+	for _, replacement := range []uint64{100, 101} {
+		db, idx, done := newStatsTestIndex(t)
+		defer done()
+		a, b := makeOutPoint(1, 0), makeOutPoint(2, 0)
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			if err := putTxOutMapping(tx, &a, 100, 10); err != nil {
+				return err
+			}
+			if err := putTxOutMapping(tx, &b, 100, 20); err != nil {
+				return err
+			}
+			return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 1, totalExpiryKeys: 1})
+		}))
+		before := readExpiryRecords(t, db)
+		replace := func(tx database.Tx) error {
+			return putTxOutMapping(tx, &a, replacement, 30)
+		}
+		var damaged database.Error
+		require.ErrorAs(t, db.Update(replace), &damaged)
+		require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+		require.Equal(t, before, readExpiryRecords(t, db))
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: 1})
+		}))
+		require.NoError(t, db.Update(replace))
+		stats, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, 2, stats.TotalUTXOs)
+		require.Equal(t, int(replacement-100)+1, stats.TotalExpiryKeys)
+	}
+}
+
+func TestExpiryReplacementKeyCount(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		second, storedKeys, actualKeys uint64
+	}{
+		{"missing height", 101, 1, 2},
+		{"extra height", 100, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			a, b := makeOutPoint(1, 0), makeOutPoint(2, 0)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &a, 100, 10); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &b, tc.second, 20); err != nil {
+					return err
+				}
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: tc.storedKeys})
+			}))
+			before := readExpiryRecords(t, db)
+			replace := func(tx database.Tx) error { return putTxOutMapping(tx, &a, 100, 11) }
+			var damaged database.Error
+			require.ErrorAs(t, db.Update(replace), &damaged)
+			require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: tc.actualKeys})
+			}))
+			require.NoError(t, db.Update(replace))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.EqualValues(t, tc.actualKeys, stats.TotalExpiryKeys)
+		})
 	}
 }

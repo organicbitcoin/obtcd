@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
@@ -274,4 +275,34 @@ func TestBlockTemplateNullDependsOnSentMode(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, result)
 	}
+}
+
+func TestGeneratedBlockCount(t *testing.T) {
+	addr := rpcAddress(t)
+	id := chainhash.Hash{0xab}.String()
+	one := replyJSON(t, []string{id})
+	duplicate := replyJSON(t, []string{id, strings.ToUpper(id)})
+	two := replyJSON(t, []string{id, chainhash.Hash{1}.String()})
+	c := scriptedRPC(t,
+		rpcStep{"generate", "[2]", one},
+		rpcStep{"generate", "[1]", two},
+		rpcStep{"generate", "[2]", duplicate},
+		rpcStep{"generatetoaddress", fmt.Sprintf("[2,%q]", addr.EncodeAddress()), one},
+		rpcStep{"generatetoaddress", fmt.Sprintf("[1,%q]", addr.EncodeAddress()), two},
+		rpcStep{"generatetoaddress", fmt.Sprintf("[2,%q]", addr.EncodeAddress()), duplicate},
+	)
+	for _, n := range []uint32{2, 1, 2} {
+		blocks, err := c.Generate(n)
+		require.Error(t, err)
+		require.Nil(t, blocks)
+	}
+	partial, err := c.GenerateToAddress(2, addr, nil)
+	require.NoError(t, err)
+	require.Len(t, partial, 1)
+	extra, err := c.GenerateToAddress(1, addr, nil)
+	require.Error(t, err)
+	require.Nil(t, extra)
+	repeated, err := c.GenerateToAddress(2, addr, nil)
+	require.ErrorContains(t, err, "duplicate")
+	require.Nil(t, repeated)
 }

@@ -6,6 +6,7 @@
 
 import os
 from pathlib import Path
+from unittest.mock import patch
 import shutil
 import subprocess
 import tempfile
@@ -25,10 +26,13 @@ class CoverageProfiles(unittest.TestCase):
             for package, base in (("app", root), ("appcmd", root / "cmd")):
                 base.mkdir(exist_ok=True)
                 (base / "go.mod").write_text(f"module {package}\n\ngo 1.24.0\n")
-                (base / "a.go").write_text(f"package {package}\n")
+                (base / "a.go").write_text(
+                    f"package {package}\nfunc A() int {{ return 1 }}\n"
+                    "func Pair(x int) int { x++; x++; return x }\n"
+                )
                 (base / "coverage.txt").write_text(
-                    f"mode: atomic\n{package}/a.go:1.1,2.2 3 0\n"
-                    f"{package}/a.go:1.1,2.2 3 2\n{package}/a.go:3.1,4.2 1 0\n"
+                    f"mode: atomic\n{package}/a.go:3.22,3.44 3 0\n"
+                    f"{package}/a.go:3.22,3.44 3 2\n{package}/a.go:2.14,2.26 1 0\n"
                 )
             text = report(root)
             self.assertIn("| `cmd` | 3 | 4 | 75.00% |", text)
@@ -56,6 +60,31 @@ class CoverageProfiles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing coverage for sample/b.go"):
                 report(root)
 
+    def test_cross_target_profile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "a.go").write_text("package sample\nfunc A() int { return 1 }\n")
+            (root / "a_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestA(t *testing.T) { t.Fatal() }\n'
+            )
+            (root / "coverage.txt").write_text("mode: atomic\nsample/a.go:2.14,2.26 1 1\n")
+            with patch.dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="1"):
+                self.assertIn("100.00%", report(root))
+            self.assertTrue((root / "a_test.go").exists())
+
+    def test_partial_source_and_stale_ranges(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "coverage.txt"
+            row = "mode: atomic\npkg/x.go:2.14,2.26 1 1\n"
+            layout = {"pkg/x.go:2.14,2.26": 1, "pkg/x.go:3.22,3.44": 3}
+            for tail, reason in (("", "missing coverage for pkg/x.go:3.22"),
+                                 ("pkg/x.go:3.22,3.45 3 1", "unexpected source"),
+                                 ("pkg/x.go:3.22,3.44 1 1", "wrong statement count")):
+                with self.subTest(tail=tail), self.assertRaisesRegex(ValueError, reason):
+                    path.write_text(row + tail)
+                    statements(path, layout)
+
     def test_reject_incomplete_or_unrelated_profiles(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "coverage.txt"
@@ -64,14 +93,17 @@ class CoverageProfiles(unittest.TestCase):
                         "pkg/x.go:1.1,2.1 1 1\npkg/x.go:1.1,2.1 2 0"):
                 with self.subTest(row=row), self.assertRaises(ValueError):
                     path.write_text("mode: atomic\n" + row)
-                    statements(path, {"pkg/x.go": "x.go"})
+                    statements(path, {"pkg/x.go:1.1,2.1": 1})
 
 
 class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
                     "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
-                    "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot")
-    tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension")
+                    "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
+                    "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
+                    "TestOBTCListExpiringOrderingAndCursorContract")
+    tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
+                       "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="module checks ")
@@ -101,11 +133,15 @@ if [[ " $* " == *" -list "* ]]; then
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
+    echo '{"Action":"start","Package":"sample"}'
     for name in $TEST_TAGGED_SUBTESTS $TEST_TAGGED_NAMES; do
+        printf '{"Action":"run","Test":"%s","Package":"sample"}\\n' "$name"
         printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$name"
     done
+    echo '{"Action":"pass","Package":"sample"}'
     echo "$CGO_ENABLED $OBTC_RPCTEST_RACE $GOFLAGS $GORACE" >> "$TEST_ROOT/tag-env"
     echo "$*" >> "$TEST_ROOT/tagged"
+    if [[ "$FAIL_AT" == "tagged" ]]; then exit 23; fi
     exit 0
 fi
 echo "$PWD" >> "$TEST_LOG"
@@ -159,6 +195,23 @@ fi
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "tagged").exists())
+
+    def test_tagged_runner_failure_after_passes(self):
+        for target in ("unit-rpctest", "unit-rpctest-race"):
+            with self.subTest(target=target):
+                result, _ = self.invoke(["make", target], "tagged")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_required_tagged_test_removed_from_inventory(self):
+        names = self.tagged_tests
+        for missing in names:
+            if missing == "TestWalletSyncSnapshot":
+                continue  # Its two required subtests are checked separately.
+            with self.subTest(missing=missing):
+                self.tagged_tests = tuple(name for name in names if name != missing)
+                result, _ = self.invoke(["make", "unit-rpctest"])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Missing required tests " + missing, result.stdout)
 
     def test_tagged_snapshot_requires_both_outcomes(self):
         cases = self.tagged_subtests

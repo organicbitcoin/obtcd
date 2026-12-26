@@ -8,9 +8,11 @@ package rpctest
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,7 +59,7 @@ var (
 	// etc.
 	testInstances = make(map[string]*Harness)
 
-	// Used to protest concurrent access to above declared variables.
+	// Protects the registry and shared test executable.
 	harnessStateMtx sync.RWMutex
 
 	// ListenAddressGenerator is a function that is used to generate two
@@ -116,6 +118,7 @@ type Harness struct {
 	testNodeDir string
 	nodeNum     int
 
+	lifecycle sync.Mutex
 	sync.Mutex
 }
 
@@ -132,19 +135,27 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	harnessStateMtx.Lock()
 	defer harnessStateMtx.Unlock()
 
-	// Add a flag for the appropriate network type based on the provided
-	// chain params.
+	if activeNet == nil {
+		return nil, fmt.Errorf("rpctest.New requires network parameters")
+	}
+	// Several nodes may share a flag slice, including spare capacity.
+	// Keep every node's network and mining flags private to that instance.
+	extraArgs = slices.Clone(extraArgs)
 	switch activeNet.Net {
 	case wire.MainNet:
 		// No extra flags since mainnet is the default
 	case wire.TestNet3:
 		extraArgs = append(extraArgs, "--testnet")
+	case wire.TestNet4:
+		extraArgs = append(extraArgs, "--testnet4")
 	case wire.TestNet:
 		extraArgs = append(extraArgs, "--regtest")
 	case wire.SimNet:
 		extraArgs = append(extraArgs, "--simnet")
 	case wire.ObtcMainNet:
 		extraArgs = append(extraArgs, "--obtcmainnet")
+	case wire.ObtcMainNet72h:
+		extraArgs = append(extraArgs, "--obtcmainnet72h")
 	case wire.ObtcTestNet:
 		extraArgs = append(extraArgs, "--obtctestnet")
 	case wire.ObtcRegNet:
@@ -255,6 +266,12 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 	return h, nil
 }
 
+func (h *Harness) registered() bool {
+	harnessStateMtx.RLock()
+	defer harnessStateMtx.RUnlock()
+	return testInstances[h.testNodeDir] == h
+}
+
 // SetUp initializes the rpc test state. Initialization includes: starting up a
 // simnet node, creating a websockets client and connecting to the started
 // node, and finally: optionally generating and submitting a testchain with a
@@ -262,13 +279,11 @@ func New(activeNet *chaincfg.Params, handlers *rpcclient.NotificationHandlers,
 // releases the harness and its temporary directory. Calling TearDown again
 // is safe.
 //
-// NOTE: This method and TearDown should always be called from the same
-// goroutine as they are not concurrent safe.
+// SetUp and TearDown are serialized per harness.
 func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err error) {
-	harnessStateMtx.RLock()
-	active := testInstances[h.testNodeDir] == h
-	harnessStateMtx.RUnlock()
-	if !active {
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	if !h.registered() {
 		return fmt.Errorf("harness already torn down")
 	}
 	if h.node.cmd.Process != nil {
@@ -276,11 +291,24 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 	}
 	defer func() {
 		if err != nil {
-			if cleanupErr := h.TearDown(); cleanupErr != nil {
+			if cleanupErr := h.tearDown(); cleanupErr != nil {
 				err = errors.Join(err, cleanupErr)
 			}
 		}
 	}()
+
+	var numToGenerate uint32
+	if createTestChain && numMatureOutputs != 0 {
+		// Heights are signed even though generate accepts a uint32.
+		maturity := uint32(h.ActiveNet.CoinbaseMaturity)
+		if numMatureOutputs > math.MaxInt32-maturity {
+			return fmt.Errorf("test chain height exceeds %d blocks", math.MaxInt32)
+		}
+		numToGenerate = maturity + numMatureOutputs
+	}
+	if err := h.checkRetrySchedule(); err != nil {
+		return err
+	}
 
 	// Start the btcd node itself.
 	if err := h.node.start(); err != nil {
@@ -307,9 +335,7 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 
 	// Create a test chain with the desired number of mature coinbase
 	// outputs.
-	if createTestChain && numMatureOutputs != 0 {
-		coinbaseMaturity := uint32(h.ActiveNet.CoinbaseMaturity)
-		numToGenerate := coinbaseMaturity + numMatureOutputs
+	if numToGenerate != 0 {
 		_, err := h.Client.Generate(numToGenerate)
 		if err != nil {
 			return err
@@ -322,9 +348,10 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 // tearDown stops the running rpc test instance.  All created processes are
 // killed, and temporary directories removed.
 //
-// This function MUST be called with the harness state mutex held (for writes).
+// The caller holds h.lifecycle. Never hold the registry lock while
+// waiting for a client callback, wallet update, or child process to finish.
 func (h *Harness) tearDown() error {
-	if testInstances[h.testNodeDir] != h {
+	if !h.registered() {
 		return nil
 	}
 	if h.Client != nil {
@@ -348,6 +375,8 @@ func (h *Harness) tearDown() error {
 		return errors.Join(stopErr, err)
 	}
 
+	harnessStateMtx.Lock()
+	defer harnessStateMtx.Unlock()
 	delete(testInstances, h.testNodeDir)
 	return errors.Join(stopErr, removeUnusedExecutable())
 }
@@ -355,20 +384,32 @@ func (h *Harness) tearDown() error {
 // TearDown stops the running rpc test instance. All created processes are
 // killed, and temporary directories removed.
 //
-// NOTE: This method and SetUp should always be called from the same goroutine
-// as they are not concurrent safe.
+// Concurrent callers wait for an in-progress setup or teardown to finish.
 func (h *Harness) TearDown() error {
-	harnessStateMtx.Lock()
-	defer harnessStateMtx.Unlock()
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
 
 	return h.tearDown()
+}
+
+// checkRetrySchedule ensures that every delay in the linear backoff
+// fits in a duration before starting a child or making the first dial.
+func (h *Harness) checkRetrySchedule() error {
+	if h.MaxConnRetries <= 0 {
+		return fmt.Errorf("MaxConnRetries must be positive")
+	}
+	if h.ConnectionRetryTimeout < 0 || (h.MaxConnRetries > 1 &&
+		h.ConnectionRetryTimeout > math.MaxInt64/time.Duration(h.MaxConnRetries-1)) {
+		return fmt.Errorf("invalid ConnectionRetryTimeout for %d attempts", h.MaxConnRetries)
+	}
+	return nil
 }
 
 // connectRPCClient retries the WebSocket dial while the node starts. The
 // HTTP client is lazy, so constructing it cannot tell us the node is ready.
 func (h *Harness) connectRPCClient() error {
-	if h.MaxConnRetries <= 0 {
-		return fmt.Errorf("MaxConnRetries must be positive")
+	if err := h.checkRetrySchedule(); err != nil {
+		return err
 	}
 	var client, batchClient *rpcclient.Client
 	var err error

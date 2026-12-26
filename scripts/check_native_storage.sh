@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the default Go build on each native host. Windows uses a package
-# list because the Unix operator fixtures require shell file descriptors.
+# Windows runs the entire root module with Git Bash. Linux and macOS
+# include nested modules with POSIX-only validation wrapper fixtures.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
@@ -8,15 +8,8 @@ export PYTHONUTF8=1
 
 if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
     python=python
-    packages=(
-        ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient .
-        ./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint
-        ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
-        ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
-        ./integration/rpctest ./internal/...
-    )
-    command=(go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}")
-    inventory=(--check-packages "${packages[@]}")
+    command=(go test -mod=readonly -json -count=1 -timeout=20m ./...)
+    inventory=(--check-packages ./... --require TestRetryReplace)
 else
     python=python3
     command=(bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./...)
@@ -30,6 +23,13 @@ fi
         --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
         --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \
         --require TestForkPointReadRetry --require TestConnectStatusRollback \
+        --require TestDetachRecoveryRecords --require TestReplayRecoveryRecords \
+        --require TestDetachRecoveryCoins --require TestDetachGenesisCheckpoint \
+        --require TestDetachWritesRestoredOutputOnce --require TestRecoveryMarkerBranch \
+        --require TestStartupTransactionTotals --require TestDetachTransactionTotals \
+        --require TestReplayEarlierInput --require TestNodeDetachRecoveryRestart \
+        --require TestNodeCheckpointRestart/anchor --require TestNodeCheckpointRestart/replay \
+        --require TestNodeCheckpointRestart/journal --require TestReplayRecoveryRecords/after_flush \
         --require TestExpiryReorgPreflightRetry --require TestBranchStatusWriteFailure \
         --require TestPruneStoredTip --require TestPruneInterruptedReattach \
         --require TestPruneInfoReadRetry --require TestPruneInfoConcurrentCommit --require TestPruneInfoSideBranch \
@@ -44,7 +44,19 @@ fi
         --require TestRawTransactionDuringConfirmation --require TestAddressHistoryDuringConfirmation \
         --require TestTransactionQueriesDuringBranchChange --require TestAddressPageIndexFailure \
         --require TestBatchTransactionIdentity --require TestExpiryIndexStatsReplies --require TestRawTransactionReads \
+        --require TestExpiringRequestBounds --require TestExpiringCursorProgress \
+        --require TestExpiringRowOrder --require TestRPCExportExpiryKeyCounts \
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
+        --require TestFastRebuildSourceAtReset --require TestExpiryClearMarkerIntegrity \
+        --require TestExpiryResumeMarkerChanged --require TestExpiryClearDeleteRetry \
+        --require TestExpiryClearMetadataRetry --require TestExpiryClearStopDuringReset \
+        --require TestExpiryResumeMarkerChanged/counter_restored --require TestExpiryBenchmarkBlocks \
+        --require TestExpiryClearStopDuringBatch/final_counters --require TestExpiryClearVersionChanged \
+        --require TestExpiryFastClearResetChanged --require TestExpiryReplacementKeyCount \
+        --require TestExpiryClearMissingBucket --require TestExpiryFreshClearRestoresLayout \
+        --require TestExpiryClearLayoutRollback --require TestNodeMainPeerProfileRetry \
+        --require TestPublishConcurrentWriters --require TestPeerSnapshotBlocked/not_directory \
+        --require TestPeerSnapshotDirectoryRetry --require TestRPCExportWriteRetry --require TestExportRowAmountBoundary \
         --require TestNewerExpirySchemaPreserved --require TestShadowResetRecovery --require TestNodeExpirySchemaRestart \
         --require TestStartupAtomicRecordRepair --require TestStartupStorageVersions --require TestStartupPreservesIncompleteChainState \
         --require TestBlockSnapshotReadFailure --require TestGenesisStartupInterrupt --require TestGenesisRecordRollback \
@@ -75,6 +87,13 @@ fi
         --require TestChainSnapshotBlocks --require TestBlockTransactionEntries --require TestBatchLegacyGetBlock \
         --require TestUTXOReadCompletion --require TestInitialCheckpointWriteInterrupt --require TestReplayFlushInterrupt \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
+        --require TestActionWaitForInheritedPipe --require TestGetChainTips \
+        --require TestRescanFilterSnapshot --require TestRescanDetachedDuringRead \
+        --require TestRescanChunkProgress --require TestRescanFilterCancellation/outputs \
+        --require TestNodeMainUpgradeRetry --require TestNodeMainReuseMaintenance \
+        --require TestNodeMainOutputRetry --require TestNodeMainLoggingRetry \
+        --require TestNodeMainDropPreflight/transaction --require TestNodeMainDropPreflight/filter \
+        --require TestDropMissingTipsRetry --require TestResumeDropChecksAllMarkers \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \
         --require TestNodeOfflineIndexCatchup --require TestNodeOptionalExpirySelection \
@@ -90,4 +109,8 @@ fi
         --require TestPreviewSummaryFailure --require TestExportOutputFailure --require TestRPCExportIntermediateTip \
         --require TestRehearsalCLI --require TestShadowCommand --require TestSingleCause \
         --require TestHarnessNodeFailure --require TestHarnessChildIgnoresInterrupt \
+        --require TestHarnessRegistryWhileDraining/single --require TestHarnessRegistryWhileDraining/all \
+        --require TestMemWalletConnectSequence --require TestMemWalletReplacementIdentity \
+        --require TestHarnessWalletOwnsQueuedTransactions --require TestWaitForWalletReplacement \
+        --require TestHeaderPageContinuity --require TestRescanBlockRequestOrder \
         --require TestHarnessTearDownAllFailures --require TestOperatorBranchTransactionRetry

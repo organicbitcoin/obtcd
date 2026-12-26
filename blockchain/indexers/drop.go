@@ -90,41 +90,67 @@ func dropIndexBucket(db database.DB, path [][]byte, batchSize int, interrupt <-c
 	}
 }
 
+// pendingDrop validates both the marker name and the index it names.
+func pendingDrop(tips database.Bucket, key []byte, name string) (bool, error) {
+	if tips == nil {
+		return false, nil
+	}
+	pending := tips.Get(indexDropKey(key))
+	if pending == nil {
+		return false, nil
+	}
+	if !bytes.Equal(pending, key) {
+		return false, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid drop marker for %s", name)}
+	}
+	return true, nil
+}
+
 // dropIndex drops an optional index in resumable batches. The tip and drop
 // marker remain together until all primary and auxiliary buckets are gone.
 func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{}) error {
 	if interruptRequested(interrupt) {
 		return errInterruptRequested
 	}
+	roots := [][]byte{key}
+	if bytes.Equal(key, txIndexKey) {
+		roots = append(roots, idByHashIndexBucketName, hashByIDIndexBucketName)
+	}
 	marker := indexDropKey(key)
 	var dropping bool
 	err := db.Update(func(tx database.Tx) error {
-		tips := tx.Metadata().Bucket(indexTipsBucketName)
-		if tips == nil {
-			return nil
+		meta := tx.Metadata()
+		tips := meta.Bucket(indexTipsBucketName)
+		pending, err := pendingDrop(tips, key, name)
+		if err != nil || pending {
+			dropping = pending
+			return err
 		}
-		if pending := tips.Get(marker); pending != nil {
-			if !bytes.Equal(pending, key) {
-				return database.Error{ErrorCode: database.ErrCorruption,
-					Description: fmt.Sprintf("invalid drop marker for %s", name)}
+		dropping = tips != nil && tips.Get(key) != nil
+
+		// After a partial restore, buckets may survive without a tip.
+		// An explicit drop must clear those too or recreation will fail.
+		for _, root := range roots {
+			if meta.Bucket(root) != nil {
+				dropping = true
+				break
 			}
-			dropping = true
+		}
+		if !dropping {
 			return nil
 		}
-		if tips.Get(key) == nil {
-			return nil
+		if tips == nil {
+			tips, err = meta.CreateBucket(indexTipsBucketName)
+			if err != nil {
+				return err
+			}
 		}
-		dropping = true
 		return tips.Put(marker, key)
 	})
 	if err != nil || !dropping {
 		return err
 	}
 	log.Infof("Dropping all %s entries. This might take a while...", name)
-	roots := [][]byte{key}
-	if bytes.Equal(key, txIndexKey) {
-		roots = append(roots, idByHashIndexBucketName, hashByIDIndexBucketName)
-	}
 	var paths [][][]byte
 	err = db.View(func(tx database.Tx) error {
 		var err error
@@ -162,5 +188,50 @@ func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{
 		return err
 	}
 	log.Infof("Dropped %s", name)
+	return nil
+}
+
+// DropIndexes checks the requested maintenance operations together before
+// deleting any rows. Transaction index removal always includes the dependent
+// address index. Each drop still commits in resumable batches.
+func DropIndexes(db database.DB, request IndexState, interrupt <-chan struct{}) error {
+	if request == (IndexState{}) {
+		return nil
+	}
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+
+	drops := []struct {
+		selected bool
+		key      []byte
+		name     string
+	}{
+		{request.AddrIndex || request.TxIndex, addrIndexKey, addrIndexName},
+		{request.TxIndex, txIndexKey, txIndexName},
+		{request.CfIndex, cfIndexParentBucketKey, cfIndexName},
+	}
+	err := db.View(func(tx database.Tx) error {
+		tips := tx.Metadata().Bucket(indexTipsBucketName)
+		for _, drop := range drops {
+			if drop.selected {
+				if _, err := pendingDrop(tips, drop.key, drop.name); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, drop := range drops {
+		if !drop.selected {
+			continue
+		}
+		if err := dropIndex(db, drop.key, drop.name, interrupt); err != nil {
+			return err
+		}
+	}
 	return nil
 }

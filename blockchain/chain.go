@@ -854,6 +854,15 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block, prevBlock *btcutil.
 			return err
 		}
 
+		// Genesis has no spendable outputs. Check the actual table after
+		// staging the deletions so a leftover row cannot make the new
+		// checkpoint unreadable at the next startup.
+		if prevNode.height == 0 {
+			if err := checkUtxoTip(dbTx, prevNode, nil); err != nil {
+				return err
+			}
+		}
+
 		// Update the transaction spend journal by removing the record
 		// that contains all txos spent by the block.
 		err = dbRemoveSpendJournalEntry(dbTx, block.Hash())
@@ -934,42 +943,31 @@ func countSpentOutputs(block *btcutil.Block) int {
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) reorganizeChain(detachNodes, attachNodes *list.List, invalidate *blockNode) error {
-	// Check first that the detach and the attach nodes are valid and they
-	// pass verification.
-	detachBlocks, attachBlocks, detachSpentTxOuts,
-		err := b.verifyReorganizationValidity(detachNodes, attachNodes)
+	data, err := b.verifyReorganizationValidity(detachNodes, attachNodes)
 	if err != nil {
 		return err
 	}
+	return b.applyReorganization(detachNodes, attachNodes, data, invalidate)
+}
 
-	return b.applyReorganization(detachNodes, attachNodes, detachBlocks,
-		attachBlocks, detachSpentTxOuts, invalidate)
+// reorgData owns the bodies and journals needed to apply a checked branch.
+// The fork is the last parent to publish, separate from the detached blocks.
+type reorgData struct {
+	detach, attach []*btcutil.Block
+	spent          [][]SpentTxOut
+	fork           *btcutil.Block
 }
 
 // applyReorganization consumes the blocks and journals just verified under
 // the chain write lock. ReconsiderBlock also uses this path to distinguish
 // validation failures from errors applying an already verified branch.
 func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
-	detachBlocks, attachBlocks []*btcutil.Block, detachSpentTxOuts [][]SpentTxOut, invalidate *blockNode) error {
+	data *reorgData, invalidate *blockNode) error {
 
 	// Track the old and new best chains heads.
 	tip := b.bestChain.Tip()
 	oldBest := tip
 	newBest := tip
-
-	// Each detach needs its parent's body to construct the next best
-	// state. All but the fork point are already in detachBlocks. Load
-	// the fork point before changing the tip, since a pruned node can
-	// have all the blocks to detach but no longer have their parent.
-	var forkBlock *btcutil.Block
-	if last := detachNodes.Back(); last != nil {
-		fork := last.Value.(*blockNode).parent
-		var err error
-		forkBlock, err = fetchBlockByNode(b.db, fork)
-		if err != nil {
-			return err
-		}
-	}
 
 	// Each successful step can drop the chain lock to notify subscribers.
 	// A callback may extend the active chain or invalidate the verified
@@ -998,7 +996,7 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 			return ErrReorganizationChanged
 		}
 		n := e.Value.(*blockNode)
-		block := detachBlocks[i]
+		block := data.detach[i]
 
 		// Load all of the utxos referenced by the block that aren't
 		// already in the view.
@@ -1009,7 +1007,7 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 
 		// Update the view to unspend all of the spent txos and remove
 		// the utxos created by the block.
-		stxos := detachSpentTxOuts[i]
+		stxos := data.spent[i]
 		err = view.disconnectTransactions(b.db, block, stxos)
 		if err != nil {
 			return err
@@ -1022,9 +1020,9 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 		if n == invalidate {
 			updates = b.branchStatuses(n, b.index.InactiveTips(b.bestChain), true)
 		}
-		parent := forkBlock
-		if i+1 < len(detachBlocks) {
-			parent = detachBlocks[i+1]
+		parent := data.fork
+		if i+1 < len(data.detach) {
+			parent = data.detach[i+1]
 		}
 		err = b.disconnectBlock(n, block, parent, view, stxos, updates)
 		if err != nil {
@@ -1047,7 +1045,7 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 			return ErrReorganizationChanged
 		}
 		n := e.Value.(*blockNode)
-		block := attachBlocks[i]
+		block := data.attach[i]
 
 		// Isolate each attachment until the index and chain writes commit.
 		if err := checkReapGlobalPrefix(block, n.height,
@@ -1096,11 +1094,11 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 // to pass verification.  For the detach nodes, it'll check that the blocks being
 // detached and their spend journals are present on the database.
 func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list.List) (
-	[]*btcutil.Block, []*btcutil.Block, [][]SpentTxOut, error) {
+	*reorgData, error) {
 
 	// Nothing to do if no reorganize nodes were provided.
 	if detachNodes.Len() == 0 && attachNodes.Len() == 0 {
-		return nil, nil, nil, nil
+		return &reorgData{}, nil
 	}
 
 	// Ensure the provided nodes match the current best chain.
@@ -1108,7 +1106,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	if detachNodes.Len() != 0 {
 		firstDetachNode := detachNodes.Front().Value.(*blockNode)
 		if firstDetachNode.hash != tip.hash {
-			return nil, nil, nil,
+			return nil,
 				AssertError(fmt.Sprintf("reorganize nodes to detach are "+
 					"not for the current best chain -- first detach node %v, "+
 					"current chain %v", &firstDetachNode.hash, &tip.hash))
@@ -1120,7 +1118,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		firstAttachNode := attachNodes.Front().Value.(*blockNode)
 		lastDetachNode := detachNodes.Back().Value.(*blockNode)
 		if firstAttachNode.parent.hash != lastDetachNode.parent.hash {
-			return nil, nil, nil,
+			return nil,
 				AssertError(fmt.Sprintf("reorganize nodes do not have the "+
 					"same fork point -- first attach parent %v, last detach "+
 					"parent %v", &firstAttachNode.parent.hash,
@@ -1143,18 +1141,31 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 	// and remove the utxos created by the blocks.
 	view := NewUtxoViewpoint()
 	view.SetBestHash(&tip.hash)
+	total := b.BestSnapshot().TotalTxns
 	for e := detachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
 		block, stxos, err := fetchBlockWithJournal(b.db, n)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
+		}
+
+		// Check before subtracting. A restored count can look plausible
+		// at the tip but fall short at an earlier multi-transaction block.
+		if err := checkTransactionTotal(block, total); err != nil {
+			return nil, err
+		}
+		total -= uint64(len(block.MsgBlock().Transactions))
+		if e != detachNodes.Front() {
+			if err := b.checkDetachPoint(block, view); err != nil {
+				return nil, err
+			}
 		}
 
 		// Load all of the utxos referenced by the block that aren't
 		// already in the view.
 		err = view.fetchInputUtxos(b.utxoCache, block)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 
 		// Store the loaded block and spend journal entry for later.
@@ -1163,7 +1174,28 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 
 		err = view.disconnectTransactions(b.db, block, stxos)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
+		}
+	}
+
+	// Each detach needs its parent's body to construct the next best
+	// state. All but the fork point are already in detachBlocks. Load
+	// the fork point before changing the tip. Even if we immediately
+	// attach a new branch, a restart can see the fork point as the tip
+	// and will need its mappings and spend journal as well as its body.
+	var forkBlock *btcutil.Block
+	if last := detachNodes.Back(); last != nil {
+		fork := last.Value.(*blockNode).parent
+		var err error
+		forkBlock, _, err = fetchBlockWithJournal(b.db, fork)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkTransactionTotal(forkBlock, total); err != nil {
+			return nil, err
+		}
+		if err := b.checkDetachPoint(forkBlock, view); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1184,7 +1216,7 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 
 		block, err := fetchBlockByNode(b.db, n)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
 
 		// Store the loaded block for later.
@@ -1196,11 +1228,11 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		if b.index.NodeStatus(n).KnownValid() {
 			err = view.fetchInputUtxos(b.utxoCache, block)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 			err = view.connectTransactions(block, nil)
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, err
 			}
 
 			continue
@@ -1216,14 +1248,14 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		// descendants as having an invalid ancestor.
 		err = b.checkConnectBlock(n, block, view, nil)
 		if err != nil {
-			return nil, nil, nil, b.rejectReorg(e, err)
+			return nil, b.rejectReorg(e, err)
 		}
 	}
 
 	// UTXO checks alone cannot validate a side branch's parent commitment
 	// or canonical REAP prefix. These checks must precede the first detach.
 	if err := b.verifyExpiryReorg(detachBlocks, attachBlocks, detachSpentTxOuts, attachNodes); err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	for e := attachNodes.Front(); e != nil; e = e.Next() {
 		n := e.Value.(*blockNode)
@@ -1232,7 +1264,12 @@ func (b *BlockChain) verifyReorganizationValidity(detachNodes, attachNodes *list
 		}
 	}
 
-	return detachBlocks, attachBlocks, detachSpentTxOuts, nil
+	return &reorgData{
+		detach: detachBlocks,
+		attach: attachBlocks,
+		spent:  detachSpentTxOuts,
+		fork:   forkBlock,
+	}, nil
 }
 
 // connectBestChain handles connecting the passed block to the chain while

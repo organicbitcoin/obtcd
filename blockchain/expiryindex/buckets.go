@@ -5,9 +5,12 @@
 package expiryindex
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 )
 
@@ -195,12 +198,58 @@ func decodeStatsCounter(name string, encoded []byte) (uint64, error) {
 	return binary.LittleEndian.Uint64(encoded), nil
 }
 
+// Checking emptiness at the zero boundary costs one seek per bucket
+// and keeps an undercount from hiding live outputs after a last removal.
+func checkEmptyMappings(tx database.Tx) error {
+	for _, name := range expiryDataBuckets {
+		bucket := tx.Metadata().Bucket(name)
+		if bucket == nil || bucket.Cursor().First() {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("expected empty expiry index bucket %q at zero outputs", name)}
+		}
+	}
+	return nil
+}
+
+// A missing counter pair needs migration. A nonempty set always uses
+// at least one expiry key, including while a batch is being rebuilt.
+func statsForUpdate(tx database.Tx) (persistedIndexStats, error) {
+	stats, found, err := dbGetIndexStats(tx)
+	if err != nil {
+		return stats, fmt.Errorf("failed to load index stats: %w", err)
+	}
+	if !found {
+		return stats, fmt.Errorf("persisted expiry index stats are not initialized")
+	}
+	if stats.totalUTXOs == 0 {
+		return stats, checkEmptyMappings(tx)
+	}
+	if stats.totalExpiryKeys == 0 {
+		return stats, database.Error{ErrorCode: database.ErrCorruption, Description: "expiry index has outputs but no expiry keys"}
+	}
+	return stats, nil
+}
+
+// checkCounts also applies between removal and insertion during a
+// replacement. Re-inserting an output can mask an impossible key count.
+func (stats persistedIndexStats) checkCounts() error {
+	if stats.totalUTXOs != 0 && stats.totalExpiryKeys == 0 {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: "cannot store expiry index outputs without expiry keys"}
+	}
+	if stats.totalExpiryKeys > stats.totalUTXOs {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid expiry index stats: expiry keys %d exceed UTXOs %d",
+				stats.totalExpiryKeys, stats.totalUTXOs)}
+	}
+	return nil
+}
+
 // dbPutIndexStats stores both counters in the same database transaction as
 // the index mutation they describe.
 func dbPutIndexStats(dbTx database.Tx, stats persistedIndexStats) error {
-	if stats.totalExpiryKeys > stats.totalUTXOs {
-		return fmt.Errorf("invalid expiry index stats: expiry keys %d exceed UTXOs %d",
-			stats.totalExpiryKeys, stats.totalUTXOs)
+	if err := stats.checkCounts(); err != nil {
+		return err
 	}
 	if err := dbPutIndexMeta(dbTx, keyStatsTotalUTXOs,
 		encodeStatsCounter(stats.totalUTXOs)); err != nil {
@@ -215,34 +264,47 @@ func dbPutIndexStats(dbTx database.Tx, stats persistedIndexStats) error {
 	return nil
 }
 
+// A reset writes both fields explicitly. Missing metadata can have
+// the same defaults in an ordinary read but cannot confirm a reset.
+func hasResetTip(meta database.Bucket) bool {
+	if meta == nil {
+		return false
+	}
+	height := meta.Get(keyTipHeightIndexed)
+	var zero chainhash.Hash
+	return len(height) == 4 && binary.LittleEndian.Uint32(height) == math.MaxUint32 &&
+		bytes.Equal(meta.Get(keyAccumulatorTipHash), zero[:])
+}
+
 // dbGetIndexStats returns initialized=false only when both counters are
 // absent, which identifies a database created before persisted statistics
 // were introduced.  A partially present pair is treated as corruption.
 func dbGetIndexStats(dbTx database.Tx) (persistedIndexStats, bool, error) {
 	var stats persistedIndexStats
-	encodedUTXOs, err := dbGetIndexMeta(dbTx, keyStatsTotalUTXOs)
-	if err != nil {
-		return stats, false, err
+	meta := dbTx.Metadata().Bucket(bktExpiryMeta)
+	if meta == nil {
+		return stats, false, fmt.Errorf("expiry meta bucket does not exist")
 	}
-	encodedExpiryKeys, err := dbGetIndexMeta(dbTx, keyStatsTotalExpiryKeys)
-	if err != nil {
-		return stats, false, err
+	encodedUTXOs := meta.Get(keyStatsTotalUTXOs)
+	encodedExpiryKeys := meta.Get(keyStatsTotalExpiryKeys)
+	if clearing := meta.Get(keyStatsClearing); clearing != nil {
+		// Startup interprets this marker as a request to resume deleting
+		// rows. Require the exact reset state written with the marker.
+		if len(clearing) != 1 || clearing[0] != 1 ||
+			encodedUTXOs != nil || encodedExpiryKeys != nil || !hasResetTip(meta) {
+			return stats, false, database.Error{ErrorCode: database.ErrCorruption,
+				Description: "inconsistent expiry index clear marker"}
+		}
+		return stats, false, errIndexClearing
 	}
-
 	if encodedUTXOs == nil && encodedExpiryKeys == nil {
-		clearing, err := dbGetIndexMeta(dbTx, keyStatsClearing)
-		if err != nil {
-			return stats, false, err
-		}
-		if clearing != nil {
-			return stats, false, errIndexClearing
-		}
 		return stats, false, nil
 	}
 	if encodedUTXOs == nil || encodedExpiryKeys == nil {
 		return stats, false, fmt.Errorf("incomplete persisted expiry index stats")
 	}
 
+	var err error
 	stats.totalUTXOs, err = decodeStatsCounter("total UTXO count", encodedUTXOs)
 	if err != nil {
 		return stats, false, err

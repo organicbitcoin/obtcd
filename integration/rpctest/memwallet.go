@@ -84,14 +84,26 @@ func (u *utxo) isSpendable(height int32, net *chaincfg.Params) bool {
 // chain.
 type chainUpdate struct {
 	blockHeight  int32
+	header       *wire.BlockHeader
 	filteredTxns []*btcutil.Tx
 	isConnect    bool // True if connect, false if disconnect
+}
+
+// A later notification callback may reuse the original header.
+func newChainUpdate(height int32, header *wire.BlockHeader) *chainUpdate {
+	update := &chainUpdate{blockHeight: height}
+	if header != nil {
+		copyHeader := *header
+		update.header = &copyHeader
+	}
+	return update
 }
 
 // undoEntry is functionally the opposite of a chainUpdate. An undoEntry is
 // created for each new block received, then stored in a log in order to
 // properly handle block re-orgs.
 type undoEntry struct {
+	blockHash      *chainhash.Hash
 	utxosDestroyed map[wire.OutPoint]*utxo
 	utxosCreated   []wire.OutPoint
 }
@@ -240,6 +252,15 @@ func (m *memWallet) SyncedHeight() int32 {
 	return m.currentHeight
 }
 
+// syncedThrough checks the sampled branch even if more notifications
+// arrived between the best-block reply and the wallet read.
+func (m *memWallet) syncedThrough(height int32, hash *chainhash.Hash) bool {
+	m.RLock()
+	defer m.RUnlock()
+	known := m.blockHashAt(height)
+	return height <= m.currentHeight && known != nil && *known == *hash
+}
+
 // SetRPCClient saves the passed rpc connection to btcd as the wallet's
 // personal rpc connection.
 func (m *memWallet) SetRPCClient(rpcClient *rpcclient.Client) {
@@ -250,19 +271,53 @@ func (m *memWallet) SetRPCClient(rpcClient *rpcclient.Client) {
 // connected to the main chain. It queues the update for the chain syncer,
 // calling the private version in sequential order.
 func (m *memWallet) IngestBlock(height int32, header *wire.BlockHeader, filteredTxns []*btcutil.Tx) {
-	m.queueUpdate(&chainUpdate{
-		blockHeight: height, filteredTxns: filteredTxns, isConnect: true,
-	})
+	// The caller's callback can reuse the transaction slice and its
+	// contents as soon as we return. The syncer consumes them later.
+	txs := make([]*btcutil.Tx, len(filteredTxns))
+	for i, tx := range filteredTxns {
+		txs[i] = btcutil.NewTx(tx.MsgTx().Copy())
+	}
+	update := newChainUpdate(height, header)
+	update.filteredTxns = txs
+	update.isConnect = true
+	m.queueUpdate(update)
+}
+
+// blockHashAt returns the recorded branch identity under the wallet lock.
+// Some in-memory tests deliver updates without headers.
+func (m *memWallet) blockHashAt(height int32) *chainhash.Hash {
+	if height == 0 && m.net != nil {
+		return m.net.GenesisHash
+	}
+	if entry := m.reorgJournal[height]; entry != nil {
+		return entry.blockHash
+	}
+	return nil
 }
 
 // ingestBlock updates the wallet's internal utxo state based on the outputs
 // created and destroyed within each block.
 func (m *memWallet) ingestBlock(update *chainUpdate) {
+	// A repeated connect must not replace the original undo record.
+	// Missing intermediate updates also prevent a complete snapshot.
+	if update.blockHeight <= m.currentHeight || update.blockHeight != m.currentHeight+1 {
+		return
+	}
+	var blockHash *chainhash.Hash
+	if update.header != nil {
+		parent := m.blockHashAt(m.currentHeight)
+		if parent != nil && *parent != update.header.PrevBlock {
+			return
+		}
+		id := update.header.BlockHash()
+		blockHash = &id
+	}
 	// Update the latest synced height, then process each filtered
 	// transaction in the block creating and destroying utxos within
 	// the wallet as a result.
 	m.currentHeight = update.blockHeight
 	undo := &undoEntry{
+		blockHash:      blockHash,
 		utxosDestroyed: make(map[wire.OutPoint]*utxo),
 	}
 	for _, tx := range update.filteredTxns {
@@ -359,7 +414,7 @@ func (m *memWallet) evalInputs(inputs []*wire.TxIn, undo *undoEntry) {
 // disconnected from the main chain. It queues the update for the chain syncer,
 // calling the private version in sequential order.
 func (m *memWallet) UnwindBlock(height int32, header *wire.BlockHeader) {
-	m.queueUpdate(&chainUpdate{blockHeight: height})
+	m.queueUpdate(newChainUpdate(height, header))
 }
 
 // unwindBlock undoes the effect that a particular block had on the wallet's
@@ -369,6 +424,11 @@ func (m *memWallet) unwindBlock(update *chainUpdate) {
 	// Only the current tip can be undone. Ignore duplicate disconnects
 	// and notifications for blocks outside the wallet's journal.
 	if undo == nil || update.blockHeight != m.currentHeight {
+		return
+	}
+	// A delayed disconnect of the old branch can have the same height
+	// as its replacement. Only undo the recorded block.
+	if undo.blockHash != nil && (update.header == nil || *undo.blockHash != update.header.BlockHash()) {
 		return
 	}
 

@@ -503,6 +503,15 @@ func TestForkPointReadRetry(t *testing.T) {
 				assertBranchStatus(t, chain, block, false)
 			}
 
+			if mode == "longer branch" {
+				// Verification did not finish. The candidate must still
+				// take the normal validation path on a cold retry.
+				node := chain.index.LookupNode(want)
+				require.NotNil(t, node)
+				require.Equal(t, statusDataStored, chain.index.NodeStatus(node))
+				require.Empty(t, chain.index.dirty)
+			}
+
 			db = &replayBlockDB{DB: db.DB}
 			chain.db = db
 			require.NoError(t, change())

@@ -108,6 +108,10 @@ check-chain-recovery:
 		-run '^(TestFullBlocks|TestSingleExpiryKeyTheoreticalMaxPressure|TestNodeRefundHistoryRestart)$$' \
 		./blockchain ./blockchain/expiryindex .
 
+#? check-expiry-benchmarks: Run each expiry benchmark twice to check its fixture and reuse
+check-expiry-benchmarks:
+	go test -mod=readonly -count=1 -run '^$$' -bench=. -benchtime=2x -timeout=10m ./blockchain/expiryindex
+
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
 	bash scripts/phase6/test_monitor_mainnet72h_sync.sh
@@ -133,9 +137,18 @@ unit:
 	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m ./...
 	$(MAKE) unit-rpctest
 
+# Share the required integration scenarios between native and race builds.
+RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
+	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
+	TestHarness TestRPCNodeStop TestWalletReorgNotifications \
+	TestWaitForWalletReplacement TestWalletSyncSnapshot/growth \
+	TestWalletSyncSnapshot/empty_extension \
+	TestOBTCListExpiringOrderingAndCursorContract \
+	TestOBTCListExpiringOrderingAndCursorContract/multiple_heights
+
 #? unit-rpctest: Run and verify all packages with additional rpctest files
 unit-rpctest:
-	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop --require TestWalletSyncSnapshot/growth --require TestWalletSyncSnapshot/empty_extension'
+	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest $(addprefix --require ,$(RPCTEST_REQUIRED))'
 
 #? unit-rpctest-race: Instrument the tagged tests and their node subprocesses
 unit-rpctest-race:
@@ -189,6 +202,7 @@ tidy-module:
 	check-go-modules \
 	check-ci-runner \
 	check-chain-recovery \
+	check-expiry-benchmarks \
 	check-operator-tests \
 	check-doc-links \
 	check-obtc-parameters \

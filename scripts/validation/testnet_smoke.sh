@@ -119,8 +119,11 @@ def valid(method, value):
     if method == "getmempoolinfo":
         return count(value.get("size")) and count(value.get("bytes"))
     if method == "getexpiryindexstats":
+        outputs = value.get("total_utxos")
+        keys = value.get("total_expiry_keys")
         return (value.get("disabled") is False and height(value.get("tip_height"))
-                and count(value.get("total_utxos")) and count(value.get("total_expiry_keys")))
+                and count(outputs) and count(keys)
+                and (outputs == keys == 0 or 0 < keys <= outputs))
     return False
 
 

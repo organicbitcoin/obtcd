@@ -386,6 +386,15 @@ func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut) erro
 	view := NewUtxoViewpoint()
 	spent := make([]SpentTxOut, 0, len(journal))
 	if err := view.stageBlock(s, block, &spent); err != nil {
+		// During startup both the block and its inputs come from a
+		// previously committed chain. A missing input here indicates a
+		// gap in the restored data. Preserve any underlying I/O errors.
+		if _, missing := err.(AssertError); missing {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("cannot replay block %s at height %d",
+					block.Hash(), block.Height()),
+				Err: err}
+		}
 		return err
 	}
 	if !slices.EqualFunc(spent, journal, func(input, stored SpentTxOut) bool {
@@ -496,9 +505,13 @@ func putRecoveryPoint(tx database.Tx, hash *chainhash.Hash, interrupt <-chan str
 	return nil
 }
 
-func (s *utxoCache) finishFlush(bestState *BestState) {
+func (s *utxoCache) clearEntries() {
 	s.cachedEntries.deleteMaps()
 	s.totalEntryMemory = 0
+}
+
+func (s *utxoCache) finishFlush(bestState *BestState) {
+	s.clearEntries()
 	s.lastFlushHash = bestState.Hash
 	s.lastFlushTime = time.Now()
 }
@@ -585,6 +598,42 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 	if err != nil {
 		return err
 	}
+	return checkCheckpointCoins(block, interrupt, func(op wire.OutPoint) (*UtxoEntry, error) {
+		return dbFetchUtxoEntry(tx, bucket, op)
+	})
+}
+
+// checkDetachPoint checks the same coins startup would read if the node
+// stopped at this parent. Overlay the prospective disconnects on the live
+// cache and use a read-only snapshot for misses. Do not retain provisional
+// reads in the cache if this check fails.
+func (b *BlockChain) checkDetachPoint(block *btcutil.Block, view *UtxoViewpoint) error {
+	if block.Height() == 0 {
+		// Genesis has no spendable outputs.
+		return nil
+	}
+	return b.db.View(func(tx database.Tx) error {
+		bucket, err := dbUtxoBucket(tx)
+		if err != nil {
+			return err
+		}
+		return checkCheckpointCoins(block, nil, func(op wire.OutPoint) (*UtxoEntry, error) {
+			if entry, ok := view.entries[op]; ok {
+				return entry, nil
+			}
+			if entry, ok := b.utxoCache.cachedEntries.get(op); ok {
+				return entry, nil
+			}
+			return dbFetchUtxoEntry(tx, bucket, op)
+		})
+	})
+}
+
+// checkCheckpointCoins derives the final state of the outputs touched by
+// one non-genesis block. Spent cache entries and absent rows are equivalent.
+func checkCheckpointCoins(block *btcutil.Block, interrupt <-chan struct{},
+	lookup func(wire.OutPoint) (*UtxoEntry, error)) error {
+
 	view := NewUtxoViewpoint()
 	for i, transaction := range block.Transactions() {
 		if interruptRequested(interrupt) {
@@ -600,15 +649,18 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 		for n := range transaction.MsgTx().TxOut {
 			view.entries[wire.OutPoint{Hash: *transaction.Hash(), Index: uint32(n)}] = nil
 		}
-		view.AddTxOuts(transaction, tip.height)
+		view.AddTxOuts(transaction, block.Height())
 	}
 	for op, want := range view.entries {
 		if interruptRequested(interrupt) {
 			return ErrInterruptRequested
 		}
-		got, err := dbFetchUtxoEntry(tx, bucket, op)
+		got, err := lookup(op)
 		if err != nil {
 			return err
+		}
+		if got != nil && got.IsSpent() {
+			got = nil
 		}
 		if got == nil && want == nil {
 			continue
@@ -616,7 +668,7 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 		if got == nil || want == nil || got.Amount() != want.Amount() ||
 			got.BlockHeight() != want.BlockHeight() || got.IsCoinBase() != want.IsCoinBase() ||
 			!bytes.Equal(got.PkScript(), want.PkScript()) {
-			return corruptBlockIndex("UTXO %s disagrees with checkpoint block %s at height %d", op, tip.hash, tip.height)
+			return corruptBlockIndex("UTXO %s disagrees with checkpoint block %s at height %d", op, block.Hash(), block.Height())
 		}
 	}
 	return nil
@@ -627,7 +679,7 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 //
 // It needs to be ensured that the chainView passed to this method does not
 // get changed during the execution of this method.
-func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct{}) error {
+func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct{}) (result error) {
 	s := b.utxoCache
 
 	if interruptRequested(interrupt) {
@@ -635,10 +687,14 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	}
 
 	// Load the consistency status from the database.
-	var statusBytes []byte
+	var statusHash *chainhash.Hash
 	if err := s.db.View(func(dbTx database.Tx) error {
-		statusBytes = dbFetchUtxoStateConsistency(dbTx)
-		if bytes.Equal(statusBytes, tip.hash[:]) {
+		var err error
+		statusHash, err = readUtxoCheckpoint(dbTx)
+		if err != nil {
+			return err
+		}
+		if statusHash != nil && *statusHash == tip.hash {
 			return checkUtxoTip(dbTx, tip, interrupt)
 		}
 		return nil
@@ -652,7 +708,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	// Older databases predate caching. A missing marker can also be the
 	// result of a partial restore. Verify the tip in the writer before
 	// labeling this UTXO table as current.
-	if statusBytes == nil {
+	if statusHash == nil {
 		err := s.db.Update(func(dbTx database.Tx) error {
 			if interruptRequested(interrupt) {
 				return ErrInterruptRequested
@@ -674,11 +730,6 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		return nil
 	}
 
-	statusHash, err := chainhash.NewHash(statusBytes)
-	if err != nil {
-		return err
-	}
-
 	// If state is consistent, we are done.
 	if statusHash.IsEqual(&tip.hash) {
 		log.Debugf("UTXO state consistent at (%d:%v)", tip.height, tip.hash)
@@ -696,25 +747,24 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 
 	lastFlushNode := b.index.LookupNode(statusHash)
 	if lastFlushNode == nil {
-		return AssertError(fmt.Sprintf("unknown UTXO recovery point %s", statusHash))
+		return corruptBlockIndex("unknown UTXO recovery point %s", statusHash)
 	}
 	log.Infof("Reconstructing UTXO state after an unclean shutdown. The UTXO state is "+
 		"consistent at block %s (%d) but the chainstate is at block %s (%d),  This may "+
 		"take a long time...", statusHash.String(), lastFlushNode.height,
 		tip.hash.String(), tip.height)
 
-	// Even though this should always be true, make sure the fetched hash is in
-	// the best chain.
-	fork := b.bestChain.FindFork(lastFlushNode)
-	if fork == nil || fork != lastFlushNode {
-		return AssertError(fmt.Sprintf("last utxo consistency status contains "+
-			"hash that is not in best chain: %v", statusHash))
+	if !b.bestChain.Contains(lastFlushNode) {
+		return corruptBlockIndex("UTXO recovery point %s is not in the active chain", statusHash)
 	}
 
 	// A marker can name a valid ancestor while the table belongs to
 	// another height. Check the starting block before skipping over it.
 	// Pruning flushes before removing a checkpoint block.
-	err = s.db.View(func(tx database.Tx) error {
+	err := s.db.View(func(tx database.Tx) error {
+		if err := checkBestMappings(tx, lastFlushNode.hash, lastFlushNode.height); err != nil {
+			return err
+		}
 		return checkUtxoTip(tx, lastFlushNode, interrupt)
 	})
 	if err != nil {
@@ -732,6 +782,14 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	if b.bestChain.Tip() != tip {
 		return AssertError("UTXO recovery tip does not match the active chain")
 	}
+	// Only startup replay can discard an uncommitted batch. Keep the
+	// last successful flush and forget both staged writes and cached
+	// misses, so a retry starts at the durable recovery point.
+	defer func() {
+		if result != nil {
+			s.clearEntries()
+		}
+	}()
 	for node := lastFlushNode; node != tip; {
 		if interruptRequested(interrupt) {
 			return ErrInterruptRequested

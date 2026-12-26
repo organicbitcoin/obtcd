@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -649,13 +650,9 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 	}
 	var stats persistedIndexStats
 	if updateStats {
-		var initialized bool
-		stats, initialized, err = dbGetIndexStats(dbTx)
+		stats, err = statsForUpdate(dbTx)
 		if err != nil {
-			return fmt.Errorf("failed to load index stats: %w", err)
-		}
-		if !initialized {
-			return fmt.Errorf("persisted expiry index stats are not initialized")
+			return err
 		}
 	}
 	if existing := outpointBucket.Get(encodedOutpoint); existing != nil {
@@ -683,13 +680,7 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		if bytes.Equal(existing, encodedExpiryKey) &&
 			bytes.Equal(existingReapKey, reapKey) {
 
-			if stats.totalUTXOs == 0 || stats.totalExpiryKeys == 0 {
-				return fmt.Errorf("inconsistent index stats: indexed outpoint %s has zero counters", outpoint)
-			}
 			return nil
-		}
-		if stats.totalUTXOs == 0 {
-			return fmt.Errorf("inconsistent index stats: cannot replace UTXO from zero count")
 		}
 		if err := outpointBucket.Delete(encodedOutpoint); err != nil {
 			return fmt.Errorf("failed to replace outpoint mapping: %w", err)
@@ -703,15 +694,24 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		if err := reapBucket.Delete(existingReapKey); err != nil {
 			return fmt.Errorf("failed to replace REAP mapping: %w", err)
 		}
-		stats.totalUTXOs--
-		if !expiryPrefixExists(expiryBucket, oldExpiryKey) {
-			if stats.totalExpiryKeys == 0 {
-				return fmt.Errorf("inconsistent index stats: cannot replace expiry key from zero count")
-			}
-			stats.totalExpiryKeys--
+		if err := stats.recordRemoval(dbTx, expiryBucket, oldExpiryKey); err != nil {
+			return err
+		}
+		if err := stats.checkCounts(); err != nil {
+			return err
 		}
 	}
 
+	if stats.totalUTXOs == math.MaxUint64 {
+		return database.Error{ErrorCode: database.ErrCorruption, Description: "expiry index output counter overflow"}
+	}
+	// New outputs and replacements must own all four rows. Bulk rebuilds
+	// start with empty buckets and check for duplicate outpoints above.
+	if updateStats && (reapOutpointBucket.Get(encodedOutpoint) != nil ||
+		expiryBucket.Get(compositeKey) != nil || reapBucket.Get(reapKey) != nil) {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("incomplete mapping for expiry output %s", outpoint)}
+	}
 	newExpiryKey := updateStats && !expiryPrefixExists(expiryBucket, expiryKey)
 
 	if err := outpointBucket.Put(encodedOutpoint, encodedExpiryKey); err != nil {
@@ -739,6 +739,19 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		}
 	}
 
+	return nil
+}
+
+// recordRemoval accounts for deleting all four rows of an output. A
+// replacement must check the zero transition before writing the new rows.
+func (stats *persistedIndexStats) recordRemoval(tx database.Tx, bucket database.Bucket, expiryKey uint64) error {
+	stats.totalUTXOs--
+	if !expiryPrefixExists(bucket, expiryKey) {
+		stats.totalExpiryKeys--
+	}
+	if stats.totalUTXOs == 0 {
+		return checkEmptyMappings(tx)
+	}
 	return nil
 }
 
@@ -791,7 +804,10 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 		// A deeper rollback therefore has nothing left to subtract.
 		if createdIn == nil || (idx.params.Net == wire.ObtcMainNet &&
 			blockchain.IsBIP30Original(createdIn, *outpoint)) {
-			return nil
+			// Pre-index spends and earlier overwrites have no mapping
+			// in either direction. A remaining REAP entry would survive
+			// this spend and later be offered as a live output.
+			return checkDisputedMapping(dbTx, outpoint)
 		}
 		return fmt.Errorf("inconsistent index: missing expiry mapping for output created at height %d", createdIn.Height())
 	}
@@ -844,15 +860,9 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 		return fmt.Errorf("inconsistent index: REAP strict composite key %x not found", reapKey)
 	}
 
-	stats, initialized, err := dbGetIndexStats(dbTx)
+	stats, err := statsForUpdate(dbTx)
 	if err != nil {
-		return fmt.Errorf("failed to load index stats: %w", err)
-	}
-	if !initialized {
-		return fmt.Errorf("persisted expiry index stats are not initialized")
-	}
-	if stats.totalUTXOs == 0 {
-		return fmt.Errorf("inconsistent index stats: cannot remove UTXO from zero count")
+		return err
 	}
 
 	if err := outpointBucket.Delete(encodedOutpoint); err != nil {
@@ -868,12 +878,8 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 		return fmt.Errorf("failed to delete REAP strict mapping: %w", err)
 	}
 
-	stats.totalUTXOs--
-	if !expiryPrefixExists(expiryBucket, expiryKey) {
-		if stats.totalExpiryKeys == 0 {
-			return fmt.Errorf("inconsistent index stats: cannot remove expiry key from zero count")
-		}
-		stats.totalExpiryKeys--
+	if err := stats.recordRemoval(dbTx, expiryBucket, expiryKey); err != nil {
+		return err
 	}
 	if err := dbPutIndexStats(dbTx, stats); err != nil {
 		return fmt.Errorf("failed to update index stats: %w", err)
@@ -1061,16 +1067,12 @@ func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]block
 	if limit <= 0 || blockHeight < 0 {
 		return nil, nil
 	}
-	bucket := tx.Metadata().Bucket(bktReapStrictCandidates)
-	if bucket == nil {
-		return nil, fmt.Errorf("REAP strict candidate bucket does not exist")
-	}
-	reverse := tx.Metadata().Bucket(bktOutpoint2ReapStrict)
-	if reverse == nil {
-		return nil, fmt.Errorf("outpoint-to-REAP-strict bucket does not exist")
+	m, err := readIndexMappings(tx)
+	if err != nil {
+		return nil, err
 	}
 	var results []blockchain.ReapPrefixCandidate
-	cursor := bucket.Cursor()
+	cursor := m.forward.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
 		key := cursor.Key()
 		if key == nil {
@@ -1083,8 +1085,8 @@ func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]block
 		if expiryKey > uint64(blockHeight) {
 			break
 		}
-		if !bytes.Equal(reverse.Get(encodeOutPoint(op)), key) {
-			return nil, fmt.Errorf("inconsistent REAP mapping for %s", op)
+		if err := m.checkCandidate(key, expiryKey, op); err != nil {
+			return nil, err
 		}
 		results = append(results, blockchain.ReapPrefixCandidate{
 			OutPoint: *op, ExpiryKey: expiryKey, Amount: amount,
@@ -1116,7 +1118,7 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 // scanExpiringUTXOs keeps both scan variants on the same exclusive cursor and
 // lets callers resolve related data in the same read transaction.
 func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
-	maxResults int, startAfter *wire.OutPoint, tipHash *chainhash.Hash,
+	maxResults int, startAfter *wire.OutPoint, checkTip func(database.Tx) error,
 	visit func(database.Tx, ExpiringUTXO) error) (bool, error) {
 
 	if idx.disabled {
@@ -1130,13 +1132,9 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 	var hasMore bool
 
 	err := idx.db.View(func(dbTx database.Tx) error {
-		if tipHash != nil {
-			hash, err := dbGetAccumulatorTipHash(dbTx)
-			if err != nil {
+		if checkTip != nil {
+			if err := checkTip(dbTx); err != nil {
 				return err
-			}
-			if hash != *tipHash {
-				return fmt.Errorf("expiry index tip changed, retry the scan")
 			}
 		}
 		expiryBucket := dbTx.Metadata().Bucket(bktExpiry2Outpoints)
@@ -1430,7 +1428,7 @@ func (idx *ExpiryIndex) ensurePersistedStats() error {
 		// A managed view can report the marker alongside a failed
 		// metadata read. Only a clean marker permits further deletes.
 		if errors.Is(err, errIndexClearing) && errutil.SingleCause(err) && !database.IsStorageError(err) {
-			return clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+			return clearExpiryDataBatches(idx.db, idx.interrupt, defaultClearBatchSize, true)
 		}
 		return err
 	}
@@ -1590,24 +1588,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 
 	log.Infof("ExpiryIndex: Starting fast rebuild from UTXO set")
 
-	// Refuse a stale node checkpoint before clearing a usable index.
-	// Iteration and finalization repeat the check under their own locks.
 	snapshot, pinned := idx.chain.(snapshotChainAccessor)
-	if pinned {
-		hash, err := idx.rebuildTip(chainTipHeight)
-		if err != nil {
-			return rebuildFailure(errRebuildSnapshot, err)
-		}
-		err = idx.db.View(func(tx database.Tx) error {
-			if !blockchain.HasChainState(tx) {
-				return nil
-			}
-			return blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, hash)
-		})
-		if err != nil {
-			return rebuildFailure(errRebuildSnapshot, err)
-		}
-	}
 
 	resetToEmpty := func(logPrefix string, cause error) error {
 		log.Warnf("%s: %v", logPrefix, cause)
@@ -1627,8 +1608,30 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	// If repopulation fails partway through, we re-clear the index so that
 	// the next startup triggers a clean full rebuild rather than leaving a
 	// partially-populated index that looks valid.
-	err := clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+	var err error
+	if pinned {
+		// Check the node checkpoint in the same writer that invalidates
+		// the index. A read before waiting for that writer can go stale.
+		hash, tipErr := idx.rebuildTip(chainTipHeight)
+		if tipErr != nil {
+			return rebuildFailure(errRebuildSnapshot, tipErr)
+		}
+		err = resetExpiryIndexForRebuild(idx.db, idx.interrupt, func(tx database.Tx) error {
+			if !blockchain.HasChainState(tx) {
+				return nil
+			}
+			if err := blockchain.VerifyUTXOCheckpoint(tx, chainTipHeight, hash); err != nil {
+				return rebuildFailure(errRebuildSnapshot, err)
+			}
+			return nil
+		})
+	} else {
+		err = clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+	}
 	if err != nil {
+		if errors.Is(err, errRebuildSnapshot) {
+			return err
+		}
 		return rebuildFailure(errRebuildReset, err)
 	}
 	idx.curTipHeight = -1

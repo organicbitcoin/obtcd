@@ -152,7 +152,7 @@ func TestLabPreviewIncludesFutureRowsWithoutPicking(t *testing.T) {
 }
 
 func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
-	for _, name := range []string{"single read", "incomplete", "negative keys", "negative UTXOs", "failed first read"} {
+	for _, name := range []string{"single read", "incomplete", "negative keys", "negative UTXOs", "missing keys", "extra keys", "failed first read"} {
 		t.Run(name, func(t *testing.T) {
 			s, node := labDetailFixture(t, 144, func(method string, n int, _ []json.RawMessage, v any) any {
 				switch method {
@@ -171,8 +171,12 @@ func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
 						stats.TotalExpiryKeys = -1
 					case "negative UTXOs":
 						stats.TotalUTXOs = -1
+					case "missing keys":
+						stats.TotalUTXOs, stats.TotalExpiryKeys = 9, 0
+					case "extra keys":
+						stats.TotalUTXOs, stats.TotalExpiryKeys = 9, 10
 					default:
-						stats.TotalUTXOs = 9
+						stats.TotalUTXOs, stats.TotalExpiryKeys = 9, 2
 					}
 					return stats
 				case "listexpiring":
@@ -187,7 +191,7 @@ func TestLabExpiryStatsStayWithTheSnapshot(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || d.Stats.TotalUTXOs != 9 || d.EndHeight != 288 {
+			if err != nil || d.Stats.TotalUTXOs != 9 || d.Stats.TotalExpiryKeys != 2 || d.EndHeight != 288 {
 				t.Errorf("lost index metadata %+v, %v", d, err)
 			}
 		})

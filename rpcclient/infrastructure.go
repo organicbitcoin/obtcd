@@ -332,8 +332,23 @@ type Response struct {
 // Keep the values needed for typed decoding independent of transport and
 // reply order. Raw requests continue to receive the original JSON.
 type replyContext struct {
-	requestedHash string
-	proposal      bool
+	expiry          *btcjson.ListExpiringCmd
+	requestedHash   string
+	requestedCount  *int64
+	requestedHeight *int64
+	selection       []string // Ordered block hashes or explicitly requested statistics.
+	singleHeader    bool
+	proposal        bool
+}
+
+// snapshotParam preserves the value sent by an asynchronous request
+// even when the caller reuses the variable for its next query.
+func snapshotParam[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func (r *jsonRequest) deliver(response *Response) {
@@ -703,6 +718,53 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		responseChan:   make(chan *Response, 1),
 	}
 	switch query := cmd.(type) {
+	case *btcjson.ListExpiringCmd:
+		req.expiry = btcjson.NewListExpiringCmd(
+			snapshotParam(query.StartHeight), snapshotParam(query.EndHeight),
+			snapshotParam(query.MaxResults), snapshotParam(query.StartAfter),
+			snapshotParam(query.MinAmountSat),
+		)
+	case *btcjson.GenerateCmd:
+		n := int64(query.NumBlocks)
+		req.requestedCount = &n
+	case *btcjson.GenerateToAddressCmd:
+		n := query.NumBlocks
+		req.requestedCount = &n
+	case *btcjson.RescanBlocksCmd:
+		// A non-nil empty slice denotes an explicitly empty scan.
+		req.selection = append([]string{}, query.BlockHashes...)
+	case *btcjson.GetBlockStatsCmd:
+		// Read just the first parameter from the encoded request. This
+		// normalizes integer widths and snapshots pointer-valued heights.
+		var target struct {
+			Params [1]btcjson.HashOrHeight `json:"params"`
+		}
+		if err := json.Unmarshal(marshalledJSON, &target); err != nil {
+			return nil, fmt.Errorf("%w: invalid block hash or height: %v", ErrInvalidParam, err)
+		}
+		switch value := target.Params[0].Value.(type) {
+		case string:
+			req.requestedHash = value
+		case int:
+			height := int64(value)
+			req.requestedHeight = &height
+		}
+		if query.Stats == nil {
+			req.selection = []string{"blockhash", "height"}
+		} else {
+			req.selection = append([]string{}, (*query.Stats)...)
+		}
+	case *btcjson.GetChainTxStatsCmd:
+		if query.NBlocks != nil {
+			count := int64(*query.NBlocks)
+			req.requestedCount = &count
+		}
+		if query.BlockHash != nil {
+			req.requestedHash = *query.BlockHash
+		}
+	case *btcjson.GetHeadersCmd:
+		req.singleHeader = len(query.BlockLocators) == 0
+		req.requestedHash = query.HashStop
 	case *btcjson.GetBlockHeaderCmd:
 		req.requestedHash = query.Hash
 	case *btcjson.GetRawTransactionCmd:

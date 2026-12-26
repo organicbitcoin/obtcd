@@ -105,9 +105,16 @@ go test ./mempool -run 'REAP|RejectREAPSystemTxFromMempool' -count=1
 go test ./mining -run 'REAP|Accounting|Witness' -count=1
 ```
 
-For the same test inventory checks as Linux CI, run these commands from
-the repository root with Bash, Python 3 and a Go toolchain that supports
-the race detector. The RPC tests start temporary nodes on loopback.
+On Linux or macOS, run `bash scripts/ci-validate.sh --full` in a clean
+checkout to repeat the main workflow locally. The script writes binaries
+and module coverage profiles. Allow several GiB for temporary chain
+databases. The script runs tests on the current host and cross-compiles
+for the other platforms. Check the native GitHub jobs for test results
+on those systems.
+
+To run the inventory checks individually, use Bash, Python 3 and a Go
+toolchain that supports the race detector. The RPC tests start temporary
+nodes on loopback.
 
 ```bash
 set -eo pipefail
@@ -117,28 +124,40 @@ python3 scripts/ci_coverage.py
 make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
 go build -o ./btcd .
 make unit-rpctest
+make unit-rpctest-race
 ```
 
 The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,
-skips (including subtests) and unfinished runs fail the job. A repeated
-start before the matching result also fails, even for a subtest. The normal Go
-run includes fuzz seeds and examples with expected output. Run benchmarks
-and sustained fuzzing separately.
+skips (including subtests) and unfinished runs fail the job. Every start
+must have one matching completion within the same package run. Each
+subtest also needs its top-level result in that package and module.
+The normal Go run includes fuzz seeds and examples with expected output.
+Run performance measurements and sustained fuzzing separately.
 
 For a plain run, `make unit` runs each module's default tests and then
 `make unit-rpctest`. The latter discovers packages with additional test
 files under the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
-in the plain run. The RPC job checks chain work and pruning over live RPC, including
-the zero prune height on a new node. It follows an indexed transaction
-from the mempool through confirmation, rollback and reactivation. The
-simulator fixture extends its chain with a coinbase-only block and checks
+in the plain run. The RPC job checks chain work and pruning over live
+RPC, including the zero prune height on a new node. It follows an indexed
+transaction from the mempool through confirmation, rollback and reactivation.
+The simulator fixture extends its chain with a coinbase-only block and checks
 that a missing transaction list leaves the previous snapshot unchanged. The
 `TestOBTCExpiryBranchSync` test compares a newly synchronized
 node with the two nodes that mined competing branches across the first
 REAP transaction. It checks every indexed output and the next REAP plan
 before and after the next block.
+
+This focused check uses a single isolated node for expiry pagination.
+
+```bash
+go test -tags=rpctest -count=1 -run '^TestOBTCListExpiringOrderingAndCursorContract$' ./integration
+```
+
+The test compares pages of one, two and three scanned outputs with an
+unfiltered scan across four expiry heights. It checks every continuation,
+including cursors on pages where the amount filter hides every row.
 
 The RPC job repeats the tagged suite with `make unit-rpctest-race`.
 This enables Go's race detector in the tests and the node executables
@@ -146,17 +165,33 @@ they build. The harness verifies the node's build information. An
 unexpected node exit or a forced stop after the shutdown timeout fails
 the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
 separate regtest nodes. It checks each reply, exit status, UTXO
-checkpoint and expiry index tip before any restart.
+checkpoint and expiry index tip before any restart. The two RPC runs use
+the same list of mandatory scenarios in the Makefile. They also check
+that the test wallet follows the active block hash and balance when a
+branch crosses the first REAP, disconnects, and becomes active again.
 
 The **Build Matrix** runs the default Go tests in every module on Linux
 and macOS without coverage or race instrumentation. Each host checks the
-results against its own Go test list. Windows runs the native node suites,
-including `./database/...`, `./mempool`, `./netsync`, `./blockchain/...`,
-`./mining/...`, `./chaincfg`, `./wire`, `./btcjson` and `./rpcclient`.
-All three hosts exercise RPC harness startup and shutdown, internal
-helpers, `btcctl`, `addblock`, `findcheckpoint` and the UTXO export,
-parameter scan, fork rehearsal and shadow index commands. Unix-specific
-operator fixtures run on Linux and macOS.
+results against its own Go test list. Windows runs every default
+test in the root module with Git Bash, including the status dashboard,
+node integration tests and command-line tools. The native job uses
+`./...` so new root packages enter the inventory automatically. The
+nested validation module includes POSIX shell fixtures that run on
+Linux and macOS.
+
+These focused checks cover restarts, expiry rebuilds and RPC exports.
+
+```bash
+go test -count=1 -run '^TestNode(CheckpointRestart|DetachRecoveryRestart|MainPeerProfileRetry)$' .
+go test -count=1 -run '^TestExpiry(BenchmarkBlocks|Clear|FastClear|FreshClear|Resume|Replacement)' ./blockchain/expiryindex
+go test -count=1 -run '^TestRPCExportExpiryKeyCounts$' ./cmd/obtc-utxo-export
+```
+
+The expiry tests retry each metadata write in the reset and in the final
+batch. A failed reset must preserve the published tip and both counters.
+A failed final batch must leave its rows and the clear marker intact.
+The tests also request shutdown during a reset and check that a changed
+marker or a restored counter prevents further row deletion.
 
 The native suites cover disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
@@ -211,9 +246,10 @@ target platforms.
 The **Unit coverage** job reports per-module and total statement coverage
 in the Actions summary. It counts each source range once across test
 binaries in a module. The separate race, recovery and tagged runs do not
-contribute to this total. The report checks source files against the
-selected Go build. Files with only declarations or documentation can
-legitimately have no coverage rows.
+contribute to this total. An independent Go instrumentation pass checks
+every source range and its statement count for the selected build. It
+runs without test binaries so the same check works on downloaded profiles.
+Files with only declarations or documentation can have no coverage rows.
 
 Download the `go-coverage-<commit>` artifact within 14 days and extract
 it at the matching checkout's root. The commit for a pull request run
@@ -227,7 +263,9 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=1 python3 scripts/ci_coverage.py
 ```
 
 Run `make check-chain-recovery` separately to exercise the 1,088-block
-competing branch and an expiry bucket with 100,000 outputs. It also
+competing branch and an expiry bucket with 100,000 outputs. The bucket
+check compares every paginated amount and ordered REAP candidate to the
+original transaction, including output indexes above 65,535. It also
 extends the node restart test from three to 70 refund rounds. The node
 mines to height 10,081 on OBTC regtest, detaches 9,937 blocks and restores
 them after a restart. This crosses the point where the regtest subsidy
@@ -238,6 +276,14 @@ results. The large fork case counts the actual disconnect and connect
 notifications in both directions. A run with the normal short fixtures
 fails the recovery job even if all three parent tests pass.
 Allow several GiB of temporary disk space.
+
+The recovery job also runs `make check-expiry-benchmarks`. It exercises
+each expiry benchmark for two iterations to catch setup and reuse errors.
+The block fixtures use the parent index commitment at regtest heights
+starting at 150. The connection benchmark restores the same parent
+outside the timer between iterations. CI checks completion only. Use a
+longer run on an idle host for performance comparisons.
+
 The build matrix also checks the node and
 command-line client for Linux, Windows and both macOS architectures.
 

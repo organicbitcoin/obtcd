@@ -147,27 +147,17 @@ func btcdMain(serverChan chan<- *server) (result error) {
 		return nil
 	}
 
-	// Complete every requested drop before reporting success. DropTxIndex
-	// already removes the dependent address index first.
-	if cfg.DropTxIndex {
-		if err := indexers.DropTxIndex(db, interrupt); err != nil {
-			btcdLog.Errorf("%v", err)
-			return err
-		}
-	} else if cfg.DropAddrIndex {
-		if err := indexers.DropAddrIndex(db, interrupt); err != nil {
-			btcdLog.Errorf("%v", err)
-			return err
-		}
-	}
-	if cfg.DropCfIndex {
-		if err := indexers.DropCfIndex(db, interrupt); err != nil {
-			btcdLog.Errorf("%v", err)
-			return err
-		}
-	}
 	if cfg.DropAddrIndex || cfg.DropTxIndex || cfg.DropCfIndex {
-		return nil
+		drops := indexers.IndexState{
+			AddrIndex: cfg.DropAddrIndex,
+			TxIndex:   cfg.DropTxIndex,
+			CfIndex:   cfg.DropCfIndex,
+		}
+		err := indexers.DropIndexes(db, drops, interrupt)
+		if err != nil {
+			btcdLog.Errorf("%v", err)
+		}
+		return err
 	}
 
 	// Check compatibility before resetting any expiry index state.

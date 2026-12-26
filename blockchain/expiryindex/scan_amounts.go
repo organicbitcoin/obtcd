@@ -5,8 +5,11 @@
 package expiryindex
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
@@ -24,23 +27,66 @@ type ExpiringAmount struct {
 func (idx *ExpiryIndex) ScanExpiringUTXOsWithAmounts(fromKey, toKey uint64,
 	maxResults int, startAfter *wire.OutPoint, tipHash chainhash.Hash) ([]ExpiringAmount, bool, error) {
 
+	check := func(tx database.Tx) error {
+		hash, err := dbGetAccumulatorTipHash(tx)
+		if err != nil {
+			return err
+		}
+		if hash != tipHash {
+			return fmt.Errorf("expiry index tip changed, retry the scan")
+		}
+		return nil
+	}
+	return idx.scanExpiringAmounts(fromKey, toKey, maxResults, startAfter, check, nil)
+}
+
+// ScanExpiringAtTip reads one amount page at the supplied chain snapshot.
+// The optional interrupted callback must not block or access the database.
+// Cancellation discards the entire page and returns context.Canceled.
+func (idx *ExpiryIndex) ScanExpiringAtTip(fromKey, toKey uint64, maxResults int,
+	startAfter *wire.OutPoint, best *blockchain.BestState, interrupted func() bool) ([]ExpiringAmount, bool, error) {
+	if best == nil {
+		return nil, false, fmt.Errorf("missing chain snapshot")
+	}
+	if interrupted != nil && interrupted() {
+		return nil, false, context.Canceled
+	}
+	check := func(tx database.Tx) error { return idx.CheckIndexTip(tx, best.Hash, best.Height) }
+	return idx.scanExpiringAmounts(fromKey, toKey, maxResults, startAfter, check, interrupted)
+}
+
+func (idx *ExpiryIndex) scanExpiringAmounts(fromKey, toKey uint64, maxResults int,
+	startAfter *wire.OutPoint, checkTip func(database.Tx) error, interrupted func() bool) ([]ExpiringAmount, bool, error) {
 	var rows []ExpiringAmount
-	var amounts database.Bucket
+	var mappings *indexMappings
 	more, err := idx.scanExpiringUTXOs(fromKey, toKey, maxResults, startAfter,
-		&tipHash, func(tx database.Tx, row ExpiringUTXO) error {
-			if amounts == nil {
-				amounts = tx.Metadata().Bucket(bktOutpoint2ReapStrict)
-				if amounts == nil {
-					return fmt.Errorf("outpoint-to-REAP-strict bucket does not exist")
+		checkTip, func(tx database.Tx, row ExpiringUTXO) error {
+			if interrupted != nil && interrupted() {
+				return context.Canceled
+			}
+			if mappings == nil {
+				var err error
+				mappings, err = readIndexMappings(tx)
+				if err != nil {
+					return err
 				}
 				// Allocate lazily for empty ranges, and bound the initial
 				// allocation even when a caller requests an enormous page.
 				rows = make([]ExpiringAmount, 0, min(maxResults, 1024))
 			}
-			key := amounts.Get(encodeOutPoint(&row.OutPoint))
+			encoded := encodeOutPoint(&row.OutPoint)
+			if !bytes.Equal(mappings.outputs.Get(encoded), encodeExpiryKey(row.ExpiryKey)) {
+				return fmt.Errorf("inconsistent expiry mapping for %s", row.OutPoint)
+			}
+			key := mappings.reverse.Get(encoded)
 			amount, err := checkedReapAmount(key, &row.OutPoint, row.ExpiryKey)
 			if err != nil {
 				return err
+			}
+			// A stale reverse key can contain a valid amount for the
+			// correct outpoint and height but describe a different row.
+			if mappings.forward.Get(key) == nil {
+				return fmt.Errorf("missing ordered REAP candidate for %s", row.OutPoint)
 			}
 			rows = append(rows, ExpiringAmount{ExpiringUTXO: row, Amount: amount})
 			return nil

@@ -5,6 +5,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,7 +41,7 @@ func TestExportManifestFailure(t *testing.T) {
 		tip := testExportTip(7)
 		steps := []exportReply{
 			{"getblockchaininfo", "", tip},
-			{"getexpiryindexstats", "", exportStats(1)},
+			{"getexpiryindexstats", "", exportStats(1, 1)},
 			{"listexpiring", "[0,151,2]", exportPage(0, 151, false, testExportRow(144, 1, 3))},
 			{"getblockchaininfo", "", tip},
 		}
@@ -156,6 +157,51 @@ func TestPreviewSummaryFailure(t *testing.T) {
 	}
 }
 
+func TestExportRowAmountBoundary(t *testing.T) {
+	m := exportManifest{RowCount: 1, SumAmountSat: math.MaxInt64 - 1}
+	before := m
+	for _, amount := range []int64{-1, 2} {
+		err := updateManifestForRow(&m, nil, utxoRow{AmountSat: amount}, true)
+		require.ErrorContains(t, err, "export row 2")
+		require.Equal(t, before, m)
+	}
+	require.NoError(t, updateManifestForRow(&m, nil, utxoRow{AmountSat: 1}, true))
+	require.EqualValues(t, 2, m.RowCount)
+	require.Equal(t, int64(math.MaxInt64), m.SumAmountSat)
+}
+
+func TestRPCExportWriteRetry(t *testing.T) {
+	page := exportPage(0, 151, false, testExportRow(144, 1, 3))
+	reply := exportReply{"listexpiring", "[0,151,2]", page}
+	cfg := exportConfig(t, false, []exportReply{reply, reply})
+	client, err := rpcClient(cfg)
+	require.NoError(t, err)
+	defer client.Shutdown()
+	path := filepath.Join(cfg.OutDir, "snapshot.gz")
+	require.NoError(t, os.WriteFile(path, []byte("previous"), 0600))
+	start := exportManifest{SnapshotHeight: 7, EndHeight: 151, PageSize: 2}
+
+	w, err := newJSONLGzipWriter(path)
+	require.NoError(t, err)
+	defer w.Abort()
+	require.NoError(t, w.file.Close())
+	first := start
+	require.ErrorIs(t, scanExpiryPages(client, &first, w), os.ErrClosed)
+	w.Abort()
+	checkPreviousSnapshot(t, path)
+
+	retry, err := newJSONLGzipWriter(path)
+	require.NoError(t, err)
+	defer retry.Abort()
+	m := start
+	require.NoError(t, scanExpiryPages(client, &m, retry))
+	require.EqualValues(t, 1, m.RowCount)
+	require.EqualValues(t, 1, m.ScannedExpiryKeys)
+	require.EqualValues(t, 3, m.SumAmountSat)
+	require.NoError(t, retry.Close())
+	require.NotEmpty(t, checkGzipHashes(t, path, retry.SHA256(), retry.FileSHA256()))
+}
+
 func TestExportOutputFailure(t *testing.T) {
 	closed, err := os.CreateTemp(t.TempDir(), "stdout")
 	require.NoError(t, err)
@@ -170,7 +216,7 @@ func TestExportOutputFailure(t *testing.T) {
 				}
 				script := []exportReply{
 					{"getblockchaininfo", "", tip},
-					{"getexpiryindexstats", "", exportStats(1)},
+					{"getexpiryindexstats", "", exportStats(1, 1)},
 					{"listexpiring", "[0,151,2]", exportPage(0, 151, false, testExportRow(144, 1, 3))},
 					{"getblockchaininfo", "", end},
 				}

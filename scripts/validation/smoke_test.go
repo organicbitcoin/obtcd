@@ -134,6 +134,9 @@ func TestSmokeRejectsUnavailableDataOnSuccessfulExit(t *testing.T) {
 		{"getexpiryindexstats", `{"disabled":true}`, true, 1},
 		{"getexpiryindexstats", `{"disabled":true}`, false, 0},
 		{"getexpiryindexstats", `{"disabled":false}`, true, 1},
+		{"getexpiryindexstats", `{"disabled":false,"tip_height":7,"total_utxos":2,"total_expiry_keys":0}`, true, 1},
+		{"getexpiryindexstats", `{"disabled":false,"tip_height":7,"total_utxos":2,"total_expiry_keys":3}`, true, 1},
+		{"getexpiryindexstats", `{"disabled":false,"tip_height":7,"total_utxos":0,"total_expiry_keys":1}`, false, 0},
 		{"getexpiryindexstats", "malformed", true, 1},
 		{"getexpiryindexstats", "", false, 0},
 	} {
@@ -146,5 +149,15 @@ func TestSmokeRejectsUnavailableDataOnSuccessfulExit(t *testing.T) {
 		if code != tc.code || (code == 0) != strings.Contains(out, "SMOKE CHECK PASSED") || code == 0 && !strings.Contains(out, "[WARN]") || len(f.read(t, "calls")) != 5 {
 			t.Errorf("%s reply=%q strict=%t exit %d: %s", tc.method, tc.reply, tc.strict, code, out)
 		}
+	}
+}
+
+func TestSmokeSharedExpiryHeight(t *testing.T) {
+	f, path := newSmokeCommand(t)
+	reply := `{"disabled":false,"tip_height":7,"total_utxos":3,"total_expiry_keys":1}`
+	code, out := f.run(t, "testnet_smoke.sh", "getexpiryindexstats", reply,
+		"--btcctl", path, "--rpcuser", "u", "--rpcpass", "p", "--strict-expiryindex")
+	if code != 0 || !strings.Contains(out, "[ OK ] getexpiryindexstats") || strings.Contains(out, "[WARN]") {
+		t.Errorf("exit %d: %s", code, out)
 	}
 }

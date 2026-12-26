@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btclog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -169,4 +170,91 @@ func TestLogRotatorLifecycle(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.ElementsMatch(t, messages, strings.Fields(string(data)))
+}
+
+func TestNodeMainOutputRetry(t *testing.T) {
+	args := nodeMainArgs(t)
+	logDir := filepath.Join(defaultHomeDir, "logs", netName(&obtcRegTestParams))
+	require.NoError(t, os.MkdirAll(logDir, 0700))
+	input := filepath.Join(logDir, defaultLogFilename)
+	original := []byte("maxpeers=2\n")
+	require.NoError(t, os.WriteFile(input, original, 0600))
+
+	// A maintenance invocation still writes startup diagnostics. The
+	// requested log file here is also the configuration being read.
+	args = append(args, "--configfile="+input, "--debuglevel=info", "--dropcfindex")
+	os.Args = args
+	err := btcdMain(nil)
+	checkConfig := func() {
+		t.Helper()
+		got, readErr := os.ReadFile(input)
+		require.NoError(t, readErr)
+		require.Equal(t, original, got)
+		require.Nil(t, logRotator)
+	}
+	checkConfig()
+	require.ErrorContains(t, err, "configuration")
+	require.NoDirExists(t, filepath.Join(defaultHomeDir, "data"))
+
+	args = append(args, "--logdir="+filepath.Join(defaultHomeDir, "newlogs"))
+	os.Args = append(args, "--memprofile="+input)
+	require.ErrorContains(t, btcdMain(nil), "configuration")
+	checkConfig()
+	require.NoDirExists(t, filepath.Join(defaultHomeDir, "data"))
+
+	os.Args = args
+	require.NoError(t, btcdMain(nil))
+	checkConfig()
+	require.Equal(t, 2, cfg.MaxPeers)
+	require.DirExists(t, blockDbPath(cfg.DbType))
+}
+
+func TestNodeMainLoggingRetry(t *testing.T) {
+	args := nodeMainArgs(t)
+	logs := filepath.Join(defaultHomeDir, "logs")
+	setLogLevels("warn")
+	for _, flag := range []string{"--debuglevel=no-such-level", "--profile=1",
+		"--prune=100", "--blockmaxsize=987", "--txindex"} {
+		os.Args = append(args, "--droptxindex", flag)
+		require.Error(t, btcdMain(nil), flag)
+		require.Nil(t, logRotator)
+		require.Equal(t, btclog.LevelWarn, peerLog.Level(), flag)
+		require.Equal(t, btclog.LevelWarn, btcdLog.Level(), flag)
+		require.NoDirExists(t, logs)
+	}
+	// A subsystem override starts from the node defaults on a fresh
+	// invocation, even after a previous run set a global log level.
+	os.Args = append(args, "--dropcfindex")
+	require.NoError(t, btcdMain(nil))
+	require.Equal(t, btclog.LevelError, peerLog.Level())
+	os.Args = append(args, "--dropcfindex", "--debuglevel=BTCD=trace")
+	require.NoError(t, btcdMain(nil))
+	require.Equal(t, btclog.LevelTrace, btcdLog.Level())
+	require.Equal(t, btclog.LevelInfo, peerLog.Level())
+	require.Nil(t, logRotator)
+}
+
+func TestNodeMainPeerProfileRetry(t *testing.T) {
+	args := append(nodeMainArgs(t), "--dropcfindex")
+	dir := filepath.Join(defaultHomeDir, "data", netName(&obtcRegTestParams))
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	peers := filepath.Join(dir, "peers.json")
+	os.Args = append(args, "--memprofile="+peers)
+	require.ErrorContains(t, btcdMain(nil), "peer snapshot")
+	require.NoFileExists(t, peers)
+	require.Nil(t, logRotator)
+
+	// A maintenance invocation starts profiling before it opens the
+	// database. A conflict must leave the previous snapshot intact.
+	require.NoError(t, os.WriteFile(peers, []byte("previous"), 0600))
+	require.ErrorContains(t, btcdMain(nil), "peer snapshot")
+	require.NoDirExists(t, blockDbPath(cfg.DbType))
+	profile := filepath.Join(dir, "heap")
+	os.Args = append(args, "--memprofile="+profile)
+	require.NoError(t, btcdMain(nil))
+	checkProfileFile(t, profile)
+	require.DirExists(t, blockDbPath(cfg.DbType))
+	data, err := os.ReadFile(peers)
+	require.NoError(t, err)
+	require.Equal(t, "previous", string(data))
 }

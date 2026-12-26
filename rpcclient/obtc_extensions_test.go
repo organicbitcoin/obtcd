@@ -7,10 +7,12 @@ package rpcclient
 import (
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,7 +70,16 @@ func TestExpiryIndexStatsReplies(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, &want, got)
 	}
+	for _, keys := range []int{1, 3} {
+		want := btcjson.ExpiryIndexStatsResult{TipHeight: 8, TotalUTXOs: 3, TotalExpiryKeys: keys}
+		got, err := FutureGetExpiryIndexStatsResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
 	for _, data := range []string{"null", "{}", `{"disabled":false,"tip_height":null,"total_utxos":1,"total_expiry_keys":1}`,
+		`{"disabled":false,"tip_height":8,"total_utxos":3,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":8,"total_utxos":0,"total_expiry_keys":1}`,
+		`{"disabled":false,"tip_height":8,"total_utxos":3,"total_expiry_keys":4}`,
 		`{"tip_height":0,"total_utxos":0,"total_expiry_keys":0}`,
 		`{"disabled":false,"tip_height":2,"total_expiry_keys":0}`,
 		`{"disabled":false,"tip_height":2,"total_utxos":1}`,
@@ -213,6 +224,144 @@ func TestExpiringPageHeight(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, &page, got)
 			}
+		})
+	}
+}
+
+func TestExpiringRequestBounds(t *testing.T) {
+	id := strings.Repeat("12", 32)
+	page := btcjson.ListExpiringResult{
+		StartHeight: 5, EndHeight: 8, TotalResults: 2,
+		ExpiringUTXOs: []btcjson.ExpiringUTXOResult{
+			{TxID: id, Vout: 0, ExpiryHeight: 6, AmountSat: 10},
+			{TxID: id, Vout: 1, ExpiryHeight: 6, AmountSat: 11},
+		},
+	}
+	raw := replyJSON(t, page)
+	c := newPostClient(t, true, func(req *http.Request) (*http.Response, error) {
+		var replies []string
+		for i := 5; i > 0; i-- {
+			replies = append(replies, fmt.Sprintf(`{"id":%d,"result":%s}`, i, raw))
+		}
+		return postResponse("[" + strings.Join(replies, ",") + "]"), nil
+	})
+	start, end, limit, minimum := int32(5), int32(8), 2, int64(10)
+	good := c.ListExpiringAsync(&start, &end, &limit, nil, &minimum)
+	start, end, limit, minimum = 4, 9, 1, 11
+	wrongStart := c.ListExpiringAsync(&start, nil, nil, nil)
+	wrongEnd := c.ListExpiringAsync(nil, &end, nil, nil)
+	tooMany := c.ListExpiringAsync(nil, nil, &limit, nil)
+	tooSmall := c.ListExpiringAsync(nil, nil, nil, nil, &minimum)
+	start, end, limit, minimum = 5, 8, 2, 10
+	require.NoError(t, c.Send())
+	for _, tc := range []struct {
+		future FutureListExpiringResult
+		want   string
+	}{
+		{wrongStart, "height range"}, {wrongEnd, "height range"},
+		{tooMany, "limit"}, {tooSmall, "minimum"},
+	} {
+		got, err := tc.future.Receive()
+		require.ErrorContains(t, err, tc.want)
+		require.Nil(t, got)
+	}
+	got, err := good.Receive()
+	require.NoError(t, err)
+	require.Equal(t, &page, got)
+}
+
+func TestExpiringRowOrder(t *testing.T) {
+	id := strings.Repeat("ab", 32)
+	lower, higher := "9"+id[1:], "c"+id[1:]
+	for _, tc := range []struct {
+		name, txid string
+		vout       uint32
+		height     uint64
+		amount     int64
+		valid      bool
+	}{
+		{"duplicate", strings.ToUpper(id), 9, 4, 1, false},
+		{"same output at two heights", strings.ToUpper(id), 9, 5, 1, false},
+		{"different output at two heights", id, 10, 5, 1, true},
+		{"earlier output", id, 8, 4, 1, false},
+		{"earlier transaction", lower, math.MaxUint32, 4, 1, false},
+		{"earlier height", higher, 0, 3, 1, false},
+		{"amount outside supply", id, 10, 4, btcutil.MaxSatoshi + 1, false},
+		{"numeric output", strings.ToUpper(id), 10, 4, btcutil.MaxSatoshi, true},
+		{"later transaction", strings.ToUpper(higher), 0, 4, 0, true},
+		{"next height", lower, 0, 5, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := btcjson.ListExpiringResult{
+				StartHeight: 3, EndHeight: 5, TotalResults: 2,
+				ExpiringUTXOs: []btcjson.ExpiringUTXOResult{
+					{TxID: id, Vout: 9, ExpiryHeight: 4, BlocksToExpiry: 1},
+					{TxID: tc.txid, Vout: tc.vout, ExpiryHeight: tc.height,
+						BlocksToExpiry: int64(tc.height) - 3, AmountSat: tc.amount},
+				},
+			}
+			got, err := FutureListExpiringResult(snapshotResult(replyJSON(t, page))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &page, got)
+		})
+	}
+}
+
+func TestExpiringCursorProgress(t *testing.T) {
+	id := strings.Repeat("0", 63) + "a"
+	for _, tc := range []struct {
+		name       string
+		row        int
+		next       string
+		nextHeight int32
+		limit      int
+		minimum    int64
+		valid      bool
+	}{
+		{"repeat start", 9, "", 0, 2, 0, false},
+		{"backwards", 8, "", 0, 2, 1, false},
+		{"cursor before row", 11, id + ":10", 2, 2, 1, false},
+		{"cursor skips output", 10, id + ":11", 2, 2, 0, false},
+		{"full filtered page", 10, id + ":11", 2, 1, 1, false},
+		{"empty unfiltered", -1, id + ":10", 2, 2, 0, false},
+		{"empty stationary", -1, id + ":9", 2, 2, 1, false},
+		{"empty earlier", -1, id + ":8", 2, 2, 1, false},
+		{"numeric advance", 10, strings.ToUpper(id) + ":10", 2, 1, 0, true},
+		{"hidden tail", 10, id + ":11", 2, 2, 1, true},
+		{"empty advance", -1, id + ":10", 2, 2, 1, true},
+		{"new height", -1, id + ":0", 3, 2, 1, true},
+		{"empty terminal", -1, "", 0, 2, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := btcjson.ListExpiringResult{StartHeight: 2, EndHeight: 3,
+				ExpiringUTXOs: []btcjson.ExpiringUTXOResult{}}
+			if tc.row >= 0 {
+				page.ExpiringUTXOs = append(page.ExpiringUTXOs, btcjson.ExpiringUTXOResult{
+					TxID: id, Vout: uint32(tc.row), ExpiryHeight: 2, AmountSat: 1,
+				})
+				page.TotalResults = 1
+			}
+			if tc.next != "" {
+				page.NextHeight, page.NextOutpoint = &tc.nextHeight, &tc.next
+			}
+			after := "A:9"
+			params := fmt.Sprintf(`[2,3,%d,"A:9",%d]`, tc.limit, tc.minimum)
+			client := scriptedRPC(t, rpcStep{"listexpiring", params, replyJSON(t, page)})
+			f := client.ListExpiringAsync(&page.StartHeight, &page.EndHeight, &tc.limit, &after, &tc.minimum)
+			after = "A:11"
+			got, err := f.Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, &page, got)
 		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -205,4 +206,46 @@ func TestNodeDatabasePruning(t *testing.T) {
 			require.Equal(t, 1, v.views)
 		}
 	})
+}
+
+func TestNodeMainReuseMaintenance(t *testing.T) {
+	args := nodeMainArgs(t)
+	args = slices.DeleteFunc(args, func(arg string) bool { return arg == "--obtcregtest" })
+	os.Args = append(args, "--obtcmainnet72h", "--obtcmainnet72hreusemainnetdb",
+		"--droptxindex", "--dropcfindex")
+	path := filepath.Join(defaultHomeDir, "data", netName(&mainNetParams), "blocks_ffldb")
+	require.ErrorContains(t, btcdMain(nil), "open obtcmainnet72h mainnet database")
+	require.NoDirExists(t, path)
+	require.Nil(t, logRotator)
+
+	// A local genesis-only fixture has indexes, but has not reached
+	// the fork. Both must survive a premature maintenance request.
+	db, err := database.Create("ffldb", path, wire.MainNet)
+	require.NoError(t, err)
+	params := &chaincfg.MainNetParams
+	manager := indexers.NewManager(db, []indexers.Indexer{
+		indexers.NewTxIndex(db), indexers.NewCfIndex(db, params),
+	})
+	_, err = blockchain.New(&blockchain.Config{
+		DB: db, ChainParams: params, TimeSource: blockchain.NewMedianTime(),
+		UtxoCacheMaxSize: 1 << 20, IndexManager: manager,
+	})
+	require.NoError(t, db.Close())
+	require.NoError(t, err)
+	for range 2 {
+		require.ErrorContains(t, btcdMain(nil), "below fork anchor")
+		require.Nil(t, logRotator)
+		require.NoDirExists(t, cfg.DataDir)
+		db, err = database.Open("ffldb", path, wire.MainNet)
+		require.NoError(t, err)
+		var indexes indexers.IndexState
+		err = db.View(func(tx database.Tx) error {
+			indexes = indexers.InitializedIndexes(tx)
+			_, err := tx.FetchBlock(params.GenesisHash)
+			return err
+		})
+		require.NoError(t, db.Close())
+		require.NoError(t, err)
+		require.Equal(t, indexers.IndexState{TxIndex: true, CfIndex: true}, indexes)
+	}
 }

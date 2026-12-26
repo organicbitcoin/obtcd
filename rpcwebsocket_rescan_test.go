@@ -190,7 +190,7 @@ func TestRescanDetachedTip(t *testing.T) {
 			if replace {
 				extendExpiryBranch(t, client.server, 93)
 			}
-			_, _, err := scanBlockChunks(client, cmd.Addresses, &rescanKeys{}, tip.Height, math.MaxInt32, &tip.Hash)
+			_, _, err := scanBlockChunks(client, cmd.Addresses, &rescanKeys{}, tip.Height, math.MaxInt32, &tip.Hash, nil)
 			require.ErrorIs(t, err, &ErrRescanReorg)
 			require.Empty(t, client.server.ntfnMgr.queueNotification)
 			require.Empty(t, client.ntfnChan)
@@ -541,7 +541,90 @@ func TestRescanFixedRangeRemoved(t *testing.T) {
 	start, err := chain.BlockHashByHeight(1)
 	require.NoError(t, err)
 	require.NoError(t, chain.InvalidateBlock(start))
-	_, _, err = scanBlockChunks(client, cmd.Addresses, &rescanKeys{}, 1, end.Height, start)
+	_, _, err = scanBlockChunks(client, cmd.Addresses, &rescanKeys{}, 1, end.Height, start, nil)
 	require.ErrorIs(t, err, &ErrRescanReorg)
+	require.Empty(t, client.ntfnChan)
+}
+
+func TestRescanDetachedDuringRead(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		name := "replace unread suffix"
+		if first {
+			name = "replace begin block"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, db := newRescanViewRPC(t, 0)
+			if !first {
+				extendExpiryBranch(t, s, 91)
+			}
+			addr, err := btcutil.NewAddressPubKeyHash(make([]byte, 20), s.cfg.ChainParams)
+			require.NoError(t, err)
+			tpl, err := s.cfg.Generator.NewBlockTemplate(addr)
+			require.NoError(t, err)
+			processExpiryBlock(t, s, tpl.Block, true)
+			detached := tpl.Block.BlockHash()
+			client, cmd := newRescanClientOnServer(t, s)
+			var replacement *wire.MsgBlock
+			replace := func() {
+				require.NoError(t, s.cfg.Chain.InvalidateBlock(&detached))
+				replacement = extendExpiryBranch(t, s, 92)
+			}
+			if first {
+				db.after = replace
+				checkRescanPauses(t, client, 0, nil)
+			} else {
+				db.after = func() { db.after = replace }
+				checkRescanPauses(t, client, 1, nil)
+			}
+			_, err = handleRescan(client, cmd)
+			require.NotNil(t, replacement)
+			if first {
+				require.ErrorIs(t, err, &ErrRescanReorg)
+				require.Empty(t, s.ntfnMgr.queueNotification)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, btcjson.NewRescanFinishedNtfn(replacement.BlockHash().String(),
+					2, replacement.Header.Timestamp.Unix()), nextRescanNotification(t, client))
+			}
+			// A wallet must never receive the payment removed during I/O.
+			require.Empty(t, client.ntfnChan)
+		})
+	}
+}
+
+func TestRescanChunkProgress(t *testing.T) {
+	client, cmd := newRescanClient(t)
+	checkRescanPauses(t, client, 0, nil)
+	chain := client.server.cfg.Chain
+	begin, err := chain.BlockHashByHeight(1)
+	require.NoError(t, err)
+	scan := func(ticks int) (*btcutil.Block, *chainhash.Hash, error) {
+		progress := make(chan time.Time, ticks)
+		for range ticks {
+			progress <- time.Unix(1, 0)
+		}
+		return scanBlockChunks(client, cmd.Addresses, &rescanKeys{}, 1, 3, begin, progress)
+	}
+	for ticks := range 3 {
+		last, hash, err := scan(ticks)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, last.Height())
+		require.Equal(t, last.Hash(), hash)
+		for i := range ticks {
+			h := int32(i + 1)
+			block, err := chain.BlockByHeight(h)
+			require.NoError(t, err)
+			require.Equal(t, btcjson.NewRescanProgressNtfn(block.Hash().String(),
+				h, block.MsgBlock().Header.Timestamp.Unix()), nextRescanNotification(t, client))
+		}
+		require.Empty(t, client.ntfnChan)
+	}
+
+	// A disconnect at the progress send cannot produce a completed range.
+	client.disconnected = true
+	last, hash, err := scan(1)
+	require.NoError(t, err)
+	require.Nil(t, last)
+	require.Nil(t, hash)
 	require.Empty(t, client.ntfnChan)
 }

@@ -507,12 +507,16 @@ func activeSpendJournal(tx database.Tx, block *btcutil.Block) ([]SpentTxOut, err
 	return stxos, err
 }
 
-// fetchBlockWithJournal reads a retained active block and its rollback
-// data from one snapshot. Neither result is usable if the view fails.
+// fetchBlockWithJournal reads a retained active block, its mappings and
+// rollback data from one snapshot. Replay and detach can both promote
+// this block to a durable checkpoint before reaching their final tip.
 func fetchBlockWithJournal(db database.DB, node *blockNode) (*btcutil.Block, []SpentTxOut, error) {
 	var block *btcutil.Block
 	var spent []SpentTxOut
 	err := db.View(func(tx database.Tx) error {
+		if err := checkBestMappings(tx, node.hash, node.height); err != nil {
+			return err
+		}
 		var err error
 		block, err = dbFetchBlockByNode(tx, node)
 		if err != nil {
@@ -1196,6 +1200,20 @@ func dbPutUtxoStateConsistency(dbTx database.Tx, hash *chainhash.Hash) error {
 	return dbTx.Metadata().Put(utxoStateConsistencyKeyName, hash[:])
 }
 
+// readUtxoCheckpoint distinguishes legacy databases without a marker from
+// incomplete restores containing a marker of the wrong length.
+func readUtxoCheckpoint(tx database.Tx) (*chainhash.Hash, error) {
+	raw := tx.Metadata().Get(utxoStateConsistencyKeyName)
+	if raw == nil {
+		return nil, nil
+	}
+	hash, err := chainhash.NewHash(raw)
+	if err != nil {
+		return nil, corruptBlockIndex("corrupt UTXO state consistency hash length %d", len(raw))
+	}
+	return hash, nil
+}
+
 // dbFetchUtxoStateConsistency uses an existing database transaction to retrieve
 // the utxo state consistency status from the database.  The code is 0 when
 // nothing was found.
@@ -1325,8 +1343,21 @@ func (b *BlockChain) createChainState(interrupt <-chan struct{}) error {
 	return nil
 }
 
-// checkBestMappings verifies the two directions of the main chain index
-// before startup publishes the tip or converts legacy block locations.
+// checkTransactionTotal bounds a stored cumulative count using the block
+// already in hand. Every earlier block has at least one transaction and
+// every transaction has at least one output. At genesis the count is exact.
+func checkTransactionTotal(block *btcutil.Block, total uint64) error {
+	height := uint64(block.Height())
+	count := uint64(len(block.MsgBlock().Transactions))
+	if total < height+count || total > height*MaxOutputsPerBlock+count {
+		return corruptBlockIndex("transaction total %d disagrees with block %s at height %d",
+			total, block.Hash(), height)
+	}
+	return nil
+}
+
+// checkBestMappings verifies both directions of the active chain index
+// before using the block as a recovery point.
 func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
 	indexedHash, err := dbFetchIndexedHash(dbTx, height)
 	if IsNotInMainChainErr(err) {
@@ -1499,6 +1530,9 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 
 		block, err := dbFetchBlockByNode(dbTx, tip)
 		if err != nil {
+			return err
+		}
+		if err := checkTransactionTotal(block, state.totalTxns); err != nil {
 			return err
 		}
 		// Check just the recovered tip before repairing records or

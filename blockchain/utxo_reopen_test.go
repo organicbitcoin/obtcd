@@ -204,8 +204,10 @@ func TestRecoveryEmptyConsistencyRecord(t *testing.T) {
 		return tx.Metadata().Put(utxoStateConsistencyKeyName, []byte{})
 	}))
 	_, err := BestSnapshotFromDB(chain.db)
-	require.Error(t, err)
-	require.Error(t, chain.InitConsistentState(chain.bestChain.Tip(), nil))
+	require.True(t, database.IsCorruption(err), "%v", err)
+	err = chain.InitConsistentState(chain.bestChain.Tip(), nil)
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, "consistency hash length 0")
 }
 
 func TestUtxoCacheReplayResumesFromPartialFlush(t *testing.T) {
@@ -468,4 +470,32 @@ func TestGenesisCheckpointTable(t *testing.T) {
 	update(false)
 	require.NoError(t, verify())
 	require.NoError(t, chain.InitConsistentState(genesis, nil))
+}
+
+// A marker from a different branch can name a completely readable block.
+// Report it as a storage inconsistency and leave it intact for recovery.
+func TestRecoveryMarkerBranch(t *testing.T) {
+	db, restart, chain, parent, child := recordRollbackChain(t)
+	main, _, err := chain.ProcessBlock(child, BFNone)
+	require.NoError(t, err)
+	require.True(t, main)
+	side := branchBlocks(t, chain, parent, 1, 2)[0]
+	set := func(hash *chainhash.Hash) {
+		t.Helper()
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return dbPutUtxoStateConsistency(tx, hash)
+		}))
+	}
+	for _, hash := range []*chainhash.Hash{{42}, side.Hash()} {
+		set(hash)
+		chain.utxoCache = newUtxoCache(db, 1)
+		err := chain.InitConsistentState(chain.bestChain.Tip(), nil)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, hash.String())
+		require.Zero(t, chain.utxoCache.lastFlushHash)
+		require.NoError(t, assertConsistencyState(chain, hash))
+		require.NoError(t, assertNbEntriesOnDisk(chain, 1))
+	}
+	set(parent.Hash())
+	checkSpendRecords(t, restart(), parent, child, true)
 }

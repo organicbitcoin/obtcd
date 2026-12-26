@@ -185,7 +185,10 @@ job_recovery() {
         python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
             --require TestNodeRefundHistoryRestart --require TestFullBlocks/reorg-1088 \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
+            --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
+            --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
             --require TestNodeRefundHistoryRestart/rounds-70 || return 1
+    run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || return 1
 }
 
 job_obtc_tests() {
@@ -246,9 +249,7 @@ EOF
 job_rpctest() {
     run_cmd "Building btcd for rpctest harness" go build -o btcd . || return 1
 
-    print_status "Running rpctest integration suite"
-    python3 -u scripts/ci_go_test.py --run-tag rpctest |
-        python3 -u scripts/ci_go_test.py --check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop --require TestWalletSyncSnapshot/growth --require TestWalletSyncSnapshot/empty_extension || return 1
+    run_cmd "Running rpctest integration suite" make unit-rpctest || return 1
     run_cmd "Running rpctest with instrumented nodes" make unit-rpctest-race || return 1
 }
 

@@ -5,10 +5,13 @@
 package expiryindex
 
 import (
+	"context"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/stretchr/testify/require"
 )
 
 func TestScanExpiringAmountsConsistency(t *testing.T) {
@@ -68,4 +71,78 @@ func TestScanExpiringAmountsConsistency(t *testing.T) {
 		}
 		expectFailure(tip)
 	}
+}
+
+func TestExpiringAmountPageMappings(t *testing.T) {
+	for _, name := range []string{"old amount", "missing ordered row", "wrong expiry", "missing outputs", "missing candidates", "missing amounts"} {
+		t.Run(name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			tip := chainhash.Hash{1}
+			first, second := makeOutPoint(1, 0), makeOutPoint(2, 1)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := dbPutAccumulatorTipHash(tx, &tip); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &first, 100, 10); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &second, 101, 20); err != nil {
+					return err
+				}
+				meta := tx.Metadata()
+				encoded := encodeOutPoint(&second)
+				amounts := meta.Bucket(bktOutpoint2ReapStrict)
+				switch name {
+				case "old amount":
+					key, err := encodeReapStrictCompositeKey(101, 19, &second)
+					if err != nil {
+						return err
+					}
+					return amounts.Put(encoded, key)
+				case "missing ordered row":
+					return meta.Bucket(bktReapStrictCandidates).Delete(amounts.Get(encoded))
+				case "wrong expiry":
+					return meta.Bucket(bktOutpoint2Expiry).Put(encoded, encodeExpiryKey(102))
+				case "missing outputs":
+					return meta.DeleteBucket(bktOutpoint2Expiry)
+				case "missing candidates":
+					return meta.DeleteBucket(bktReapStrictCandidates)
+				default:
+					return meta.DeleteBucket(bktOutpoint2ReapStrict)
+				}
+			}))
+			rows, more, err := idx.ScanExpiringUTXOsWithAmounts(100, 101, 2, nil, tip)
+			require.Error(t, err)
+			require.Nil(t, rows)
+			require.False(t, more)
+		})
+	}
+}
+
+func TestExpiringScanStopsBetweenRows(t *testing.T) {
+	_, idx := publishedStatsFixture(t)
+	hash, height, err := idx.IndexTip()
+	require.NoError(t, err)
+	tip := &blockchain.BestState{Hash: *hash, Height: height}
+	scan := func(stop func() bool) ([]ExpiringAmount, bool, error) {
+		return idx.ScanExpiringAtTip(0, 1000, 3, nil, tip, stop)
+	}
+	want, _, err := scan(nil)
+	require.NoError(t, err)
+	require.Len(t, want, 3)
+	for stopAt := 1; stopAt <= 4; stopAt++ {
+		calls := 0
+		got, more, err := scan(func() bool { calls++; return calls == stopAt })
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, stopAt, calls)
+		require.Nil(t, got)
+		require.False(t, more)
+		retry, _, err := scan(nil)
+		require.NoError(t, err)
+		require.Equal(t, want, retry)
+	}
+	tip = nil
+	_, _, err = scan(nil)
+	require.ErrorContains(t, err, "missing chain snapshot")
 }

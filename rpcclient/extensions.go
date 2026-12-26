@@ -233,25 +233,37 @@ type FutureGetHeadersResult chan *Response
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
 func (r FutureGetHeadersResult) Receive() ([]wire.BlockHeader, error) {
-	res, err := ReceiveFuture(r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
 
-	// Unmarshal result as a slice of strings.
-	var result []string
-	err = json.Unmarshal(res, &result)
+	result, err := decodeJSON[[]string](reply.result)
 	if err != nil {
 		return nil, err
 	}
-
-	if result == nil {
-		return nil, fmt.Errorf("getheaders returned null")
+	if len(result) > wire.MaxBlockHeadersPerMsg {
+		return nil, fmt.Errorf("getheaders returned %d entries, limit %d",
+			len(result), wire.MaxBlockHeadersPerMsg)
 	}
 	headers := make([]wire.BlockHeader, len(result))
 	for i, headerHex := range result {
 		if err := decodeBlockHeader(headerHex, &headers[i]); err != nil {
 			return nil, fmt.Errorf("getheaders entry %d: %w", i, err)
+		}
+		// With no locators the node returns just the stop header, if known.
+		if reply.singleHeader && (len(result) != 1 || headers[i].BlockHash().String() != reply.requestedHash) {
+			return nil, fmt.Errorf("getheaders returned an unexpected stop header")
+		}
+		if i == 0 {
+			continue
+		}
+		prev := headers[i-1].BlockHash()
+		if headers[i].PrevBlock != prev {
+			return nil, fmt.Errorf("getheaders entry %d does not follow its predecessor", i)
+		}
+		if reply.requestedHash != "" && prev.String() == reply.requestedHash {
+			return nil, fmt.Errorf("getheaders entry %d follows the stop header", i)
 		}
 	}
 	return headers, nil

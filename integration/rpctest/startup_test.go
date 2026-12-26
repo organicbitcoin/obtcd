@@ -9,6 +9,7 @@ package rpctest
 import (
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -241,4 +242,120 @@ func TestHarnessTearDownAllFailures(t *testing.T) {
 		require.NotContains(t, ActiveHarnesses(), h)
 	}
 	require.NoError(t, TearDownAll())
+}
+
+func TestHarnessNetworkArgs(t *testing.T) {
+	// Construct configs only. No process or connection is needed.
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	for _, params := range []*chaincfg.Params{nil, {}} {
+		h, err := New(params, nil, nil, exe)
+		require.Error(t, err)
+		require.Nil(t, h)
+	}
+	for _, tc := range []struct {
+		net  *chaincfg.Params
+		flag string
+	}{
+		{&chaincfg.MainNetParams, ""},
+		{&chaincfg.TestNet3Params, "--testnet"},
+		{&chaincfg.TestNet4Params, "--testnet4"},
+		{&chaincfg.RegressionNetParams, "--regtest"},
+		{&chaincfg.SimNetParams, "--simnet"},
+		{&chaincfg.ObtcMainNetParams, "--obtcmainnet"},
+		{&chaincfg.ObtcMainNet72hParams, "--obtcmainnet72h"},
+		{&chaincfg.ObtcTestNetParams, "--obtctestnet"},
+		{&chaincfg.ObtcRegTestParams, "--obtcregtest"},
+	} {
+		t.Run(tc.net.Name, func(t *testing.T) {
+			args := []string{"--nolisten", "untouched", "spare"}
+			h, err := New(tc.net, nil, args[:1], exe)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, h.TearDown()) })
+			require.Equal(t, []string{"--nolisten", "untouched", "spare"}, args)
+			args[0] = "--other"
+			want := []string{"--nolisten"}
+			if tc.flag != "" {
+				want = append(want, tc.flag)
+			}
+			extra := h.node.config.extra
+			require.Len(t, extra, len(want)+1)
+			require.Equal(t, want, extra[:len(want)])
+			require.Contains(t, extra[len(want)], "--miningaddr=")
+		})
+	}
+}
+
+func TestHarnessSetupBounds(t *testing.T) {
+	for _, tc := range []struct {
+		outputs  uint32
+		attempts int
+		delay    time.Duration
+		err      string
+	}{
+		{math.MaxUint32, 1, 0, "chain height"},
+		{math.MaxInt32 - uint32(chaincfg.SimNetParams.CoinbaseMaturity) + 1, 1, 0, "chain height"},
+		{0, 0, 0, "MaxConnRetries"},
+		{0, 1, -1, "ConnectionRetryTimeout"},
+		{0, 3, math.MaxInt64/2 + 1, "ConnectionRetryTimeout"},
+	} {
+		h := newStartupHarness(t)
+		h.MaxConnRetries = tc.attempts
+		h.ConnectionRetryTimeout = tc.delay
+		require.ErrorContains(t, h.SetUp(true, tc.outputs), tc.err)
+		require.Nil(t, h.node.cmd.Process)
+		require.NoDirExists(t, h.testNodeDir)
+		require.NotContains(t, ActiveHarnesses(), h)
+	}
+	h := &Harness{MaxConnRetries: 3, ConnectionRetryTimeout: math.MaxInt64 / 2}
+	require.NoError(t, h.checkRetrySchedule())
+	h.ConnectionRetryTimeout = 0
+	require.NoError(t, h.checkRetrySchedule())
+}
+
+func TestHarnessRegistryWhileDraining(t *testing.T) {
+	for _, name := range []string{"single", "all"} {
+		t.Run(name, func(t *testing.T) {
+			h := newStartupHarness(t)
+			h.wallet.Start()
+			// Hold an accepted update so the teardown is known to be
+			// waiting for the syncer, just as it could wait for a callback.
+			h.wallet.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					h.wallet.Unlock()
+				}
+			}()
+			h.wallet.IngestBlock(1, nil, nil)
+			done := make(chan error, 1)
+			stop := h.TearDown
+			if name == "all" {
+				stop = TearDownAll
+			}
+			go func() { done <- stop() }()
+			require.Eventually(t, func() bool {
+				h.wallet.chainMtx.Lock()
+				defer h.wallet.chainMtx.Unlock()
+				return h.wallet.chainStopped
+			}, 5*time.Second, time.Millisecond)
+			active := make(chan []*Harness, 1)
+			go func() { active <- ActiveHarnesses() }()
+			select {
+			case list := <-active:
+				require.Contains(t, list, h)
+			case <-time.After(2 * time.Second):
+				t.Fatal("registry blocked by an unfinished shutdown")
+			}
+			again := make(chan error, 1)
+			go func() { again <- h.TearDown() }()
+			h.wallet.Unlock()
+			locked = false
+			require.NoError(t, <-done)
+			require.NoError(t, <-again)
+			require.NotContains(t, ActiveHarnesses(), h)
+			require.NoDirExists(t, h.testNodeDir)
+			require.EqualValues(t, 1, h.wallet.SyncedHeight())
+		})
+	}
 }

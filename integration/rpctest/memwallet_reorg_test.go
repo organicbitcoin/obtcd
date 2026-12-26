@@ -71,3 +71,60 @@ func TestMemWalletUnwindUnknownHeight(t *testing.T) {
 	require.EqualValues(t, 1, w.SyncedHeight())
 	require.Len(t, w.reorgJournal, 1)
 }
+
+func TestMemWalletConnectSequence(t *testing.T) {
+	w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+	addTestUTXO(t, w, 0, 100000, 1, 1)
+	w.currentHeight = 1
+	prev := wire.OutPoint{Hash: chainhash.Hash{1}}
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&prev, nil, nil))
+	tx.AddTxOut(newTestOutput(t, w.coinbaseAddr, 90000))
+	spend := &chainUpdate{blockHeight: 2, isConnect: true, filteredTxns: []*btcutil.Tx{btcutil.NewTx(tx)}}
+
+	w.ingestBlock(&chainUpdate{blockHeight: 3, isConnect: true})
+	require.EqualValues(t, 1, w.SyncedHeight())
+	require.Empty(t, w.reorgJournal)
+	w.ingestBlock(spend)
+	w.ingestBlock(spend)
+	w.ingestBlock(&chainUpdate{blockHeight: 1, isConnect: true})
+	require.EqualValues(t, 2, w.SyncedHeight())
+	require.EqualValues(t, 90000, w.ConfirmedBalance())
+	require.Len(t, w.reorgJournal, 1)
+	w.unwindBlock(&chainUpdate{blockHeight: 2})
+	require.EqualValues(t, 100000, w.ConfirmedBalance())
+	require.Contains(t, w.utxos, prev)
+	require.Empty(t, w.reorgJournal)
+}
+
+func TestMemWalletReplacementIdentity(t *testing.T) {
+	w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+	old := wire.BlockHeader{PrevBlock: *w.net.GenesisHash, Nonce: 1}
+	replacement := old
+	replacement.Nonce++
+	canonical := replacement
+	want := canonical.BlockHash()
+	child := wire.BlockHeader{PrevBlock: old.BlockHash()}
+	w.IngestBlock(1, &old, nil)
+	w.UnwindBlock(1, &old)
+	w.IngestBlock(1, &replacement, nil)
+	// Same height as the active block, different branch.
+	w.UnwindBlock(1, &old)
+	w.IngestBlock(2, &child, nil)
+	// Reusing callback objects must not change pending notifications.
+	old.Nonce += 3
+	replacement.Nonce++
+	child.PrevBlock = want
+
+	w.Start()
+	w.Stop()
+	require.EqualValues(t, 1, w.SyncedHeight())
+	require.Len(t, w.reorgJournal, 1)
+	require.Equal(t, &want, w.blockHashAt(1))
+	w.ingestBlock(newChainUpdate(2, &child))
+	require.EqualValues(t, 2, w.SyncedHeight())
+	w.unwindBlock(newChainUpdate(2, &child))
+	w.unwindBlock(newChainUpdate(1, &canonical))
+	require.EqualValues(t, 0, w.SyncedHeight())
+	require.Empty(t, w.reorgJournal)
+}

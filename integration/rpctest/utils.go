@@ -177,19 +177,22 @@ func ConnectNodeContext(ctx context.Context, from, to *Harness) error {
 	return nil
 }
 
-// waitForWallet waits for notifications up to the sampled chain height.
+// waitForWallet waits until notifications cover a sampled best block.
 func (h *Harness) waitForWallet(timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_, height, err := waitForRPC(ctx, h.Client.GetBestBlockAsync()).Receive()
-	if err != nil {
-		return err
-	}
-	err = waitForSync(ctx, func() (bool, error) {
+	var height int32
+	err := waitForSync(ctx, func() (bool, error) {
 		if h.Client.Disconnected() {
 			return false, rpcclient.ErrClientShutdown
 		}
-		return h.wallet.SyncedHeight() >= height, nil
+		// Resample after a reorg so a detached target cannot stall setup.
+		hash, tip, err := waitForRPC(ctx, h.Client.GetBestBlockAsync()).Receive()
+		if err != nil {
+			return false, err
+		}
+		height = tip
+		return h.wallet.syncedThrough(height, hash), nil
 	})
 	if err != nil {
 		return fmt.Errorf("wait for wallet at height %d (current %d): %w",
@@ -198,14 +201,11 @@ func (h *Harness) waitForWallet(timeout time.Duration) error {
 	return nil
 }
 
-// TearDownAll tears down all active test harnesses.
+// TearDownAll tears down the harnesses active at the time of the call.
 func TearDownAll() error {
-	harnessStateMtx.Lock()
-	defer harnessStateMtx.Unlock()
-
 	var failures []error
-	for _, harness := range testInstances {
-		if err := harness.tearDown(); err != nil {
+	for _, harness := range ActiveHarnesses() {
+		if err := harness.TearDown(); err != nil {
 			failures = append(failures, err)
 		}
 	}

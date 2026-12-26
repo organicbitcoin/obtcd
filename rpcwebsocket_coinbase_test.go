@@ -37,7 +37,9 @@ func TestWSCoinbaseDoesNotSpend(t *testing.T) {
 	t.Run("filtered block", func(t *testing.T) {
 		c.filterData = newWSClientFilter(nil, []*wire.OutPoint{&null})
 		require.Empty(t, m.subscribedClients(tx, clients))
-		require.Empty(t, rescanBlockFilter(c.filterData, make(map[wire.OutPoint]struct{}), block, params))
+		got, err := rescanBlockFilter(c.filterData, make(map[wire.OutPoint]struct{}), block, params, nil)
+		require.NoError(t, err)
+		require.Empty(t, got)
 	})
 	t.Run("spent watch", func(t *testing.T) {
 		client := watchClient(t)
@@ -62,7 +64,9 @@ func TestWSCoinbaseDoesNotSpend(t *testing.T) {
 		require.Contains(t, m.subscribedClients(tx, clients), c.quit)
 		require.True(t, c.filterData.existsUnspentOutPoint(&output))
 		matches := make(map[wire.OutPoint]struct{})
-		require.Equal(t, []string{txHexString(msg)}, rescanBlockFilter(c.filterData, matches, block, params))
+		got, err := rescanBlockFilter(c.filterData, matches, block, params, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{txHexString(msg)}, got)
 		require.Contains(t, matches, output)
 	})
 }

@@ -4,6 +4,7 @@
 package expiryindex
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -163,4 +164,115 @@ func TestMissingLiveAccumulator(t *testing.T) {
 	stats, err := idx.GetStats()
 	require.NoError(t, err)
 	require.Equal(t, block.Height(), stats.TipHeight)
+}
+
+func TestSpendPartialExpiryMapping(t *testing.T) {
+	db, idx, cleanup := setupSafetyIndex(t)
+	defer cleanup()
+	parent, _, created := buildSafetyBlock(t, 12, chainhash.Hash{}, false,
+		safetyTxSpec{prevOut: makeOutPoint(1, 0), outputAmounts: []int64{100, 200}})
+	require.NoError(t, db.Update(func(tx database.Tx) error { return idx.ConnectBlock(tx, parent, nil) }))
+	complete := readExpiryRecords(t, db)
+	parentSnapshot, err := idx.GetAccumulatorSnapshot()
+	require.NoError(t, err)
+	key := encodeOutPoint(&created[1])
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Bucket(bktOutpoint2Expiry).Delete(key)
+	}))
+	before := readExpiryRecords(t, db)
+	child, spent, _ := buildSafetyBlock(t, 13, *parent.Hash(), true,
+		safetyTxSpec{prevOut: created[0], stxoHeight: 12, stxoAmount: 100, outputAmounts: []int64{90}},
+		safetyTxSpec{prevOut: created[1], stxoHeight: 12, stxoAmount: 200, outputAmounts: []int64{180}})
+	apply := func(tx database.Tx) error { return idx.ConnectBlock(tx, child, spent) }
+	require.ErrorContains(t, db.Update(apply), "inconsistent expiry mapping")
+	require.Equal(t, before, readExpiryRecords(t, db))
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Bucket(bktOutpoint2Expiry).Put(key, []byte(complete[string(bktOutpoint2Expiry)][string(key)]))
+	}))
+	require.NoError(t, db.Update(apply))
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, 3, stats.TotalUTXOs)
+	require.NoError(t, db.Update(func(tx database.Tx) error { return idx.DisconnectBlock(tx, child, spent) }))
+	// Successful inverse updates restore the published snapshot. Only
+	// the failed transaction above must preserve the internal bytes.
+	snapshot, err := idx.GetAccumulatorSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, parentSnapshot, snapshot)
+	restored := readExpiryRecords(t, db)
+	for _, records := range []map[string]map[string]string{complete, restored} {
+		delete(records[string(bktExpiryMeta)], string(keyAccumulatorState))
+	}
+	require.Equal(t, complete, restored)
+}
+
+func TestExpiryInsertPartialMapping(t *testing.T) {
+	// Losing the primary outpoint row must not let a second insert
+	// double-count an output or retain its previous strict candidate.
+	for _, remaining := range [][]byte{bktOutpoint2ReapStrict, bktReapStrictCandidates, bktExpiry2Outpoints} {
+		t.Run(string(remaining), func(t *testing.T) {
+			db, idx, cleanup := newStatsTestIndex(t)
+			defer cleanup()
+			op := statsTestOutPoint("remaining", 1)
+			put := func(tx database.Tx) error { return putTxOutMapping(tx, &op, 150, 99) }
+			require.NoError(t, db.Update(put))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				for _, name := range expiryDataBuckets {
+					if string(name) == string(remaining) {
+						continue
+					}
+					b := tx.Metadata().Bucket(name)
+					c := b.Cursor()
+					if !c.First() {
+						return fmt.Errorf("missing test row in %s", name)
+					}
+					if err := b.Delete(c.Key()); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+			before := readExpiryRecords(t, db)
+			require.ErrorContains(t, db.Update(put), "incomplete mapping")
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, ReindexExpiryIndex(db))
+			require.NoError(t, db.Update(put))
+			require.NoError(t, db.Update(put))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 1, stats.TotalUTXOs)
+		})
+	}
+}
+
+func TestReapPrefixExpiryMappings(t *testing.T) {
+	for _, name := range [][]byte{bktOutpoint2Expiry, bktExpiry2Outpoints} {
+		t.Run(string(name), func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			a, b := makeOutPoint(1, 0), makeOutPoint(2, 1)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &a, 120, 1); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &b, 120, 2); err != nil {
+					return err
+				}
+				if string(name) == string(bktOutpoint2Expiry) {
+					return tx.Metadata().Bucket(name).Put(encodeOutPoint(&b), encodeExpiryKey(121))
+				}
+				return tx.Metadata().Bucket(name).Delete(encodeExpiryOutpointCompositeKey(120, &b))
+			}))
+			rows, err := idx.ReapPrefixCandidates(120, 1)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, a, rows[0].OutPoint)
+			rows, err = idx.ReapPrefixCandidates(120, 2)
+			require.ErrorContains(t, err, "inconsistent expiry mapping")
+			require.Nil(t, rows)
+			rows, err = idx.ReapPrefixCandidates(119, 2)
+			require.NoError(t, err)
+			require.Empty(t, rows)
+		})
+	}
 }

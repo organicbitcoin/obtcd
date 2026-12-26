@@ -290,3 +290,212 @@ func TestReindexExpiryWaitingForWriter(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryClearMarkerIntegrity(t *testing.T) {
+	for _, change := range []string{"unknown marker", "trailing bytes", "both counters", "one counter",
+		"published height", "missing height", "published hash", "missing hash"} {
+		t.Run(change, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := prepareExpiryReset(tx); err != nil {
+					return err
+				}
+				meta := tx.Metadata().Bucket(bktExpiryMeta)
+				switch change {
+				case "unknown marker":
+					return meta.Put(keyStatsClearing, []byte{2})
+				case "trailing bytes":
+					return meta.Put(keyStatsClearing, []byte{1, 0})
+				case "both counters":
+					return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 3, totalExpiryKeys: 1})
+				case "one counter":
+					return meta.Put(keyStatsTotalUTXOs, encodeStatsCounter(3))
+				case "published height":
+					return dbPutTipHeightIndexed(tx, 12)
+				case "missing height":
+					return meta.Delete(keyTipHeightIndexed)
+				case "published hash":
+					return dbPutAccumulatorTipHash(tx, &chainhash.Hash{1})
+				default:
+					return meta.Delete(keyAccumulatorTipHash)
+				}
+			}))
+			before := readExpiryRecords(t, db)
+			var damaged database.Error
+			for _, operation := range []func() error{
+				func() error { _, err := idx.GetStats(); return err },
+				func() error { return db.Update(idx.Create) },
+				idx.Init,
+			} {
+				require.ErrorAs(t, operation(), &damaged)
+				require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+				require.Equal(t, before, readExpiryRecords(t, db))
+			}
+			// A fresh explicit reset can replace the ambiguous metadata.
+			require.NoError(t, ReindexExpiryIndex(db))
+			require.NoError(t, idx.Init())
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}
+
+type expiryClearTransition struct {
+	database.DB
+	beforeWrite func()
+}
+
+func (db *expiryClearTransition) Update(fn func(database.Tx) error) error {
+	if change := db.beforeWrite; change != nil {
+		db.beforeWrite = nil
+		change()
+	}
+	return db.DB.Update(fn)
+}
+
+func TestExpiryResumeMarkerChanged(t *testing.T) {
+	for _, step := range []string{"resume", "first batch", "later batch", "counter restored"} {
+		t.Run(step, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(prepareExpiryReset))
+			var before map[string]map[string]string
+			wrapped := &expiryClearTransition{DB: db}
+			change := func() {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					meta := tx.Metadata().Bucket(bktExpiryMeta)
+					if step == "counter restored" {
+						return meta.Put(keyStatsTotalUTXOs, encodeStatsCounter(3))
+					}
+					return meta.Delete(keyStatsClearing)
+				}))
+				before = readExpiryRecords(t, db)
+			}
+			wrapped.beforeWrite = change
+			if step == "later batch" || step == "counter restored" {
+				wrapped.beforeWrite = func() { wrapped.beforeWrite = change }
+			}
+			var err error
+			if step == "resume" {
+				idx.db = wrapped
+				err = idx.Init()
+			} else {
+				err = clearExpiryDataBatches(wrapped, nil, 1, true)
+			}
+			require.NotNil(t, before)
+			require.ErrorContains(t, err, "clear marker")
+			if step == "counter restored" {
+				var damaged database.Error
+				require.ErrorAs(t, err, &damaged)
+				require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+			}
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, ReindexExpiryIndex(db))
+			require.NoError(t, idx.Init())
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Zero(t, stats.TotalUTXOs)
+		})
+	}
+}
+
+func TestReindexExpiryStopDuringSourceCheck(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	before := readExpiryRecords(t, db)
+	unavailable := errors.New("checkpoint snapshot unavailable")
+	for _, readErr := range []error{nil, unavailable} {
+		stop := make(chan struct{})
+		err := resetExpiryIndexForRebuild(db, stop, func(tx database.Tx) error {
+			require.NoError(t, checkPublishedState(tx))
+			close(stop)
+			return readErr
+		})
+		if readErr != nil {
+			require.ErrorIs(t, err, unavailable)
+		} else {
+			require.ErrorIs(t, err, ErrRebuildInterrupted)
+		}
+		require.Equal(t, before, readExpiryRecords(t, db))
+		stats, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, 3, stats.TotalUTXOs)
+	}
+	require.NoError(t, ReindexExpiryIndex(db))
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Zero(t, stats.TotalUTXOs)
+}
+
+func TestExpiryClearVersionChanged(t *testing.T) {
+	for _, step := range []string{"fast", "first marked", "later marked"} {
+		t.Run(step, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			marked := step != "fast"
+			if marked {
+				require.NoError(t, db.Update(prepareExpiryReset))
+			} else {
+				require.NoError(t, db.Update(resetExpiryIndexMetadata))
+			}
+			var before map[string]map[string]string
+			wrapped := &expiryClearTransition{DB: db}
+			change := func() {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return dbPutIndexVersion(tx, CurrentIndexVersion+1)
+				}))
+				before = readExpiryRecords(t, db)
+			}
+			wrapped.beforeWrite = change
+			if step == "later marked" {
+				wrapped.beforeWrite = func() { wrapped.beforeWrite = change }
+			}
+			require.ErrorContains(t, clearExpiryDataBatches(wrapped, nil, 1, marked), "newer")
+			require.NotNil(t, before)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexVersion(tx, CurrentIndexVersion)
+			}))
+			require.NoError(t, clearExpiryDataBatches(db, nil, 1, marked))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}
+
+func TestExpiryFastClearResetChanged(t *testing.T) {
+	for _, step := range []string{"height", "hash", "missing height", "missing hash", "another reset"} {
+		t.Run(step, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			wrapped := &expiryClearTransition{DB: db}
+			var before map[string]map[string]string
+			wrapped.beforeWrite = func() {
+				wrapped.beforeWrite = func() {
+					require.NoError(t, db.Update(func(tx database.Tx) error {
+						meta := tx.Metadata().Bucket(bktExpiryMeta)
+						require.True(t, hasResetTip(meta))
+						switch step {
+						case "height":
+							return dbPutTipHeightIndexed(tx, 12)
+						case "hash":
+							return dbPutAccumulatorTipHash(tx, &chainhash.Hash{12})
+						case "missing height":
+							return meta.Delete(keyTipHeightIndexed)
+						case "missing hash":
+							return meta.Delete(keyAccumulatorTipHash)
+						default:
+							return prepareExpiryReset(tx)
+						}
+					}))
+					before = readExpiryRecords(t, db)
+				}
+			}
+			require.ErrorContains(t, clearExpiryIndexBucketsBatchedWithSize(wrapped, nil, 1), "reset changed")
+			require.NotNil(t, before)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, ReindexExpiryIndex(db))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}

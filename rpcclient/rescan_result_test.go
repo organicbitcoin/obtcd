@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,4 +43,48 @@ func TestRescanBlockReplies(t *testing.T) {
 		require.Error(t, err, bad)
 		require.Nil(t, blocks)
 	}
+}
+
+func TestRescanBlockRequestOrder(t *testing.T) {
+	client, accept := wsClient(t, false, nil)
+	peer := accept()
+	a, b, c := chainhash.Hash{0xab}, chainhash.Hash{0xbc}, chainhash.Hash{0xcd}
+	tx := encodeTxHex(t, rpcTransaction(true))
+	row := func(hash chainhash.Hash) string {
+		return fmt.Sprintf(`{"hash":%q,"transactions":[%q]}`, strings.ToUpper(hash.String()), tx)
+	}
+	request := []chainhash.Hash{a, b, c}
+	first := client.RescanBlocksAsync(request)
+	request[0] = b
+	second := client.RescanBlocksAsync(request[1:2])
+	req1, req2 := peer.read("rescanblocks"), peer.read("rescanblocks")
+	peer.reply(req2, "["+row(c)+"]")
+	peer.reply(req1, "["+row(a)+","+row(c)+"]")
+	got, err := first.Receive()
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	got, err = second.Receive()
+	require.ErrorContains(t, err, "scan range")
+	require.Nil(t, got)
+
+	for _, test := range []struct {
+		request []chainhash.Hash
+		rows    string
+	}{
+		{nil, row(a)},
+		{[]chainhash.Hash{a, b}, row(a) + "," + row(c)},
+		{[]chainhash.Hash{a, b}, row(b) + "," + row(a)},
+		{[]chainhash.Hash{a, b}, row(a) + "," + row(a)},
+	} {
+		future := client.RescanBlocksAsync(test.request)
+		peer.reply(peer.read("rescanblocks"), "["+test.rows+"]")
+		got, err = future.Receive()
+		require.ErrorContains(t, err, "scan range")
+		require.Nil(t, got)
+	}
+	empty := client.RescanBlocksAsync(nil)
+	peer.reply(peer.read("rescanblocks"), "[]")
+	got, err = empty.Receive()
+	require.NoError(t, err)
+	require.Empty(t, got)
 }

@@ -61,7 +61,7 @@ func publish(path string, cache bool, write func(io.Writer) error) error {
 	}
 	err = errors.Join(err, f.Close())
 	if err == nil {
-		err = os.Rename(f.Name(), path)
+		err = replaceFile(f.Name(), path)
 	}
 	if err != nil {
 		if cleanupErr := os.Remove(f.Name()); !errors.Is(cleanupErr, os.ErrNotExist) {
