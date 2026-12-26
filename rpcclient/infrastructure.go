@@ -333,6 +333,7 @@ type Response struct {
 // reply order. Raw requests continue to receive the original JSON.
 type replyContext struct {
 	requestedHash string
+	rescanHashes  []string
 	singleHeader  bool
 	proposal      bool
 }
@@ -704,6 +705,9 @@ func (c *Client) newRequest(cmd interface{}, batch bool) (*jsonRequest, error) {
 		responseChan:   make(chan *Response, 1),
 	}
 	switch query := cmd.(type) {
+	case *btcjson.RescanBlocksCmd:
+		// A non-nil empty slice denotes an explicitly empty scan.
+		req.rescanHashes = append([]string{}, query.BlockHashes...)
 	case *btcjson.GetHeadersCmd:
 		req.singleHeader = len(query.BlockLocators) == 0
 		req.requestedHash = query.HashStop

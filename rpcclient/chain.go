@@ -1141,15 +1141,30 @@ type FutureRescanBlocksResult chan *Response
 // NOTE: This is a btcsuite extension ported from
 // github.com/decred/dcrrpcclient.
 func (r FutureRescanBlocksResult) Receive() ([]btcjson.RescannedBlock, error) {
-	blocks, err := receiveJSON[[]btcjson.RescannedBlock](r)
+	reply, err := receiveResponse(r)
 	if err != nil {
 		return nil, err
 	}
+	blocks, err := decodeJSON[[]btcjson.RescannedBlock](reply.result)
+	if err != nil {
+		return nil, err
+	}
+	remaining := reply.rescanHashes
 	for i, block := range blocks {
 		if _, err := decodeChainHash(block.Hash); err != nil {
 			return nil, fmt.Errorf("rescanblocks entry %d: %w", i, err)
 		}
-		// A block without matches is omitted by the node.
+		// The node omits blocks without matches, so results must form
+		// an ordered subsequence of the original request.
+		if reply.rescanHashes != nil {
+			for len(remaining) > 0 && !strings.EqualFold(remaining[0], block.Hash) {
+				remaining = remaining[1:]
+			}
+			if len(remaining) == 0 {
+				return nil, fmt.Errorf("rescanblocks entry %d is outside the remaining scan range", i)
+			}
+			remaining = remaining[1:]
+		}
 		if len(block.Transactions) == 0 {
 			return nil, fmt.Errorf("rescanblocks entry %d has no transactions", i)
 		}
