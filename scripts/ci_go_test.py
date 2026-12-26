@@ -213,31 +213,39 @@ def main():
     report = f"Passed {passed} top-level tests and {subtests} subtests. Skipped {skipped}."
     empty = [name for name, count in modules.items() if not count]
     expected = Counter()
+    unlisted = set()
+
+    def include_tests(directory, packages, *flags):
+        try:
+            tests = listed_tests(directory, packages, *flags)
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+            print(f"Cannot list tests in module {directory}: {error}", file=sys.stderr)
+            unlisted.add(directory)
+            return
+        if not tests:
+            print("No tests listed for", *packages, "in module", directory, file=sys.stderr)
+            empty.append(directory)
+        expected.update(tests)
+
     if args.check_modules:
         directories = module_directories(Path.cwd())
         if not directories or directories != set(modules):
             print("Go module mismatch. Expected", sorted(directories),
                   "but ran", sorted(modules), file=sys.stderr)
-            return 1
+            failed += 1
         flags = [] if args.check_modules == "default" else ["-" + args.check_modules]
         for directory in sorted(directories):
-            tests = listed_tests(directory, ["./..."], *flags)
-            if not tests:
-                empty.append(directory)
-            expected.update(tests)
+            include_tests(directory, ["./..."], *flags)
     if args.check_packages:
-        expected.update(listed_tests(".", args.check_packages))
-        if not expected:
-            print("No tests listed for", *args.check_packages, file=sys.stderr)
-            return 1
+        include_tests(".", args.check_packages)
     if args.check_tag:
         selected, discovery_status = tagged_packages(args.check_tag)
         failed += bool(discovery_status)
         if not selected:
             print("No test packages found for tag", args.check_tag, file=sys.stderr)
-            return 1
+            failed += 1
         for directory, packages in selected.items():
-            expected.update(listed_tests(directory, packages, "-tags=" + args.check_tag))
+            include_tests(directory, packages, "-tags=" + args.check_tag)
             seen = {pkg for mod, pkg, _ in observed if mod == directory}
             empty.extend(sorted(set(packages) - seen))
 
@@ -247,8 +255,10 @@ def main():
     verifying = args.check_modules or args.check_tag or args.check_packages
     unexpected = observed - expected if verifying else Counter()
     for directory, package, name in sorted(unexpected):
+        if directory in unlisted:
+            continue
         print(f"Unexpected or repeated result for {package}.{name} in module {directory}", file=sys.stderr)
-    incomplete = failed or skipped or missing or omitted or unexpected or empty or running or not passed
+    incomplete = failed or skipped or missing or omitted or unexpected or empty or running or unlisted or not passed
     if incomplete:
         report += " Go test run failed. See the job log for details."
     elif expected:

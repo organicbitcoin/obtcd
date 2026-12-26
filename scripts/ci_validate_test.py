@@ -713,6 +713,38 @@ func TestB(t *testing.T) {}
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("extra", run.stdout)
 
+    def test_inventory_errors_retain_job_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "a_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestA(t *testing.T) {}\n'
+            )
+            later = root / "later"
+            later.mkdir()
+            (later / "go.mod").write_text("module later\n\ngo 1.24.0\n")
+            (later / "b_test.go").write_text(
+                'package later\nimport "testing"\nfunc TestB(t *testing.T) {}\n'
+            )
+            lines = ["Go module .", self.package_run(
+                self.completed("pass", "TestA", "sample"), package="sample"
+            )]
+            options = ("--check-modules", "default")
+            run, summary = self.invoke(lines, *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("Go module mismatch", run.stdout)
+            self.assertIn("Passed 1 top-level", summary)
+            self.assertIn("Go test run failed", summary)
+
+            (root / "a_test.go").write_text("package sample\nfunc TestA(\n")
+            run, summary = self.invoke(lines + ["Go module later"], *options, cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertNotIn("Traceback", run.stdout)
+            self.assertIn("Cannot list tests in module .", run.stdout)
+            self.assertIn("Missing test result for later.TestB", run.stdout)
+            self.assertIn("Passed 1 top-level", summary)
+            self.assertIn("Go test run failed", summary)
+
     def test_native_package_inventory(self):
         with tempfile.TemporaryDirectory(prefix="native tests ") as temp:
             root = Path(temp)
