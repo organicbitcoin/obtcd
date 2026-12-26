@@ -117,6 +117,10 @@ check-local-rpctest:
 check-ci-runner:
 	python3 scripts/ci_validate_test.py
 
+#? check-release-upgrade: Exercise packaged MC1 and candidate binaries on loopback
+check-release-upgrade:
+	bash scripts/check_release_upgrade.sh
+
 #? check-chain-recovery: Exercise deep reorganizations, refund replay and a large expiry bucket
 check-chain-recovery:
 	OBTC_TEST_LARGE_REORG=1 OBTC_EXPIRY_PRESSURE_OUTPUTS=100000 \
@@ -243,6 +247,7 @@ tidy-module:
 	check-go-workspace \
 	check-local-rpctest \
 	check-ci-runner \
+	check-release-upgrade \
 	check-chain-recovery \
 	check-expiry-benchmarks \
 	check-operator-tests \
