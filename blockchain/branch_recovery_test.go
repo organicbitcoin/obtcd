@@ -593,9 +593,18 @@ func TestBranchStatusWriteFailure(t *testing.T) {
 			assertBestRecord(t, chain)
 			require.Equal(t, statusDataStored, diskBranchStatus(t, chain, next))
 
+			// A repeated operator action can find the rejection already
+			// in memory. It still has to make that decision durable.
+			err = chain.InvalidateBlock(next.Hash())
+			require.ErrorIs(t, err, cause)
+			require.Equal(t, statusDataStored, diskBranchStatus(t, chain, next))
 			chain.index.db = db
-			require.NoError(t, chain.index.flushToDB())
+			require.NoError(t, chain.InvalidateBlock(next.Hash()))
 			assertBranchStatus(t, chain, next, true)
+			reopened, err := reloadChainIndex(chain, db)
+			require.NoError(t, err)
+			assertBranchStatus(t, reopened, next, true)
+			require.Equal(t, *active[3].Hash(), reopened.bestChain.Tip().hash)
 		})
 	}
 }

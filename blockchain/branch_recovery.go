@@ -140,7 +140,10 @@ func (b *BlockChain) activateBestBranch(tips []*blockNode) error {
 			}
 		}
 		if best == current {
-			return nil
+			// A prior status flush may have failed after marking the
+			// candidate ineligible in memory. An operator retry must
+			// persist that decision even when there is no branch to attach.
+			return b.flushBranchStatus(nil)
 		}
 
 		detach, attach := b.getReorganizeNodes(best)
