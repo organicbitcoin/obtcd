@@ -17,6 +17,11 @@ fi
 bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -count=1 -timeout=20m ./... |
     "$python" -u scripts/ci_go_test.py --check-modules default "${required[@]}" \
         --compact --require TestPeerSnapshotConcurrentSave --require TestCreateRetry \
+        --require TestNodeExplicitDefaultPath --require TestConfigFileReadFailure/file_as_parent \
+        --require TestManagerColdRetry --require TestManagerOfflineStorageRetry --require TestManagerInitialTipInterrupt \
+        --require TestFeeSnapshotCompatibility --require TestFeeRestoreOwnsObservations --require TestFeeRollbackReleasesSamples \
+        --require TestExpiryRPCUnpublishedStats --require TestEmptyAmountPageRequiresMappings --require TestPublishedMappingPresence \
+        --require TestMemWalletPaymentResult --require TestMemWalletChangeFee --require TestBlockSparseAccess --require TestBlockEncodingCaches \
         --require TestFirstRunConfigPublication --require TestClientConfigPublication --require TestNodeConfigSampleRetry \
         --require TestNodeLogDataRetry/metadata --require TestNodeLogBlockRestart --require TestExpiringScanCompletion/empty \
         --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus --require TestOfflineDirectoryIsLiteral \

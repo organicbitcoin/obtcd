@@ -280,7 +280,12 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("--require TestPeerSnapshotOpenReader", calls)
         for scenario in ("TestPeerSnapshotConcurrentSave", "TestCreateRetry", "TestNodeLogBlockRestart",
                          "TestFirstRunConfigPublication", "TestClientConfigPublication", "TestNodeConfigSampleRetry",
-                         "TestNodeLogDataRetry/metadata", "TestExpiringScanCompletion/empty"):
+                         "TestNodeLogDataRetry/metadata", "TestExpiringScanCompletion/empty",
+                         "TestNodeExplicitDefaultPath", "TestConfigFileReadFailure/file_as_parent",
+                         "TestManagerColdRetry", "TestManagerOfflineStorageRetry", "TestManagerInitialTipInterrupt",
+                         "TestFeeSnapshotCompatibility", "TestFeeRestoreOwnsObservations", "TestFeeRollbackReleasesSamples",
+                         "TestExpiryRPCUnpublishedStats", "TestEmptyAmountPageRequiresMappings", "TestPublishedMappingPresence",
+                         "TestMemWalletPaymentResult", "TestMemWalletChangeFee", "TestBlockSparseAccess", "TestBlockEncodingCaches"):
             self.assertIn("--require " + scenario, calls)
         for mode in ("cover", "race"):
             for text in (workflow_text, calls):
