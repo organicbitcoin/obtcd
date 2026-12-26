@@ -83,7 +83,7 @@ func testGetBlockHash(r *rpctest.Harness, t *testing.T) {
 
 	info, err := r.Client.GetInfo()
 	if err != nil {
-		t.Fatalf("call to getinfo cailed: %v", err)
+		t.Fatalf("call to getinfo failed: %v", err)
 	}
 
 	blockHash, err := r.Client.GetBlockHash(int64(info.Blocks))
@@ -288,16 +288,6 @@ func testGetNetworkHashPS3(r *rpctest.Harness, t *testing.T) {
 	}
 }
 
-var rpcTestCases = []rpctest.HarnessTestCase{
-	testGetBestBlock,
-	testGetBlockCount,
-	testGetBlockHash,
-	testBulkClient,
-	testGetNetworkHashPS,
-	testGetNetworkHashPS2,
-	testGetNetworkHashPS3,
-}
-
 func TestMain(m *testing.M) {
 	exitCode := m.Run()
 
@@ -311,9 +301,9 @@ func TestMain(m *testing.M) {
 }
 
 func TestRpcServer(t *testing.T) {
-	// The cases below generate 23 blocks and then query fixed height
-	// ranges ending at 148. Begin each invocation with a fresh tip at
-	// 125, including when go test repeats the suite in one process.
+	// The range queries use a fixed tip at height 148. Build that tip
+	// explicitly so each subtest can also run in isolation with -run.
+	const queryHeight = 148
 	cfg := []string{"--rejectnonstd"}
 	h, err := rpctest.New(&chaincfg.SimNetParams, nil, cfg, "")
 	if err != nil {
@@ -324,10 +314,22 @@ func TestRpcServer(t *testing.T) {
 			t.Errorf("tear down RPC test node: %v", err)
 		}
 	})
-	if err := h.SetUp(true, 25); err != nil {
+	if err := h.SetUp(true, queryHeight-uint32(h.ActiveNet.CoinbaseMaturity)); err != nil {
 		t.Fatal(err)
 	}
-	for _, testCase := range rpcTestCases {
-		testCase(h, t)
+	// Run the read-only cases before the cases which generate blocks.
+	for _, tc := range []struct {
+		name string
+		run  rpctest.HarnessTestCase
+	}{
+		{"network_default", testGetNetworkHashPS},
+		{"network_window", testGetNetworkHashPS2},
+		{"network_height", testGetNetworkHashPS3},
+		{"best_block", testGetBestBlock},
+		{"block_count", testGetBlockCount},
+		{"block_hash", testGetBlockHash},
+		{"batch_blocks", testBulkClient},
+	} {
+		t.Run(tc.name, func(t *testing.T) { tc.run(h, t) })
 	}
 }
