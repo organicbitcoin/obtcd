@@ -78,8 +78,8 @@ func (b *Block) BytesNoWitness() ([]byte, error) {
 	}
 
 	// Serialize the MsgBlock.
-	var w bytes.Buffer
-	err := b.msgBlock.SerializeNoWitness(&w)
+	w := bytes.NewBuffer(make([]byte, 0, b.msgBlock.SerializeSizeStripped()))
+	err := b.msgBlock.SerializeNoWitness(w)
 	if err != nil {
 		return nil, err
 	}

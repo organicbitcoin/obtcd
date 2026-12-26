@@ -64,3 +64,61 @@ func TestBlockSparseAccess(t *testing.T) {
 		})
 	}
 }
+
+// Exercise both encodings and both access orders at the point where
+// the block's transaction count changes compact-size width.
+func TestBlockEncodingCaches(t *testing.T) {
+	for _, count := range []int{1, 252, 253} {
+		msg := mixedBlock(count)
+		var full, stripped bytes.Buffer
+		if err := msg.Serialize(&full); err != nil {
+			t.Fatal(err)
+		}
+		if err := msg.SerializeNoWitness(&stripped); err != nil {
+			t.Fatal(err)
+		}
+		for _, order := range []string{"stripped first", "full first", "from bytes"} {
+			t.Run(fmt.Sprintf("%d/%s", count, order), func(t *testing.T) {
+				block := btcutil.NewBlock(msg)
+				switch order {
+				case "stripped first":
+					if _, err := block.BytesNoWitness(); err != nil {
+						t.Fatal(err)
+					}
+				case "from bytes":
+					var err error
+					block, err = btcutil.NewBlockFromBytes(full.Bytes())
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				for round := 0; round < 2; round++ {
+					raw, err := block.Bytes()
+					if err != nil || !bytes.Equal(raw, full.Bytes()) {
+						t.Fatalf("full block round %d: %v", round, err)
+					}
+					base, err := block.BytesNoWitness()
+					if err != nil || !bytes.Equal(base, stripped.Bytes()) {
+						t.Fatalf("stripped block round %d: %v", round, err)
+					}
+					locs, err := block.TxLoc()
+					if err != nil || len(locs) != count {
+						t.Fatalf("transaction locations: %d, %v", len(locs), err)
+					}
+					for i, tx := range block.Transactions() {
+						loc := locs[i]
+						var encoded bytes.Buffer
+						if err := tx.MsgTx().Serialize(&encoded); err != nil {
+							t.Fatal(err)
+						}
+						if !bytes.Equal(encoded.Bytes(), raw[loc.TxStart:loc.TxStart+loc.TxLen]) ||
+							*tx.Hash() != msg.Transactions[i].TxHash() ||
+							*tx.WitnessHash() != msg.Transactions[i].WitnessHash() {
+							t.Fatalf("transaction %d changed on round %d", i, round)
+						}
+					}
+				}
+			})
+		}
+	}
+}
