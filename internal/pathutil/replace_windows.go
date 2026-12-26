@@ -2,7 +2,7 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-package validationfile
+package pathutil
 
 import (
 	"errors"
@@ -12,7 +12,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func replaceFile(source, target string) error {
+// ReplaceFile publishes a closed, staged file without first removing the
+// destination. On Windows a reader may briefly prevent replacement.
+func ReplaceFile(source, target string) error {
 	return retryReplace(func() error { return os.Rename(source, target) })
 }
 

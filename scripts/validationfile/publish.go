@@ -14,6 +14,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
 
 // WriteJSON formats a complete JSON document before replacing the old one.
@@ -61,7 +63,7 @@ func publish(path string, cache bool, write func(io.Writer) error) error {
 	}
 	err = errors.Join(err, f.Close())
 	if err == nil {
-		err = replaceFile(f.Name(), path)
+		err = pathutil.ReplaceFile(f.Name(), path)
 	}
 	if err != nil {
 		if cleanupErr := os.Remove(f.Name()); !errors.Is(cleanupErr, os.ErrNotExist) {

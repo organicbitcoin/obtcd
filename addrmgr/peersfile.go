@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/btcsuite/btcd/internal/pathutil"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -113,7 +114,7 @@ func writePeerFile(path string, encode func(io.Writer) error) error {
 	}
 	err = errors.Join(err, f.Close())
 	if err == nil {
-		err = os.Rename(temp, path)
+		err = pathutil.ReplaceFile(temp, path)
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(temp))
