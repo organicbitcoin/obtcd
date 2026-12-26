@@ -185,11 +185,42 @@ fi
                 self.assertCountEqual(visits, self.modules)
 
     def test_first_failure(self):
-        for command in (["make", "unit-race"], ["bash", "scripts/tidy_modules.sh"]):
+        for command in (["make", "unit"], ["bash", "scripts/tidy_modules.sh"]):
             with self.subTest(command=command):
                 result, visits = self.invoke(command, str(self.root / "btcutil/psbt"))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(visits[-1], "btcutil/psbt")
+
+    def test_ci_completes_the_inventory_after_failure(self):
+        runner = ["bash", "scripts/for_each_go_module.sh", "--keep-going"]
+        for command in (runner + ["go", "test"], ["make", "unit-race"], ["make", "unit-cover"]):
+            with self.subTest(command=command):
+                result, visits = self.invoke(command, str(self.root / "scripts/validation"))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("scripts/validation (exit 23)", result.stdout)
+                self.assertCountEqual(visits, self.modules)
+                if command[0] == "bash":
+                    self.assertEqual(result.returncode, 23)
+        (self.root / "btcutil/psbt/go.mod").unlink()
+        result, visits = self.invoke(runner + ["go", "test"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual(visits, self.modules - {"btcutil/psbt"})
+        self.assertIn("Missing module manifest btcutil/psbt/go.mod", result.stdout)
+
+    def test_keep_going_retains_first_status_and_honors_interrupts(self):
+        runner = ["bash", "scripts/for_each_go_module.sh", "--keep-going", "bash", "-c"]
+        for code in (17, 130):
+            with self.subTest(code=code):
+                result, visits = self.invoke(runner + [
+                    'echo "$PWD" >> "$TEST_LOG"; case "$PWD" in '
+                    f'*/btcec) exit {code} ;; */btcutil) exit 23 ;; esac'
+                ])
+                self.assertEqual(result.returncode, code)
+                if code == 130:
+                    self.assertEqual(visits, [".", "btcec"])
+                else:
+                    self.assertCountEqual(visits, self.modules)
+                    self.assertIn("btcutil (exit 23)", result.stdout)
 
     def test_unit_includes_default_and_tagged_tests(self):
         result, visits = self.invoke(["make", "unit"])

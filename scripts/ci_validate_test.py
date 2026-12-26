@@ -140,7 +140,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(calls.count(command), 7, calls)
         self.assertIn("scripts/ci_go_test.py --check-modules default", calls)
         for name in ("TestQuickWrapperBuildAndExit", "TestDevnetManifestPublication", "TestSmokeSharedExpiryHeight",
-                     "TestPublishReportReplacesCompleteFile", "TestGenesisSuccessStatus",
+                     "TestPublishReportReplacesCompleteFile", "TestGenesisSuccessStatus", "TestOfflineDirectoryIsLiteral",
                      "TestStorageCapacityErrors", "TestPruneRecoveryIncompleteScan",
                      "TestCacheFlushRetriesAfterSyncFailure", "TestFlatFileFirstAppend",
                      "TestInventoryBlockWriteRetry", "TestOrphanFailureLimit",
@@ -256,6 +256,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("--require TestRecoveryCheckpointAnchor", calls)
         self.assertIn("--require TestPublishReportReplacesCompleteFile", calls)
         self.assertIn("--require TestGenesisSuccessStatus", calls)
+        self.assertIn("--require TestOfflineDirectoryIsLiteral", calls)
         self.assertNotIn("--require TestQuickWrapperBuildAndExit", calls)
 
     def test_native_storage_checks_are_required(self):
@@ -270,6 +271,9 @@ class RunnerTests(unittest.TestCase):
                 run = self.invoke(fail, runner_os=host)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn("  - Build matrix", run.stdout)
+                if fail == str(self.root / "btcutil/psbt"):
+                    command = "go test -mod=readonly -json -count=1 -timeout=20m ./..."
+                    self.assertEqual(self.calls.read_text().splitlines().count(command), 7)
 
     def test_group_failures_survive_later_success(self):
         for command, group in (

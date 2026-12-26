@@ -14,9 +14,9 @@ else
     required=(--require TestQuickWrapperBuildAndExit --require TestDevnetManifestPublication
               --require TestSmokeSharedExpiryHeight)
 fi
-bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./... |
+bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -count=1 -timeout=20m ./... |
     "$python" -u scripts/ci_go_test.py --check-modules default "${required[@]}" \
-        --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus \
+        --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus --require TestOfflineDirectoryIsLiteral \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
