@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btclog"
 	"github.com/stretchr/testify/require"
 )
@@ -257,4 +258,48 @@ func TestNodeMainPeerProfileRetry(t *testing.T) {
 	data, err := os.ReadFile(peers)
 	require.NoError(t, err)
 	require.Equal(t, "previous", string(data))
+}
+
+// An isolated node with generation enabled waits for a peer. It must still
+// report its state, accept worker changes and stop without a readiness event.
+func TestNodeMainGenerationRestart(t *testing.T) {
+	args := restartMiningArgs(t)
+	var previous *server
+	for _, start := range [][]string{append(args, "--generate"), args} {
+		withRestartNode(t, start, func(s *server) {
+			rpc := &rpcServer{cfg: rpcserverConfig{
+				Chain: s.chain, ChainParams: s.chainParams, CPUMiner: s.cpuMiner, TxMemPool: s.txMemPool,
+			}}
+			check := func(running bool) {
+				t.Helper()
+				got, err := handleGetGenerate(rpc, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, running, got)
+				speed, err := handleGetHashesPerSec(rpc, nil, nil)
+				require.NoError(t, err)
+				require.EqualValues(t, 0, speed)
+				result, err := handleGetMiningInfo(rpc, nil, nil)
+				require.NoError(t, err)
+				info := result.(*btcjson.GetMiningInfoResult)
+				require.Equal(t, running, info.Generate)
+				require.Equal(t, s.cpuMiner.NumWorkers(), info.GenProcLimit)
+				require.Zero(t, info.Blocks)
+				require.Zero(t, info.PooledTx)
+				require.Zero(t, info.HashesPerSec)
+			}
+			check(previous == nil)
+			workers := 0
+			_, err := handleSetGenerate(rpc, btcjson.NewSetGenerateCmd(true, &workers), nil)
+			require.NoError(t, err)
+			check(false)
+			workers = 1
+			_, err = handleSetGenerate(rpc, btcjson.NewSetGenerateCmd(true, &workers), nil)
+			require.NoError(t, err)
+			check(true)
+			require.EqualValues(t, 1, s.cpuMiner.NumWorkers())
+			previous = s
+		})
+		require.False(t, previous.cpuMiner.IsMining())
+		require.Zero(t, previous.cpuMiner.HashesPerSecond())
+	}
 }
