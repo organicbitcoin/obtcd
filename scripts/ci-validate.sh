@@ -179,6 +179,7 @@ job_unit_race() {
 }
 
 job_recovery() {
+    local result=0
     print_status "Running full chain reorganization and expiry rollback"
     make check-chain-recovery GOTEST='go test -json' |
         python3 -u scripts/ci_go_test.py --require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure \
@@ -186,23 +187,26 @@ job_recovery() {
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000 \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
-            --require TestNodeRefundHistoryRestart/rounds-70 || return 1
-    run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || return 1
+            --require TestNodeRefundHistoryRestart/rounds-70 || result=1
+    run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || result=1
+    return "${result}"
 }
 
 job_obtc_tests() {
+    local result=0
     print_status "Checking network registration, fork heights and wire parameters"
     go test -mod=readonly -json -count=1 ./chaincfg ./wire |
         python3 -u scripts/ci_go_test.py --check-packages ./chaincfg ./wire \
             --require TestIsOBTC --require TestOBTCForkHeights --require TestOBTCForkHeightValues \
-            --require TestOBTCNetworkMagic --require TestBitcoinNetStringer || return 1
+            --require TestOBTCNetworkMagic --require TestBitcoinNetStringer || result=1
 
     local target
     for target in check-doc-links check-obtc-parameters check-python-tests check-operator-tests; do
-        run_cmd "Running make ${target}" make "${target}" || return 1
+        run_cmd "Running make ${target}" make "${target}" || result=1
     done
 
-    run_cmd "Checking script entrypoints" bash scripts/check_script_entrypoints.sh || return 1
+    run_cmd "Checking script entrypoints" bash scripts/check_script_entrypoints.sh || result=1
+    return "${result}"
 }
 
 job_rpctest() {

@@ -130,6 +130,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -146,6 +147,7 @@ jobs:
               --require TestNodeRefundHistoryRestart/rounds-70
 
       - name: Check expiry benchmark fixtures and repeated block connections
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-expiry-benchmarks
 
   test-obtc:
@@ -158,6 +160,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ env.GO_VERSION }}
@@ -171,20 +174,25 @@ jobs:
               --require TestOBTCNetworkMagic --require TestBitcoinNetStringer
 
       - name: Check local documentation links
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-doc-links
 
       - name: Check OBTC Parameter Consistency
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           echo "Checking OBTC parameter consistency..."
           make check-obtc-parameters
 
       - name: Run all Python tests for parameters, public docs and CI tools
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-python-tests
 
       - name: Check DevNet, validation and Phase6 scripts
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: bash scripts/check_script_entrypoints.sh
 
       - name: Run offline operator tests
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-operator-tests
 
   test-rpctest:

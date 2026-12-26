@@ -318,6 +318,29 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn("All selected local workflow simulations passed", run.stdout)
 
 
+    def test_independent_recovery_and_tool_checks(self):
+        for command, expected in (
+            ("make check-chain-recovery", ("make check-expiry-benchmarks",)),
+            ("go test -mod=readonly -json -count=1 ./chaincfg ./wire",
+             ("make check-doc-links", "make check-obtc-parameters", "make check-python-tests",
+              "make check-operator-tests")),
+            ("make check-doc-links", ("make check-python-tests", "make check-operator-tests")),
+        ):
+            with self.subTest(command=command):
+                run = self.invoke(command)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("fixture failure", run.stdout)
+                self.assertIn("Checking script entrypoints", run.stdout)
+                calls = self.calls.read_text().splitlines()
+                for check in expected:
+                    self.assertIn(check, calls)
+
+        workflow = (self.root / ".github/workflows/main.yml").read_text()
+        for target in ("make check-expiry-benchmarks", "make check-python-tests",
+                       "make check-operator-tests", "bash scripts/check_script_entrypoints.sh"):
+            self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
+                          "        run: " + target, workflow)
+
     def test_independent_rpc_suites(self):
         # A failed ordinary run must not hide an independent race failure.
         run = self.invoke("make unit-rpctest")
