@@ -550,7 +550,10 @@ class GoTestReport(unittest.TestCase):
     def test_damaged_record_does_not_hide_later_results(self):
         complete = self.package_run(self.completed("pass", "TestLater"))
         for line in ('{"Action":', '{}', '{"Action":"output","Output":null}',
-                     '{"Action":"run","Test":42}', '{"Action":"start","Package":[]}'):
+                     '{"Action":"run","Test":42}', '{"Action":"start","Package":[]}',
+                     '{"Action":"skip","Test":"TestMissingPackage"}',
+                     '{"Action":"pass","Test":"TestMissingPackage"}',
+                     '{"Action":"start","Package":""}', '{"Action":"fail"}'):
             with self.subTest(line=line):
                 run, summary = self.invoke(["Go module .", line, complete])
                 self.assertNotEqual(run.returncode, 0)

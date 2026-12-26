@@ -142,6 +142,10 @@ def main():
                 for field in ("Action", "Output", "Package", "Test") if field in event
             ):
                 raise ValueError("missing action or invalid event fields")
+            # Build output can use ImportPath instead. Test lifecycle
+            # events need a package to identify the run they belong to.
+            if event["Action"] in ("start", "run", "pass", "fail", "skip") and not event.get("Package"):
+                raise ValueError("missing test package")
         except ValueError as err:
             print(f"Invalid Go test event on line {number}: {err}", file=sys.stderr)
             failed += 1
@@ -167,7 +171,7 @@ def main():
             print(f"Package with test results was skipped: {package} in module {key[0]}", file=sys.stderr)
             failed += 1
         if action in ("start", "run"):
-            if not package or (action == "run") != bool(name):
+            if (action == "run") != bool(name):
                 print("Invalid Go test start", package, name, file=sys.stderr)
                 failed += 1
             # A second start before the first result must not collapse
