@@ -786,6 +786,28 @@ func TestB(t *testing.T) {}
                     if name == "failed":
                         self.assertIn("Failed sample.TestA", run.stdout)
 
+    def test_tagged_discovery_failure_keeps_later_modules(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module broken\ninvalid directive\n")
+            child = root / "child"
+            child.mkdir()
+            (child / "go.mod").write_text("module nested\n\ngo 1.24.0\n")
+            (child / "only_test.go").write_text(
+                '//go:build rpctest\n\npackage nested\nimport "testing"\n'
+                'func TestNode(t *testing.T) {}\n'
+            )
+            run, _ = self.invoke([], "--run-tag", "rpctest", cwd=temp)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("Go module child", run.stdout)
+            self.assertNotIn("Traceback", run.stdout)
+            report, summary = self.invoke(run.stdout.splitlines(), "--check-tag", "rpctest", cwd=temp)
+            self.assertNotEqual(report.returncode, 0)
+            self.assertIn("Cannot discover rpctest tests in module .", report.stdout)
+            self.assertNotIn("Unexpected or repeated", report.stdout)
+            self.assertIn("Passed 1 top-level", summary)
+            self.assertIn("Go test run failed", summary)
+
     def test_tagged_nested_module(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

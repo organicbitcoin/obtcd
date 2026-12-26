@@ -26,14 +26,22 @@ def test_files(module, tag):
 
 def tagged_packages(tag):
     """Include nested modules even when they have no default test files."""
+    selected = {}
+    status = 0
     for module in sorted(module_directories(Path.cwd())):
-        default = test_files(module, "")
-        packages = sorted(
-            path for path, files in test_files(module, tag).items()
-            if files - default.get(path, set())
-        )
+        try:
+            default = test_files(module, "")
+            tagged = test_files(module, tag)
+        except subprocess.CalledProcessError as error:
+            if error.returncode < 0:
+                raise
+            print(f"Cannot discover {tag} tests in module {module}", file=sys.stderr)
+            status = status or error.returncode
+            continue
+        packages = sorted(path for path, files in tagged.items() if files - default.get(path, set()))
         if packages:
-            yield module, packages
+            selected[module] = packages
+    return selected, status
 
 
 def module_directories(root):
@@ -53,10 +61,8 @@ def module_directories(root):
 
 def run_tagged(tag):
     """Run node harness packages serially and stream a module-labelled report."""
-    found = False
-    status = 0
-    for module, packages in tagged_packages(tag):
-        found = True
+    selected, status = tagged_packages(tag)
+    for module, packages in selected.items():
         print("Go module", module, flush=True)
         command = ["go", "test", "-mod=readonly", "-p", "1", "-tags=" + tag,
                    "-count=1", "-timeout=20m", "-json", *packages]
@@ -65,7 +71,7 @@ def run_tagged(tag):
             return 128 - result.returncode
         if result.returncode and not status:
             status = result.returncode
-    if not found:
+    if not selected:
         print("No test packages found for tag", tag, file=sys.stderr)
         return 1
     return status
@@ -225,7 +231,8 @@ def main():
             print("No tests listed for", *args.check_packages, file=sys.stderr)
             return 1
     if args.check_tag:
-        selected = dict(tagged_packages(args.check_tag))
+        selected, discovery_status = tagged_packages(args.check_tag)
+        failed += bool(discovery_status)
         if not selected:
             print("No test packages found for tag", args.check_tag, file=sys.stderr)
             return 1
