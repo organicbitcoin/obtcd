@@ -101,6 +101,10 @@ check-python-tests:
 check-go-modules:
 	python3 scripts/go_modules_test.py
 
+#? check-go-workspace: Test local modules together with shuffled test order
+check-go-workspace:
+	bash scripts/check_go_workspace.sh
+
 #? check-ci-runner: Exercise failure reporting in the local CI runner
 check-ci-runner:
 	python3 scripts/ci_validate_test.py
@@ -216,6 +220,7 @@ tidy-module:
 	check \
 	check-python-tests \
 	check-go-modules \
+	check-go-workspace \
 	check-ci-runner \
 	check-chain-recovery \
 	check-expiry-benchmarks \

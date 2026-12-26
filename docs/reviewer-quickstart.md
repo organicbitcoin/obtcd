@@ -122,6 +122,7 @@ if any test is skipped.
 ```bash
 set -eo pipefail
 make check-python-tests check-operator-tests
+make check-go-workspace
 make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
 python3 scripts/ci_coverage.py
 make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
@@ -129,6 +130,14 @@ go build -o ./btcd .
 make unit-rpctest
 make unit-rpctest-race
 ```
+
+The standalone jobs use each module's declared dependencies. A separate
+Linux job runs all seven modules in a temporary Go workspace so that
+the node also runs against the sibling modules in this checkout. It
+builds with `-trimpath`, shuffles the test order and prints the seed for
+each package. To repeat a failure, run
+`OBTC_TEST_SHUFFLE=<seed> make check-go-workspace` using the seed from
+the failing package.
 
 The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,

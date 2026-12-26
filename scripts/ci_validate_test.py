@@ -119,6 +119,8 @@ class RunnerTests(unittest.TestCase):
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: make check-python-tests", workflow_text)
+        self.assertIn("run: make check-go-workspace", workflow_text)
+        self.assertIn("make check-go-workspace", calls.splitlines())
         for text in (calls, workflow_text):
             self.assertIn("go test -mod=readonly -json -count=1 ./chaincfg ./wire", text)
             self.assertIn("--check-packages ./chaincfg ./wire", text)
@@ -335,6 +337,7 @@ class RunnerTests(unittest.TestCase):
             ("make unit-cover", "Unit coverage"),
             ("python3 scripts/ci_coverage.py", "Unit coverage"),
             ("make unit-race", "Unit race"),
+            ("make check-go-workspace", "Local Go modules"),
             ("make check-chain-recovery", "Chain recovery"),
             ("make check-expiry-benchmarks", "Chain recovery"),
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),

@@ -11,6 +11,7 @@ permissions:
 
 env:
   GO_VERSION: 1.24.0
+  GOWORK: "off"
 
 jobs:
   build:
@@ -118,6 +119,24 @@ jobs:
       - name: Test all modules with the race detector
         shell: bash
         run: make unit-race GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules race
+
+  test-workspace:
+    name: Local Go modules
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: '**/go.sum'
+
+      - name: Test the node with all modules from this checkout
+        run: make check-go-workspace
 
   test-recovery:
     name: Chain recovery

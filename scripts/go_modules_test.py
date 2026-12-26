@@ -208,7 +208,8 @@ fi
             'package sample\nimport ("testing"; dep "example.org/btcutil")\n'
             'func TestLocal(t *testing.T) { if dep.Value != 42 {t.Error("wrong module")} }\n'
         )
-        env = dict(os.environ, GOPROXY="off", GOWORK="off", TMPDIR=str(temp))
+        env = dict(os.environ, GOPROXY="off", GOWORK="off", TMPDIR=str(temp),
+                   OBTC_TEST_SHUFFLE="431")
         env.pop("GITHUB_STEP_SUMMARY", None)
         for failure in (False, True):
             with self.subTest(failure=failure):
@@ -223,6 +224,7 @@ fi
                     self.assertIn("wrong module", result.stdout)
                 else:
                     self.assertIn(f"Verified {len(self.modules)} top-level tests", result.stdout)
+                self.assertIn("-test.shuffle 431", result.stdout)
                 self.assertIn("example.org/v2transport", result.stdout)
                 self.assertEqual(list(self.root.rglob("go.work*")), [])
 

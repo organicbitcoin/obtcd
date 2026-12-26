@@ -43,7 +43,7 @@ Usage:
   scripts/ci-validate.sh [--quick|--full] [--release] [--docker-only] [--help]
 
 Options:
-  --quick        Run the default profile (build, coverage, race, recovery, OBTC smoke, rpctest, quality and build matrix).
+  --quick        Run the default profile (build, coverage, race, workspace, recovery, OBTC smoke, rpctest, quality and build matrix).
   --full         Run the full main workflow simulation (default).
   --release      Include the release/tag workflow local simulation.
   --docker-only  Run only the release/tag workflow local simulation.
@@ -132,6 +132,9 @@ fi
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/obtc-ci.XXXXXX")"
 go_cache_root="${OBTC_GO_CACHE_ROOT:-${TMPDIR:-/tmp}/obtc-go-cache}"
 
+# Match the independent module builds even inside a contributor's workspace.
+# The workspace job creates and selects its own go.work.
+export GOWORK=off
 export GOCACHE="${GOCACHE:-${go_cache_root}/build}"
 export GOTMPDIR="${GOTMPDIR:-${go_cache_root}/tmp}"
 
@@ -176,6 +179,10 @@ job_unit_race() {
     print_status "Running make unit-race"
     make unit-race GOTEST='go test -json' |
         python3 -u scripts/ci_go_test.py --check-modules race || return 1
+}
+
+job_workspace() {
+    run_cmd "Testing the local modules together" make check-go-workspace || return 1
 }
 
 job_recovery() {
@@ -316,6 +323,7 @@ main() {
         run_job "Build" job_build
         run_job "Unit coverage" job_unit_cover
         run_job "Unit race" job_unit_race
+        run_job "Local Go modules" job_workspace
         run_job "Chain recovery" job_recovery
         run_job "OBTC smoke" job_obtc_tests
         run_job "RPC integration (rpctest)" job_rpctest

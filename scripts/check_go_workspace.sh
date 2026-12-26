@@ -13,6 +13,8 @@ trap 'rm -rf -- "$temp"' EXIT
 export GOWORK="$(cd -- "$temp" && pwd -P)/go.work"
 bash scripts/for_each_go_module.sh go work use .
 
+# Use the release path layout for both the binaries and the test inventory.
+export GOFLAGS="${GOFLAGS:-} -trimpath"
 bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly \
-    -json -shuffle=on -count=1 -timeout=20m ./... |
+    -json -shuffle="${OBTC_TEST_SHUFFLE:-on}" -count=1 -timeout=20m ./... |
     python3 -u scripts/ci_go_test.py --check-modules default
