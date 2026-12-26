@@ -18,10 +18,14 @@ import tempfile
 import time
 
 
-# First coinbase expires at 145. Use an ordinary devnetsim regtest payout
-# address without needing a wallet or any executable from the source tree.
+# First coinbase expires at 145. Distinct devnetsim regtest addresses
+# keep refunds to different miners separate without a wallet on the test host.
 WINDOW = 144
-PAYOUT = "o3iNAJ4XT2c2g6raCCjwWaZZefGXSZgfjR"
+PAYOUTS = {
+    "observer": "o3iNAJ4XT2c2g6raCCjwWaZZefGXSZgfjR",
+    "target": "oFUiKVwaAHierMgt2VdmxjBhTC7wVBnRQp",
+    "fresh": "oAyTPAknxLVQ8yYTdK1SZ4vnT9hG1MaS5T",
+}
 
 
 def executable(value):
@@ -62,7 +66,7 @@ class Node:
             capture_output=True, text=True, timeout=self.timeout, check=True,
         )
         output = result.stdout.strip()
-        if method in ("getbestblockhash", "stop", "addnode"):
+        if method in ("getbestblockhash", "getblockhash", "stop", "addnode"):
             return output
         return json.loads(output)
 
@@ -72,7 +76,7 @@ class Node:
             try:
                 current = self.call(method)
                 if expected is None or current == expected:
-                    return
+                    return current
             except subprocess.CalledProcessError as error:
                 # The RPC listener may still be starting.
                 if expected is not None:
@@ -96,13 +100,15 @@ class Node:
 
 
 @contextmanager
-def running(directory, options, version, *, listen=False, reindex=False):
+def running(directory, options, version, *, height=0, listen=False, reindex=False):
     """Stop gracefully before copying or reusing this node's database."""
     node = Node(directory, version, getattr(options, version + "_ctl"), options.timeout)
+    payout = PAYOUTS["target" if directory.name == "restored" else directory.name]
     args = [
         getattr(options, version + "_node"), *node.options,
         f"--datadir={directory / 'data'}", f"--logdir={directory / 'logs'}",
-        f"--rpclisten={node.rpc}", "--nodnsseed", f"--miningaddr={PAYOUT}",
+        f"--rpclisten={node.rpc}", "--nodnsseed",
+        f"--miningaddr={payout}",
         "--addrindex", "--txindex", "--expiryindex",
     ]
     if listen:
@@ -121,7 +127,12 @@ def running(directory, options, version, *, listen=False, reindex=False):
             args, cwd=directory, env=node.env, stdout=log, stderr=subprocess.STDOUT,
         )
         try:
-            node.wait("getblockcount")
+            # Verify local recovery before a peer can repair missing history.
+            recovered = node.wait("getblockcount")
+            if node.call("getconnectioncount") != 0:
+                raise RuntimeError(f"{node.name} connected before local recovery was verified")
+            if recovered != height:
+                raise RuntimeError(f"{node.name} expected offline height {height}, got {recovered}")
             yield node
             node.call("stop")
             if node.process.wait(timeout=options.timeout):
@@ -148,20 +159,33 @@ def snapshot(node, height):
     if (stats["disabled"] or stats["tip_height"] != height or
             not 0 < stats["total_expiry_keys"] <= stats["total_utxos"]):
         raise RuntimeError(f"{node.name} inconsistent expiry index: {stats}")
-    if (not commitment["root"] or commitment["tip_hash"] != tip or
-            commitment["tip_height"] != height or not commitment["active"]):
+    if (not commitment["enabled"] or not commitment["active"] or
+            not commitment["root"] or commitment["tip_hash"] != tip or
+            commitment["tip_height"] != height):
         raise RuntimeError(f"{node.name} inconsistent commitment: {commitment}")
-    if (plan["height"] != height + 1 or not plan["active"] or
+    if (plan["height"] != height + 1 or not plan["enabled"] or not plan["active"] or
             plan["picked"] <= 0 or not plan["marker_hash"]):
         raise RuntimeError(f"{node.name} inconsistent REAP plan: {plan}")
     # The first mainnet candidate did not report these two hashes.
-    if node.version == "new" and (stats["tip_hash"] != tip or plan["parent_hash"] != tip):
+    fallback = tip if node.version == "old" else None
+    if stats.get("tip_hash", fallback) != tip or plan.get("parent_hash", fallback) != tip:
         raise RuntimeError(f"{node.name} index or REAP plan does not match {tip}")
 
     block = node.call("getblock", tip)
     tx = node.call("getrawtransaction", block["tx"][0], 1)
-    if block["height"] != height or tx["blockhash"] != tip:
+    if (block["height"] != height or block["hash"] != tip or
+            tx["txid"] != block["tx"][0] or tx["blockhash"] != tip):
         raise RuntimeError(f"{node.name} transaction index does not match {tip}")
+    if height == WINDOW + 1:
+        first = node.call("getblock", node.call("getblockhash", 1))
+        if len(block["tx"]) != 2:
+            raise RuntimeError(f"{node.name} expected a coinbase and first REAP")
+        reap = node.call("getrawtransaction", block["tx"][1], 1)
+        if (reap["txid"] != block["tx"][1] or reap["blockhash"] != tip or
+                reap["version"] != 3 or
+                len(reap["vin"]) != 1 or reap["vin"][0]["vout"] != 0 or
+                reap["vin"][0]["txid"] != first["tx"][0]):
+            raise RuntimeError(f"{node.name} first REAP did not spend the first coinbase")
     return {
         "height": height, "tip": tip, "root": commitment["root"],
         "utxos": stats["total_utxos"], "expiry_keys": stats["total_expiry_keys"],
@@ -192,9 +216,11 @@ def exercise(root, options):
         with running(target, options, "old") as old:
             old.join(observer)
             before = check("Before upgrade", WINDOW, observer, old)
+            if before["plan"]["picked"] != 1:
+                raise RuntimeError("expected a single expiring output before upgrade")
         shutil.copytree(target / "data", backup)
 
-        with running(target, options, "new") as upgraded:
+        with running(target, options, "new", height=WINDOW) as upgraded:
             check("Reopened old database", WINDOW, upgraded, expected=before)
             upgraded.join(observer)
             upgraded.mine(1)
@@ -207,13 +233,13 @@ def exercise(root, options):
         with running(root / "fresh", options, "new") as fresh:
             fresh.join(observer)
             check("Cold sync", options.height, fresh, expected=last)
-            with running(target, options, "new", reindex=True) as rebuilt:
+            with running(target, options, "new", height=options.height, reindex=True) as rebuilt:
                 check("Rebuilt expiry index", options.height, rebuilt, expected=last)
 
             # Never open upgraded data with the old binary. Verify the backup
             # before connecting so a fresh download cannot hide a bad restore.
             shutil.copytree(backup, restored / "data")
-            with running(restored, options, "old") as old:
+            with running(restored, options, "old", height=WINDOW) as old:
                 check("Restored old backup", WINDOW, old, expected=before)
                 old.join(observer)
                 check("Caught up", options.height, old, expected=last)
