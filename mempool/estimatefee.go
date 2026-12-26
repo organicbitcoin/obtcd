@@ -493,37 +493,27 @@ func (ef *FeeEstimator) rollback() {
 		replacementCounters[blocksToConfirm] = counter
 	}
 
-	// Continue going through bins to find other txs to remove
-	// which did not replace any other when they were entered.
-	for i, j := range replacementCounters {
-		for {
-			l := len(ef.bin[i])
-			if j >= l {
-				break
-			}
-
-			prev := ef.bin[i][j]
-
-			if prev.mined == ef.lastKnownHeight {
-				prev.mined = mining.UnminedHeight
-
-				newBin := append(ef.bin[i][0:j], ef.bin[i][j+1:l]...)
-				// TODO This line should prevent an unintentional memory
-				// leak but it causes a panic when it is uncommented.
-				// ef.bin[i][j] = nil
-				ef.bin[i] = newBin
-
+	// Entries preceding the replacement counter have already been
+	// restored. Compact the rest in one pass and release removed
+	// references even when this bin is not filled again.
+	for i, start := range replacementCounters {
+		bin := ef.bin[i]
+		kept := start
+		for _, sample := range bin[start:] {
+			if sample.mined == ef.lastKnownHeight {
+				sample.mined = mining.UnminedHeight
 				continue
 			}
-
-			j++
+			bin[kept] = sample
+			kept++
 		}
+		clear(bin[kept:])
+		ef.bin[i] = bin[:kept]
 	}
 
 	ef.dropped[last] = nil
 	ef.dropped = ef.dropped[0:last]
 
-	// The number of blocks the fee estimator has seen is decrimented.
 	ef.numBlocksRegistered--
 	ef.lastKnownHeight--
 }
