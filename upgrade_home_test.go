@@ -247,3 +247,27 @@ func TestLegacyHomeInvalidArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyConfigSourcePath(t *testing.T) {
+	p := legacyFixture(t)
+	source := filepath.Join(p.old, defaultConfigFilename)
+	// An INI setting cannot change which file the command already read.
+	// Keep its actual location for upgrades and output-file checks.
+	contents := "configfile=other.conf\nmaxpeers=37\n"
+	legacyFile(t, source, contents)
+	legacyFile(t, filepath.Join(p.db, "btcd.db"), "saved")
+	c, err := loadLegacyConfig(t, p)
+	require.NoError(t, err)
+	require.Equal(t, 37, c.MaxPeers)
+	require.Equal(t, defaultConfigFile, c.ConfigFile)
+	cfg = c
+	require.NoError(t, doUpgrades())
+	checkLegacyFile(t, filepath.Join(p.data, "mainnet", "blocks_sqlite.db"), "saved")
+	checkLegacyFile(t, defaultConfigFile, contents)
+	c.CPUProfile = defaultConfigFile
+	var profiles fileProfiles
+	err = profiles.open(c)
+	require.NoError(t, profiles.stop())
+	require.ErrorContains(t, err, "configuration")
+	checkLegacyFile(t, defaultConfigFile, contents)
+}

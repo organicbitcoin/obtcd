@@ -626,6 +626,9 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
+	// Only the command line selects the source. An INI configfile entry
+	// cannot redirect the read that has already completed.
+	cfg.ConfigFile = preCfg.ConfigFile
 	if cfg.DebugLevel == "show" {
 		return nil, nil, printCommandResult("Supported subsystems", supportedSubsystems())
 	}
@@ -1329,7 +1332,7 @@ func loadConfig() (*config, []string, error) {
 	// the next restart. Check the actual file selected by the pre-parser.
 	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
 	if logInfo, err := os.Stat(logFile); err == nil {
-		configInfo, err := os.Stat(preCfg.ConfigFile)
+		configInfo, err := os.Stat(cfg.ConfigFile)
 		if err == nil && os.SameFile(logInfo, configInfo) {
 			err = fmt.Errorf("log file %q is also the configuration file", logFile)
 			fmt.Fprintln(os.Stderr, err)
