@@ -113,7 +113,7 @@ class ModuleCommands(unittest.TestCase):
                     "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
                     "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
                     "TestOBTCListExpiringOrderingAndCursorContract")
-    tagged_subtests = ("TestOBTCExpiryBranchSync/same_height",
+    tagged_subtests = ("TestOBTCExpiryBranchSync/same_height", "TestOBTCMempoolCounters/empty_address_page",
                        "TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension",
                        "TestOBTCListExpiringOrderingAndCursorContract/multiple_heights")
 

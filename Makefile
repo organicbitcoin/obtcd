@@ -145,6 +145,7 @@ unit:
 RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
 	TestOBTCExpiryBranchSync/same_height TestExpiryValidatorCLI \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
+	TestOBTCMempoolCounters/empty_address_page \
 	TestHarness TestRPCNodeStop TestWalletReorgNotifications \
 	TestWaitForWalletReplacement TestWalletSyncSnapshot/growth \
 	TestWalletSyncSnapshot/empty_extension \

@@ -3331,7 +3331,11 @@ func searchRawTransactions(s *rpcServer, c *btcjson.SearchRawTransactionsCmd,
 		}
 	}
 	if numRequested == 0 {
-		return nil, nil
+		// Both search result types are arrays, including a zero-sized page.
+		if verbose {
+			return []btcjson.SearchRawTransactionsResult{}, nil
+		}
+		return []string{}, nil
 	}
 
 	// Override the default number of entries to skip if needed.
