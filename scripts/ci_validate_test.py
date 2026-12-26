@@ -110,13 +110,10 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
-        required_rpc = "--check-tag rpctest --require TestOBTCChainSnapshotRPC --require TestOBTCExpiryBranchSync --require TestOBTCChainReadTransports --require TestPrune --require TestOBTCMempoolCounters --require TestHarness --require TestRPCNodeStop --require TestWalletSyncSnapshot/growth --require TestWalletSyncSnapshot/empty_extension"
-        self.assertIn(required_rpc, calls)
-        self.assertIn("make unit-rpctest-race", calls)
+        self.assertIn("make unit-rpctest", calls.splitlines())
+        self.assertIn("make unit-rpctest-race", calls.splitlines())
         self.assertIn("make check-operator-tests", calls)
         self.assertIn("python3 scripts/ci_coverage.py", calls)
-        rpc_test = "python3 -u scripts/ci_go_test.py --run-tag rpctest"
-        self.assertIn(rpc_test, calls)
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         for scenario in ("TestFullBlocks/reorg-1088",
@@ -124,9 +121,9 @@ class RunnerTests(unittest.TestCase):
                          "TestNodeRefundHistoryRestart/rounds-70"):
             self.assertIn("--require " + scenario, calls)
             self.assertIn("--require " + scenario, workflow_text)
-        self.assertIn("run: " + rpc_test, workflow_text)
-        self.assertIn(required_rpc, workflow_text)
-        self.assertIn("run: make unit-rpctest-race", workflow_text)
+        commands = [line.strip() for line in workflow_text.splitlines()]
+        self.assertIn("run: make unit-rpctest", commands)
+        self.assertIn("run: make unit-rpctest-race", commands)
         for mode in ("cover", "race"):
             self.assertIn(f"unit-{mode} GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules {mode}", workflow_text)
         for binary in ("btcd", "btcctl"):
@@ -251,12 +248,11 @@ class RunnerTests(unittest.TestCase):
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
             ("python3 -u scripts/ci_go_test.py --check-modules race", "Unit race"),
             ("python3 -u scripts/ci_go_test.py --require TestFullBlocks", "Chain recovery"),
-            ("python3 -u scripts/ci_go_test.py --check-tag", "RPC integration (rpctest)"),
+            ("make unit-rpctest", "RPC integration (rpctest)"),
             ("go test ./chaincfg ./wire", "OBTC smoke"),
             ("go test ./chaincfg -v", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
             ("make unit-rpctest-race", "RPC integration (rpctest)"),
-            ("python3 -u scripts/ci_go_test.py --run-tag", "RPC integration (rpctest)"),
             ("go vet", "Code quality"),
             ("gofmt", "Code quality"),
         ):

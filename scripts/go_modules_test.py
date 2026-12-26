@@ -70,7 +70,8 @@ class CoverageProfiles(unittest.TestCase):
 class ModuleCommands(unittest.TestCase):
     tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
                     "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
-                    "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot")
+                    "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
+                    "TestWalletReorgNotifications", "TestWaitForWalletReplacement")
     tagged_subtests = ("TestWalletSyncSnapshot/growth", "TestWalletSyncSnapshot/empty_extension")
 
     def setUp(self):
@@ -107,6 +108,7 @@ if [[ " $* " == *" -tags=rpctest "* ]]; then
     done
     echo "$CGO_ENABLED $OBTC_RPCTEST_RACE $GOFLAGS $GORACE" >> "$TEST_ROOT/tag-env"
     echo "$*" >> "$TEST_ROOT/tagged"
+    if [[ "$FAIL_AT" == "tagged" ]]; then exit 23; fi
     exit 0
 fi
 echo "$PWD" >> "$TEST_LOG"
@@ -160,6 +162,23 @@ fi
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "tagged").exists())
+
+    def test_tagged_runner_failure_after_passes(self):
+        for target in ("unit-rpctest", "unit-rpctest-race"):
+            with self.subTest(target=target):
+                result, _ = self.invoke(["make", target], "tagged")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_required_tagged_test_removed_from_inventory(self):
+        names = self.tagged_tests
+        for missing in names:
+            if missing == "TestWalletSyncSnapshot":
+                continue  # Its two required subtests are checked separately.
+            with self.subTest(missing=missing):
+                self.tagged_tests = tuple(name for name in names if name != missing)
+                result, _ = self.invoke(["make", "unit-rpctest"])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Missing required tests " + missing, result.stdout)
 
     def test_tagged_snapshot_requires_both_outcomes(self):
         cases = self.tagged_subtests
