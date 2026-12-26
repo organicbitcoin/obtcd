@@ -332,3 +332,44 @@ func TestCommitmentStatusAtGenesis(t *testing.T) {
 		})
 	}
 }
+
+func TestReapStatusTotals(t *testing.T) {
+	check := func(t *testing.T, data map[string]any, valid bool) {
+		t.Helper()
+		f := statusFixture(labTipID)
+		f.results["getreapplan"] = data
+		s, err := (&statusCollector{rpc: f}).Snapshot(context.Background())
+		require.NoError(t, err)
+		require.True(t, s.ExpiryCommitment.Available)
+		require.True(t, s.ExpiryIndex.Available)
+		require.Equal(t, valid, s.ReapPlan.Available)
+		if !valid {
+			require.Len(t, s.Warnings, 1)
+			require.NotEmpty(t, s.ReapPlan.Error)
+			require.Empty(t, s.ReapPlan.MarkerHash)
+		}
+	}
+	plan := map[string]any{
+		"height": 145, "enabled": true, "active": true, "picked": 0,
+		"tax_total": 0, "refund_total": 0, "est_weight": 0,
+	}
+	check(t, plan, true)
+	for _, field := range []string{"height", "picked", "tax_total", "refund_total", "est_weight"} {
+		t.Run(field, func(t *testing.T) {
+			old := plan[field]
+			delete(plan, field)
+			check(t, plan, false)
+			plan[field] = nil
+			check(t, plan, false)
+			plan[field] = old
+		})
+	}
+	plan["marker_hash"] = labTipID
+	check(t, plan, false)
+	plan["picked"], plan["est_weight"] = 1, 400
+	check(t, plan, true)
+	plan["marker_hash"] = "short"
+	check(t, plan, false)
+	delete(plan, "marker_hash")
+	check(t, plan, false)
+}

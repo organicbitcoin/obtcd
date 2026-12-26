@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
 )
 
 type rpcCaller interface {
@@ -416,54 +415,51 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 	return snapshot, nil
 }
 
-// The typed RPC results store feature flags as plain booleans. Check for
-// explicit values in these small responses before decoding the full result.
-// A disabled feature may omit its activation flags.
+// A zero height, amount or count can be meaningful. Check that enabled
+// features explicitly supplied these values before displaying them.
 func (c *statusCollector) readFeature(ctx context.Context, method string, result any) error {
 	var raw json.RawMessage
 	if err := c.rpc.Call(ctx, method, nil, &raw); err != nil {
 		return err
 	}
-	var flags struct {
-		Disabled   *bool   `json:"disabled"`
-		TipHash    *string `json:"tip_hash"`
-		TipHeight  *int32  `json:"tip_height"`
-		Activation *int32  `json:"enable_at_height"`
-		Root       string  `json:"root"`
-		Enabled    *bool   `json:"enabled"`
-		Active     *bool   `json:"active"`
-		Next       *bool   `json:"active_at_next_height"`
-	}
-	if err := json.Unmarshal(raw, &flags); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return err
 	}
-	switch {
-	case method == "getexpiryindexstats":
-		if flags.Disabled == nil {
-			return fmt.Errorf("%s: missing disabled flag", method)
+	if err := json.Unmarshal(raw, result); err != nil {
+		return err
+	}
+	required := []string{"enabled"}
+	switch v := result.(type) {
+	case *btcjson.ExpiryIndexStatsResult:
+		required = []string{"disabled"}
+		if !v.Disabled {
+			required = append(required, "tip_height", "total_utxos", "total_expiry_keys")
 		}
-		if flags.TipHash != nil {
-			tip, err := checkedBlockHash(*flags.TipHash)
-			if err != nil || *flags.Disabled || strings.Trim(tip, "0") == "" {
+		if hash := fields["tip_hash"]; len(hash) != 0 && !bytes.Equal(hash, []byte("null")) {
+			tip, err := checkedBlockHash(v.TipHash)
+			if err != nil || v.Disabled || strings.Trim(tip, "0") == "" {
 				return fmt.Errorf("%s: invalid index block hash", method)
 			}
 		}
-	case flags.Enabled == nil:
-		return fmt.Errorf("%s: missing enabled flag", method)
-	case *flags.Enabled && flags.Active == nil:
-		return fmt.Errorf("%s: missing active flag", method)
-	case *flags.Enabled && method == "getexpirycommitment":
-		if flags.Next == nil {
-			return fmt.Errorf("%s: missing active_at_next_height flag", method)
+	case *btcjson.GetExpiryCommitmentResult:
+		if v.Enabled {
+			required = append(required, "active", "active_at_next_height", "tip_height", "enable_at_height")
+			if _, err := checkedBlockHash(v.Root); err != nil {
+				return fmt.Errorf("%s: invalid commitment root", method)
+			}
 		}
-		if flags.TipHeight == nil || flags.Activation == nil {
-			return fmt.Errorf("%s: missing tip or activation height", method)
-		}
-		if _, err := checkedBlockHash(flags.Root); err != nil {
-			return fmt.Errorf("%s: invalid commitment root", method)
+	case *btcjson.GetReapPlanResult:
+		if v.Enabled {
+			required = append(required, "active", "height", "picked", "tax_total", "refund_total", "est_weight")
 		}
 	}
-	return json.Unmarshal(raw, result)
+	for _, name := range required {
+		if value := fields[name]; len(value) == 0 || bytes.Equal(value, []byte("null")) {
+			return fmt.Errorf("%s: missing %s", method, name)
+		}
+	}
+	return nil
 }
 
 func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *statusSnapshot) {
@@ -516,8 +512,8 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.readFeature(ctx, "getreapplan", &reapPlan); err != nil {
 		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getreapplan failed")
-	} else if !validReapTotals(&reapPlan) {
-		snapshot.ReapPlan.Error = "inconsistent REAP activation or preview totals"
+	} else if err := reapPlan.ValidateSummary(); err != nil {
+		snapshot.ReapPlan.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
 	} else if reapPlan.Enabled && int64(reapPlan.Height) != int64(snapshot.Chain.Blocks)+1 {
 		snapshot.ReapPlan.Error = "REAP plan does not match the next block height"
@@ -534,15 +530,6 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ReapPlan.MarkerHash = reapPlan.MarkerHash
 		snapshot.ReapPlan.Reason = reapPlan.Reason
 	}
-}
-
-func validReapTotals(plan *btcjson.GetReapPlanResult) bool {
-	if plan.Active && !plan.Enabled || plan.Picked > 0 && !plan.Active {
-		return false
-	}
-	// Avoid adding two untrusted amounts before validating the total.
-	return plan.Picked >= 0 && plan.EstWeight >= 0 && plan.TaxTotal >= 0 && plan.RefundTotal >= 0 &&
-		plan.TaxTotal <= btcutil.MaxSatoshi-plan.RefundTotal
 }
 
 type statusServer struct {

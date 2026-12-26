@@ -92,7 +92,7 @@ func TestStatusCollectorSnapshot(t *testing.T) {
 				TaxTotal:    1000,
 				RefundTotal: 2000,
 				EstWeight:   800,
-				MarkerHash:  "marker",
+				MarkerHash:  strings.Repeat("cd", 32),
 			},
 		},
 	}
