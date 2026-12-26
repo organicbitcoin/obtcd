@@ -959,13 +959,14 @@ func (b *BlockChain) applyReorganization(detachNodes, attachNodes *list.List,
 
 	// Each detach needs its parent's body to construct the next best
 	// state. All but the fork point are already in detachBlocks. Load
-	// the fork point before changing the tip, since a pruned node can
-	// have all the blocks to detach but no longer have their parent.
+	// the fork point before changing the tip. Even if we immediately
+	// attach a new branch, a restart can see the fork point as the tip
+	// and will need its mappings and spend journal as well as its body.
 	var forkBlock *btcutil.Block
 	if last := detachNodes.Back(); last != nil {
 		fork := last.Value.(*blockNode).parent
 		var err error
-		forkBlock, err = fetchBlockByNode(b.db, fork)
+		forkBlock, _, err = fetchBlockWithJournal(b.db, fork)
 		if err != nil {
 			return err
 		}

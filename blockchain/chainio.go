@@ -507,12 +507,16 @@ func activeSpendJournal(tx database.Tx, block *btcutil.Block) ([]SpentTxOut, err
 	return stxos, err
 }
 
-// fetchBlockWithJournal reads a retained active block and its rollback
-// data from one snapshot. Neither result is usable if the view fails.
+// fetchBlockWithJournal reads a retained active block, its mappings and
+// rollback data from one snapshot. Replay and detach can both promote
+// this block to a durable checkpoint before reaching their final tip.
 func fetchBlockWithJournal(db database.DB, node *blockNode) (*btcutil.Block, []SpentTxOut, error) {
 	var block *btcutil.Block
 	var spent []SpentTxOut
 	err := db.View(func(tx database.Tx) error {
+		if err := checkBestMappings(tx, node.hash, node.height); err != nil {
+			return err
+		}
 		var err error
 		block, err = dbFetchBlockByNode(tx, node)
 		if err != nil {
@@ -1325,8 +1329,8 @@ func (b *BlockChain) createChainState(interrupt <-chan struct{}) error {
 	return nil
 }
 
-// checkBestMappings verifies the two directions of the main chain index
-// before startup publishes the tip or converts legacy block locations.
+// checkBestMappings verifies both directions of the active chain index
+// before using the block as a recovery point.
 func checkBestMappings(dbTx database.Tx, hash chainhash.Hash, height int32) error {
 	indexedHash, err := dbFetchIndexedHash(dbTx, height)
 	if IsNotInMainChainErr(err) {
