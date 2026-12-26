@@ -51,8 +51,17 @@ func TestDistinctPaths(t *testing.T) {
 		}
 	})
 	t.Run("file as parent", func(t *testing.T) {
-		if err := CheckDistinct(filepath.Join(path, "out"), other); err == nil {
-			t.Fatal("accepted a file as an output directory")
+		for _, suffix := range []string{"out", filepath.Join("reports", "out")} {
+			if err := CheckDistinct(filepath.Join(path, suffix), other); err == nil {
+				t.Fatalf("accepted a file as an output directory for %q", suffix)
+			}
+		}
+		link := filepath.Join(dir, "file-alias")
+		if err := os.Symlink(path, link); err != nil {
+			t.Skip(err)
+		}
+		if _, err := Resolve(filepath.Join(link, "reports", "out")); err == nil {
+			t.Fatal("accepted a link to a file as an output directory")
 		}
 	})
 }

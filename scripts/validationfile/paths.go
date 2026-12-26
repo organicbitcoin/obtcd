@@ -45,6 +45,17 @@ func Resolve(path string) (string, error) {
 			if err != nil {
 				return "", err
 			}
+			// A missing suffix requires a directory. Windows may
+			// report a child of a regular file as nonexistent.
+			if suffix != "" {
+				parent, err := os.Stat(resolved)
+				if err != nil {
+					return "", err
+				}
+				if !parent.IsDir() {
+					return "", fmt.Errorf("output parent %q is not a directory", p)
+				}
+			}
 			return filepath.Join(resolved, suffix), nil
 		}
 		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(p) == p {
