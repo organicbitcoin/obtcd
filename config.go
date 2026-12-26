@@ -613,7 +613,7 @@ func loadConfig() (*config, []string, error) {
 			// Only an absent sample permits running without a file.
 			missingSample = errors.Is(err, errConfigSampleMissing)
 			if err != nil && !missingSample && !errors.Is(err, os.ErrExist) {
-				err = fmt.Errorf("create configuration %q: %w", preCfg.ConfigFile, err)
+				err = fmt.Errorf("create configuration %s: %w", preCfg.ConfigFile, err)
 				fmt.Fprintln(os.Stderr, err)
 				return nil, nil, err
 			}
