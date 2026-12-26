@@ -183,6 +183,7 @@ job_unit_race() {
 
 job_workspace() {
     local result=0
+    run_cmd "Checking standalone block cache dependencies" make check-btcutil || result=1
     run_cmd "Testing the local modules together" make check-go-workspace || result=1
     run_cmd "Testing RPC integration with local modules" make check-local-rpctest || result=1
     return "${result}"

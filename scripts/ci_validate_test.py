@@ -119,7 +119,10 @@ class RunnerTests(unittest.TestCase):
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: make check-python-tests", workflow_text)
-        self.assertIn("run: make check-go-workspace", workflow_text)
+        self.assertIn("run: make check-btcutil", workflow_text)
+        self.assertIn("make check-btcutil", calls.splitlines())
+        self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
+                      "        run: make check-go-workspace", workflow_text)
         self.assertIn("make check-go-workspace", calls.splitlines())
         self.assertIn("make check-local-rpctest", calls.splitlines())
         self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
@@ -373,6 +376,7 @@ class RunnerTests(unittest.TestCase):
             ("make unit-cover", "Unit coverage"),
             ("python3 scripts/ci_coverage.py", "Unit coverage"),
             ("make unit-race", "Unit race"),
+            ("make check-btcutil", "Local Go modules"),
             ("make check-go-workspace", "Local Go modules"),
             ("make check-local-rpctest", "Local Go modules"),
             ("make check-chain-recovery", "Chain recovery"),
