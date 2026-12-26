@@ -115,7 +115,7 @@ def main():
     passed = subtests = skipped = failed = 0
     modules = {}
     module = None
-    for line in sys.stdin:
+    for number, line in enumerate(sys.stdin, 1):
         # Keep make diagnostics and the per-module markers in the job log.
         if not line.startswith("{"):
             sys.stdout.write(line)
@@ -127,7 +127,19 @@ def main():
                 modules[module] = 0
             continue
 
-        event = json.loads(line)
+        # Drain the entire pipe even after a truncated record. Exiting early
+        # can stop the upstream go test process and hide later modules.
+        try:
+            event = json.loads(line)
+            if not event.get("Action") or any(
+                not isinstance(event[field], str)
+                for field in ("Action", "Output", "Package", "Test") if field in event
+            ):
+                raise ValueError("missing action or invalid event fields")
+        except ValueError as err:
+            print(f"Invalid Go test event on line {number}: {err}", file=sys.stderr)
+            failed += 1
+            continue
         if "Output" in event:
             sys.stdout.write(event["Output"])
         action = event.get("Action")

@@ -516,6 +516,18 @@ class GoTestReport(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn("TestRecovery/long", run.stdout)
 
+    def test_damaged_record_does_not_hide_later_results(self):
+        complete = self.package_run(self.completed("pass", "TestLater"))
+        for line in ('{"Action":', '{}', '{"Action":"output","Output":null}',
+                     '{"Action":"run","Test":42}', '{"Action":"start","Package":[]}'):
+            with self.subTest(line=line):
+                run, summary = self.invoke(["Go module .", line, complete])
+                self.assertNotEqual(run.returncode, 0)
+                self.assertNotIn("Traceback", run.stdout)
+                self.assertIn("Invalid Go test event on line 2", run.stdout)
+                self.assertIn("Passed 1 top-level", summary)
+                self.assertIn("Go test run failed", summary)
+
     def test_incomplete_or_failed_runs(self):
         passed = self.completed("pass", "TestA")
         complete = self.package_run(passed)
