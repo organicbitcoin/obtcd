@@ -457,9 +457,18 @@ func (s *utxoCache) writeCacheInterruptible(dbTx database.Tx, bestState *BestSta
 	if interruptRequested(interrupt) {
 		return ErrInterruptRequested
 	}
-	// Update commits and flushes the cache to the database.
-	// NOTE: The database has its own cache which gets atomically written
-	// to leveldb.
+	// Dirty rows are relative to the last durable checkpoint. Verify
+	// that base in the same writer that applies them, including retries
+	// and flushes embedded in a block connect or disconnect.
+	if s.lastFlushHash != (chainhash.Hash{}) {
+		base, err := readUtxoCheckpoint(dbTx)
+		if err != nil {
+			return err
+		}
+		if base == nil || *base != s.lastFlushHash {
+			return fmt.Errorf("UTXO recovery point changed since last flush at %s", s.lastFlushHash)
+		}
+	}
 	utxoBucket, err := dbUtxoBucket(dbTx)
 	if err != nil {
 		return err
