@@ -17,6 +17,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcresult"
 	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -737,40 +738,7 @@ type FutureGetChainTipsResult chan *Response
 // Receive waits for the Response promised by the future and returns the
 // data structure of all the chain tips the node is aware of.
 func (r FutureGetChainTipsResult) Receive() ([]*btcjson.GetChainTipsResult, error) {
-	rows, err := receiveJSON[[]json.RawMessage](r)
-	if err != nil {
-		return nil, err
-	}
-	tips := make([]*btcjson.GetChainTipsResult, len(rows))
-	seen := make(map[chainhash.Hash]struct{}, len(rows))
-	active := 0
-	for i, row := range rows {
-		tip, err := decodeJSON[*btcjson.GetChainTipsResult](row, "height", "branchlen")
-		if err != nil {
-			return nil, fmt.Errorf("chain tip %d: %w", i, err)
-		}
-		hash, err := decodeChainHash(tip.Hash)
-		if err != nil {
-			return nil, fmt.Errorf("chain tip %d: %w", i, err)
-		}
-		if _, ok := seen[*hash]; ok {
-			return nil, fmt.Errorf("duplicate chain tip %d", i)
-		}
-		seen[*hash] = struct{}{}
-		// Branch length measures the distance back to the active chain.
-		if tip.BranchLen < 0 || tip.BranchLen > tip.Height || tip.Status == "" ||
-			(tip.Status == "active") != (tip.BranchLen == 0) {
-			return nil, fmt.Errorf("invalid chain tip %d", i)
-		}
-		if tip.Status == "active" {
-			active++
-		}
-		tips[i] = tip
-	}
-	if active != 1 {
-		return nil, fmt.Errorf("getchaintips returned %d active tips", active)
-	}
-	return tips, nil
+	return receiveJSON[rpcresult.ChainTips](r)
 }
 
 // GetChainTipsAsync returns an instance of a type that can be used to get the
