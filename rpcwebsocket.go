@@ -2495,24 +2495,28 @@ func rescanBlock(wsc *wsClient, lookups *rescanKeys, blk *btcutil.Block) {
 }
 
 // rescanBlockFilter rescans a block for any relevant transactions for the
-// passed lookup keys. Any discovered transactions are returned hex encoded as
-// a string slice. Newly matched outpoints remain local to this request until
-// every block has been scanned successfully.
+// request's filter snapshot. Newly matched outpoints remain local to
+// this request until every block has been scanned successfully.
 //
 // NOTE: This extension is ported from github.com/decred/dcrd
 func rescanBlockFilter(filter *wsClientFilter, matches map[wire.OutPoint]struct{},
-	block *btcutil.Block, params *chaincfg.Params) []string {
+	block *btcutil.Block, params *chaincfg.Params, stopped func() bool) ([]string, error) {
 	var transactions []string
 
-	filter.mu.Lock()
 	for _, tx := range block.Transactions() {
+		if stopped != nil && stopped() {
+			return nil, ErrClientQuit
+		}
 		msgTx := tx.MsgTx()
 
 		// Keep track of whether the transaction has already been added
 		// to the result.  It shouldn't be added twice.
 		added := false
 
-		for _, input := range spendingInputs(msgTx) {
+		for i, input := range spendingInputs(msgTx) {
+			if i > 0 && i%128 == 0 && stopped != nil && stopped() {
+				return nil, ErrClientQuit
+			}
 			op := input.PreviousOutPoint
 			if _, ok := matches[op]; !ok && !filter.existsUnspentOutPoint(&op) {
 				continue
@@ -2522,8 +2526,12 @@ func rescanBlockFilter(filter *wsClientFilter, matches map[wire.OutPoint]struct{
 			break
 		}
 
-		// Scan outputs.
+		// A single transaction can have many outputs. Check for a
+		// disconnect during it as well as between transactions.
 		for i, output := range msgTx.TxOut {
+			if i%128 == 0 && stopped != nil && stopped() {
+				return nil, ErrClientQuit
+			}
 			_, addrs, _, err := txscript.ExtractPkScriptAddrs(
 				output.PkScript, params)
 			if err != nil {
@@ -2549,9 +2557,7 @@ func rescanBlockFilter(filter *wsClientFilter, matches map[wire.OutPoint]struct{
 			}
 		}
 	}
-	filter.mu.Unlock()
-
-	return transactions
+	return transactions, nil
 }
 
 // handleRescanBlocks implements the rescanblocks command extension for
@@ -2578,6 +2584,9 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	blockHashes := make([]*chainhash.Hash, len(cmd.BlockHashes))
 
 	for i := range cmd.BlockHashes {
+		if wsc.notificationsStopped() {
+			return nil, ErrClientQuit
+		}
 		hash, err := chainhash.NewHashFromStr(cmd.BlockHashes[i])
 		if err != nil {
 			return nil, rpcDecodeHexError(cmd.BlockHashes[i])
@@ -2624,7 +2633,10 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 		}
 		lastBlockHash = blockHashes[i]
 
-		transactions := rescanBlockFilter(watches, matches, block, params)
+		transactions, err := rescanBlockFilter(watches, matches, block, params, wsc.notificationsStopped)
+		if err != nil {
+			return nil, err
+		}
 		if len(transactions) != 0 {
 			discoveredData = append(discoveredData, btcjson.RescannedBlock{
 				Hash:         cmd.BlockHashes[i],
