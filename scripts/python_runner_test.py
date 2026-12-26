@@ -15,6 +15,9 @@ class PythonRunner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             for name, body in files.items():
                 (Path(temp) / name).parent.mkdir(exist_ok=True, parents=True)
+                if body is None:
+                    (Path(temp) / name).write_text("import unittest\n")
+                    continue
                 (Path(temp) / name).write_text(
                     "import unittest\nclass Case(unittest.TestCase):\n"
                     f"    def test_something(self):\n        {body}\n"
@@ -72,3 +75,12 @@ class PythonRunner(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SyntaxError", result.stderr)
         self.assertIn("later failure", result.stderr)
+
+    def test_empty_test_module_does_not_hide_behind_another_suite(self):
+        result = self.invoke({
+            "nested/test_empty.py": None,
+            "other_test.py": "pass",
+        }, ["other_test.Case"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No Python tests discovered in nested/test_empty.py", result.stderr)
+        self.assertIn("Ran 1 test", result.stderr)

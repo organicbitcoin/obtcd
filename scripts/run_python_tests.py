@@ -38,7 +38,7 @@ def run(root, required):
     files = set(root.rglob("*_test.py")) | set(root.rglob("test_*.py"))
     suite = unittest.TestSuite()
     loader = unittest.TestLoader()
-    imported = True
+    complete = True
     sys.path.insert(0, str(root))
     try:
         for path in sorted(files):
@@ -47,9 +47,15 @@ def run(root, required):
                 module = import_module(name)
                 if Path(module.__file__).resolve() != path.resolve():
                     raise ImportError(f"{name} resolved to {module.__file__}, expected {path}")
-                suite.addTests(loader.loadTestsFromModule(module))
+                tests = loader.loadTestsFromModule(module)
+                if not tests.countTestCases():
+                    complete = False
+                    relative = path.relative_to(root).as_posix()
+                    print(f"No Python tests discovered in {relative}", file=sys.stderr)
+                    continue
+                suite.addTests(tests)
             except Exception:
-                imported = False
+                complete = False
                 traceback.print_exc()
     finally:
         sys.path.pop(0)
@@ -61,7 +67,7 @@ def run(root, required):
         print("Missing Python test suites:", ", ".join(sorted(missing)), file=sys.stderr)
     for test, reason in result.skipped:
         print(f"Skipped {test}: {reason}", file=sys.stderr)
-    return bool(imported and not loader.errors and result.testsRun and
+    return bool(complete and not loader.errors and result.testsRun and
                 result.wasSuccessful() and not missing and not result.skipped)
 
 
