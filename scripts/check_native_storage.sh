@@ -23,6 +23,10 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestCacheBlockWriteRetry/cached_rows_across_rollover --require TestCacheCloseAtCapacity/rollover \
         --require TestUtxoCacheStaleFlush --require TestUtxoCacheFlushBase/missing --require TestUtxoRecoveryTarget/replay \
         --require TestNodeMainDirectoryRetry --require TestNodeStartupListenerRetry/rpc \
+        --require TestOBTCSubsidySchedule/obtcmainnet --require TestCoinbaseHeightRoundTrip/32768 \
+        --require TestSolveBlockFinalNonce/cross_signed_boundary --require TestSolveBlockFinalNonce/offset_wraps \
+        --require TestCacheRangeAcrossFlush --require TestCursorDeleteAcrossLayers/gfedcba \
+        --require TestNodeMainProfileDirectoryRetry/network --require TestNodeMainDatabaseProfileRetry/linked_block \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
         --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
         --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \
