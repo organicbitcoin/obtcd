@@ -288,6 +288,7 @@ func TestGBTLongPollAfterDeadline(t *testing.T) {
 			}
 			generated := time.Now().Add(-(gbtRegenerateSeconds + 1) * time.Second)
 			state.lastGenerated = generated
+			state.regenerateAt = generated.Add(gbtRegenerateSeconds * time.Second)
 			id := encodeTemplateID(state.prevHash, state.lastGenerated, true)
 			state.Unlock()
 			start := source.reads.Load()

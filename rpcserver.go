@@ -413,7 +413,8 @@ func rpcNoTxInfoError(txHash *chainhash.Hash) *btcjson.RPCError {
 type gbtWorkState struct {
 	sync.Mutex
 	lastTxUpdate  time.Time
-	lastGenerated time.Time
+	lastGenerated time.Time // Strictly increasing long poll generation.
+	regenerateAt  time.Time // Elapsed time deadline for a mempool refresh.
 	prevHash      *chainhash.Hash
 	minTimestamp  time.Time
 	template      *mining.BlockTemplate
@@ -1593,7 +1594,7 @@ func (state *gbtWorkState) NotifyMempoolTx(lastUpdated time.Time) {
 		// backwards. Compare it to the revision in the template, never
 		// to the wall time at which we generated that template.
 		if lastUpdated.After(state.lastTxUpdate) &&
-			!time.Now().Before(state.lastGenerated.Add(time.Second*gbtRegenerateSeconds)) {
+			!time.Now().Before(state.regenerateAt) {
 
 			// Include waiters on the current generation in the cutoff.
 			state.notifyLongPollers(state.prevHash, state.lastGenerated.Add(time.Nanosecond))
@@ -1681,8 +1682,7 @@ func (state *gbtWorkState) tryBlockTemplate(s *rpcServer, useCoinbaseValue bool)
 		template.ValidPayAddress != wantPayAddress ||
 		!state.prevHash.IsEqual(latestHash) ||
 		(!state.lastTxUpdate.Equal(lastTxUpdate) &&
-			!time.Now().Before(state.lastGenerated.Add(time.Second*
-				gbtRegenerateSeconds))) {
+			!time.Now().Before(state.regenerateAt)) {
 
 		// Reset the previous best hash the block template was generated
 		// against so any errors below cause the next invocation to try
@@ -1720,7 +1720,16 @@ func (state *gbtWorkState) tryBlockTemplate(s *rpcServer, useCoinbaseValue bool)
 		// Update work state to ensure another block template isn't
 		// generated until needed.
 		state.template = template
-		state.lastGenerated = time.Now()
+		// Keep long poll IDs ordered across equal timestamps and clock
+		// corrections. Use the actual generation time for the deadline,
+		// so a step backwards never delays the next eligible refresh.
+		now := time.Now()
+		state.regenerateAt = now.Add(gbtRegenerateSeconds * time.Second)
+		if !state.lastGenerated.IsZero() && now.UnixNano() <= state.lastGenerated.UnixNano() {
+			state.lastGenerated = state.lastGenerated.Add(time.Nanosecond)
+		} else {
+			state.lastGenerated = now
+		}
 		state.lastTxUpdate = lastTxUpdate
 		state.prevHash = latestHash
 		state.minTimestamp = minTimestamp
@@ -1993,7 +2002,7 @@ func handleGetBlockTemplateLongPoll(s *rpcServer, longPollID string, useCoinbase
 	// the caller.
 	longPollChan := state.templateUpdateChan(prevHash, lastGenerated)
 	lastUpdate := state.lastTxUpdate
-	refreshAt := state.lastGenerated.Add(gbtRegenerateSeconds * time.Second)
+	refreshAt := state.regenerateAt
 	state.Unlock()
 
 	// A pool update before the regeneration deadline cannot wake clients
@@ -2113,10 +2122,9 @@ func handleGetBlockTemplateRequest(s *rpcServer, request *btcjson.TemplateReques
 
 	// Get and return a block template.  A new block template will be
 	// generated when the current best block has changed or the transactions
-	// in the memory pool have been updated and it has been at least five
-	// seconds since the last template was generated.  Otherwise, the
-	// timestamp for the existing block template is updated (and possibly
-	// the difficulty on testnet per the consesus rules).
+	// in the memory pool have been updated and the regeneration deadline
+	// has passed. Otherwise, update the cached template's timestamp and
+	// adjust the difficulty if required by the network.
 	if err := state.updateBlockTemplate(s, useCoinbaseValue); err != nil {
 		return nil, err
 	}
