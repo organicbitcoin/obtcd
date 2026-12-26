@@ -244,3 +244,35 @@ func TestExpiryInsertPartialMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestReapPrefixExpiryMappings(t *testing.T) {
+	for _, name := range [][]byte{bktOutpoint2Expiry, bktExpiry2Outpoints} {
+		t.Run(string(name), func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			a, b := makeOutPoint(1, 0), makeOutPoint(2, 1)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &a, 120, 1); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &b, 120, 2); err != nil {
+					return err
+				}
+				if string(name) == string(bktOutpoint2Expiry) {
+					return tx.Metadata().Bucket(name).Put(encodeOutPoint(&b), encodeExpiryKey(121))
+				}
+				return tx.Metadata().Bucket(name).Delete(encodeExpiryOutpointCompositeKey(120, &b))
+			}))
+			rows, err := idx.ReapPrefixCandidates(120, 1)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, a, rows[0].OutPoint)
+			rows, err = idx.ReapPrefixCandidates(120, 2)
+			require.ErrorContains(t, err, "inconsistent expiry mapping")
+			require.Nil(t, rows)
+			rows, err = idx.ReapPrefixCandidates(119, 2)
+			require.NoError(t, err)
+			require.Empty(t, rows)
+		})
+	}
+}

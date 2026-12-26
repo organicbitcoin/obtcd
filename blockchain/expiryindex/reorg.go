@@ -72,19 +72,14 @@ func (idx *ExpiryIndex) reapPrefixForBlock(tx database.Tx, parent chainhash.Hash
 	if err != nil {
 		return nil, err
 	}
-	// At the first disagreement, check both sides for local damage.
-	// A consistent mapping still leaves the prefix decision to consensus.
+	// The scan checked the returned rows. At the first disagreement,
+	// check the requested input for a missing local row as well.
 	for i, in := range inputs {
 		if i < len(rows) && rows[i].OutPoint == in.PreviousOutPoint {
 			continue
 		}
 		if err := checkDisputedMapping(tx, &in.PreviousOutPoint); err != nil {
 			return nil, err
-		}
-		if i < len(rows) {
-			if err := checkDisputedMapping(tx, &rows[i].OutPoint); err != nil {
-				return nil, err
-			}
 		}
 		break
 	}

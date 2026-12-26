@@ -1071,16 +1071,12 @@ func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]block
 	if limit <= 0 || blockHeight < 0 {
 		return nil, nil
 	}
-	bucket := tx.Metadata().Bucket(bktReapStrictCandidates)
-	if bucket == nil {
-		return nil, fmt.Errorf("REAP strict candidate bucket does not exist")
-	}
-	reverse := tx.Metadata().Bucket(bktOutpoint2ReapStrict)
-	if reverse == nil {
-		return nil, fmt.Errorf("outpoint-to-REAP-strict bucket does not exist")
+	m, err := readIndexMappings(tx)
+	if err != nil {
+		return nil, err
 	}
 	var results []blockchain.ReapPrefixCandidate
-	cursor := bucket.Cursor()
+	cursor := m.forward.Cursor()
 	for ok := cursor.First(); ok; ok = cursor.Next() {
 		key := cursor.Key()
 		if key == nil {
@@ -1093,8 +1089,8 @@ func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]block
 		if expiryKey > uint64(blockHeight) {
 			break
 		}
-		if !bytes.Equal(reverse.Get(encodeOutPoint(op)), key) {
-			return nil, fmt.Errorf("inconsistent REAP mapping for %s", op)
+		if err := m.checkCandidate(key, expiryKey, op); err != nil {
+			return nil, err
 		}
 		results = append(results, blockchain.ReapPrefixCandidate{
 			OutPoint: *op, ExpiryKey: expiryKey, Amount: amount,
