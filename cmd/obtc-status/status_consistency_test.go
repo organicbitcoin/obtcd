@@ -415,3 +415,27 @@ func TestReapStatusParent(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusEmptyPageIdentity(t *testing.T) {
+	f := statusFixture(labTipID)
+	page := map[string]any{
+		"start_height": 1, "end_height": 2, "total_results": 0, "expiring_utxos": []any{},
+	}
+	f.results["listexpiring"] = page
+	get := func() (*btcjson.ListExpiringResult, error) {
+		return fetchExpiryPage(context.Background(), f, 1, 2, 1)
+	}
+	legacy, err := get()
+	require.NoError(t, err)
+	require.Empty(t, legacy.TipHash)
+	for _, value := range []any{nil, "", strings.Repeat("0", 64)} {
+		page["tip_hash"] = value
+		got, err := get()
+		require.ErrorContains(t, err, "invalid listexpiring tip")
+		require.Nil(t, got)
+	}
+	page["tip_hash"] = strings.ToUpper(labTipID)
+	got, err := get()
+	require.NoError(t, err)
+	require.Equal(t, labTipID, got.TipHash)
+}

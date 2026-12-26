@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 )
 
 type rpcCaller interface {
@@ -437,12 +438,11 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 		if !v.Disabled {
 			required = append(required, "tip_height", "total_utxos", "total_expiry_keys")
 		}
-		if hash := fields["tip_hash"]; len(hash) != 0 && !bytes.Equal(hash, []byte("null")) {
-			tip, err := checkedBlockHash(v.TipHash)
-			if err != nil || v.Disabled || strings.Trim(tip, "0") == "" {
-				return fmt.Errorf("%s: invalid index block hash", method)
-			}
+		tip, err := rpcwire.OptionalBlockHash(fields["tip_hash"])
+		if err != nil || (v.Disabled && tip != "") {
+			return fmt.Errorf("%s: invalid index block hash", method)
 		}
+		v.TipHash = tip
 	case *btcjson.GetExpiryCommitmentResult:
 		if v.Enabled {
 			required = append(required, "active", "active_at_next_height", "tip_height", "enable_at_height")
@@ -451,13 +451,11 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 			}
 		}
 	case *btcjson.GetReapPlanResult:
-		if parent := fields["parent_hash"]; len(parent) != 0 && !bytes.Equal(parent, []byte("null")) {
-			hash, err := checkedBlockHash(v.ParentHash)
-			if err != nil || !v.Enabled || strings.Trim(hash, "0") == "" {
-				return fmt.Errorf("%s: invalid parent block hash", method)
-			}
-			v.ParentHash = hash
+		parent, err := rpcwire.OptionalBlockHash(fields["parent_hash"])
+		if err != nil || (!v.Enabled && parent != "") {
+			return fmt.Errorf("%s: invalid parent block hash", method)
 		}
+		v.ParentHash = parent
 		if v.Enabled {
 			required = append(required, "active", "height", "picked", "tax_total", "refund_total", "est_weight")
 		}
@@ -488,7 +486,6 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 		snapshot.ExpiryIndex.Error = "expiry index block does not match the chain tip"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryIndex.Error)
 	} else {
-		stats.TipHash = strings.ToLower(stats.TipHash)
 		snapshot.ExpiryIndex = expiryIndexStatus{Available: true, ExpiryIndexStatsResult: stats}
 		if stats.TipHeight != snapshot.Chain.Blocks {
 			snapshot.Warnings = append(snapshot.Warnings, "expiry index height differs from chain tip")

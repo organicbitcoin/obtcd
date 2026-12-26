@@ -199,6 +199,7 @@ func TestStatusOptionalFeatureFlags(t *testing.T) {
 		{"getexpiryindexstats", map[string]any{"tip_height": 144, "total_utxos": 0, "total_expiry_keys": 0}, false},
 		{"getexpiryindexstats", map[string]any{"disabled": nil, "tip_height": 144, "total_utxos": 0, "total_expiry_keys": 0}, false},
 		{"getexpiryindexstats", map[string]any{"disabled": false, "tip_height": 144, "total_utxos": 0, "total_expiry_keys": 0}, true},
+		{"getexpiryindexstats", map[string]any{"disabled": false, "tip_height": 144, "total_utxos": 0, "total_expiry_keys": 0, "tip_hash": nil}, false},
 		{"getexpirycommitment", map[string]any{}, false},
 		{"getexpirycommitment", map[string]any{"enabled": nil}, false},
 		{"getexpirycommitment", map[string]any{"enabled": false}, true},
@@ -208,6 +209,8 @@ func TestStatusOptionalFeatureFlags(t *testing.T) {
 		{"getreapplan", map[string]any{"enabled": nil}, false},
 		{"getreapplan", map[string]any{"enabled": "true"}, false},
 		{"getreapplan", map[string]any{"enabled": false}, true},
+		{"getreapplan", map[string]any{"enabled": true, "height": 145, "active": false, "picked": 0,
+			"tax_total": 0, "refund_total": 0, "est_weight": 0, "parent_hash": nil}, false},
 		{"getreapplan", map[string]any{"enabled": true, "height": 145}, false},
 		{"getreapplan", map[string]any{"enabled": true, "height": 145, "active": nil}, false},
 	} {
