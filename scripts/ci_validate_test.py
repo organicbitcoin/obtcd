@@ -302,6 +302,24 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn("All selected local workflow simulations passed", run.stdout)
 
 
+    def test_independent_rpc_suites(self):
+        # A failed ordinary run must not hide an independent race failure.
+        run = self.invoke("make unit-rpctest")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("  - RPC integration (rpctest)", run.stdout)
+        calls = self.calls.read_text(encoding="utf-8").splitlines()
+        self.assertIn("make unit-rpctest-race", calls)
+
+        # Neither suite may rely on a stale node after a failed build.
+        run = self.invoke("go build -o btcd .")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertNotIn("make unit-rpctest", self.calls.read_text(encoding="utf-8"))
+
+        workflow = (self.root / ".github/workflows/main.yml").read_text(encoding="utf-8")
+        self.assertIn("id: harness\n        run: go build -o btcd .", workflow)
+        self.assertIn("if: ${{ !cancelled() && steps.harness.outcome == 'success' }}\n"
+                      "        run: make unit-rpctest-race", workflow)
+
     def test_existing_files_survive_success_and_failure(self):
         for fail in ("", "go run ", "make unit-cover"):
             with self.subTest(fail=fail):

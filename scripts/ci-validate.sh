@@ -249,8 +249,10 @@ EOF
 job_rpctest() {
     run_cmd "Building btcd for rpctest harness" go build -o btcd . || return 1
 
-    run_cmd "Running rpctest integration suite" make unit-rpctest || return 1
-    run_cmd "Running rpctest with instrumented nodes" make unit-rpctest-race || return 1
+    local result=0
+    run_cmd "Running rpctest integration suite" make unit-rpctest || result=1
+    run_cmd "Running rpctest with instrumented nodes" make unit-rpctest-race || result=1
+    return "${result}"
 }
 
 job_quality() {
