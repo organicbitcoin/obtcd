@@ -25,9 +25,22 @@ class ReleaseArtifacts(unittest.TestCase):
         go = self.root / "go"
         go.write_text("""#!/usr/bin/env bash
 set -eu
+[[ $GOWORK == off ]]
 case "$1" in
-    version) echo "go version go1.24.0 test/fixture" ;;
+    version)
+        if [[ ${2:-} == -m ]]; then
+            echo "    dep github.com/btcsuite/btcd/btcutil v1.1.5"
+            if [[ $3 != *"${OMIT_LOCAL:-none}"* ]]; then
+                echo "    => ./btcutil (devel)"
+            fi
+            echo "    dep github.com/example/unrelated v1.1.0"
+            echo "    => ./btcutil (devel)"
+        else
+            echo "go version go1.24.0 test/fixture"
+        fi
+        ;;
     build)
+        [[ $2 == -mod=readonly ]]
         while [[ $1 != -o ]]; do shift; done
         printf 'program %s\\n' "$3" > "$2"
         ;;
@@ -46,7 +59,7 @@ esac
             capture_output=True, text=True, timeout=30)
 
     def test_relative_output(self):
-        run = self.run_build()
+        run = self.run_build(GOWORK="/ignored/go.work")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertFalse((self.root / "source" / "my out").exists())
         programs = {"btcd-linux-amd64", "btcctl-linux-amd64", "obtc-status-linux-amd64"}
@@ -56,6 +69,14 @@ esac
                        cwd=self.output, capture_output=True, check=True)
         for name in programs:
             self.assertIn(name, (self.output / "MANIFEST.md").read_text())
+
+    def test_each_program_uses_checkout_btcutil(self):
+        for name in ("btcd", "btcctl", "obtc-status"):
+            with self.subTest(program=name):
+                run = self.run_build(OMIT_LOCAL=name + "-linux")
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(name + "-linux-amd64 was not built with", run.stderr)
+                self.assertFalse((self.output / "SHA256SUMS").exists())
 
     def test_preview(self):
         result = self.run_build("--dry-run")

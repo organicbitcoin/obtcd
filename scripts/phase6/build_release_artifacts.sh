@@ -2,6 +2,9 @@
 
 set -euo pipefail
 
+# Release builds must not pick up a developer's surrounding Go workspace.
+export GOWORK=off
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
@@ -131,6 +134,20 @@ sha256_file() {
     shasum -a 256 "$1" | awk '{print $1}'
 }
 
+verify_btcutil() {
+    # Check the built file (including cross-compiled binaries), not just go.mod.
+    # An unmodified dependency has a version line but no following => line.
+    if ! go version -m "$1" | awk '
+        $1 == "dep" && $2 == "github.com/btcsuite/btcd/btcutil" {
+            if (getline > 0 && $1 == "=>" && $2 == "./btcutil") found = 1
+        }
+        END { exit !found }
+    '; then
+        echo "[ERROR] $1 was not built with the checkout btcutil module" >&2
+        return 1
+    fi
+}
+
 print_plan() {
     cat <<EOF
 [INFO] release artifact build plan
@@ -157,6 +174,7 @@ write_manifest() {
         echo "| Generated UTC | \`${generated_at}\` |"
         echo "| Target | \`${GOOS_VALUE}/${GOARCH_VALUE}\` |"
         echo "| Go version | \`$(go version)\` |"
+        echo '| btcutil | `./btcutil` from the same checkout |'
         echo "| CGO_ENABLED | \`${CGO_ENABLED_VALUE}\` |"
         echo
         echo "## Artifacts"
@@ -200,8 +218,9 @@ main() {
         (
             cd "${REPO_ROOT}"
             env GOOS="${GOOS_VALUE}" GOARCH="${GOARCH_VALUE}" CGO_ENABLED="${CGO_ENABLED_VALUE}" \
-                go build -trimpath -ldflags="-buildid=" -o "${output}" "${pkg}"
+                go build -mod=readonly -trimpath -ldflags="-buildid=" -o "${output}" "${pkg}"
         )
+        verify_btcutil "${output}"
     done
 
     write_manifest "${ARTIFACT_DIR}/MANIFEST.md" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
