@@ -130,10 +130,6 @@ fi
 TARGET_NAMES=("btcd" "btcctl" "obtc-status")
 TARGET_PKGS=("." "./cmd/btcctl" "./cmd/obtc-status")
 
-sha256_file() {
-    shasum -a 256 "$1" | awk '{print $1}'
-}
-
 verify_btcutil() {
     # Check the built file (including cross-compiled binaries), not just go.mod.
     # An unmodified dependency has a version line but no following => line.
@@ -161,8 +157,8 @@ EOF
 }
 
 write_manifest() {
-    local manifest_file="$1"
-    local generated_at="$2"
+    local generated_at="$1"
+    local digest name
 
     {
         echo "# OBTC Mainnet-Candidate Artifact Manifest"
@@ -181,12 +177,9 @@ write_manifest() {
         echo
         echo "| File | SHA256 |"
         echo "|---|---|"
-        local artifact
-        for artifact in "${ARTIFACT_DIR}"/*; do
-            if [[ -f "${artifact}" && "$(basename "${artifact}")" != "MANIFEST.md" && "$(basename "${artifact}")" != "SHA256SUMS" ]]; then
-                echo "| \`$(basename "${artifact}")\` | \`$(sha256_file "${artifact}")\` |"
-            fi
-        done
+        while read -r digest name; do
+            printf '| `%s` | `%s` |\n' "$name" "$digest"
+        done <SHA256SUMS
         echo
         echo "## Verification"
         echo
@@ -196,7 +189,7 @@ write_manifest() {
         echo '```'
         echo
         echo "Sign this manifest or attach the signature artifact before public release."
-    } >"${manifest_file}"
+    } >MANIFEST.md
 }
 
 main() {
@@ -207,13 +200,18 @@ main() {
         return 0
     fi
 
-    mkdir -p "${ARTIFACT_DIR}"
+    # Do not disturb a previous build if compilation or verification fails.
+    mkdir -p "${OUT_DIR}"
+    stage=$(mktemp -d "${OUT_DIR}/.obtc-build.XXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
 
     local i name pkg output
+    local programs=()
     for i in "${!TARGET_NAMES[@]}"; do
         name="${TARGET_NAMES[$i]}"
         pkg="${TARGET_PKGS[$i]}"
-        output="${ARTIFACT_DIR}/${name}-${GOOS_VALUE}-${GOARCH_VALUE}${EXT}"
+        programs+=("${name}-${GOOS_VALUE}-${GOARCH_VALUE}${EXT}")
+        output="${stage}/${programs[$i]}"
         echo "[INFO] building ${name} from ${pkg}"
         (
             cd "${REPO_ROOT}"
@@ -223,16 +221,20 @@ main() {
         verify_btcutil "${output}"
     done
 
-    write_manifest "${ARTIFACT_DIR}/MANIFEST.md" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    (
+        cd "${stage}"
+        shasum -a 256 "${programs[@]}" >SHA256SUMS
+        write_manifest "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+        shasum -a 256 MANIFEST.md >>SHA256SUMS
+        shasum -a 256 -c SHA256SUMS
 
-    local sums_file="${ARTIFACT_DIR}/SHA256SUMS"
-    : >"${sums_file}"
-    local artifact
-    for artifact in "${ARTIFACT_DIR}"/*; do
-        if [[ -f "${artifact}" && "$(basename "${artifact}")" != "SHA256SUMS" ]]; then
-            printf "%s  %s\n" "$(sha256_file "${artifact}")" "$(basename "${artifact}")" >>"${sums_file}"
-        fi
-    done
+        # A partial copy must never have a completion marker. Unrelated
+        # files already in the output directory stay out of both manifests.
+        mkdir -p "${ARTIFACT_DIR}"
+        rm -f -- "${ARTIFACT_DIR}/SHA256SUMS"
+        mv "${programs[@]}" MANIFEST.md "${ARTIFACT_DIR}/"
+        mv SHA256SUMS "${ARTIFACT_DIR}/"
+    )
 
     echo "[OK] artifacts written to ${ARTIFACT_DIR}"
     echo "[OK] verify with: (cd ${ARTIFACT_DIR} && shasum -a 256 -c SHA256SUMS)"

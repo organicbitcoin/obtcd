@@ -42,7 +42,7 @@ case "$1" in
     build)
         [[ $2 == -mod=readonly ]]
         while [[ $1 != -o ]]; do shift; done
-        printf 'program %s\\n' "$3" > "$2"
+        printf 'program %s %s\\n' "$3" "${REVISION:-first}" > "$2"
         ;;
     *) exit 2 ;;
 esac
@@ -77,6 +77,32 @@ esac
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn(name + "-linux-amd64 was not built with", run.stderr)
                 self.assertFalse((self.output / "SHA256SUMS").exists())
+
+    def test_failed_rebuild_keeps_previous_outputs(self):
+        run = self.run_build()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        previous = {f.name: f.read_bytes() for f in self.output.iterdir()}
+        run = self.run_build(REVISION="second", OMIT_LOCAL="obtc-status")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual({f.name: f.read_bytes() for f in self.output.iterdir()}, previous)
+        self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+
+    def test_rebuild_ignores_unrelated_files(self):
+        self.output.mkdir(parents=True)
+        other = self.output / "other-binary"
+        other.write_text("not part of this build")
+        run = self.run_build()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(other.read_text(), "not part of this build")
+        for filename in ("MANIFEST.md", "SHA256SUMS"):
+            self.assertNotIn(other.name, (self.output / filename).read_text())
+
+    def test_checksum_error_stops_publication(self):
+        tool = self.root / "shasum"
+        tool.write_text("#!/bin/sh\nexit 1\n")
+        tool.chmod(0o700)
+        self.assertNotEqual(self.run_build().returncode, 0)
+        self.assertFalse(self.output.exists())
 
     def test_preview(self):
         result = self.run_build("--dry-run")
