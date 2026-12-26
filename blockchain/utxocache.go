@@ -386,6 +386,15 @@ func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut) erro
 	view := NewUtxoViewpoint()
 	spent := make([]SpentTxOut, 0, len(journal))
 	if err := view.stageBlock(s, block, &spent); err != nil {
+		// During startup both the block and its inputs come from a
+		// previously committed chain. A missing input here indicates a
+		// gap in the restored data. Preserve any underlying I/O errors.
+		if _, missing := err.(AssertError); missing {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("cannot replay block %s at height %d: %v",
+					block.Hash(), block.Height(), err),
+				Err: err}
+		}
 		return err
 	}
 	if !slices.EqualFunc(spent, journal, func(input, stored SpentTxOut) bool {

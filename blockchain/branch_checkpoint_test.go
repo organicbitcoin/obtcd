@@ -303,3 +303,41 @@ func TestDetachTransactionTotals(t *testing.T) {
 	checkSpendRecords(t, restart(), parent, child, false)
 	require.EqualValues(t, 2, chain.BestSnapshot().TotalTxns)
 }
+
+func TestReplayEarlierInput(t *testing.T) {
+	db, restart, chain, parent, _ := recordRollbackChain(t)
+	gap := branchBlocks(t, chain, parent, 2, 1)
+	anchor := gap[1]
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	reward := parent.Transactions()[0]
+	source := testhelper.MakeSpendableOutForTx(reward.MsgTx(), 0)
+	child, _, err := addBlock(chain, anchor, []*testhelper.SpendableOut{&source})
+	require.NoError(t, err)
+	op := wire.OutPoint{Hash: *reward.Hash()}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return dbDeleteUtxoEntry(tx.Metadata().Bucket(utxoSetBucketName), op)
+	}))
+
+	// This output predates the checkpoint. Only replay needs to read it.
+	chain.utxoCache = newUtxoCache(db, 1<<20)
+	err = chain.InitConsistentState(chain.bestChain.Tip(), nil)
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, op.String())
+	require.ErrorContains(t, err, child.Hash().String())
+	require.NoError(t, assertConsistencyState(chain, anchor.Hash()))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 2))
+
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		bucket := tx.Metadata().Bucket(utxoSetBucketName)
+		return dbPutUtxoEntry(bucket, op, NewUtxoEntry(reward.MsgTx().TxOut[0], parent.Height(), true))
+	}))
+	chain = restart()
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	require.NoError(t, assertConsistencyState(chain, child.Hash()))
+	require.NoError(t, chain.InvalidateBlock(child.Hash()))
+	coin, err := restart().FetchUtxoEntry(op)
+	require.NoError(t, err)
+	require.NotNil(t, coin)
+	require.Equal(t, parent.Height(), coin.BlockHeight())
+	require.Equal(t, reward.MsgTx().TxOut[0].Value, coin.Amount())
+}
