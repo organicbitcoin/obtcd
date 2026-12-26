@@ -82,6 +82,10 @@ fi
         --require TestChainSnapshotBlocks --require TestBlockTransactionEntries --require TestBatchLegacyGetBlock \
         --require TestUTXOReadCompletion --require TestInitialCheckpointWriteInterrupt --require TestReplayFlushInterrupt \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
+        --require TestNodeMainUpgradeRetry --require TestNodeMainReuseMaintenance \
+        --require TestNodeMainOutputRetry --require TestNodeMainLoggingRetry \
+        --require TestNodeMainDropPreflight/transaction --require TestNodeMainDropPreflight/filter \
+        --require TestDropMissingTipsRetry --require TestResumeDropChecksAllMarkers \
         --require TestNodeProcessRestart --require TestNodeBranchRestart --require TestNodeCheckpointRestart \
         --require TestNodeInterruptedBranchRestart --require TestNodeCheckpointReindex \
         --require TestNodeOfflineIndexCatchup --require TestNodeOptionalExpirySelection \
