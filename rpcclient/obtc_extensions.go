@@ -221,14 +221,30 @@ type FutureGetExpiryIndexStatsResult chan *Response
 // Receive waits for the Response promised by the future and returns the expiry
 // index statistics.
 func (r FutureGetExpiryIndexStatsResult) Receive() (*btcjson.ExpiryIndexStatsResult, error) {
-	stats, err := receiveJSON[*btcjson.ExpiryIndexStatsResult](r,
+	// Distinguish older responses without a block identity from a
+	// present but incomplete hash. The index may lag the active chain.
+	type reply struct {
+		btcjson.ExpiryIndexStatsResult
+		Hash *string `json:"tip_hash"`
+	}
+	result, err := receiveJSON[reply](r,
 		"disabled", "tip_height", "total_utxos", "total_expiry_keys")
 	if err != nil {
 		return nil, err
 	}
-	// An initialized but empty index may report a tip height of -1.
+	stats := &result.ExpiryIndexStatsResult
 	if stats.TipHeight < -1 || !stats.ValidCounts() {
 		return nil, errors.New("invalid expiry index height or counters")
+	}
+	if result.Hash != nil {
+		hash, err := decodeChainHash(*result.Hash)
+		if err != nil {
+			return nil, fmt.Errorf("invalid expiry index tip: %w", err)
+		}
+		if stats.Disabled || stats.TipHeight < 0 || *hash == (chainhash.Hash{}) {
+			return nil, errors.New("inconsistent expiry index tip hash")
+		}
+		stats.TipHash = hash.String()
 	}
 	return stats, nil
 }

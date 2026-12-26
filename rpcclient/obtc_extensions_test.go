@@ -365,3 +365,36 @@ func TestExpiringCursorProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryIndexStatsBlockIdentity(t *testing.T) {
+	id := strings.Repeat("3a", 32)
+	for _, tc := range []struct {
+		name            string
+		hash            string
+		height          int32
+		disabled, valid bool
+	}{
+		{"genesis", id, 0, false, true},
+		{"uppercase", strings.ToUpper(id), 124, false, true},
+		{"empty", "", 5, false, false},
+		{"abbreviated", id[:62], 5, false, false},
+		{"oversized", "00" + id, 5, false, false},
+		{"nonhex", "xx" + id[2:], 5, false, false},
+		{"zero", strings.Repeat("0", 64), 5, false, false},
+		{"unpublished", id, -1, false, false},
+		{"disabled", id, 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := fmt.Sprintf(`{"disabled":%t,"tip_height":%d,"tip_hash":%q,"total_utxos":0,"total_expiry_keys":0}`, tc.disabled, tc.height, tc.hash)
+			result, err := FutureGetExpiryIndexStatsResult(snapshotResult(data)).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, id, result.TipHash)
+			require.Equal(t, tc.height, result.TipHeight)
+		})
+	}
+}
