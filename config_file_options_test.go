@@ -126,7 +126,7 @@ func TestNodeInfoCommands(t *testing.T) {
 }
 
 func TestNodeConfigFirstRun(t *testing.T) {
-	for _, tc := range []string{"optional default", "explicit path", "unavailable home"} {
+	for _, tc := range []string{"optional default", "explicit path", "explicit default", "unavailable home"} {
 		t.Run(tc, func(t *testing.T) {
 			p := legacyFixture(t)
 			prevArgs, prevLog, prevNet := os.Args, logRotator, activeNetParams
@@ -142,6 +142,9 @@ func TestNodeConfigFirstRun(t *testing.T) {
 			os.Args = []string{filepath.Join(p.root, "bin", "obtcd"), "--norpc", "--nodnsseed", "--obtcregtest", "--logdir=" + filepath.Join(p.root, "logs")}
 			custom := filepath.Join(p.root, "operator.conf")
 			switch tc {
+			case "explicit default":
+				custom = defaultConfigFile
+				os.Args = append(os.Args, "-C", custom)
 			case "explicit path":
 				os.Args = append(os.Args, "--configfile="+custom)
 			case "unavailable home":
@@ -155,7 +158,7 @@ func TestNodeConfigFirstRun(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, c.ObtcRegTest)
 				require.NoFileExists(t, defaultConfigFile)
-			case "explicit path":
+			case "explicit path", "explicit default":
 				require.ErrorContains(t, err, custom)
 				require.Nil(t, c)
 			case "unavailable home":
@@ -277,4 +280,19 @@ func TestNodeConfigSampleRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, c.MaxPeers)
 	checkLegacyFile(t, defaultConfigFile, "maxpeers=3\n")
+}
+
+// Explicitly selecting the usual config path must work even when a test
+// network normally skips loading the operator's default file.
+func TestNodeExplicitDefaultPath(t *testing.T) {
+	legacyFixture(t)
+	legacyFile(t, defaultConfigFile, "maxpeers=37\n")
+	for _, flag := range []string{"--regtest", "--simnet", "--signet", "--obtcregtest"} {
+		t.Run(flag, func(t *testing.T) {
+			c, _, err := startupConfig(t, "", flag, "--configfile="+defaultConfigFile)
+			require.NoError(t, err)
+			require.Equal(t, defaultConfigFile, c.ConfigFile)
+			require.Equal(t, 37, c.MaxPeers)
+		})
+	}
 }

@@ -598,11 +598,12 @@ func loadConfig() (*config, []string, error) {
 		}
 	}
 
-	// Load additional config from file.
+	// An explicit -C or --configfile selects a file even if its path
+	// happens to match the optional default for this installation.
+	explicitConfig := preParser.FindOptionByLongName("configfile").IsSet()
 	var configFileError error
 	parser := newConfigParser(&cfg, &serviceOpts, flags.Default)
-	if !(preCfg.RegressionTest || preCfg.SimNet || preCfg.SigNet) ||
-		preCfg.ConfigFile != defaultConfigFile {
+	if explicitConfig || !(preCfg.RegressionTest || preCfg.SimNet || preCfg.SigNet) {
 
 		var missingSample bool
 		info, statErr := os.Stat(preCfg.ConfigFile)
@@ -631,8 +632,7 @@ func loadConfig() (*config, []string, error) {
 			// A fresh installation can run without the optional default
 			// file when the sample is unavailable. Never ignore a failed
 			// read of an existing file or a separate configuration path.
-			if preCfg.ConfigFile != defaultConfigFile ||
-				!missingSample || !os.IsNotExist(err) {
+			if explicitConfig || !missingSample || !os.IsNotExist(err) {
 				fmt.Fprintf(os.Stderr, "Error parsing config "+
 					"file: %v\n", err)
 				fmt.Fprintln(os.Stderr, usageMessage)

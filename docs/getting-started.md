@@ -47,8 +47,9 @@ Run `./btcd --version` or `./btcd --debuglevel=show` to check the build
 and list logging subsystems without creating a node home. When using
 `--configfile`, point it at a readable file. If the file is absent, the
 node tries to create it from the bundled sample. Startup stops if the
-selected file still cannot be read. The default `btcd.conf` is optional
-on a fresh installation without the sample.
+selected file still cannot be read, even when its path matches the default.
+On a fresh installation without the sample, `btcd.conf` is optional when
+you omit `--configfile` and its short form `-C`.
 
 Choose a [local regtest lab](../RUN_LOCAL_DEMO.md) or
 [public testnet configuration](testnet-join.md). The testnet guide includes
