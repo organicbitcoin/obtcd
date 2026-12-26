@@ -9,6 +9,7 @@ package rpctest
 import (
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -283,4 +284,31 @@ func TestHarnessNetworkArgs(t *testing.T) {
 			require.Contains(t, extra[len(want)], "--miningaddr=")
 		})
 	}
+}
+
+func TestHarnessSetupBounds(t *testing.T) {
+	for _, tc := range []struct {
+		outputs  uint32
+		attempts int
+		delay    time.Duration
+		err      string
+	}{
+		{math.MaxUint32, 1, 0, "chain height"},
+		{math.MaxInt32 - uint32(chaincfg.SimNetParams.CoinbaseMaturity) + 1, 1, 0, "chain height"},
+		{0, 0, 0, "MaxConnRetries"},
+		{0, 1, -1, "ConnectionRetryTimeout"},
+		{0, 3, math.MaxInt64/2 + 1, "ConnectionRetryTimeout"},
+	} {
+		h := newStartupHarness(t)
+		h.MaxConnRetries = tc.attempts
+		h.ConnectionRetryTimeout = tc.delay
+		require.ErrorContains(t, h.SetUp(true, tc.outputs), tc.err)
+		require.Nil(t, h.node.cmd.Process)
+		require.NoDirExists(t, h.testNodeDir)
+		require.NotContains(t, ActiveHarnesses(), h)
+	}
+	h := &Harness{MaxConnRetries: 3, ConnectionRetryTimeout: math.MaxInt64 / 2}
+	require.NoError(t, h.checkRetrySchedule())
+	h.ConnectionRetryTimeout = 0
+	require.NoError(t, h.checkRetrySchedule())
 }

@@ -8,6 +8,7 @@ package rpctest
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -291,6 +292,19 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 		}
 	}()
 
+	var numToGenerate uint32
+	if createTestChain && numMatureOutputs != 0 {
+		// Heights are signed even though generate accepts a uint32.
+		maturity := uint32(h.ActiveNet.CoinbaseMaturity)
+		if numMatureOutputs > math.MaxInt32-maturity {
+			return fmt.Errorf("test chain height exceeds %d blocks", math.MaxInt32)
+		}
+		numToGenerate = maturity + numMatureOutputs
+	}
+	if err := h.checkRetrySchedule(); err != nil {
+		return err
+	}
+
 	// Start the btcd node itself.
 	if err := h.node.start(); err != nil {
 		return fmt.Errorf("error starting node: %w", err)
@@ -316,9 +330,7 @@ func (h *Harness) SetUp(createTestChain bool, numMatureOutputs uint32) (err erro
 
 	// Create a test chain with the desired number of mature coinbase
 	// outputs.
-	if createTestChain && numMatureOutputs != 0 {
-		coinbaseMaturity := uint32(h.ActiveNet.CoinbaseMaturity)
-		numToGenerate := coinbaseMaturity + numMatureOutputs
+	if numToGenerate != 0 {
 		_, err := h.Client.Generate(numToGenerate)
 		if err != nil {
 			return err
@@ -373,11 +385,24 @@ func (h *Harness) TearDown() error {
 	return h.tearDown()
 }
 
+// checkRetrySchedule ensures that every delay in the linear backoff
+// fits in a duration before starting a child or making the first dial.
+func (h *Harness) checkRetrySchedule() error {
+	if h.MaxConnRetries <= 0 {
+		return fmt.Errorf("MaxConnRetries must be positive")
+	}
+	if h.ConnectionRetryTimeout < 0 || (h.MaxConnRetries > 1 &&
+		h.ConnectionRetryTimeout > math.MaxInt64/time.Duration(h.MaxConnRetries-1)) {
+		return fmt.Errorf("invalid ConnectionRetryTimeout for %d attempts", h.MaxConnRetries)
+	}
+	return nil
+}
+
 // connectRPCClient retries the WebSocket dial while the node starts. The
 // HTTP client is lazy, so constructing it cannot tell us the node is ready.
 func (h *Harness) connectRPCClient() error {
-	if h.MaxConnRetries <= 0 {
-		return fmt.Errorf("MaxConnRetries must be positive")
+	if err := h.checkRetrySchedule(); err != nil {
+		return err
 	}
 	var client, batchClient *rpcclient.Client
 	var err error
