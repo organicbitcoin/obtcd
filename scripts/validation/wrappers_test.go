@@ -2,6 +2,8 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
+//go:build !windows
+
 package main
 
 import (
@@ -10,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -44,9 +45,6 @@ type wrapperFixture struct {
 
 func newWrapperFixture(t *testing.T) *wrapperFixture {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("Bash wrappers use POSIX paths")
-	}
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("Bash is unavailable")
