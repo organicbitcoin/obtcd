@@ -223,3 +223,48 @@ func TestEmptyAmountPageRequiresMappings(t *testing.T) {
 		})
 	}
 }
+
+// An interrupted restore can leave just one of the two published tip
+// fields. Neither a continuation nor an empty range can then describe
+// the requested snapshot. Restoring both fields must recover the page.
+func TestExpiringAmountTipRestore(t *testing.T) {
+	for _, key := range [][]byte{keyTipHeightIndexed, keyAccumulatorTipHash} {
+		t.Run(string(key), func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			hash, height, err := idx.IndexTip()
+			require.NoError(t, err)
+			want, more, err := idx.ScanExpiringUTXOsWithAmounts(0, 1000, 3, nil, *hash)
+			require.NoError(t, err)
+			require.False(t, more)
+			require.Len(t, want, 3)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().Bucket(bktExpiryMeta).Delete(key)
+			}))
+
+			// The page cursor is the pair of expiry key and outpoint.
+			first := want[0]
+			got, more, err := idx.ScanExpiringUTXOsWithAmounts(first.ExpiryKey, 1000, 1, &first.OutPoint, *hash)
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.Nil(t, got)
+			require.False(t, more)
+			got, more, err = idx.ScanExpiringUTXOsWithAmounts(1001, 2000, 1, nil, *hash)
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.Nil(t, got)
+			require.False(t, more)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := dbPutTipHeightIndexed(tx, height); err != nil {
+					return err
+				}
+				return dbPutAccumulatorTipHash(tx, hash)
+			}))
+			got, more, err = idx.ScanExpiringUTXOsWithAmounts(first.ExpiryKey, 1000, 1, &first.OutPoint, *hash)
+			require.NoError(t, err)
+			require.True(t, more)
+			require.Equal(t, want[1:2], got)
+			got, more, err = idx.ScanExpiringUTXOsWithAmounts(0, 1000, 3, nil, *hash)
+			require.NoError(t, err)
+			require.False(t, more)
+			require.Equal(t, want, got)
+		})
+	}
+}

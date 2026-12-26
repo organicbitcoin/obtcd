@@ -363,3 +363,41 @@ func TestBlockRegionBatchSnapshot(t *testing.T) {
 		return nil
 	}))
 }
+
+// A small requested region can fit the stored length even when that
+// length does not cover the header needed to identify the record.
+func TestBlockRegionIncompleteHeader(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	first := database.BlockRegion{Hash: f.blocks[0].Hash(), Len: 1}
+	second := database.BlockRegion{Hash: f.blocks[1].Hash(), Len: 1}
+	regions := []database.BlockRegion{first, second}
+	tx, err := f.db.Begin(true)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	index := tx.Metadata().Bucket(blockIdxBucketName)
+	loc, err := deserializeBlockLoc(index.Get(second.Hash[:]))
+	require.NoError(t, err)
+	loc.blockLen = blockRecordOverhead + blockHdrSize - 1
+	require.NoError(t, index.Put(second.Hash[:], serializeBlockLoc(loc)))
+
+	row, err := tx.FetchBlockRegion(&second)
+	requireRegionError(t, err, database.ErrCorruption)
+	require.Nil(t, row)
+	rows, err := tx.FetchBlockRegions(regions)
+	requireRegionError(t, err, database.ErrCorruption)
+	require.Nil(t, rows)
+	require.NotContains(t, f.db.store.openBlockFiles, loc.blockFileNum)
+
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, f.db.View(func(tx database.Tx) error {
+		got, err := tx.FetchBlockRegions(regions)
+		require.NoError(t, err)
+		require.Len(t, got, len(regions))
+		for i, block := range f.blocks[:2] {
+			raw, err := block.Bytes()
+			require.NoError(t, err)
+			require.Equal(t, raw[:1], got[i])
+		}
+		return nil
+	}))
+}

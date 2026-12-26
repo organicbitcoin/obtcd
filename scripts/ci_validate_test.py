@@ -288,6 +288,7 @@ class RunnerTests(unittest.TestCase):
                          "TestRecoveryCheckpointAppears", "TestInitialCheckpointWriteInterrupt/waiting_for_writer",
                          "TestDiagnosticGenesisOutput", "TestDiagnosticReplyCancellation", "TestDevnetBlockTipHeight",
                          "TestDevnetBlockGenesisBoundary/raw/history", "TestLabWalletExpiryRows", "TestLabWalletExpiryWindow",
+                         "TestExpiringAmountTipRestore", "TestBlockRegionIncompleteHeader",
                          "TestNodeConfigFromPath", "TestFlatFileReaderHandoff/prune=true", "TestFlatFileReaderCapacity",
                          "TestFlatFileReaderReopen/different_block", "TestFlatFileReaderReopen/region", "TestBlockRegionBatchSnapshot",
                          "TestNodeExplicitDefaultPath", "TestConfigFileReadFailure/file_as_parent",
