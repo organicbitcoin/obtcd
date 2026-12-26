@@ -1,0 +1,143 @@
+# Copyright (c) 2026 The OBTC developers
+# Use of this source code is governed by an ISC license.
+
+"""Exercise the window check on offline monitor summaries."""
+
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from .check_observation import check_window
+
+
+NETWORK = "obtcmainnet72h"
+COMMIT = "a" * 40
+
+
+class ObservationWindow(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.run_dir = Path(temp.name) / "test-run"
+        self.samples = []
+        for i in range(7):
+            when = datetime(2026, 1, 1) + timedelta(hours=12 * i)
+            capture = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+            height = 100 + i
+            tip = f"{height:064x}"
+            node = {
+                "ok": True, "chain": NETWORK, "commit": COMMIT, "captured_at": capture,
+                "height": height, "best_hash": tip, "expiry_disabled": False,
+                "expiry_tip_height": height, "expiry_tip_hash": tip,
+                "expiry_total_utxos": 5, "expiry_total_keys": 2,
+                "expiry_commitment": {"enabled": True, "root": "d" * 64,
+                                      "tip_hash": tip, "tip_height": height},
+                "reap_enabled": True, "reap_active": height + 1 >= 104,
+                "reap_height": height + 1, "reap_parent_hash": tip,
+            }
+            nodes = [dict(node, name=name, rpcserver=f"{name}:39528")
+                     for name in ("miner", "validator")]
+            report = {"run_id": self.run_dir.name, "network": NETWORK,
+                      "activation_height": 104, "nodes": nodes, "node_count": 2,
+                      "captured_at": capture, "no_go": False}
+            path = self.run_dir / "automation" / when.strftime("%Y%m%dT%H%M%SZ") / "summary.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(report))
+            self.samples.append(path)
+
+    def check(self):
+        return check_window(self.run_dir, NETWORK, COMMIT)
+
+    def test_exact_window(self):
+        self.assertIn("7 snapshots, 2 nodes", self.check())
+
+    def test_short_window(self):
+        last = self.samples[-1]
+        last.unlink()
+        with self.assertRaisesRegex(ValueError, "summary.json"):
+            self.check()
+        last.parent.rmdir()
+        with self.assertRaisesRegex(ValueError, "shorter than 72h"):
+            self.check()
+
+    def test_late_start_shortens_the_common_window(self):
+        path = self.samples[0]
+        report = json.loads(path.read_text())
+        report["captured_at"] = report["nodes"][0]["captured_at"] = "2026-01-01T00:00:01Z"
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "shorter than 72h"):
+            self.check()
+
+    def test_missed_interval(self):
+        self.samples[3].unlink()
+        self.samples[3].parent.rmdir()
+        with self.assertRaisesRegex(ValueError, "12h"):
+            self.check()
+
+    def test_late_capture_on_one_node(self):
+        path = self.samples[3]
+        report = json.loads(path.read_text())
+        report["captured_at"] = report["nodes"][0]["captured_at"] = "2026-01-02T12:00:01Z"
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "12h"):
+            self.check()
+
+    def test_single_node(self):
+        path = self.samples[0]
+        report = json.loads(path.read_text())
+        report["node_count"] = 1
+        report["nodes"].pop()
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            self.check()
+
+    def test_different_branch_at_the_same_height(self):
+        path = self.samples[2]
+        report = json.loads(path.read_text())
+        other = report["nodes"][1]
+        other["best_hash"] = other["expiry_tip_hash"] = other["reap_parent_hash"] = "b" * 64
+        other["expiry_commitment"]["tip_hash"] = other["best_hash"]
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "nodes disagree"):
+            self.check()
+
+    def test_incomplete_or_inconsistent_sample(self):
+        path = self.samples[2]
+        original = path.read_text()
+        for fields, changed in (
+            (["run_id"], "other"),
+            (["network"], "obtctestnet"),
+            (["no_go"], True),
+            (["activation_height"], 105),
+            (["nodes", 0, "name"], "validator"),
+            (["nodes", 0, "name"], "replacement"),
+            (["nodes", 0, "rpcserver"], "validator:39528"),
+            (["nodes", 0, "commit"], "b" * 40),
+            (["nodes", 0, "chain"], "obtctestnet"),
+            (["nodes", 0, "ok"], False),
+            (["nodes", 0, "captured_at"], "2026-01-02T00:00:01Z"),
+            (["nodes", 0, "expiry_tip_hash"], "e" * 64),
+            (["nodes", 0, "expiry_total_keys"], 4),
+            (["nodes", 0, "expiry_commitment", "tip_height"], 99),
+            (["nodes", 0, "expiry_commitment", "root"], "e" * 64),
+            (["nodes", 0, "reap_active"], True),
+            (["nodes", 0, "reap_parent_hash"], "f" * 64),
+        ):
+            with self.subTest(fields=fields, changed=changed):
+                report = json.loads(original)
+                target = report
+                for field in fields[:-1]:
+                    target = target[field]
+                target[fields[-1]] = changed
+                path.write_text(json.dumps(report))
+                with self.assertRaises(ValueError):
+                    self.check()
+
+    def test_missing_or_unreadable_report(self):
+        for content in ("", "{}", "[]", "null", '{"nodes":'):
+            with self.subTest(content=content):
+                self.samples[3].write_text(content)
+                with self.assertRaises(ValueError):
+                    self.check()

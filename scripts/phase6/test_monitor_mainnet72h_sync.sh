@@ -111,3 +111,12 @@ jq -e --arg commit "${commit}" --arg root "$(printf '%064d' 17)" '
       .best_hash == .expiry_tip_hash and .best_hash == .reap_parent_hash and
       .expiry_total_keys == 1 and .expiry_commitment.root == $root))
 ' "${WORK_DIR}/window/automation"/*/summary.json >/dev/null
+
+# A successful snapshot has the checker's full input shape. One snapshot
+# alone must still fall short of the elapsed-time requirement.
+if python3 "${SCRIPT_DIR}/check_observation.py" "${WORK_DIR}/window" \
+    --commit "${commit}" --network obtcmainnet72h 2>"${WORK_DIR}/errors"; then
+    echo "expected short observation window to fail" >&2
+    exit 1
+fi
+grep -q 'shorter than 72h' "${WORK_DIR}/errors"
