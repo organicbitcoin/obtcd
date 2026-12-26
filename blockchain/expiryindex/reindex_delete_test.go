@@ -133,3 +133,64 @@ func TestExpiryClearStopDuringBatch(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryClearMissingBucket(t *testing.T) {
+	for _, missing := range expiryDataBuckets {
+		t.Run(string(missing), func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := prepareExpiryReset(tx); err != nil {
+					return err
+				}
+				return tx.Metadata().DeleteBucket(missing)
+			}))
+			// A batch of one must check even the last bucket before
+			// committing a deletion from the first.
+			err := clearExpiryDataBatches(db, nil, 1, true)
+			var damaged database.Error
+			require.ErrorAs(t, err, &damaged)
+			require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+			require.ErrorContains(t, err, string(missing))
+			_, err = idx.GetStats()
+			require.ErrorIs(t, err, errIndexClearing)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				for _, name := range expiryDataBuckets {
+					bucket := tx.Metadata().Bucket(name)
+					if bytes.Equal(name, missing) {
+						require.Nil(t, bucket)
+						continue
+					}
+					count := 0
+					if err := bucket.ForEach(func(k, v []byte) error {
+						count++
+						return nil
+					}); err != nil {
+						return err
+					}
+					require.Equal(t, 3, count)
+				}
+				return nil
+			}))
+			// An explicit reindex first creates the full current layout.
+			require.NoError(t, ReindexExpiryIndex(db))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}
+
+func TestExpiryFreshClearRestoresLayout(t *testing.T) {
+	for _, missing := range expiryDataBuckets {
+		t.Run(string(missing), func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().DeleteBucket(missing)
+			}))
+			require.NoError(t, clearExpiryIndexBucketsBatchedWithSize(db, nil, 1))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}

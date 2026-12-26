@@ -54,16 +54,24 @@ func clearExpiryIndexBuckets(dbTx database.Tx) error {
 // deleteExpiryRows uses the same bucket order for a single transaction
 // and a resumable clear. A zero limit deletes every row in this writer.
 func deleteExpiryRows(tx database.Tx, limit int, interrupt <-chan struct{}) (int, error) {
-	deleted := 0
-	for _, name := range expiryDataBuckets {
-		bucket := tx.Metadata().Bucket(name)
-		if bucket == nil {
-			continue
+	// The reset that authorized deletion established a complete layout.
+	// A short batch may never reach the missing bucket, so inspect all
+	// four before the first deletion.
+	meta := tx.Metadata()
+	buckets := make([]database.Bucket, len(expiryDataBuckets))
+	for i, name := range expiryDataBuckets {
+		buckets[i] = meta.Bucket(name)
+		if buckets[i] == nil {
+			return 0, database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("missing expiry index bucket %q during clear", name)}
 		}
+	}
+	deleted := 0
+	for i, bucket := range buckets {
 		cursor := bucket.Cursor()
 		for found := cursor.First(); found; found = cursor.Next() {
 			if err := cursor.Delete(); err != nil {
-				return 0, fmt.Errorf("clear expiry bucket %q: %w", name, err)
+				return 0, fmt.Errorf("clear expiry bucket %q: %w", expiryDataBuckets[i], err)
 			}
 			if isInterruptRequested(interrupt) {
 				return 0, ErrRebuildInterrupted
@@ -94,7 +102,14 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 		return fmt.Errorf("clear batch size must be positive")
 	}
 
-	if err := db.Update(resetExpiryIndexMetadata); err != nil {
+	// A fresh rebuild can repair an incomplete layout. Establish it
+	// atomically with the reset before allowing any deletion batches.
+	if err := db.Update(func(tx database.Tx) error {
+		if err := resetExpiryIndexMetadata(tx); err != nil {
+			return err
+		}
+		return createExpiryIndexBuckets(tx)
+	}); err != nil {
 		return err
 	}
 	return clearExpiryDataBatches(db, interrupt, batchSize, false)
