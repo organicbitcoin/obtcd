@@ -224,7 +224,8 @@ def check_monitor(root, options, fresh, rebuilt):
         f"--node=rebuilt|{rebuilt.rpc}|validator|{commit}",
     ], env=env, cwd=root, text=True, capture_output=True, check=True, timeout=options.timeout)
     sample, = (root / run_id / "automation").iterdir()
-    _, height, _ = check_sample(sample, run_id, "obtcregtest", commit)
+    _, state, _ = check_sample(sample, run_id, "obtcregtest", commit)
+    height = state.height
     if height != options.height:
         raise RuntimeError(f"monitor captured height {height}, expected {options.height}")
     print(f"Verified one two-node regtest sample at height {height}.", flush=True)

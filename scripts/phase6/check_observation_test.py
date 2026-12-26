@@ -146,6 +146,28 @@ class ObservationWindow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "nodes disagree"):
             self.check()
 
+    def test_revisiting_a_block_after_a_branch_switch(self):
+        path = self.samples[-1]
+        earlier = json.loads(self.samples[-3].read_text())
+        later = json.loads(path.read_text())
+        for node in earlier["nodes"]:
+            node["captured_at"] = later["captured_at"]
+        later["nodes"] = earlier["nodes"]
+        path.write_text(json.dumps(later))
+        self.check()
+        for node in later["nodes"]:
+            node["expiry_commitment"]["root"] = "e" * 64
+        path.write_text(json.dumps(later))
+        with self.assertRaisesRegex(ValueError, "same block"):
+            self.check()
+
+        # An alternative block at this height can have another index state.
+        for node in later["nodes"]:
+            node["best_hash"] = node["expiry_tip_hash"] = node["reap_parent_hash"] = "b" * 64
+            node["expiry_commitment"]["tip_hash"] = node["best_hash"]
+        path.write_text(json.dumps(later))
+        self.check()
+
     def test_matching_parent_different_selections(self):
         path = self.samples[-1]
         report = json.loads(path.read_text())

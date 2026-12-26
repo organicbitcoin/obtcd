@@ -304,10 +304,13 @@ distinct node names and RPC endpoints with the same pairings throughout.
 It accounts for default ports, hostname case and IPv6 spelling. It keeps
 RPC paths distinct and does not resolve DNS aliases. The nodes must share
 at least 72 hours of observations with no gap over 12 hours on any node.
-It checks matching heights, block hashes,
-expiry counts, roots and activation flags. It compares the next REAP
-plan's parent, selection marker, input count, amounts and weight. An incomplete
-snapshot, a monitor alert or a build change interrupts this check. A block can arrive during sampling. Preserve and
+It checks matching heights, block hashes, expiry counts, roots and
+activation flags. If a tip is seen again, it must have the same expiry
+root and counts, even after a branch switch. The check compares the next
+REAP plan's parent, selection marker, input count, amounts and weight.
+
+An incomplete snapshot, a monitor alert or a build change interrupts
+this check. A block can arrive during sampling. Preserve and
 explain the interruption, repeat the comparison and collect a fresh
 continuous window under a new run ID.
 

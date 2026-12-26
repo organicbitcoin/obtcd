@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import sys
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 
@@ -47,6 +48,14 @@ def endpoint_key(endpoint, network):
         host = str(ipaddress.IPv6Address(host))
     port = parsed.port if parsed.port is not None else RPC_PORTS[network]
     return host, port, path
+
+
+class IndexState(NamedTuple):
+    height: int
+    tip: str
+    root: str
+    utxos: int
+    keys: int
 
 
 def check_node(node, network, commit, activation):
@@ -86,7 +95,8 @@ def check_node(node, network, commit, activation):
                 re.fullmatch("[0-9a-f]{64}", marker), "invalid REAP selection")
     else:
         require(tax == refund == weight == 0 and marker == "", "nonempty idle REAP plan")
-    return height, tip, index["root"], utxos, keys, picked, tax, refund, weight, marker
+    state = IndexState(height, tip, index["root"], utxos, keys)
+    return state, (picked, tax, refund, weight, marker)
 
 
 def check_sample(path, run_id, network, commit):
@@ -127,10 +137,16 @@ def check_window(run_dir, network, commit):
     # silently discard a collector failure.
     snapshots = sorted(p for p in (run_dir / "automation").iterdir() if p.is_dir())
     require(snapshots, "no monitor snapshots")
+    seen_blocks = {}
     previous = None
     for path in snapshots:
         try:
-            captures, height, activation = check_sample(path, run_dir.name, network, commit)
+            captures, state, activation = check_sample(path, run_dir.name, network, commit)
+            # A change of branch may revisit a height or even an earlier tip.
+            # Only the exact same block must reproduce the same index state.
+            require(seen_blocks.setdefault(state.tip, state) == state,
+                    "inconsistent expiry state for the same block")
+            height = state.height
             if previous is None:
                 first, first_height, first_activation = captures, height, activation
             else:
