@@ -131,7 +131,6 @@ fi
 
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/obtc-ci.XXXXXX")"
 go_cache_root="${OBTC_GO_CACHE_ROOT:-${TMPDIR:-/tmp}/obtc-go-cache}"
-validate_file="${tmp_root}/validate_obtc_local.go"
 
 export GOCACHE="${GOCACHE:-${go_cache_root}/build}"
 export GOTMPDIR="${GOTMPDIR:-${go_cache_root}/tmp}"
@@ -192,50 +191,11 @@ job_recovery() {
 }
 
 job_obtc_tests() {
-    run_cmd "Running OBTC network tests" go test ./chaincfg ./wire -v -run "OBTC" || return 1
-
-    run_cmd "Running OBTC fork height tests" go test ./chaincfg -v -run "Fork" || return 1
-
-    print_status "Validating OBTC parameters"
-    cat > "${validate_file}" <<'EOF' || return 1
-package main
-
-import (
-	"fmt"
-
-	"github.com/btcsuite/btcd/chaincfg"
-)
-
-func main() {
-	if !chaincfg.IsOBTC(&chaincfg.ObtcMainNetParams) {
-		panic("OBTC MainNet not properly registered")
-	}
-	if !chaincfg.IsOBTC(&chaincfg.ObtcTestNetParams) {
-		panic("OBTC TestNet not properly registered")
-	}
-	if !chaincfg.IsOBTC(&chaincfg.ObtcRegTestParams) {
-		panic("OBTC RegTest not properly registered")
-	}
-
-	mainnetFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcMainNetParams)
-	testnetFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcTestNetParams)
-	regtestFork := chaincfg.GetOBTCForkHeight(&chaincfg.ObtcRegTestParams)
-
-	// Testnet is an independent chain, so height 0 is valid there.
-	if mainnetFork <= 0 || testnetFork < 0 || regtestFork <= 0 {
-		panic("Invalid fork heights detected")
-	}
-
-	fmt.Println("OBTC parameters validated successfully")
-	fmt.Printf(
-		"Fork heights - MainNet: %d, TestNet: %d, RegTest: %d\n",
-		mainnetFork,
-		testnetFork,
-		regtestFork,
-	)
-}
-EOF
-    go run "${validate_file}" || return 1
+    print_status "Checking network registration, fork heights and wire parameters"
+    go test -mod=readonly -json -count=1 ./chaincfg ./wire |
+        python3 -u scripts/ci_go_test.py --check-packages ./chaincfg ./wire \
+            --require TestIsOBTC --require TestOBTCForkHeights --require TestOBTCForkHeightValues \
+            --require TestOBTCNetworkMagic --require TestBitcoinNetStringer || return 1
 
     local target
     for target in check-doc-links check-obtc-parameters check-python-tests check-operator-tests; do

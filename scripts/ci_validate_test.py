@@ -119,7 +119,12 @@ class RunnerTests(unittest.TestCase):
         workflow = self.root / ".github" / "workflows" / "main.yml"
         workflow_text = workflow.read_text(encoding="utf-8")
         self.assertIn("run: make check-python-tests", workflow_text)
-        for scenario in ("TestFullBlocks/reorg-1088",
+        for text in (calls, workflow_text):
+            self.assertIn("go test -mod=readonly -json -count=1 ./chaincfg ./wire", text)
+            self.assertIn("--check-packages ./chaincfg ./wire", text)
+            self.assertNotIn("go run ", text)
+        for scenario in ("TestIsOBTC", "TestOBTCForkHeights", "TestOBTCForkHeightValues",
+                         "TestOBTCNetworkMagic", "TestBitcoinNetStringer", "TestFullBlocks/reorg-1088",
                          "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000",
                          "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages",
                          "TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order",
@@ -297,8 +302,8 @@ class RunnerTests(unittest.TestCase):
             ("python3 -u scripts/ci_go_test.py --check-modules race", "Unit race"),
             ("python3 -u scripts/ci_go_test.py --require TestFullBlocks", "Chain recovery"),
             ("make unit-rpctest", "RPC integration (rpctest)"),
-            ("go test ./chaincfg ./wire", "OBTC smoke"),
-            ("go test ./chaincfg -v", "OBTC smoke"),
+            ("go test -mod=readonly -json -count=1 ./chaincfg ./wire", "OBTC smoke"),
+            ("python3 -u scripts/ci_go_test.py --check-packages ./chaincfg ./wire", "OBTC smoke"),
             ("go build -o btcd .", "RPC integration (rpctest)"),
             ("make unit-rpctest-race", "RPC integration (rpctest)"),
             ("go vet", "Code quality"),
@@ -332,7 +337,7 @@ class RunnerTests(unittest.TestCase):
                       "        run: make unit-rpctest-race", workflow)
 
     def test_existing_files_survive_success_and_failure(self):
-        for fail in ("", "go run ", "make unit-cover"):
+        for fail in ("", "go test -mod=readonly -json -count=1 ./chaincfg ./wire", "make unit-cover"):
             with self.subTest(fail=fail):
                 for name in ("validate_obtc_local.go", "btcec/coverage.txt.bak"):
                     (self.root / name).write_bytes(b"keep this file")
