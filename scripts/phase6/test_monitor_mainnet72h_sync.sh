@@ -57,7 +57,7 @@ run_monitor() {
     find "${out_dir}/${run_id}/automation" -name summary.json -type f | head -1
 }
 
-before_summary="$(run_monitor before-activation 101 0)"
+before_summary="$(run_monitor before-activation 102 0)"
 jq -e '
   .no_go == false and
   .nodes[0].expiry_disabled == false and
@@ -66,6 +66,21 @@ jq -e '
   (.nodes[0] | has("commit") | not) and
   (.nodes[0].rpc_methods | length) == 7
 ' "${before_summary}" >/dev/null
+
+# The plan at height 100 already describes block 101. An inactive plan
+# at the exact boundary must not be reported as healthy.
+next_summary="$(run_monitor next-activation 101 0)"
+jq -e '.no_go == true and .inactive_after_activation_nodes == ["test-node"]' \
+    "${next_summary}" >/dev/null
+
+for target in obtcmainnet:1002016 obtctestnet:100 obtcregtest:110; do
+    network="${target%:*}"
+    "${SCRIPT_DIR}/monitor_mainnet72h_sync.sh" \
+        --network="${network}" --btcctl="${FAKE_BTCCTL}" --rpcuser=test --rpcpass=test \
+        --outdir="${WORK_DIR}" --run-id="${network}" --node='node|localhost:1|miner' >/dev/null
+    jq -e --argjson height "${target#*:}" '.activation_height == $height' \
+        "${WORK_DIR}/${network}/automation"/*/summary.json >/dev/null
+done
 
 disabled_summary="$(run_monitor disabled-at-activation 100 1)"
 jq -e '

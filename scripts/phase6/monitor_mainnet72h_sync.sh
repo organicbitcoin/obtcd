@@ -19,7 +19,7 @@ NOTLS=0
 UPLOAD=0
 STRICT=0
 MAX_LAG_BLOCKS=2
-ACTIVATION_HEIGHT=956566
+ACTIVATION_HEIGHT=""
 NODES=()
 
 usage() {
@@ -52,7 +52,7 @@ Options:
   --s3-uri=<s3://bucket/prefix>
   --aws-profile <profile>      AWS profile for upload (default: obtc-testnet-deployer)
   --aws-profile=<profile>
-  --activation-height <height> REAP activation height (default: 956566)
+  --activation-height <height> REAP preview activation (default: selected network)
   --activation-height=<height>
   --max-lag-blocks <n>         no-go lag threshold (default: 2)
   --max-lag-blocks=<n>
@@ -194,9 +194,13 @@ positive_int() {
     [[ "$1" =~ ^[0-9]+$ ]]
 }
 
+# getreapplan describes the next block and starts previewing at
+# ExpiryParams.EnableAtHeight, before the first expiring output is due.
 case "${NETWORK}" in
-    obtcmainnet72h|obtcmainnet|obtctestnet)
-        ;;
+    obtcmainnet72h) default_activation=956566 ;;
+    obtcmainnet)    default_activation=1002016 ;;
+    obtctestnet)    default_activation=100 ;;
+    obtcregtest)    default_activation=110 ;;
     *)
         echo "[ERROR] unsupported --network: ${NETWORK}" >&2
         exit 1
@@ -229,6 +233,7 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
+ACTIVATION_HEIGHT="${ACTIVATION_HEIGHT:-$default_activation}"
 positive_int "${ACTIVATION_HEIGHT}" || {
     echo "[ERROR] --activation-height must be a non-negative integer" >&2
     exit 1
@@ -419,7 +424,7 @@ jq -n \
     def expiry_disabled:
       [$nodes[0][] | select(.expiry_disabled == true) | .name];
     def inactive_after_activation:
-      [$nodes[0][] | select(.height != null and .height >= $activation_height and .reap_active != true) | .name];
+      [$nodes[0][] | select(.height != null and (.height + 1) >= $activation_height and .reap_active != true) | .name];
     def rpc_failed:
       [$nodes[0][] | select(.ok != true) | .name];
     {
