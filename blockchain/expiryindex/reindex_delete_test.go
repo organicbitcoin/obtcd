@@ -90,3 +90,46 @@ func TestExpiryClearDeleteRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestExpiryClearStopDuringBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		bucket        []byte
+		batch, stopAt int
+	}{
+		{"first row", bktOutpoint2Expiry, 2, 1},
+		{"batch boundary", bktOutpoint2Expiry, 2, 2},
+		{"final row", bktOutpoint2ReapStrict, defaultClearBatchSize, 3},
+		{"final counters", bktExpiryMeta, defaultClearBatchSize, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(prepareExpiryReset))
+			before := readExpiryRecords(t, db)
+			stop := make(chan struct{})
+			calls := 0
+			wrapped := hookExpiryDelete(db, tc.bucket, func() error {
+				calls++
+				if calls == tc.stopAt {
+					close(stop)
+				}
+				return nil
+			})
+			if tc.stopAt == 0 {
+				wrapped = reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
+					return statsStopRoot{meta, bktExpiryMeta, stop}
+				}}
+			}
+			err := clearExpiryDataBatches(wrapped, stop, tc.batch, true)
+			require.ErrorIs(t, err, ErrRebuildInterrupted)
+			require.Equal(t, tc.stopAt, calls)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			_, err = idx.GetStats()
+			require.ErrorIs(t, err, errIndexClearing)
+			require.NoError(t, idx.Init())
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}

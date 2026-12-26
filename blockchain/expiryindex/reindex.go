@@ -39,7 +39,7 @@ func resetExpiryIndexMetadata(dbTx database.Tx) error {
 // clearExpiryIndexBuckets clears all expiry index data while preserving the
 // bucket layout so startup can rebuild the index in-place.
 func clearExpiryIndexBuckets(dbTx database.Tx) error {
-	if _, err := deleteExpiryRows(dbTx, 0); err != nil {
+	if _, err := deleteExpiryRows(dbTx, 0, nil); err != nil {
 		return err
 	}
 	if err := resetExpiryIndexMetadata(dbTx); err != nil {
@@ -50,7 +50,7 @@ func clearExpiryIndexBuckets(dbTx database.Tx) error {
 
 // deleteExpiryRows uses the same bucket order for a single transaction
 // and a resumable clear. A zero limit deletes every row in this writer.
-func deleteExpiryRows(tx database.Tx, limit int) (int, error) {
+func deleteExpiryRows(tx database.Tx, limit int, interrupt <-chan struct{}) (int, error) {
 	deleted := 0
 	for _, name := range expiryDataBuckets {
 		bucket := tx.Metadata().Bucket(name)
@@ -61,6 +61,9 @@ func deleteExpiryRows(tx database.Tx, limit int) (int, error) {
 		for found := cursor.First(); found; found = cursor.Next() {
 			if err := cursor.Delete(); err != nil {
 				return 0, fmt.Errorf("clear expiry bucket %q: %w", name, err)
+			}
+			if isInterruptRequested(interrupt) {
+				return 0, ErrRebuildInterrupted
 			}
 			deleted++
 			if deleted == limit {
@@ -132,17 +135,24 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 				}
 			}
 			var err error
-			deleted, err = deleteExpiryRows(dbTx, batchSize)
+			deleted, err = deleteExpiryRows(dbTx, batchSize, interrupt)
 			if err != nil {
 				return err
 			}
 			if deleted < batchSize {
-				return finishClearingStats(dbTx)
-			}
-			if !marked && totalDeleted == 0 {
+				err = finishClearingStats(dbTx)
+			} else if !marked && totalDeleted == 0 {
 				// Bucket-by-bucket deletion temporarily breaks the forward and
 				// reverse mapping invariant. Hide counters until clearing finishes.
-				return beginClearingStats(dbTx)
+				err = beginClearingStats(dbTx)
+			}
+			if err != nil {
+				return err
+			}
+			// A stop during the metadata writes must leave the preceding
+			// commit and its recovery marker intact.
+			if isInterruptRequested(interrupt) {
+				return ErrRebuildInterrupted
 			}
 			return nil
 		})
