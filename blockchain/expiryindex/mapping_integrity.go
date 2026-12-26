@@ -31,10 +31,6 @@ func checkPublishedState(tx database.Tx) error {
 // AuditStats performs the full consistency scan.
 func checkMappingPresence(tx database.Tx, stats persistedIndexStats, found bool) error {
 	nonempty := stats.totalUTXOs != 0
-	if nonempty && stats.totalExpiryKeys == 0 {
-		return database.Error{ErrorCode: database.ErrCorruption,
-			Description: "published expiry index has outputs but no expiry keys"}
-	}
 	for _, name := range expiryDataBuckets {
 		bucket := tx.Metadata().Bucket(name)
 		if bucket == nil {

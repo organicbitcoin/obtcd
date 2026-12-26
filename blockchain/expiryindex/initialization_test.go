@@ -21,10 +21,25 @@ func TestExpiryIndexPublishedState(t *testing.T) {
 		require.NoError(t, db.Update(func(tx database.Tx) error {
 			return idx.ConnectBlock(tx, block, nil)
 		}))
-		require.NoError(t, db.Update(change))
-		before, err := idx.GetStats()
+		published, err := idx.GetStats()
 		require.NoError(t, err)
-		require.Positive(t, before.TotalUTXOs)
+		require.Positive(t, published.TotalUTXOs)
+		require.NoError(t, db.Update(change))
+
+		// Inspect the stored metadata directly. A damaged counter pair
+		// is no longer readable via GetStats.
+		metadata := func() map[string]string {
+			t.Helper()
+			rows := make(map[string]string)
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				return tx.Metadata().Bucket(bktExpiryMeta).ForEach(func(k, v []byte) error {
+					rows[string(k)] = string(v)
+					return nil
+				})
+			}))
+			return rows
+		}
+		before := metadata()
 		reopened, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
 		require.NoError(t, err)
 		reopened.SetChainAccessor(&safetyMockChain{bestHeight: block.Height()})
@@ -34,9 +49,7 @@ func TestExpiryIndexPublishedState(t *testing.T) {
 		require.ErrorAs(t, err, &dbErr)
 		require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
 		require.False(t, reopened.initialized)
-		after, err := idx.GetStats()
-		require.NoError(t, err)
-		require.Equal(t, before, after)
+		require.Equal(t, before, metadata())
 		hash, height, err := idx.IndexTip()
 		require.NoError(t, err)
 		require.Equal(t, block.Hash(), hash)

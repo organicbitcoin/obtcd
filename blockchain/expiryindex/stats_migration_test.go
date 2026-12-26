@@ -110,6 +110,7 @@ func TestPublishedStatsRetry(t *testing.T) {
 		{"short output count", keyStatsTotalUTXOs, []byte{1}, "invalid total UTXO"},
 		{"long expiry count", keyStatsTotalExpiryKeys, make([]byte, 9), "invalid total expiry"},
 		{"impossible pair", keyStatsTotalExpiryKeys, encodeStatsCounter(4), "exceed UTXOs"},
+		{"outputs without keys", keyStatsTotalExpiryKeys, encodeStatsCounter(0), "no expiry keys"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, idx := publishedStatsFixture(t)
@@ -124,6 +125,17 @@ func TestPublishedStatsRetry(t *testing.T) {
 				}
 				return meta.Put(tc.key, tc.value)
 			}))
+			// Live RPC reads and the offline audit must agree with the
+			// next startup and never return a partial result.
+			got, tip, err := idx.GetStatsWithTip()
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, got)
+			require.Zero(t, tip)
+			for _, read := range []func() (*ExpiryIndexStats, error){idx.GetStats, idx.AuditStats} {
+				got, err := read()
+				require.ErrorContains(t, err, tc.want)
+				require.Nil(t, got)
+			}
 			restarted, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
 			require.NoError(t, err)
 			require.ErrorContains(t, restarted.Init(), tc.want)
