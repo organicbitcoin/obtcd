@@ -6,7 +6,9 @@ package blockchain
 import (
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain/internal/testhelper"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,4 +110,40 @@ func TestReplayRecoveryRecords(t *testing.T) {
 			checkSpendRecords(t, restart(), parent, child, true)
 		})
 	}
+}
+
+// Once a spend has been undone, detaching earlier coinbase-only blocks
+// must not keep writing the same restored output on alternate commits.
+func TestDetachWritesRestoredOutputOnce(t *testing.T) {
+	db, restart, chain, parent, _ := recordRollbackChain(t)
+	gap := branchBlocks(t, chain, parent, 4, 1)
+	source := testhelper.MakeSpendableOutForTx(parent.MsgBlock().Transactions[0], 0)
+	tip, _, err := addBlock(chain, gap[3], []*testhelper.SpendableOut{&source})
+	require.NoError(t, err)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	disconnected := 0
+	chain.Subscribe(func(n *Notification) {
+		if n.Type == NTBlockDisconnected {
+			disconnected++
+			db.fail = "put " + string(utxoSetBucketName)
+		}
+	})
+	require.NoError(t, chain.InvalidateBlock(gap[0].Hash()))
+	require.Equal(t, len(gap)+1, disconnected)
+	db.fail = ""
+	chain = restart()
+	require.Equal(t, *parent.Hash(), chain.BestSnapshot().Hash)
+	op := wire.OutPoint{Hash: *parent.Transactions()[0].Hash()}
+	coin, err := chain.FetchUtxoEntry(op)
+	require.NoError(t, err)
+	require.NotNil(t, coin)
+	require.True(t, coin.IsCoinBase())
+	require.Equal(t, parent.Height(), coin.BlockHeight())
+	require.NoError(t, chain.ReconsiderBlock(gap[0].Hash()))
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	chain = restart()
+	require.Equal(t, *tip.Hash(), chain.BestSnapshot().Hash)
+	coin, err = chain.FetchUtxoEntry(op)
+	require.NoError(t, err)
+	require.Nil(t, coin)
 }
