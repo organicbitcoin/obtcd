@@ -238,20 +238,21 @@ func (r FutureGetHeadersResult) Receive() ([]wire.BlockHeader, error) {
 		return nil, err
 	}
 
-	// Unmarshal result as a slice of strings.
-	var result []string
-	err = json.Unmarshal(res, &result)
+	result, err := decodeJSON[[]string](res)
 	if err != nil {
 		return nil, err
 	}
-
-	if result == nil {
-		return nil, fmt.Errorf("getheaders returned null")
+	if len(result) > wire.MaxBlockHeadersPerMsg {
+		return nil, fmt.Errorf("getheaders returned %d entries, limit %d",
+			len(result), wire.MaxBlockHeadersPerMsg)
 	}
 	headers := make([]wire.BlockHeader, len(result))
 	for i, headerHex := range result {
 		if err := decodeBlockHeader(headerHex, &headers[i]); err != nil {
 			return nil, fmt.Errorf("getheaders entry %d: %w", i, err)
+		}
+		if i > 0 && headers[i].PrevBlock != headers[i-1].BlockHash() {
+			return nil, fmt.Errorf("getheaders entry %d does not follow its predecessor", i)
 		}
 	}
 	return headers, nil

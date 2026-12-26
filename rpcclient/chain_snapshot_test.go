@@ -236,3 +236,46 @@ func TestBlockTransactionDetails(t *testing.T) {
 		})
 	}
 }
+
+func headerPage(t *testing.T, headers ...wire.BlockHeader) string {
+	t.Helper()
+	page := make([]string, len(headers))
+	for i := range headers {
+		var buf bytes.Buffer
+		require.NoError(t, headers[i].Serialize(&buf))
+		page[i] = hex.EncodeToString(buf.Bytes())
+	}
+	return replyJSON(t, page)
+}
+
+func TestHeaderPageContinuity(t *testing.T) {
+	first := chaincfg.ObtcRegTestParams.GenesisBlock.Header
+	second := wire.BlockHeader{PrevBlock: first.BlockHash()}
+	third := wire.BlockHeader{PrevBlock: second.BlockHash()}
+	page := headerPage(t, first, second, third)
+	headers, err := FutureGetHeadersResult(snapshotResult(page)).Receive()
+	require.NoError(t, err)
+	require.Len(t, headers, 3)
+	require.Equal(t, third.BlockHash(), headers[2].BlockHash())
+	for _, raw := range []string{
+		headerPage(t, first, third),
+		headerPage(t, second, first),
+		headerPage(t, first, second, second),
+	} {
+		got, err := FutureGetHeadersResult(snapshotResult(raw)).Receive()
+		require.ErrorContains(t, err, "entry")
+		require.Nil(t, got)
+	}
+	full := make([]wire.BlockHeader, wire.MaxBlockHeadersPerMsg)
+	full[0] = first
+	for i := 1; i < len(full); i++ {
+		full[i].PrevBlock = full[i-1].BlockHash()
+	}
+	headers, err = FutureGetHeadersResult(snapshotResult(headerPage(t, full...))).Receive()
+	require.NoError(t, err)
+	require.Len(t, headers, len(full))
+	extra := wire.BlockHeader{PrevBlock: full[len(full)-1].BlockHash()}
+	headers, err = FutureGetHeadersResult(snapshotResult(headerPage(t, append(full, extra)...))).Receive()
+	require.ErrorContains(t, err, "limit")
+	require.Nil(t, headers)
+}
