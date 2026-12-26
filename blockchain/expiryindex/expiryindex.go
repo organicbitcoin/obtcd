@@ -1305,6 +1305,14 @@ func (idx *ExpiryIndex) readStats(includeHash bool) (*ExpiryIndexStats, chainhas
 		if !initialized {
 			return fmt.Errorf("persisted expiry index stats are not initialized")
 		}
+		if includeHash {
+			// A live snapshot must agree with the presence of rows in
+			// all four mappings. Check only the first key in each so the
+			// full count audit stays an offline operation.
+			if err := checkMappingPresence(dbTx, persisted, true); err != nil {
+				return err
+			}
+		}
 		stats, err = makeExpiryIndexStats(tipHeight, persisted)
 		return err
 	})
