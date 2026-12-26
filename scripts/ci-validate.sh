@@ -237,12 +237,12 @@ job_quality() {
 }
 
 job_build_matrix() {
-    local build_dir target os arch suffix
+    local build_dir target os arch suffix result=0
     build_dir="${tmp_root}/build-matrix"
     mkdir -p "${build_dir}" || return 1
 
     print_status "Checking the default Go build and native node recovery on this host"
-    bash scripts/check_native_storage.sh || return 1
+    bash scripts/check_native_storage.sh || result=1
 
     for target in linux/amd64 windows/amd64 darwin/amd64 darwin/arm64; do
         os="${target%/*}"
@@ -253,11 +253,12 @@ job_build_matrix() {
         fi
 
         print_status "Cross-building btcd for ${target}"
-        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcd-${os}-${arch}${suffix}" . || return 1
+        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcd-${os}-${arch}${suffix}" . || result=1
 
         print_status "Cross-building btcctl for ${target}"
-        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcctl-${os}-${arch}${suffix}" ./cmd/btcctl || return 1
+        GOOS="${os}" GOARCH="${arch}" go build -o "${build_dir}/btcctl-${os}-${arch}${suffix}" ./cmd/btcctl || result=1
     done
+    return "${result}"
 }
 
 job_release_docker() {

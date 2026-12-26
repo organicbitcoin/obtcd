@@ -271,24 +271,31 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
+        id: setup
         uses: actions/setup-go@v6
         with:
           go-version: ${{ matrix.go-version }}
 
       - name: Build OBTCD
+        id: node
         run: go build
 
       - name: Build btcctl
+        id: cli
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           cd cmd/btcctl
           go build
 
       - name: Run and verify default tests in all Go modules
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: bash scripts/check_native_storage.sh
 
       - name: Build for Apple Silicon and check both macOS architectures
-        if: runner.os == 'macOS'
+        if: >-
+          ${{ !cancelled() && runner.os == 'macOS' &&
+              steps.node.outcome == 'success' && steps.cli.outcome == 'success' }}
         shell: bash
         run: |
           arm="$RUNNER_TEMP/arm64"

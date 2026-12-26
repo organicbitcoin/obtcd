@@ -137,8 +137,9 @@ must have one matching completion within the same package run. Each
 subtest must start and finish while its top-level test is running in
 the same package and module.
 The coverage, race and native jobs continue through the remaining
-modules after a test failure and still report the failure. The tagged
-runner does the same for modules with additional integration tests.
+modules after a test failure and still report the failure. A failed
+binary build does not suppress the platform's module tests. The tagged
+runner also continues through modules with additional integration tests.
 The offline operator job runs every `scripts/phase6/test_*.sh` fixture
 and reports a failed run even when a later fixture passes.
 Both the local CI runner and Actions run `go vet` in every module with

@@ -301,6 +301,23 @@ class RunnerTests(unittest.TestCase):
                     command = "go test -mod=readonly -json -count=1 -timeout=20m ./..."
                     self.assertEqual(self.calls.read_text().splitlines().count(command), 7)
 
+    def test_independent_matrix_checks(self):
+        for failure in ("go test -mod=readonly -json -count=1 -timeout=20m", f"go build -o {self.tmp}"):
+            with self.subTest(failure=failure):
+                run = self.invoke(failure)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("  - Build matrix", run.stdout)
+                calls = self.calls.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(sum("/build-matrix/" in cmd for cmd in calls), 8)
+        text = (self.root / ".github/workflows/main.yml").read_text()
+        job = text.split("  build-matrix:\n", 1)[1]
+        self.assertIn("id: setup", job)
+        self.assertIn("fail-fast: false", job)
+        independent = "if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
+        self.assertIn(independent + "        run: |\n          cd cmd/btcctl", job)
+        self.assertIn(independent + "        shell: bash\n"
+                      "        run: bash scripts/check_native_storage.sh", job)
+
     def test_group_failures_survive_later_success(self):
         for command, group in (
             ("make unit-cover", "Unit coverage"),
