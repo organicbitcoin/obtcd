@@ -1088,7 +1088,7 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 		History:      []labReapBlock{},
 	}
 	err = walkRecentBlocks(ctx, caller, params, tip, count, func(ref blockRef) (string, error) {
-		raw, parent, err := fetchVerboseBlock(ctx, caller, ref)
+		raw, pos, err := fetchVerboseBlock(ctx, caller, ref)
 		if err != nil {
 			return "", err
 		}
@@ -1102,7 +1102,7 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 		}
 		detail.HistoryScanned++
 		if ref.height < int64(ep.EnableAtHeight) {
-			return parent, nil
+			return pos.parent, nil
 		}
 		entries, err := labReapTxsFromBlock(txs)
 		if err != nil {
@@ -1111,7 +1111,7 @@ func (s *testnetLabServer) loadLabReapDetail(ctx context.Context, node labNode, 
 		if len(entries) != 0 {
 			detail.History = append(detail.History, labReapBlock{Height: ref.height, Hash: ref.hash, Time: block.Time, ReapTxs: entries})
 		}
-		return parent, nil
+		return pos.parent, nil
 	})
 	if err != nil {
 		return nil, err

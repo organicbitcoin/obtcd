@@ -131,3 +131,49 @@ func TestDevnetBlockRejectsIncompleteHashResults(t *testing.T) {
 		}
 	}
 }
+
+// For a named or latest block there may be no requested height to pass
+// into the decoder. The tip read still fixes the height of that exact ID.
+func TestDevnetBlockTipHeight(t *testing.T) {
+	for _, query := range []string{"latest", "hash", "height"} {
+		t.Run(query, func(t *testing.T) {
+			src, node, f := diagnosticsFixture(t, 3)
+			fetcher := rpcDevnetBlockFetcher{cfg: src.cfg}
+			id := f.blocks[3].BlockHash().String()
+			height, hash := "", ""
+			switch query {
+			case "hash":
+				hash = id
+			case "height":
+				height = "2"
+			}
+			reply := func(h int) {
+				f.change(func() {
+					f.intercept = func(method string, _ int, v any) any {
+						switch method {
+						case "getbestblockhash", "getblockhash":
+							return id
+						case "getblock":
+							return map[string]any{"hash": id, "height": h,
+								"previousblockhash": f.blocks[2].BlockHash().String()}
+						}
+						return v
+					}
+				})
+			}
+			reply(2)
+			got, err := fetcher.FetchBlock(context.Background(), node, height, hash, devnetBlockViewModeRPC)
+			require.Error(t, err)
+			require.Nil(t, got)
+
+			reply(3)
+			if query == "height" {
+				height = "3"
+			}
+			got, err = fetcher.FetchBlock(context.Background(), node, height, hash, devnetBlockViewModeRPC)
+			require.NoError(t, err)
+			require.Equal(t, id, got.BlockHash)
+			require.Equal(t, 2, f.count("getblock"))
+		})
+	}
+}
