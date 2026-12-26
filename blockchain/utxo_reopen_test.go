@@ -566,3 +566,46 @@ func TestUtxoCacheFlushBase(t *testing.T) {
 		})
 	}
 }
+
+// A stale startup target can equal the checkpoint, point past it or
+// predate the first marker. None should publish a recovery point.
+func TestUtxoRecoveryTarget(t *testing.T) {
+	for _, stage := range []string{"existing", "missing", "replay", "unknown"} {
+		t.Run(stage, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 4, 1)
+			genesis := chain.bestChain.NodeByHeight(0)
+			target := genesis
+			if stage == "replay" {
+				target = chain.bestChain.NodeByHeight(2)
+			} else if stage == "unknown" {
+				target = chain.bestChain.NodeByHeight(5)
+			}
+			if stage == "missing" {
+				require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+					return tx.Metadata().Delete(utxoStateConsistencyKeyName)
+				}))
+			}
+			cache := newUtxoCache(chain.db, 1<<20)
+			chain.utxoCache = cache
+			err := chain.InitConsistentState(target, nil)
+			require.ErrorContains(t, err, "recovery tip does not match")
+			require.Zero(t, cache.lastFlushHash)
+			require.Zero(t, cache.lastFlushTime)
+			require.NoError(t, assertNbEntriesOnDisk(chain, 0))
+			if stage == "missing" {
+				require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+					require.Nil(t, dbFetchUtxoStateConsistency(tx))
+					return dbPutUtxoStateConsistency(tx, &genesis.hash)
+				}))
+			}
+			require.NoError(t, assertConsistencyState(chain, &genesis.hash))
+			tip := chain.bestChain.Tip()
+			require.NoError(t, chain.InitConsistentState(tip, nil))
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			require.NoError(t, assertConsistencyState(chain, &tip.hash))
+			require.NoError(t, assertNbEntriesOnDisk(chain, 4))
+		})
+	}
+}

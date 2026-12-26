@@ -695,6 +695,12 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		return ErrInterruptRequested
 	}
 
+	// Check the target before even the clean and legacy startup paths
+	// can publish a checkpoint or advance the in-memory prune horizon.
+	if tip == nil || (b.bestChain != nil && b.bestChain.Tip() != tip) {
+		return AssertError("UTXO recovery tip does not match the active chain")
+	}
+
 	// Load the consistency status from the database.
 	var statusHash *chainhash.Hash
 	if err := s.db.View(func(dbTx database.Tx) error {
@@ -786,11 +792,6 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	s.lastFlushHash = *statusHash
 	s.lastFlushTime = time.Now()
 
-	// Use the existing height-indexed chain view. Recovery needs no
-	// additional list proportional to the gap since the last flush.
-	if b.bestChain.Tip() != tip {
-		return AssertError("UTXO recovery tip does not match the active chain")
-	}
 	// Only startup replay can discard an uncommitted batch. Keep the
 	// last successful flush and forget both staged writes and cached
 	// misses, so a retry starts at the durable recovery point.
@@ -799,6 +800,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			s.clearEntries()
 		}
 	}()
+	// Walk the height-indexed chain without allocating a list of the gap.
 	for node := lastFlushNode; node != tip; {
 		if interruptRequested(interrupt) {
 			return ErrInterruptRequested
