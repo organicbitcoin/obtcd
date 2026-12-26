@@ -19,6 +19,10 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --compact --require TestPeerSnapshotConcurrentSave --require TestCreateRetry \
         --require TestNodeExplicitDefaultPath --require TestConfigFileReadFailure/file_as_parent \
         --require TestManagerColdRetry --require TestManagerOfflineStorageRetry --require TestManagerInitialTipInterrupt \
+        --require TestManagerCreationWriteRetry --require TestManagerShutdownBeforeCreation --require TestManagerRequiresTipBeforeChangingRows \
+        --require TestRecoveryAnchorInterrupt --require TestUtxoReplayReadRetry/spent_input --require TestUtxoReadBatchInterrupt --require TestUtxoReplayInputInterrupt \
+        --require TestPoolSizeTransitions --require TestPoolSizeWitnessRemoval --require TestPoolSizeConcurrentSnapshot --require TestMempoolInfoSnapshot \
+        --require TestStatusSnapshotCancellation --require TestStatusPeerCounts --require TestStatusGenesisHeaderTime --require TestStatusForkSummary --require TestChainTipsReplaceSnapshot \
         --require TestFeeSnapshotCompatibility --require TestFeeRestoreOwnsObservations --require TestFeeRollbackReleasesSamples \
         --require TestExpiryRPCUnpublishedStats --require TestEmptyAmountPageRequiresMappings --require TestPublishedMappingPresence \
         --require TestMemWalletPaymentResult --require TestMemWalletChangeFee --require TestBlockSparseAccess --require TestBlockEncodingCaches \

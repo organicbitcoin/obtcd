@@ -283,6 +283,10 @@ class RunnerTests(unittest.TestCase):
                          "TestNodeLogDataRetry/metadata", "TestExpiringScanCompletion/empty",
                          "TestNodeExplicitDefaultPath", "TestConfigFileReadFailure/file_as_parent",
                          "TestManagerColdRetry", "TestManagerOfflineStorageRetry", "TestManagerInitialTipInterrupt",
+                         "TestManagerCreationWriteRetry", "TestManagerShutdownBeforeCreation", "TestManagerRequiresTipBeforeChangingRows",
+                         "TestRecoveryAnchorInterrupt", "TestUtxoReplayReadRetry/spent_input", "TestUtxoReadBatchInterrupt", "TestUtxoReplayInputInterrupt",
+                         "TestPoolSizeTransitions", "TestPoolSizeWitnessRemoval", "TestPoolSizeConcurrentSnapshot", "TestMempoolInfoSnapshot",
+                         "TestStatusSnapshotCancellation", "TestStatusPeerCounts", "TestStatusGenesisHeaderTime", "TestStatusForkSummary", "TestChainTipsReplaceSnapshot",
                          "TestFeeSnapshotCompatibility", "TestFeeRestoreOwnsObservations", "TestFeeRollbackReleasesSamples",
                          "TestExpiryRPCUnpublishedStats", "TestEmptyAmountPageRequiresMappings", "TestPublishedMappingPresence",
                          "TestMemWalletPaymentResult", "TestMemWalletChangeFee", "TestBlockSparseAccess", "TestBlockEncodingCaches"):
@@ -299,6 +303,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("python -u scripts/ci_go_test.py --check-modules default --require ", calls)
         self.assertIn("--require TestActionWaitForInheritedPipe", calls)
         self.assertIn("--require TestRetryReplace", calls)
+        self.assertIn("--require TestUtxoReplayInputInterrupt", calls)
+        self.assertIn("--require TestPoolSizeConcurrentSnapshot", calls)
+        self.assertIn("--require TestStatusForkSummary", calls)
         self.assertIn("--require TestPeerSnapshotOpenReader", calls)
         self.assertIn("--compact --require TestPeerSnapshotConcurrentSave", calls)
         self.assertIn("--require TestPublishConcurrentWriters", calls)
