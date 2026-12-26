@@ -191,7 +191,7 @@ func BuildShadowIndexFromUTXO(db database.DB, params *chaincfg.Params,
 		return nil, abort(err)
 	}
 
-	err := writer.update(func(dbTx database.Tx) error {
+	err := writer.publish(func(dbTx database.Tx) error {
 		if err := dbPutAccumulatorState(dbTx, mh); err != nil {
 			return err
 		}

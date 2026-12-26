@@ -53,9 +53,11 @@ func TestExpiryRebuildWriterStop(t *testing.T) {
 		{"batch waiting", 3, 0, 0},
 		{"batch mapping", 3, 1, 0},
 		{"batch counters", 3, 6, 0},
+		{"batch writer", 3, 7, 0},
 		{"publish waiting", 4, 0, 1},
 		{"publish accumulator", 4, 1, 1},
 		{"publish height", 4, 3, 1},
+		{"publish writer", 4, 4, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, idx := snapshotIndex(t)
@@ -155,4 +157,41 @@ func TestExpiryRebuildReplaced(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Counts alone cannot distinguish two in-progress builds. A replacement
+// can have the same number of rows and expiry heights as the old one.
+func TestExpiryRebuildSameSizeRetry(t *testing.T) {
+	db, idx := snapshotIndex(t)
+	first := oneRowSnapshot(t)
+	idx.SetChainAccessor(first)
+	var second map[string]map[string]string
+	idx.db = &rebuildStepDB{DB: db, at: 4, before: func() {
+		// Commit one replacement row, then lose the final write and
+		// cleanup. Only the next full rebuild may publish a snapshot.
+		failure := errors.New("publication interrupted")
+		other := &rebuildCommitFaults{DB: db, fail: map[int]error{4: failure, 5: failure}}
+		_, err := BuildShadowIndexFromUTXO(other, idx.params, func(add func(ShadowUTXO) error) error {
+			return add(ShadowUTXO{OutPoint: makeOutPoint(99, 2), CreateHeight: 3, Amount: 333})
+		}, ShadowBuildOptions{ChainTipHeight: 8, ChainTipHash: &chainhash.Hash{8}})
+		require.ErrorIs(t, err, failure)
+		stats, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, &ExpiryIndexStats{TipHeight: -1, TotalUTXOs: 1, TotalExpiryKeys: 1}, stats)
+		second = readExpiryRecords(t, db)
+	}}
+	require.Error(t, idx.Init())
+	require.NotNil(t, second)
+	require.Equal(t, second, readExpiryRecords(t, db))
+	require.Empty(t, first.spendJournalRequests)
+	retry, err := NewExpiryIndex(db, idx.params)
+	require.NoError(t, err)
+	retry.SetChainAccessor(first)
+	require.NoError(t, retry.Init())
+	candidates, err := retry.ReapPrefixCandidates(1000, 10)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.Equal(t, makeOutPoint(7, 0), candidates[0].OutPoint)
+	require.EqualValues(t, 123, candidates[0].Amount)
+	require.NotContains(t, readExpiryRecords(t, db)[string(bktExpiryMeta)], string(keyRebuildWriter))
 }

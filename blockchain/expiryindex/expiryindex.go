@@ -1732,7 +1732,7 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 		}
 	}
 	// Mark index as complete and store the accumulator.
-	err = writer.update(func(dbTx database.Tx) error {
+	err = writer.publish(func(dbTx database.Tx) error {
 		// A node index shares its DB with the UTXO source. Check
 		// again in this write transaction to cover the time between
 		// reading the tip and publishing the accumulator.

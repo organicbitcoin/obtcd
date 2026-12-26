@@ -36,7 +36,10 @@ func resetExpiryIndexMetadata(dbTx database.Tx) error {
 	if err := dbPutTipHeightIndexed(dbTx, -1); err != nil {
 		return fmt.Errorf("failed to reset indexed tip height: %w", err)
 	}
-	return dbPutBIP30Stage(dbTx, -1)
+	if err := dbPutBIP30Stage(dbTx, -1); err != nil {
+		return err
+	}
+	return dbTx.Metadata().Bucket(bktExpiryMeta).Delete(keyRebuildWriter)
 }
 
 // clearExpiryIndexBuckets clears all expiry index data while preserving the
