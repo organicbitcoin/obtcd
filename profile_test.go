@@ -157,3 +157,33 @@ func TestProfileRuntime(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, bytes.HasPrefix(data, []byte("go 1.")))
 }
+
+func TestProfileNodeFiles(t *testing.T) {
+	for _, target := range []string{"configuration", "log"} {
+		t.Run(target, func(t *testing.T) {
+			dir := t.TempDir()
+			c := &config{
+				ConfigFile: filepath.Join(dir, "node.conf"),
+				LogDir:     dir,
+				CPUProfile: filepath.Join(dir, "old.cpu"),
+			}
+			logPath := filepath.Join(dir, defaultLogFilename)
+			c.TraceProfile = c.ConfigFile
+			if target == "log" {
+				c.TraceProfile = logPath
+			}
+			for _, path := range []string{c.ConfigFile, logPath, c.CPUProfile} {
+				require.NoError(t, os.WriteFile(path, []byte("keep"), 0600))
+			}
+			var p fileProfiles
+			err := p.open(c)
+			require.NoError(t, p.stop())
+			for _, path := range []string{c.ConfigFile, logPath, c.CPUProfile} {
+				data, readErr := os.ReadFile(path)
+				require.NoError(t, readErr)
+				require.Equal(t, "keep", string(data), path)
+			}
+			require.ErrorContains(t, err, target)
+		})
+	}
+}

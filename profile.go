@@ -12,6 +12,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
@@ -63,6 +64,9 @@ type fileProfiles struct {
 // Open all destinations before truncating any. Comparing the open files
 // also detects hard links and symlinks to the same output.
 func (p *fileProfiles) open(c *config) error {
+	if c.CPUProfile == "" && c.MemoryProfile == "" && c.TraceProfile == "" {
+		return nil
+	}
 	outputs := []struct {
 		path string
 		out  *profileOutput
@@ -92,6 +96,31 @@ func (p *fileProfiles) open(c *config) error {
 			}
 		}
 		outputs[i].info = info
+	}
+	// Keep an accidentally reused node file and all previous profiles
+	// intact. Compare identities so alternate spellings work as well.
+	var logPath string
+	if c.LogDir != "" {
+		logPath = filepath.Join(c.LogDir, defaultLogFilename)
+	}
+	for _, node := range []struct{ name, path string }{
+		{"configuration", c.ConfigFile}, {"log", logPath},
+	} {
+		if node.path == "" {
+			continue
+		}
+		info, err := os.Stat(node.path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, dest := range outputs {
+			if dest.info != nil && os.SameFile(info, dest.info) {
+				return fmt.Errorf("profile %q uses the node %s file", dest.path, node.name)
+			}
+		}
 	}
 	for _, dest := range outputs {
 		if dest.info != nil && dest.info.Mode().IsRegular() {
