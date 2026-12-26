@@ -246,7 +246,10 @@ ts="$(date -u +"%Y%m%dT%H%M%SZ")"
 RUN_ID="${RUN_ID:-mainnet72h-reap-956542-${ts}}"
 SNAPSHOT_DIR="${OUT_DIR%/}/${RUN_ID}/automation/${ts}"
 RAW_DIR="${SNAPSHOT_DIR}/raw"
-mkdir -p "${RAW_DIR}"
+# Keep each sample separate even when two collectors start in the same second.
+mkdir -p "${OUT_DIR%/}/${RUN_ID}/automation"
+mkdir "${SNAPSHOT_DIR}"
+mkdir "${RAW_DIR}"
 
 btcctl_args() {
     local rpcserver="$1"
@@ -308,7 +311,12 @@ for node in "${NODES[@]}"; do
 
     safe_name="$(printf '%s' "${node_name}" | tr -c 'A-Za-z0-9_.-' '_')"
     node_dir="${RAW_DIR}/${safe_name}"
-    mkdir -p "${node_dir}"
+    # Two distinct labels can map to the same filename. Never overwrite an
+    # earlier result and then count its replacement as two agreeing nodes.
+    if ! mkdir "${node_dir}"; then
+        echo "[ERROR] cannot create distinct node directory for ${node_name}" >&2
+        exit 1
+    fi
 
     method_rows=()
     for method in getblockchaininfo getpeerinfo getchaintips getmempoolinfo getmininginfo getexpiryindexstats getreapplan; do

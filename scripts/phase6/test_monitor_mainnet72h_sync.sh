@@ -45,7 +45,7 @@ run_monitor() {
         --run-id="${run_id}" \
         --activation-height="${activation_height}" \
         --node='test-node|127.0.0.1:39528|validator' \
-        >/dev/null
+        >/dev/null || return 1
 
     find "${out_dir}/${run_id}/automation" -name summary.json -type f | head -1
 }
@@ -64,3 +64,28 @@ jq -e '
   .expiry_disabled_nodes == ["test-node"] and
   .inactive_after_activation_nodes == ["test-node"]
 ' "${disabled_summary}" >/dev/null
+
+# Filename normalization must not turn two nodes into two copies of one.
+if "${SCRIPT_DIR}/monitor_mainnet72h_sync.sh" \
+    --btcctl="${FAKE_BTCCTL}" --rpcuser=test --rpcpass=test \
+    --outdir="${WORK_DIR}" --run-id=collision --strict \
+    --node='node A|localhost:1|miner' --node='node_A|localhost:2|validator' \
+    >"${WORK_DIR}/output" 2>"${WORK_DIR}/errors"; then
+    echo "expected duplicate node directory to be rejected" >&2
+    exit 1
+fi
+grep -q 'cannot create distinct node directory' "${WORK_DIR}/errors"
+test -z "$(find "${WORK_DIR}/collision" -name summary.json -print)"
+
+# Preserve an existing snapshot when the same run is sampled twice in a second.
+mkdir "${WORK_DIR}/bin"
+printf '%s\n' '#!/bin/sh' 'echo 20260101T000000Z' >"${WORK_DIR}/bin/date"
+chmod +x "${WORK_DIR}/bin/date"
+existing="${WORK_DIR}/repeat/repeat/automation/20260101T000000Z"
+mkdir -p "${existing}"
+echo previous >"${existing}/summary.json"
+if PATH="${WORK_DIR}/bin:${PATH}" run_monitor repeat 101 0 >"${WORK_DIR}/output" 2>"${WORK_DIR}/errors"; then
+    echo "expected existing snapshot to be preserved" >&2
+    exit 1
+fi
+grep -qx previous "${existing}/summary.json"
