@@ -53,9 +53,11 @@ Neither command loads that file.
 ### What the validator checks
 
 1. Read the height and compare the reported chain with the requested network.
-2. Check index availability and counters. Re-read the chain height once if
-   the index tip differs. A failure in either of the first two checks stops
-   the suite.
+2. Check index availability and counters. When the index supplies
+   `tip_hash`, compare both height and hash with `getbestblock` and record
+   the verified block in the report. On older nodes, re-read the chain
+   height once if it differs. A failure in either of the first two checks
+   stops the suite.
 3. Validate a `listexpiring` page, including its range, count, numeric
    fields, amounts, outpoints, scan order and consistent per-page height.
 4. Require the invalid-parameter RPC error for a negative start, reversed

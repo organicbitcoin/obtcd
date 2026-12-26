@@ -51,7 +51,7 @@ func validationNode(t *testing.T) (*rpctest.Harness, []string) {
 
 func TestExpiryValidatorCLI(t *testing.T) {
 	tool := buildValidationTool(t, "validator", "./scripts/validation/utxo_expiry_validator.go")
-	_, args := validationNode(t)
+	h, args := validationNode(t)
 	report := filepath.Join(t.TempDir(), "validation.json")
 	out := runCLI(t, tool, append(args, "-start=145", "-end=288", "-max=3", "-output="+report)...)
 	require.Contains(t, out, "completed successfully")
@@ -79,6 +79,9 @@ func TestExpiryValidatorCLI(t *testing.T) {
 	for _, result := range parsed.Results {
 		byName[result.Name] = result.Details
 	}
+	tip, err := h.Client.GetBestBlockHash()
+	require.NoError(t, err)
+	require.Equal(t, tip.String(), byName["index_availability"]["tip_hash"])
 	require.EqualValues(t, 144, byName["index_availability"]["tip_height"])
 	require.EqualValues(t, 3, byName["basic_query"]["total_results"])
 	require.EqualValues(t, 1, byName["pagination"]["total_results"])

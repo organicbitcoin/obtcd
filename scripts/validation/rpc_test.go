@@ -272,3 +272,33 @@ func TestUnavailableIndexStatistics(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexStatisticsBlock(t *testing.T) {
+	id := strings.Repeat("3a", 32)
+	for _, tc := range []struct {
+		name   string
+		height int32
+		best   any
+		valid  bool
+	}{
+		{"same block", 7, btcjson.GetBestBlockResult{Hash: id, Height: 7}, true},
+		{"advanced", 8, btcjson.GetBestBlockResult{Hash: id, Height: 8}, true},
+		{"rewound", 6, btcjson.GetBestBlockResult{Hash: id, Height: 6}, true},
+		{"different branch", 7, btcjson.GetBestBlockResult{Hash: strings.Repeat("4b", 32), Height: 7}, false},
+		{"different height", 8, btcjson.GetBestBlockResult{Hash: id, Height: 7}, false},
+		{"unavailable", 6, btcjson.NewRPCError(btcjson.ErrRPCMisc, "offline"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := btcjson.ExpiryIndexStatsResult{TipHeight: tc.height, TipHash: id}
+			ctx := fixtureContext(t, rpcStep{"getexpiryindexstats", "[]", stats}, rpcStep{"getbestblock", "[]", tc.best})
+			details, err := testIndexAvailability(ctx)
+			if tc.valid {
+				if err != nil || ctx.tipHeight != tc.height || ctx.expiryStats == nil || *ctx.expiryStats != stats || details["tip_hash"] != id {
+					t.Fatalf("expected verified block %d/%s, got %+v, %v", tc.height, id, details, err)
+				}
+			} else if err == nil || ctx.expiryStats != nil || ctx.tipHeight != 7 || details != nil {
+				t.Fatalf("unexpected block accepted: %+v, height %d, %v", details, ctx.tipHeight, err)
+			}
+		})
+	}
+}

@@ -320,9 +320,21 @@ func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
 	if stats.Disabled {
 		return nil, errors.New("expiry index is disabled")
 	}
-	// A block can arrive (or be disconnected) between the two RPCs.
-	// Recheck a mismatch before trusting a different snapshot height.
-	if stats.TipHeight != ctx.tipHeight {
+	// The height alone cannot distinguish competing branches. Compare
+	// the pair in one call when the node publishes the statistics hash.
+	if stats.TipHash != "" {
+		hash, height, err := ctx.client.GetBestBlock()
+		if err != nil {
+			return nil, fmt.Errorf("verify expiry index block: %w", err)
+		}
+		if height != stats.TipHeight || hash.String() != stats.TipHash {
+			return nil, fmt.Errorf("expiry index block %d/%s differs from chain tip %d/%s",
+				stats.TipHeight, stats.TipHash, height, hash)
+		}
+		ctx.tipHeight = height
+	} else if stats.TipHeight != ctx.tipHeight {
+		// Older nodes report only the height. A new block or rollback
+		// may have occurred since the initial connectivity check.
 		current, err := validationrpc.Height(ctx.client)
 		if err != nil {
 			return nil, fmt.Errorf("recheck expiry tip: %w", err)
@@ -338,6 +350,9 @@ func testIndexAvailability(ctx *testContext) (map[string]interface{}, error) {
 		"total_utxos":       stats.TotalUTXOs,
 		"total_expiry_keys": stats.TotalExpiryKeys,
 		"tip_height":        stats.TipHeight,
+	}
+	if stats.TipHash != "" {
+		details["tip_hash"] = stats.TipHash
 	}
 	if stats.NetworkParams != nil {
 		details["window_blocks"] = stats.NetworkParams.WindowBlocks
