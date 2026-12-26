@@ -373,3 +373,45 @@ func TestReapStatusTotals(t *testing.T) {
 	delete(plan, "marker_hash")
 	check(t, plan, false)
 }
+
+func TestReapStatusParent(t *testing.T) {
+	for _, tc := range []struct {
+		name, parent string
+		valid        bool
+	}{
+		{"older node", "", true},
+		{"active branch", strings.ToUpper(labTipID), true},
+		{"another branch", strings.Repeat("b", 64), false},
+		{"short", "aa", false},
+		{"zero", strings.Repeat("0", 64), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := statusFixture(labTipID)
+			f.results["getreapplan"] = btcjson.GetReapPlanResult{
+				Height: 145, Enabled: true, Active: true, ParentHash: tc.parent,
+			}
+			c := &statusCollector{rpc: f}
+			got, err := c.Snapshot(context.Background())
+			require.NoError(t, err)
+			require.True(t, got.ExpiryCommitment.Available)
+			require.True(t, got.ExpiryIndex.HasStats())
+			require.Equal(t, tc.valid, got.ReapPlan.HasPlan())
+			h := (&statusServer{collector: c, timeout: time.Second}).routes()
+			label := "Parent Block Hash</th><td>"
+			if !tc.valid {
+				require.NotEmpty(t, got.ReapPlan.Error)
+				require.Len(t, got.Warnings, 1)
+				require.Empty(t, got.ReapPlan.ParentHash)
+				checkDashboardHTML(t, h, "/", nil, []string{label, "Next Height</th><td>145"})
+				return
+			}
+			require.Equal(t, strings.ToLower(tc.parent), got.ReapPlan.ParentHash)
+			require.Empty(t, got.Warnings)
+			if tc.parent != "" {
+				checkDashboardHTML(t, h, "/", []string{label + labTipID}, nil)
+			} else {
+				checkDashboardHTML(t, h, "/", []string{"Next Height</th><td>145"}, []string{label})
+			}
+		})
+	}
+}

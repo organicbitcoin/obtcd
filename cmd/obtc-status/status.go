@@ -201,6 +201,7 @@ type reapPlanStatus struct {
 	Enabled     bool   `json:"enabled"`
 	Active      bool   `json:"active"`
 	Height      int32  `json:"height"`
+	ParentHash  string `json:"parent_hash,omitempty"`
 	Picked      int    `json:"picked"`
 	TaxTotal    int64  `json:"tax_total"`
 	RefundTotal int64  `json:"refund_total"`
@@ -450,6 +451,13 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 			}
 		}
 	case *btcjson.GetReapPlanResult:
+		if parent := fields["parent_hash"]; len(parent) != 0 && !bytes.Equal(parent, []byte("null")) {
+			hash, err := checkedBlockHash(v.ParentHash)
+			if err != nil || !v.Enabled || strings.Trim(hash, "0") == "" {
+				return fmt.Errorf("%s: invalid parent block hash", method)
+			}
+			v.ParentHash = hash
+		}
 		if v.Enabled {
 			required = append(required, "active", "height", "picked", "tax_total", "refund_total", "est_weight")
 		}
@@ -518,8 +526,12 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	} else if reapPlan.Enabled && int64(reapPlan.Height) != int64(snapshot.Chain.Blocks)+1 {
 		snapshot.ReapPlan.Error = "REAP plan does not match the next block height"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
+	} else if reapPlan.ParentHash != "" && reapPlan.ParentHash != snapshot.Chain.BestBlockHash {
+		snapshot.ReapPlan.Error = "REAP plan parent does not match the chain tip"
+		snapshot.Warnings = append(snapshot.Warnings, snapshot.ReapPlan.Error)
 	} else {
 		snapshot.ReapPlan.Available = true
+		snapshot.ReapPlan.ParentHash = reapPlan.ParentHash
 		snapshot.ReapPlan.Enabled = reapPlan.Enabled
 		snapshot.ReapPlan.Active = reapPlan.Active
 		snapshot.ReapPlan.Height = reapPlan.Height
@@ -704,6 +716,7 @@ var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
     {{if .Snapshot.ReapPlan.HasPlan}}
     <tr><th>Active</th><td>{{.Snapshot.ReapPlan.Active}}</td></tr>
     <tr><th>Next Height</th><td>{{.Snapshot.ReapPlan.Height}}</td></tr>
+    {{if .Snapshot.ReapPlan.ParentHash}}<tr><th>Parent Block Hash</th><td>{{.Snapshot.ReapPlan.ParentHash}}</td></tr>{{end}}
     <tr><th>Picked</th><td>{{.Snapshot.ReapPlan.Picked}}</td></tr>
     <tr><th>Tax Total</th><td>{{.Snapshot.ReapPlan.TaxTotal}}</td></tr>
     <tr><th>Refund Total</th><td>{{.Snapshot.ReapPlan.RefundTotal}}</td></tr>
