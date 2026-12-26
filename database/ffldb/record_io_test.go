@@ -499,14 +499,23 @@ func TestFlatFileRollbackPrefix(t *testing.T) {
 // A read descriptor can outlive an incomplete file. Once the full file
 // is back, retrying in the same database must open the restored path.
 func TestFlatFileReaderReopen(t *testing.T) {
-	for _, mode := range []string{"block", "header", "batch", "region"} {
+	for _, mode := range []string{"block", "header", "batch", "region", "different block", "different header"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newPruneRecoveryFixture(t)
 			store := f.db.store
 			const num = 2
 			path := blockFilePath(f.path, num)
 			require.NoError(t, os.Rename(path, path+".saved"))
-			require.NoError(t, os.WriteFile(path, []byte("partial"), 0600))
+			different := mode == "different block" || mode == "different header"
+			content := []byte("partial")
+			if different {
+				// An archive can also contain a complete file from
+				// a different point in the retained block sequence.
+				var err error
+				content, err = os.ReadFile(blockFilePath(f.path, num-1))
+				require.NoError(t, err)
+			}
+			require.NoError(t, os.WriteFile(path, content, 0600))
 			block := f.blocks[num]
 			raw, err := block.Bytes()
 			require.NoError(t, err)
@@ -515,7 +524,7 @@ func TestFlatFileReaderReopen(t *testing.T) {
 				require.NoError(t, err)
 				defer tx.Rollback()
 				switch mode {
-				case "header":
+				case "header", "different header":
 					return tx.FetchBlockHeader(block.Hash())
 				case "batch":
 					data, err := tx.FetchBlocks([]chainhash.Hash{*f.blocks[1].Hash(), *block.Hash()})
@@ -531,7 +540,11 @@ func TestFlatFileReaderReopen(t *testing.T) {
 				}
 			}
 			data, err := read()
-			require.ErrorIs(t, err, io.EOF)
+			if different {
+				require.ErrorContains(t, err, "stored block header does not match")
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
 			require.True(t, database.IsCorruption(err))
 			require.Nil(t, data)
 			require.NoError(t, os.Rename(path, path+".partial"))
@@ -540,7 +553,7 @@ func TestFlatFileReaderReopen(t *testing.T) {
 			data, err = read()
 			require.NoError(t, err)
 			switch mode {
-			case "header":
+			case "header", "different header":
 				raw = raw[:blockHdrSize]
 			case "region":
 				raw = raw[2:10]

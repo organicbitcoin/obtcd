@@ -597,27 +597,44 @@ func (s *blockStore) discardReader(fileNum uint32, failed *lockableFile) {
 	s.lruMutex.Unlock()
 }
 
-// readBlockData reads a range the index says is present. A missing
-// file or premature end of file means the durable location is no longer
-// usable. Keep other I/O errors available for a later retry.
-func (s *blockStore) readBlockData(fileNum, offset, size uint32) ([]byte, error) {
-	file, err := s.blockFile(fileNum)
+// A recordReader holds one file read lock across the header and any
+// additional data taken from that record. A failed operation invalidates
+// only its own cached descriptor, including when a complete read turns
+// out to be a record for another block.
+type recordReader struct {
+	store *blockStore
+	file  *lockableFile
+	loc   blockLocation
+}
+
+func (s *blockStore) recordReader(loc blockLocation) (recordReader, error) {
+	file, err := s.blockFile(loc.blockFileNum)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			desc := fmt.Sprintf("missing indexed block file %d", fileNum)
-			return nil, makeDbErr(database.ErrCorruption, desc, err)
+			desc := fmt.Sprintf("missing indexed block file %d", loc.blockFileNum)
+			return recordReader{}, makeDbErr(database.ErrCorruption, desc, err)
 		}
-		return nil, err
+		return recordReader{}, err
 	}
+	return recordReader{store: s, file: file, loc: loc}, nil
+}
 
+func (r recordReader) release(err error) {
+	r.file.RUnlock()
+	if err != nil {
+		r.store.discardReader(r.loc.blockFileNum, r.file)
+	}
+}
+
+// read uses offsets relative to the start of the framed record.
+func (r recordReader) read(offset, size uint32) ([]byte, error) {
+	position := int64(r.loc.fileOffset) + int64(offset)
 	data := make([]byte, size)
-	n, err := file.file.ReadAt(data, int64(offset))
-	file.RUnlock()
+	n, err := r.file.file.ReadAt(data, position)
 	// ReaderAt permits EOF with a complete read at the file boundary.
 	if n == len(data) && (err == nil || err == io.EOF) {
 		return data, nil
 	}
-	s.discardReader(fileNum, file)
 	if err == nil {
 		err = io.ErrUnexpectedEOF
 	}
@@ -625,7 +642,7 @@ func (s *blockStore) readBlockData(fileNum, offset, size uint32) ([]byte, error)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		code = database.ErrCorruption
 	}
-	desc := fmt.Sprintf("read %d of %d indexed bytes from block file %d at offset %d", n, size, fileNum, offset)
+	desc := fmt.Sprintf("read %d of %d indexed bytes from block file %d at offset %d", n, size, r.loc.blockFileNum, position)
 	return nil, makeDbErr(code, desc, err)
 }
 
@@ -639,8 +656,13 @@ func (s *blockStore) readBlockData(fileNum, offset, size uint32) ([]byte, error)
 //
 // Missing or incomplete data and inconsistent checksums are reported
 // as ErrCorruption.
-func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte, error) {
-	serializedData, err := s.readBlockData(loc.blockFileNum, loc.fileOffset, loc.blockLen)
+func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) (_ []byte, err error) {
+	reader, err := s.recordReader(loc)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { reader.release(err) }()
+	serializedData, err := reader.read(0, loc.blockLen)
 	if err != nil {
 		return nil, err
 	}
@@ -663,7 +685,11 @@ func (s *blockStore) readBlock(hash *chainhash.Hash, loc blockLocation) ([]byte,
 		return nil, err
 	}
 	end := n - crc32.Size
-	return serializedData[blockRecordHeaderSize:end:end], nil
+	payload := serializedData[blockRecordHeaderSize:end:end]
+	if err := checkBlockIdentity(hash, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 // checkRecordPrefix checks the framing shared by full and partial reads.
@@ -694,8 +720,17 @@ func (s *blockStore) checkRecordPrefix(hash *chainhash.Hash, loc blockLocation, 
 // region. Fetch the header and the first transaction in a single read
 // when possible. For later transactions avoid loading the intervening
 // data, which can span most of the block.
-func (s *blockStore) readCheckedRegion(loc blockLocation, r *database.BlockRegion) ([]byte, error) {
-	if loc.blockLen < blockRecordOverhead+blockHdrSize {
+func (s *blockStore) readCheckedRegion(loc blockLocation, r *database.BlockRegion) (_ []byte, err error) {
+	reader, err := s.recordReader(loc)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { reader.release(err) }()
+	return reader.checkedRegion(r)
+}
+
+func (reader recordReader) checkedRegion(r *database.BlockRegion) ([]byte, error) {
+	if reader.loc.blockLen < blockRecordOverhead+blockHdrSize {
 		return nil, makeDbErr(database.ErrCorruption, "block record has no complete header", nil)
 	}
 	end := r.Offset + r.Len
@@ -703,11 +738,11 @@ func (s *blockStore) readCheckedRegion(loc blockLocation, r *database.BlockRegio
 	if r.Offset <= blockHdrSize+wire.MaxVarIntPayload {
 		size = max(size, end)
 	}
-	data, err := s.readBlockData(loc.blockFileNum, loc.fileOffset, blockRecordHeaderSize+size)
+	data, err := reader.read(0, blockRecordHeaderSize+size)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkRecordPrefix(r.Hash, loc, data); err != nil {
+	if err := reader.store.checkRecordPrefix(r.Hash, reader.loc, data); err != nil {
 		return nil, err
 	}
 	payload := data[blockRecordHeaderSize:]
@@ -717,19 +752,17 @@ func (s *blockStore) readCheckedRegion(loc blockLocation, r *database.BlockRegio
 	if end <= size {
 		return payload[r.Offset:end:end], nil
 	}
-	return s.readBlockRegion(loc, r.Offset, r.Len)
+	return reader.read(blockRecordHeaderSize+r.Offset, r.Len)
 }
 
-// readBlockRegion reads the specified amount of data at the provided offset for
-// a given block location.  The offset is relative to the start of the
-// serialized block (as opposed to the beginning of the block record).  This
-// function automatically handles all file management such as opening and
-// closing files as necessary to stay within the maximum allowed open files
-// limit.
-func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32) ([]byte, error) {
-	// Region offsets exclude the network and length prefix.
-	readOffset := loc.fileOffset + blockRecordHeaderSize + offset
-	return s.readBlockData(loc.blockFileNum, readOffset, numBytes)
+// readBlockRegion reads a range after the batch verified its block.
+func (s *blockStore) readBlockRegion(loc blockLocation, offset, numBytes uint32) (_ []byte, err error) {
+	reader, err := s.recordReader(loc)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { reader.release(err) }()
+	return reader.read(blockRecordHeaderSize+offset, numBytes)
 }
 
 // checkActiveFile verifies an already open writer. The first open checks

@@ -1546,17 +1546,8 @@ func (tx *transaction) FetchBlock(hash *chainhash.Hash) ([]byte, error) {
 		return nil, err
 	}
 
-	// Read the block from the appropriate location.  The function also
-	// performs a checksum over the data to detect data corruption.
-	blockBytes, err := tx.db.store.readBlock(hash, location)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkBlockIdentity(hash, blockBytes); err != nil {
-		return nil, err
-	}
-
-	return blockBytes, nil
+	// Verify the record and block identity on the same file handle.
+	return tx.db.store.readBlock(hash, location)
 }
 
 // FetchBlocks returns the raw serialized bytes for the blocks identified by the
