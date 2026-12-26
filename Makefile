@@ -20,9 +20,6 @@ GOBUILD := go build -v
 GOINSTALL := go install -v 
 GOTEST := go test -v
 EACH_MODULE := bash scripts/for_each_go_module.sh
-# Measure the checked-out sources in each module. Matching the whole import
-# prefix also instruments released dependency versions from the module cache.
-COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=./...
 
 # Linting uses a lot of memory, so keep it under control by limiting the number
 # of workers if requested.
@@ -200,7 +197,7 @@ unit-rpctest-race:
 #? unit-cover: Run unit coverage tests
 unit-cover:
 	@$(call print, "Running unit coverage tests.")
-	$(EACH_MODULE) --keep-going $(GOTEST) -count=1 -timeout=20m $(COVER_FLAGS) ./...
+	$(EACH_MODULE) --keep-going bash "$(CURDIR)/scripts/cover_go_module.sh" $(GOTEST)
 
 	# Only the Coveralls upload needs a repository-relative v2 path.
 	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/coveralls.txt
