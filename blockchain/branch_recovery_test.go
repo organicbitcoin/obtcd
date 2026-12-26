@@ -599,3 +599,67 @@ func TestBranchStatusWriteFailure(t *testing.T) {
 		})
 	}
 }
+
+// A restored side branch can retain a recorded invalidation at its root
+// while its descendants still carry their earlier status. Selecting a new
+// tip must account for the entire ancestry and keep other branches usable.
+func TestRestoredBranchSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root int
+	}{
+		{"parent", 7},
+		{"ancestor", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, p, done := utxoCacheTestChain(t.Name())
+			defer done()
+			active := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 12, 1)
+			long := branchBlocks(t, chain, active[0], 9, 2)
+			other := branchBlocks(t, chain, active[0], 8, 3)
+			root := long[tc.root]
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			require.NoError(t, chain.InvalidateBlock(root.Hash()))
+			require.NoError(t, chain.db.Update(func(tx database.Tx) error {
+				headers := tx.Metadata().Bucket(blockIndexBucketName)
+				for _, block := range long[tc.root+1:] {
+					key := blockIndexKey(block.Hash(), uint32(block.Height()))
+					row := append([]byte(nil), headers.Get(key)...)
+					require.NotZero(t, row[blockHdrSize]&byte(statusInvalidAncestor))
+					row[blockHdrSize] &^= byte(statusInvalidAncestor)
+					if err := headers.Put(key, row); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+
+			reload := func() *BlockChain {
+				t.Helper()
+				next, err := New(&Config{DB: chain.db, ChainParams: p,
+					TimeSource: NewMedianTime(), UtxoCacheMaxSize: 1 << 20})
+				require.NoError(t, err)
+				return next
+			}
+			chain = reload()
+			require.NoError(t, chain.InvalidateBlock(active[1].Hash()))
+			require.Equal(t, *other[7].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			for i, block := range long {
+				assertBranchStatus(t, chain, block, i >= tc.root)
+			}
+			for _, block := range other {
+				assertBranchStatus(t, chain, block, false)
+			}
+
+			chain = reload()
+			require.Equal(t, *other[7].Hash(), chain.BestSnapshot().Hash)
+			require.NoError(t, chain.ReconsiderBlock(root.Hash()))
+			require.Equal(t, *long[8].Hash(), chain.BestSnapshot().Hash)
+			assertBestRecord(t, chain)
+			for _, block := range long {
+				assertBranchStatus(t, chain, block, false)
+			}
+		})
+	}
+}
