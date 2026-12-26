@@ -308,7 +308,7 @@ func (s *blockStore) openFile(fileNum uint32) (*lockableFile, error) {
 	s.lruMutex.Lock()
 	lruList := s.openBlocksLRU
 	if lruList.Len() >= maxOpenFiles {
-		lruFileNum := lruList.Remove(lruList.Back()).(uint32)
+		lruFileNum := lruList.Back().Value.(uint32)
 		s.closeFile(lruFileNum)
 	}
 	s.fileNumToLRUElem[fileNum] = lruList.PushFront(fileNum)
@@ -320,9 +320,8 @@ func (s *blockStore) openFile(fileNum uint32) (*lockableFile, error) {
 	return blockFile, nil
 }
 
-// closeFile checks that the file corresponding to the file number is open and
-// if it is, it closes it in a concurrency safe manner and cleans up associated
-// data in the blockstore struct.
+// closeFile removes a cached reader and its LRU entry. The caller must
+// hold obfMutex for writing and lruMutex, in that order.
 func (s *blockStore) closeFile(fileNum uint32) {
 	blockFile := s.openBlockFiles[fileNum]
 	if blockFile == nil {
@@ -336,6 +335,9 @@ func (s *blockStore) closeFile(fileNum uint32) {
 	_ = blockFile.file.Close()
 	blockFile.Unlock()
 
+	if elem := s.fileNumToLRUElem[fileNum]; elem != nil {
+		s.openBlocksLRU.Remove(elem)
+	}
 	delete(s.openBlockFiles, fileNum)
 	delete(s.fileNumToLRUElem, fileNum)
 }
@@ -581,6 +583,20 @@ func (s *blockStore) writeBlock(rawBlock []byte) (blockLocation, error) {
 	return loc, nil
 }
 
+// discardReader lets the next read reopen the path after an I/O failure.
+// Release the file lock before taking the cache locks. Another reader may
+// already have reopened this number, or the handle may be the active writer.
+func (s *blockStore) discardReader(fileNum uint32, failed *lockableFile) {
+	s.obfMutex.Lock()
+	defer s.obfMutex.Unlock()
+	if s.openBlockFiles[fileNum] != failed {
+		return
+	}
+	s.lruMutex.Lock()
+	s.closeFile(fileNum)
+	s.lruMutex.Unlock()
+}
+
 // readBlockData reads a range the index says is present. A missing
 // file or premature end of file means the durable location is no longer
 // usable. Keep other I/O errors available for a later retry.
@@ -601,6 +617,7 @@ func (s *blockStore) readBlockData(fileNum, offset, size uint32) ([]byte, error)
 	if n == len(data) && (err == nil || err == io.EOF) {
 		return data, nil
 	}
+	s.discardReader(fileNum, file)
 	if err == nil {
 		err = io.ErrUnexpectedEOF
 	}

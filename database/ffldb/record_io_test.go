@@ -493,3 +493,63 @@ func TestFlatFileRollbackPrefix(t *testing.T) {
 		})
 	}
 }
+
+// A read descriptor can outlive an incomplete file. Once the full file
+// is back, retrying in the same database must open the restored path.
+func TestFlatFileReaderReopen(t *testing.T) {
+	for _, mode := range []string{"block", "header", "batch", "region"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPruneRecoveryFixture(t)
+			store := f.db.store
+			const num = 2
+			path := blockFilePath(f.path, num)
+			require.NoError(t, os.Rename(path, path+".saved"))
+			require.NoError(t, os.WriteFile(path, []byte("partial"), 0600))
+			block := f.blocks[num]
+			raw, err := block.Bytes()
+			require.NoError(t, err)
+			read := func() ([]byte, error) {
+				tx, err := f.db.Begin(false)
+				require.NoError(t, err)
+				defer tx.Rollback()
+				switch mode {
+				case "header":
+					return tx.FetchBlockHeader(block.Hash())
+				case "batch":
+					data, err := tx.FetchBlocks([]chainhash.Hash{*f.blocks[1].Hash(), *block.Hash()})
+					if err != nil {
+						require.Nil(t, data)
+						return nil, err
+					}
+					return data[1], nil
+				case "region":
+					return tx.FetchBlockRegion(&database.BlockRegion{Hash: block.Hash(), Offset: 2, Len: 8})
+				default:
+					return tx.FetchBlock(block.Hash())
+				}
+			}
+			data, err := read()
+			require.ErrorIs(t, err, io.EOF)
+			require.True(t, database.IsCorruption(err))
+			require.Nil(t, data)
+			require.NoError(t, os.Rename(path, path+".partial"))
+			require.NoError(t, os.Rename(path+".saved", path))
+
+			data, err = read()
+			require.NoError(t, err)
+			switch mode {
+			case "header":
+				raw = raw[:blockHdrSize]
+			case "region":
+				raw = raw[2:10]
+			}
+			require.Equal(t, raw, data)
+			require.Equal(t, len(store.openBlockFiles), store.openBlocksLRU.Len())
+			require.Equal(t, len(store.openBlockFiles), len(store.fileNumToLRUElem))
+			f.checkCurrent(t, false)
+			require.NoError(t, f.prune(nil))
+			f.checkCurrent(t, true)
+			f.checkFiles(t, recoveryPruned)
+		})
+	}
+}
