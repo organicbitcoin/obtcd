@@ -34,6 +34,11 @@ if [[ "$name" == git ]]; then
     printf '%s\\n' "$PWD"
     exit 0
 fi
+if [[ "$*" == "-u scripts/ci_go_test.py "* ]]; then
+    # Drain the producer before logging the long list of required tests.
+    # Otherwise its writes can interleave with a module's command line.
+    cat
+fi
 printf '%s %s\\n' "$name" "$*" >> "$CALLS"
 if [[ -n "$FAIL_AT" && ( "$name $*" == "$FAIL_AT"* || "$PWD" == "$FAIL_AT" ) ]]; then
     echo "fixture failure at $name" >&2
@@ -41,11 +46,6 @@ if [[ -n "$FAIL_AT" && ( "$name $*" == "$FAIL_AT"* || "$PWD" == "$FAIL_AT" ) ]];
 fi
 if [[ "$name $*" == "go version" ]]; then
     echo 'go version go1.24.0 test/fixture'
-fi
-if [[ "$*" == "-u scripts/ci_go_test.py --check-modules default "* ]]; then
-    # Consume the module markers like the real reporter. Exiting early
-    # would break the runner's pipe before it reaches the next module.
-    cat
 fi
 """
 
@@ -307,7 +307,11 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("  - Build matrix", run.stdout)
                 if fail == str(self.root / "btcutil/psbt"):
                     command = "go test -mod=readonly -json -count=1 -timeout=20m ./..."
-                    self.assertEqual(self.calls.read_text().splitlines().count(command), 7)
+                    calls = self.calls.read_text().splitlines()
+                    self.assertEqual(calls.count(command), 7, calls)
+                    reporter = next(i for i, line in enumerate(calls)
+                                    if line.startswith("python -u scripts/ci_go_test.py --check-modules default"))
+                    self.assertEqual(calls[:reporter].count(command), 7)
 
     def test_independent_matrix_checks(self):
         for failure in ("go test -mod=readonly -json -count=1 -timeout=20m", f"go build -o {self.tmp}"):
