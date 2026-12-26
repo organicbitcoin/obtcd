@@ -146,9 +146,11 @@ if [[ $1 == list ]]; then
     exit 0
 fi
 if [[ " $* " == *" -list "* ]]; then
+    echo '{"Action":"start","Package":"sample"}'
     for name in $TEST_TAGGED_NAMES; do
         printf '{"Action":"output","Output":"%s","Package":"sample"}\\n' "$name"
     done
+    echo '{"Action":"pass","Package":"sample"}'
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then

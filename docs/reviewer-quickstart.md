@@ -148,8 +148,10 @@ Go output. A failure, skip or incomplete report replays the output for
 diagnosis. This keeps slow console writes out of timed shutdown tests.
 
 The reporter matches top-level tests and their counts to `go test -list`
-for each module or tagged package. Missing results, unexpected repetitions,
-skips (including subtests) and unfinished runs fail the job. Every start
+for each module or tagged package. It also checks for one result per
+selected package, including packages that build without any test files.
+Missing results, unexpected repetitions, skipped tests or subtests and
+unfinished runs fail the job. Every start
 must have one matching completion within the same package run. Each
 subtest must start and finish while its top-level test is running in
 the same package and module.

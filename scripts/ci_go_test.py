@@ -90,12 +90,15 @@ def listed_tests(module, packages, *flags):
         print(result.stdout, file=sys.stderr)
         result.check_returncode()
     found = Counter()
+    selected = set()
     for line in result.stdout.splitlines():
         event = json.loads(line)
+        if event.get("Action") == "start":
+            selected.add((module, event["Package"]))
         name = event.get("Output", "").strip()
         if event.get("Action") == "output" and re.fullmatch(r"(?:Test|Fuzz|Example)\w*", name):
             found[(module, event["Package"], name)] += 1
-    return found
+    return found, selected
 
 
 def main():
@@ -130,6 +133,7 @@ def main():
 def check_report(args, log):
     missing = set(args.require)
     observed = Counter()
+    package_results = Counter()
     tested_packages = set()
     running = set()
     passed = subtests = skipped = failed = 0
@@ -209,6 +213,8 @@ def check_report(args, log):
             if not name and any(item[:2] == key[:2] for item in running):
                 print(f"Package ended with unfinished tests: {package} in module {key[0]}", file=sys.stderr)
                 failed += 1
+        if not name and action in ("pass", "fail", "skip"):
+            package_results[key[:2]] += 1
         if action in ("fail", "build-fail"):
             failed += 1
         # The Go tool also reports a skip for packages with no test files.
@@ -236,11 +242,12 @@ def check_report(args, log):
     report = f"Passed {passed} top-level tests and {subtests} subtests. Skipped {skipped}."
     empty = [name for name, count in modules.items() if not count]
     expected = Counter()
+    expected_packages = set()
     unlisted = set()
 
     def include_tests(directory, packages, *flags):
         try:
-            tests = listed_tests(directory, packages, *flags)
+            tests, selected = listed_tests(directory, packages, *flags)
         except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
             print(f"Cannot list tests in module {directory}: {error}", file=sys.stderr)
             unlisted.add(directory)
@@ -249,6 +256,7 @@ def check_report(args, log):
             print("No tests listed for", *packages, "in module", directory, file=sys.stderr)
             empty.append(directory)
         expected.update(tests)
+        expected_packages.update(selected)
 
     if args.check_modules:
         directories = module_directories(Path.cwd())
@@ -276,6 +284,19 @@ def check_report(args, log):
     for directory, package, name in sorted(omitted):
         print(f"Missing test result for {package}.{name} in module {directory}", file=sys.stderr)
     verifying = args.check_modules or args.check_tag or args.check_packages
+    # Even packages without tests must be built once. Go can report
+    # either a package skip or a pass with zero coverage for those.
+    if verifying:
+        for directory, package in sorted(expected_packages - package_results.keys()):
+            print(f"Missing package result for {package} in module {directory}", file=sys.stderr)
+            failed += 1
+        for (directory, package), count in sorted(package_results.items()):
+            if directory in unlisted:
+                continue
+            if (directory, package) not in expected_packages or count != 1:
+                print(f"Unexpected or repeated package result for {package} in module {directory}",
+                      file=sys.stderr)
+                failed += 1
     unexpected = observed - expected if verifying else Counter()
     for directory, package, name in sorted(unexpected):
         if directory in unlisted:
@@ -288,7 +309,8 @@ def check_report(args, log):
             shutil.copyfileobj(log, sys.stdout)
         report += " Go test run failed. See the job log for details."
     elif expected:
-        report += f" Verified {sum(expected.values())} top-level tests against go test -list."
+        report += (f" Verified {sum(expected.values())} top-level tests against go test -list."
+                   f" Checked {len(expected_packages)} packages.")
     print(report)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:

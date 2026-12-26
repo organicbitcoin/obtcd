@@ -888,6 +888,32 @@ func TestB(t *testing.T) {}
             self.assertIn("Passed 1 top-level", summary)
             self.assertIn("Go test run failed", summary)
 
+    def test_inventory_includes_packages_without_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "main_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestA(t *testing.T) {}\n'
+            )
+            (root / "helper").mkdir()
+            (root / "helper" / "doc.go").write_text("package helper\n")
+            run = self.package_run(self.completed("pass", "TestA", "sample"), package="sample")
+            helper = self.completed("skip", package="sample/helper")
+            options = ("--check-modules", "default")
+            result, summary = self.invoke(["Go module .", run, helper], *options, cwd=temp)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Verified 1 top-level tests", summary)
+            for reason, changes in (
+                ("omitted", []),
+                ("duplicate", [helper, helper]),
+                ("unexpected", [helper, self.completed("skip", package="sample/other")]),
+            ):
+                with self.subTest(reason=reason):
+                    result, summary = self.invoke(["Go module .", run, *changes], *options, cwd=temp)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("package result for sample/", result.stdout)
+                    self.assertIn("Go test run failed", summary)
+
     def test_native_package_inventory(self):
         with tempfile.TemporaryDirectory(prefix="native tests ") as temp:
             root = Path(temp)
@@ -1058,20 +1084,21 @@ func TestB(t *testing.T) {}
                 test_name = "TestRead" if tag else "TestDefault"
                 path.write_text(constraint + f'package {package}\nimport "testing"\n'
                                 f'func {test_name}(t *testing.T) {{}}\n')
-            passed = [self.package_run(self.completed("pass", name, pkg), package=pkg)
-                      for name, pkg in (("TestDefault", "example/a"), ("TestRead", "example/a"),
-                                        ("TestRead", "example/b"))]
+            default = self.completed("pass", "TestDefault", "example/a")
+            tagged = self.completed("pass", "TestRead", "example/a")
+            passed = [self.package_run(default, tagged, package="example/a"),
+                      self.package_run(self.completed("pass", "TestRead", "example/b"), package="example/b")]
             options = ("--check-tag", "rpctest")
             run, _ = self.invoke(passed, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             for extra in ([], [self.completed("pass", package="example/b")],
                           [self.completed("pass", "TestRead/sub", "example/b")]):
-                run, _ = self.invoke(passed[:2] + extra, *options, cwd=temp)
+                run, _ = self.invoke(passed[:1] + extra, *options, cwd=temp)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn("example/b", run.stdout)
             # Running a default test in a tagged package cannot substitute
             # for the additional test selected by that tag.
-            run, _ = self.invoke(passed[::2], *options, cwd=temp)
+            run, _ = self.invoke([self.package_run(default, package="example/a"), passed[1]], *options, cwd=temp)
             self.assertNotEqual(run.returncode, 0, run.stdout)
             self.assertIn("example/a.TestRead", run.stdout)
             run, _ = self.invoke(passed, "--check-tag", "absent", cwd=temp)
