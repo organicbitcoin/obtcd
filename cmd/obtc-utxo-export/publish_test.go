@@ -40,7 +40,7 @@ func TestExportManifestFailure(t *testing.T) {
 		tip := testExportTip(7)
 		steps := []exportReply{
 			{"getblockchaininfo", "", tip},
-			{"getexpiryindexstats", "", exportStats(1)},
+			{"getexpiryindexstats", "", exportStats(1, 1)},
 			{"listexpiring", "[0,151,2]", exportPage(0, 151, false, testExportRow(144, 1, 3))},
 			{"getblockchaininfo", "", tip},
 		}
@@ -170,7 +170,7 @@ func TestExportOutputFailure(t *testing.T) {
 				}
 				script := []exportReply{
 					{"getblockchaininfo", "", tip},
-					{"getexpiryindexstats", "", exportStats(1)},
+					{"getexpiryindexstats", "", exportStats(1, 1)},
 					{"listexpiring", "[0,151,2]", exportPage(0, 151, false, testExportRow(144, 1, 3))},
 					{"getblockchaininfo", "", end},
 				}
