@@ -791,7 +791,10 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 		// A deeper rollback therefore has nothing left to subtract.
 		if createdIn == nil || (idx.params.Net == wire.ObtcMainNet &&
 			blockchain.IsBIP30Original(createdIn, *outpoint)) {
-			return nil
+			// Pre-index spends and earlier overwrites have no mapping
+			// in either direction. A remaining REAP entry would survive
+			// this spend and later be offered as a live output.
+			return checkDisputedMapping(dbTx, outpoint)
 		}
 		return fmt.Errorf("inconsistent index: missing expiry mapping for output created at height %d", createdIn.Height())
 	}

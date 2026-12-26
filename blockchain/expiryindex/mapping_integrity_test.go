@@ -164,3 +164,43 @@ func TestMissingLiveAccumulator(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, block.Height(), stats.TipHeight)
 }
+
+func TestSpendPartialExpiryMapping(t *testing.T) {
+	db, idx, cleanup := setupSafetyIndex(t)
+	defer cleanup()
+	parent, _, created := buildSafetyBlock(t, 12, chainhash.Hash{}, false,
+		safetyTxSpec{prevOut: makeOutPoint(1, 0), outputAmounts: []int64{100, 200}})
+	require.NoError(t, db.Update(func(tx database.Tx) error { return idx.ConnectBlock(tx, parent, nil) }))
+	complete := readExpiryRecords(t, db)
+	parentSnapshot, err := idx.GetAccumulatorSnapshot()
+	require.NoError(t, err)
+	key := encodeOutPoint(&created[1])
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Bucket(bktOutpoint2Expiry).Delete(key)
+	}))
+	before := readExpiryRecords(t, db)
+	child, spent, _ := buildSafetyBlock(t, 13, *parent.Hash(), true,
+		safetyTxSpec{prevOut: created[0], stxoHeight: 12, stxoAmount: 100, outputAmounts: []int64{90}},
+		safetyTxSpec{prevOut: created[1], stxoHeight: 12, stxoAmount: 200, outputAmounts: []int64{180}})
+	apply := func(tx database.Tx) error { return idx.ConnectBlock(tx, child, spent) }
+	require.ErrorContains(t, db.Update(apply), "inconsistent expiry mapping")
+	require.Equal(t, before, readExpiryRecords(t, db))
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Bucket(bktOutpoint2Expiry).Put(key, []byte(complete[string(bktOutpoint2Expiry)][string(key)]))
+	}))
+	require.NoError(t, db.Update(apply))
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, 3, stats.TotalUTXOs)
+	require.NoError(t, db.Update(func(tx database.Tx) error { return idx.DisconnectBlock(tx, child, spent) }))
+	// Successful inverse updates restore the published snapshot. Only
+	// the failed transaction above must preserve the internal bytes.
+	snapshot, err := idx.GetAccumulatorSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, parentSnapshot, snapshot)
+	restored := readExpiryRecords(t, db)
+	for _, records := range []map[string]map[string]string{complete, restored} {
+		delete(records[string(bktExpiryMeta)], string(keyAccumulatorState))
+	}
+	require.Equal(t, complete, restored)
+}
