@@ -854,6 +854,15 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block, prevBlock *btcutil.
 			return err
 		}
 
+		// Genesis has no spendable outputs. Check the actual table after
+		// staging the deletions so a leftover row cannot make the new
+		// checkpoint unreadable at the next startup.
+		if prevNode.height == 0 {
+			if err := checkUtxoTip(dbTx, prevNode, nil); err != nil {
+				return err
+			}
+		}
+
 		// Update the transaction spend journal by removing the record
 		// that contains all txos spent by the block.
 		err = dbRemoveSpendJournalEntry(dbTx, block.Hash())

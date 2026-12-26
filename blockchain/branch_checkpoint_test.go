@@ -209,3 +209,35 @@ func TestDetachRecoveryCoins(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachGenesisCheckpoint(t *testing.T) {
+	db, restart, chain, parent, _ := recordRollbackChain(t)
+	extra := wire.OutPoint{Hash: *chain.chainParams.GenesisHash}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		bucket := tx.Metadata().Bucket(utxoSetBucketName)
+		return dbPutUtxoEntry(bucket, extra, NewUtxoEntry(wire.NewTxOut(1, []byte{0x51}), 1, true))
+	}))
+	chain = restart()
+	events := 0
+	chain.Subscribe(func(*Notification) { events++ })
+	err := chain.InvalidateBlock(parent.Hash())
+	require.True(t, database.IsCorruption(err), "%v", err)
+	require.ErrorContains(t, err, "nonempty UTXO table at genesis")
+	require.Zero(t, events)
+	require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+	require.Equal(t, *parent.Hash(), chain.BestSnapshot().Hash)
+	assertBestRecord(t, chain)
+	assertBranchStatus(t, chain, parent, false)
+	require.NoError(t, assertNbEntriesOnDisk(chain, 2))
+
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return dbDeleteUtxoEntry(tx.Metadata().Bucket(utxoSetBucketName), extra)
+	}))
+	require.NoError(t, chain.InvalidateBlock(parent.Hash()))
+	require.Equal(t, 1, events)
+	chain = restart()
+	require.NoError(t, assertNbEntriesOnDisk(chain, 0))
+	require.Equal(t, *chain.chainParams.GenesisHash, chain.BestSnapshot().Hash)
+	require.NoError(t, chain.ReconsiderBlock(parent.Hash()))
+	require.Equal(t, *parent.Hash(), restart().BestSnapshot().Hash)
+}
