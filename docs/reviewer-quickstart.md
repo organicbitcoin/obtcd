@@ -167,8 +167,11 @@ The normal Go run includes fuzz seeds and examples with expected output.
 Run performance measurements and sustained fuzzing separately.
 
 For a plain run, `make unit` runs each module's default tests and then
-`make unit-rpctest`. The latter discovers packages with additional test
-files under the `rpctest` tag and runs them serially. This also keeps
+the same tagged suite as `make unit-rpctest`. An ordinary test failure
+still allows the remaining modules and tagged suite to run. The command
+returns a failure if either stage fails and stops on interruption.
+The tagged suite discovers packages with additional test files under
+the `rpctest` tag and runs them serially. This also keeps
 tests that require the default build, such as the harness startup checks,
 in the plain run. The RPC job checks chain work and pruning over live
 RPC, including the zero prune height on a new node. It follows an indexed

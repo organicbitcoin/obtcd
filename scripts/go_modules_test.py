@@ -169,7 +169,7 @@ if [[ " $* " == *" -tags=rpctest "* ]]; then
     exit 0
 fi
 echo "$PWD" >> "$TEST_LOG"
-if [[ $PWD == "$FAIL_AT" ]]; then exit 23; fi
+if [[ $PWD == "$FAIL_AT" ]]; then exit "$TEST_FAIL_CODE"; fi
 if [[ " $* " == *" -coverprofile=coverage.txt "* ]]; then
     [[ " $* " == *" -coverpkg=./... "* ]] || exit 24
     echo 'github.com/btcsuite/btcd/btcec/v2/example.go:1.1,2.1 1 1' > coverage.txt
@@ -177,13 +177,13 @@ fi
 """, encoding="utf-8")
         go.chmod(0o700)
 
-    def invoke(self, command, fail=""):
+    def invoke(self, command, fail="", code=23):
         self.log.write_text("", encoding="utf-8")
         env = dict(
             os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
             TEST_TAGGED_NAMES=" ".join(self.tagged_tests),
             TEST_TAGGED_SUBTESTS=" ".join(self.tagged_subtests),
-            TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
+            TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail, TEST_FAIL_CODE=str(code),
         )
         # The generated test events include deliberate failures. Keep them
         # in the subprocess log and out of the parent job's Actions summary.
@@ -296,7 +296,7 @@ fi
                 self.assertCountEqual(visits, self.modules)
 
     def test_first_failure(self):
-        for command in (["make", "unit"], ["bash", "scripts/tidy_modules.sh"]):
+        for command in (["bash", "scripts/for_each_go_module.sh", "go", "test"], ["bash", "scripts/tidy_modules.sh"]):
             with self.subTest(command=command):
                 result, visits = self.invoke(command, str(self.root / "btcutil/psbt"))
                 self.assertNotEqual(result.returncode, 0)
@@ -342,8 +342,26 @@ fi
         self.assertIn("-p 1 -tags=rpctest", tagged[0])
         self.assertIn(f"Verified {len(self.tagged_tests)} top-level tests", result.stdout)
         (self.root / "tagged").unlink()
-        result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
+        result, visits = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual(visits, self.modules)
+        self.assertIn("btcutil (exit 23)", result.stdout)
+        self.assertIn(f"Verified {len(self.tagged_tests)} top-level tests", result.stdout)
+        self.assertEqual(len((self.root / "tagged").read_text().splitlines()), 1)
+        result, visits = self.invoke(["make", "unit"], "tagged")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual(visits, self.modules)
+
+    def test_interrupted_unit_run_stops_before_tagged_packages(self):
+        result, visits = self.invoke(["make", "unit"], str(self.root / "btcec"), code=130)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(visits, [".", "btcec"])
+        self.assertFalse((self.root / "tagged").exists())
+
+    def test_unit_dry_run_does_not_execute_tests(self):
+        result, visits = self.invoke(["make", "-n", "unit"])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse(visits)
         self.assertFalse((self.root / "tagged").exists())
 
     def test_fixtures_preserve_actions_summary(self):

@@ -154,8 +154,11 @@ check-obtc-parameters-tests:
 #? unit: Run default tests in every module followed by the tagged integration tests
 unit:
 	@$(call print, "Running unit tests.")
-	$(EACH_MODULE) $(GOTEST) -count=1 -timeout=20m ./...
-	$(MAKE) unit-rpctest
+	@result=0; \
+	$(EACH_MODULE) --keep-going $(GOTEST) -count=1 -timeout=20m ./... || result=$$?; \
+	if [ "$$result" -ge 128 ]; then exit "$$result"; fi; \
+	$(RUN_RPCTEST) || exit $$?; \
+	exit "$$result"
 
 # Share the required integration scenarios between native and race builds.
 RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
@@ -175,9 +178,11 @@ RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
 	TestOBTCListExpiringOrderingAndCursorContract \
 	TestOBTCListExpiringOrderingAndCursorContract/multiple_heights
 
+RUN_RPCTEST = bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest $(addprefix --require ,$(RPCTEST_REQUIRED))'
+
 #? unit-rpctest: Run and verify all packages with additional rpctest files
 unit-rpctest:
-	bash -o pipefail -c 'python3 -u scripts/ci_go_test.py --run-tag rpctest | python3 -u scripts/ci_go_test.py --check-tag rpctest $(addprefix --require ,$(RPCTEST_REQUIRED))'
+	$(RUN_RPCTEST)
 
 #? unit-rpctest-race: Instrument the tagged tests and their node subprocesses
 unit-rpctest-race:
