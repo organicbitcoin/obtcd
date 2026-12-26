@@ -5,9 +5,12 @@
 package expiryindex
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 )
 
@@ -255,29 +258,34 @@ func dbPutIndexStats(dbTx database.Tx, stats persistedIndexStats) error {
 // were introduced.  A partially present pair is treated as corruption.
 func dbGetIndexStats(dbTx database.Tx) (persistedIndexStats, bool, error) {
 	var stats persistedIndexStats
-	encodedUTXOs, err := dbGetIndexMeta(dbTx, keyStatsTotalUTXOs)
-	if err != nil {
-		return stats, false, err
+	meta := dbTx.Metadata().Bucket(bktExpiryMeta)
+	if meta == nil {
+		return stats, false, fmt.Errorf("expiry meta bucket does not exist")
 	}
-	encodedExpiryKeys, err := dbGetIndexMeta(dbTx, keyStatsTotalExpiryKeys)
-	if err != nil {
-		return stats, false, err
+	encodedUTXOs := meta.Get(keyStatsTotalUTXOs)
+	encodedExpiryKeys := meta.Get(keyStatsTotalExpiryKeys)
+	if clearing := meta.Get(keyStatsClearing); clearing != nil {
+		// Startup interprets this marker as a request to resume deleting
+		// rows. Require the exact reset state written with the marker.
+		height := meta.Get(keyTipHeightIndexed)
+		var zero chainhash.Hash
+		if len(clearing) != 1 || clearing[0] != 1 ||
+			encodedUTXOs != nil || encodedExpiryKeys != nil ||
+			len(height) != 4 || binary.LittleEndian.Uint32(height) != math.MaxUint32 ||
+			!bytes.Equal(meta.Get(keyAccumulatorTipHash), zero[:]) {
+			return stats, false, database.Error{ErrorCode: database.ErrCorruption,
+				Description: "inconsistent expiry index clear marker"}
+		}
+		return stats, false, errIndexClearing
 	}
-
 	if encodedUTXOs == nil && encodedExpiryKeys == nil {
-		clearing, err := dbGetIndexMeta(dbTx, keyStatsClearing)
-		if err != nil {
-			return stats, false, err
-		}
-		if clearing != nil {
-			return stats, false, errIndexClearing
-		}
 		return stats, false, nil
 	}
 	if encodedUTXOs == nil || encodedExpiryKeys == nil {
 		return stats, false, fmt.Errorf("incomplete persisted expiry index stats")
 	}
 
+	var err error
 	stats.totalUTXOs, err = decodeStatsCounter("total UTXO count", encodedUTXOs)
 	if err != nil {
 		return stats, false, err

@@ -290,3 +290,53 @@ func TestReindexExpiryWaitingForWriter(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryClearMarkerIntegrity(t *testing.T) {
+	for _, change := range []string{"unknown marker", "trailing bytes", "both counters", "one counter",
+		"published height", "missing height", "published hash", "missing hash"} {
+		t.Run(change, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := prepareExpiryReset(tx); err != nil {
+					return err
+				}
+				meta := tx.Metadata().Bucket(bktExpiryMeta)
+				switch change {
+				case "unknown marker":
+					return meta.Put(keyStatsClearing, []byte{2})
+				case "trailing bytes":
+					return meta.Put(keyStatsClearing, []byte{1, 0})
+				case "both counters":
+					return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 3, totalExpiryKeys: 1})
+				case "one counter":
+					return meta.Put(keyStatsTotalUTXOs, encodeStatsCounter(3))
+				case "published height":
+					return dbPutTipHeightIndexed(tx, 12)
+				case "missing height":
+					return meta.Delete(keyTipHeightIndexed)
+				case "published hash":
+					return dbPutAccumulatorTipHash(tx, &chainhash.Hash{1})
+				default:
+					return meta.Delete(keyAccumulatorTipHash)
+				}
+			}))
+			before := readExpiryRecords(t, db)
+			var damaged database.Error
+			for _, operation := range []func() error{
+				func() error { _, err := idx.GetStats(); return err },
+				func() error { return db.Update(idx.Create) },
+				idx.Init,
+			} {
+				require.ErrorAs(t, operation(), &damaged)
+				require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+				require.Equal(t, before, readExpiryRecords(t, db))
+			}
+			// A fresh explicit reset can replace the ambiguous metadata.
+			require.NoError(t, ReindexExpiryIndex(db))
+			require.NoError(t, idx.Init())
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+		})
+	}
+}
