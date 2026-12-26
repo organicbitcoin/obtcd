@@ -403,10 +403,18 @@ func (view *UtxoViewpoint) stageBlock(cache *utxoCache, block *btcutil.Block, st
 
 // replayBlock compares the inputs in the recovered UTXO view against the
 // rollback data before publishing any changes or advancing the checkpoint.
-func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut) error {
+func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut,
+	interrupt <-chan struct{}) error {
+
 	view := NewUtxoViewpoint()
+	// A single replay block may require thousands of disk lookups. Keep
+	// read and shutdown errors separate from inconsistencies in the view.
+	needed := view.findInputsToFetch(block)
+	if err := view.fetchUtxosFromCache(s, needed, interrupt); err != nil {
+		return err
+	}
 	spent := make([]SpentTxOut, 0, len(journal))
-	if err := view.stageBlock(s, block, &spent); err != nil {
+	if err := view.connectTransactions(block, &spent); err != nil {
 		// During startup both the block and its inputs come from a
 		// previously committed chain. A missing input here indicates a
 		// gap in the restored data. Preserve any underlying I/O errors.
@@ -846,7 +854,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return ErrInterruptRequested
 		}
 
-		err = s.replayBlock(block, journal)
+		err = s.replayBlock(block, journal, interrupt)
 		if err != nil {
 			return err
 		}

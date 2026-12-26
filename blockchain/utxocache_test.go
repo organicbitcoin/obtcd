@@ -242,7 +242,7 @@ func (s *utxoCache) addTxOut(op wire.OutPoint, out *wire.TxOut, coinbase bool, h
 func (s *utxoCache) addTxIn(in *wire.TxIn, _ *[]SpentTxOut) error {
 	op := in.PreviousOutPoint
 	view := NewUtxoViewpoint()
-	if err := view.fetchUtxosFromCache(s, []wire.OutPoint{op}); err != nil {
+	if err := view.fetchUtxosFromCache(s, []wire.OutPoint{op}, nil); err != nil {
 		return err
 	}
 	entry := view.LookupEntry(op)
