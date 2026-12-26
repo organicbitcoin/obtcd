@@ -338,7 +338,7 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 		return nil, err
 	}
 
-	var header btcjson.GetBlockHeaderVerboseResult
+	header := btcjson.GetBlockHeaderVerboseResult{Height: -1}
 	tipTimeUnix := chainInfo.MedianTime
 	var warnings []string
 	err := callStatusRPC(ctx, c.rpc, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)

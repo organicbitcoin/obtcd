@@ -280,3 +280,35 @@ func TestStatusPeerCounts(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusGenesisHeaderTime(t *testing.T) {
+	net := &chaincfg.ObtcRegTestParams
+	hash := net.GenesisHash.String()
+	for _, name := range []string{"explicit zero", "omitted", "null"} {
+		t.Run(name, func(t *testing.T) {
+			f := statusFixture(hash)
+			f.results["getblockchaininfo"] = btcjson.GetBlockChainInfoResult{
+				Chain: net.Name, BestBlockHash: hash, MedianTime: 1000,
+			}
+			f.results["getchaintips"] = []*btcjson.GetChainTipsResult{{Hash: hash, Status: "active"}}
+			header := map[string]any{"hash": hash, "time": 2000}
+			want := int64(1000)
+			switch name {
+			case "explicit zero":
+				header["height"] = 0
+				want = 2000
+			case "null":
+				header["height"] = nil
+			}
+			f.results["getblockheader"] = header
+			got, err := (&statusCollector{rpc: f}).Snapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			warned := strings.Contains(strings.Join(got.Warnings, " "), "using median time")
+			if got.Chain.TipTimeUnix != want || warned != (want == 1000) {
+				t.Fatalf("tip time %d, warnings %v", got.Chain.TipTimeUnix, got.Warnings)
+			}
+		})
+	}
+}
