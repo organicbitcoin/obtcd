@@ -363,12 +363,17 @@ class GoTestReport(unittest.TestCase):
             data["Test"] = name
         return json.dumps(data)
 
+    def completed(self, action, name=None, package="example"):
+        """Keep paired events together when omitting whole test results."""
+        start = self.event("run" if name else "start", name, package)
+        return start + "\n" + self.event(action, name, package)
+
     def test_module_progress_and_package_without_tests(self):
         lines = [
-            "Go module .", self.event("skip"), self.event("pass", "TestA/case"),
-            self.event("pass", "TestA"), "Go module nested",
+            "Go module .", self.completed("skip"), self.completed("pass", "TestA/case"),
+            self.completed("pass", "TestA"), "Go module nested",
             json.dumps({"Action": "output", "Output": "diagnostic\n"}),
-            self.event("pass", "TestB"),
+            self.completed("pass", "TestB"),
         ]
         run, summary = self.invoke(lines, "--require", "TestA", "--require", "TestB")
         self.assertEqual(run.returncode, 0, run.stdout)
@@ -379,9 +384,9 @@ class GoTestReport(unittest.TestCase):
         self.assertIn("Skipped 0", summary)
 
     def test_required_subtest(self):
-        parent = self.event("pass", "TestRecovery")
+        parent = self.completed("pass", "TestRecovery")
         requirement = ("--require", "TestRecovery", "--require", "TestRecovery/long")
-        run, summary = self.invoke([self.event("pass", "TestRecovery/long"), parent], *requirement)
+        run, summary = self.invoke([self.completed("pass", "TestRecovery/long"), parent], *requirement)
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assertIn("1 top-level", summary)
         self.assertIn("1 subtest", summary)
@@ -392,15 +397,15 @@ class GoTestReport(unittest.TestCase):
                 self.assertIn("TestRecovery/long", run.stdout)
 
     def test_incomplete_or_failed_runs(self):
-        passed = self.event("pass", "TestA")
+        passed = self.completed("pass", "TestA")
         for reason, lines in (
             ("no output", []),
-            ("no tests matched", [self.event("pass")]),
+            ("no tests matched", [self.completed("pass")]),
             ("no tests in a module", ["Go module one", passed, "Go module two"]),
-            ("test skipped", [passed, self.event("skip", "TestB")]),
-            ("subtest skipped", [self.event("skip", "TestA/part"), passed]),
-            ("test failed", [self.event("fail", "TestB"), passed]),
-            ("package failed", [passed, self.event("fail")]),
+            ("test skipped", [passed, self.completed("skip", "TestB")]),
+            ("subtest skipped", [self.completed("skip", "TestA/part"), passed]),
+            ("test failed", [self.completed("fail", "TestB"), passed]),
+            ("package failed", [passed, self.completed("fail")]),
             ("build failed", [self.event("build-fail"), passed]),
             ("incomplete json", [passed, '{"Action":']),
             ("missing package result", [self.event("start"), passed]),
@@ -409,7 +414,7 @@ class GoTestReport(unittest.TestCase):
             ("repeated module", ["Go module .", passed, "Go module .", passed]),
             ("other module's unfinished package", [
                 "Go module .", self.event("start"), passed,
-                "Go module child", passed, self.event("pass"),
+                "Go module child", passed, self.completed("pass"),
             ]),
         ):
             with self.subTest(reason=reason):
@@ -419,6 +424,24 @@ class GoTestReport(unittest.TestCase):
         run, _ = self.invoke([passed], "--require", "TestB")
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("Missing required tests TestB", run.stdout)
+
+    def test_results_need_matching_starts(self):
+        events = [
+            self.event("start"), self.event("run", "TestA"),
+            self.event("run", "TestA/long"), self.event("pass", "TestA/long"),
+            self.event("pass", "TestA"), self.event("pass"),
+        ]
+        for i in range(3):
+            with self.subTest(missing=events[i]):
+                run, summary = self.invoke(events[:i] + events[i+1:])
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("Result without start", run.stdout)
+                self.assertIn("Go test run failed", summary)
+        for i in range(3, 6):
+            with self.subTest(duplicate=events[i]):
+                run, _ = self.invoke(events[:i+1] + events[i:])
+                self.assertNotEqual(run.returncode, 0, run.stdout)
+                self.assertIn("Result without start", run.stdout)
 
     def test_overlapping_starts_cannot_hide_a_missing_result(self):
         events = [
@@ -482,10 +505,10 @@ func TestB(t *testing.T) {}
             fixture.mkdir(parents=True)
             (fixture / "go.mod").write_text("module fixture\n")
             lines = ["Go module ."] + [
-                self.event("pass", name, "sample")
+                self.completed("pass", name, "sample")
                 for name in ("TestA", "TestA/part", "TestB", "FuzzC", "Example")
             ]
-            extra = ["Go module extra", self.event("pass", "TestB", "extra")]
+            extra = ["Go module extra", self.completed("pass", "TestB", "extra")]
             run, summary = self.invoke(lines + extra, "--check-modules", "default", cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 5 top-level tests", summary)
@@ -498,13 +521,13 @@ func TestB(t *testing.T) {}
             self.assertIn("Verified 5 top-level tests", summary)
             for name in ("TestA", "TestA#01", "TestUnlisted"):
                 with self.subTest(unexpected=name):
-                    events = lines + [self.event("pass", name, "sample")] + extra
+                    events = lines + [self.completed("pass", name, "sample")] + extra
                     run, summary = self.invoke(events, *options, cwd=temp)
                     self.assertNotEqual(run.returncode, 0)
                     self.assertIn("Unexpected or repeated result", run.stdout)
                     self.assertNotIn("Verified", summary)
             for name in ("TestB", "FuzzC", "Example"):
-                partial = [line for line in lines if line != self.event("pass", name, "sample")]
+                partial = [line for line in lines if line != self.completed("pass", name, "sample")]
                 run, _ = self.invoke(partial + extra, *options, cwd=temp)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn(f"sample.{name}", run.stdout)
@@ -527,13 +550,13 @@ func TestB(t *testing.T) {}
                     'package example\nimport "testing"\nfunc TestRead(t *testing.T) {}\n'
                 )
             options = ("--check-packages", "./store/...", "./sync", "--require", "TestRead")
-            events = [self.event("pass", "TestRead", "sample/" + path)
+            events = [self.completed("pass", "TestRead", "sample/" + path)
                       for path in ("store", "store/data", "sync")]
             run, summary = self.invoke(events, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("Verified 3 top-level tests", summary)
             for partial in (events[1:], events + events[:1],
-                            events + [self.event("pass", "TestRead", "sample/other")]):
+                            events + [self.completed("pass", "TestRead", "sample/other")]):
                 run, summary = self.invoke(partial, *options, cwd=temp)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertNotIn("Verified", summary)
@@ -568,12 +591,12 @@ func TestB(t *testing.T) {}
                 'package sample\nimport "testing"\nfunc TestA(t *testing.T) {}\n'
             )
             options = ("--check-packages", ".", "--require", "TestA")
-            passed = self.event("pass", "TestA", "sample")
+            passed = self.completed("pass", "TestA", "sample")
             for name, events in (
-                ("failed", [self.event("fail", "TestA", "sample")]),
-                ("skipped", [self.event("skip", "TestA", "sample")]),
-                ("subtest", [self.event("skip", "TestA/part", "sample"), passed]),
-                ("package", [passed, self.event("fail", package="sample")]),
+                ("failed", [self.completed("fail", "TestA", "sample")]),
+                ("skipped", [self.completed("skip", "TestA", "sample")]),
+                ("subtest", [self.completed("skip", "TestA/part", "sample"), passed]),
+                ("package", [passed, self.completed("fail", package="sample")]),
                 ("unfinished", [self.event("start", package="sample"), passed]),
             ):
                 with self.subTest(name=name):
@@ -598,8 +621,8 @@ func TestB(t *testing.T) {}
                     f'//go:build rpctest\n\npackage {package}\nimport "testing"\n'
                     'func TestNode(t *testing.T) {}\n'
                 )
-            parent = self.event("pass", "TestNode", "sample")
-            nested = self.event("pass", "TestNode", "nested")
+            parent = self.completed("pass", "TestNode", "sample")
+            nested = self.completed("pass", "TestNode", "nested")
             options = ("--check-tag", "rpctest")
             for events in ([parent], [parent, nested]):
                 run, _ = self.invoke(events, *options, cwd=temp)
@@ -645,14 +668,14 @@ func TestB(t *testing.T) {}
                 test_name = "TestRead" if tag else "TestDefault"
                 path.write_text(constraint + f'package {package}\nimport "testing"\n'
                                 f'func {test_name}(t *testing.T) {{}}\n')
-            passed = [self.event("pass", "TestDefault", "example/a"),
-                      self.event("pass", "TestRead", "example/a"),
-                      self.event("pass", "TestRead", "example/b")]
+            passed = [self.completed("pass", "TestDefault", "example/a"),
+                      self.completed("pass", "TestRead", "example/a"),
+                      self.completed("pass", "TestRead", "example/b")]
             options = ("--check-tag", "rpctest")
             run, _ = self.invoke(passed, *options, cwd=temp)
             self.assertEqual(run.returncode, 0, run.stdout)
-            for extra in ([], [self.event("pass", package="example/b")],
-                          [self.event("pass", "TestRead/sub", "example/b")]):
+            for extra in ([], [self.completed("pass", package="example/b")],
+                          [self.completed("pass", "TestRead/sub", "example/b")]):
                 run, _ = self.invoke(passed[:2] + extra, *options, cwd=temp)
                 self.assertNotEqual(run.returncode, 0, run.stdout)
                 self.assertIn("example/b", run.stdout)

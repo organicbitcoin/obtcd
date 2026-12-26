@@ -102,6 +102,7 @@ if [[ " $* " == *" -list "* ]]; then
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
     for name in $TEST_TAGGED_SUBTESTS $TEST_TAGGED_NAMES; do
+        printf '{"Action":"run","Test":"%s","Package":"sample"}\\n' "$name"
         printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$name"
     done
     echo "$CGO_ENABLED $OBTC_RPCTEST_RACE $GOFLAGS $GORACE" >> "$TEST_ROOT/tag-env"

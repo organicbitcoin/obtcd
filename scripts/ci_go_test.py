@@ -138,6 +138,10 @@ def main():
                 failed += 1
             running.add(key)
         elif action in ("pass", "fail", "skip"):
+            if key not in running:
+                print("Result without start for", package, name or "(package)",
+                      "in module", key[0], file=sys.stderr)
+                failed += 1
             running.discard(key)
         if action in ("fail", "build-fail"):
             failed += 1
