@@ -326,3 +326,36 @@ func TestDropMissingTipsRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestDropIndexesSelection(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	db := &dropDB{DB: createIndexersTestDB(t, params), fault: errors.New("cannot read maintenance state")}
+	addr, tx, cf := NewAddrIndex(db.DB, params), NewTxIndex(db.DB), NewCfIndex(db.DB, params)
+	tip := &chainhash.Hash{33}
+	initIndexesAtTip(t, db.DB, tip, 4, tx, addr, cf)
+	require.NoError(t, DropIndexes(db, IndexState{}, nil))
+	stop := make(chan struct{})
+	close(stop)
+	require.ErrorIs(t, DropTxIndex(db, stop), blockchain.ErrInterruptRequested)
+	require.Zero(t, db.views)
+	db.badView = 1
+	require.ErrorIs(t, DropTxIndex(db, nil), db.fault)
+	require.Zero(t, db.writes)
+
+	// A pending filter repair is independent of removing transactions.
+	// An I/O error while starting the address drop must leave both tips.
+	require.NoError(t, db.DB.Update(func(tx database.Tx) error {
+		return tx.Metadata().Bucket(indexTipsBucketName).Put(indexDropKey(cf.Key()), addr.Key())
+	}))
+	db.badWrite = 1
+	require.ErrorIs(t, DropTxIndex(db, nil), db.fault)
+	assertIndexerTip(t, db.DB, addr, tip, 4)
+	assertIndexerTip(t, db.DB, tx, tip, 4)
+	require.NoError(t, DropTxIndex(db, nil))
+	assertIndexerTip(t, db.DB, cf, tip, 4)
+	require.NoError(t, db.DB.View(func(tx database.Tx) error {
+		require.Equal(t, IndexState{CfIndex: true}, InitializedIndexes(tx))
+		require.True(t, CfIndexDropPending(tx))
+		return nil
+	}))
+}
