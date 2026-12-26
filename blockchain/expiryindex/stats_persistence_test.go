@@ -361,3 +361,49 @@ func TestExpiryCounterUpdateBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestExpiryZeroTransition(t *testing.T) {
+	for _, name := range []string{"before insert", "after removal"} {
+		t.Run(name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			a, b, c := makeOutPoint(1, 0), makeOutPoint(2, 0), makeOutPoint(3, 0)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &a, 100, 10); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &b, 101, 20); err != nil {
+					return err
+				}
+				if name == "before insert" {
+					return dbPutIndexStats(tx, persistedIndexStats{})
+				}
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 1, totalExpiryKeys: 1})
+			}))
+			before := readExpiryRecords(t, db)
+			err := db.Update(func(tx database.Tx) error {
+				if name == "before insert" {
+					return putTxOutMapping(tx, &c, 102, 30)
+				}
+				return idx.disconnectTxOut(tx, &a)
+			})
+			require.ErrorContains(t, err, "zero outputs")
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: 2}); err != nil {
+					return err
+				}
+				if err := idx.disconnectTxOut(tx, &a); err != nil {
+					return err
+				}
+				if err := idx.disconnectTxOut(tx, &b); err != nil {
+					return err
+				}
+				return putTxOutMapping(tx, &c, 102, 30)
+			}))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 1, stats.TotalUTXOs)
+		})
+	}
+}

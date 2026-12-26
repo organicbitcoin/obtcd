@@ -680,13 +680,7 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		if bytes.Equal(existing, encodedExpiryKey) &&
 			bytes.Equal(existingReapKey, reapKey) {
 
-			if stats.totalUTXOs == 0 || stats.totalExpiryKeys == 0 {
-				return fmt.Errorf("inconsistent index stats: indexed outpoint %s has zero counters", outpoint)
-			}
 			return nil
-		}
-		if stats.totalUTXOs == 0 {
-			return fmt.Errorf("inconsistent index stats: cannot replace UTXO from zero count")
 		}
 		if err := outpointBucket.Delete(encodedOutpoint); err != nil {
 			return fmt.Errorf("failed to replace outpoint mapping: %w", err)
@@ -855,9 +849,6 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 	if err != nil {
 		return err
 	}
-	if stats.totalUTXOs == 0 {
-		return fmt.Errorf("inconsistent index stats: cannot remove UTXO from zero count")
-	}
 
 	if err := outpointBucket.Delete(encodedOutpoint); err != nil {
 		return fmt.Errorf("failed to delete outpoint mapping: %w", err)
@@ -875,6 +866,11 @@ func (idx *ExpiryIndex) removeIndexedOutput(dbTx database.Tx, outpoint *wire.Out
 	stats.totalUTXOs--
 	if !expiryPrefixExists(expiryBucket, expiryKey) {
 		stats.totalExpiryKeys--
+	}
+	if stats.totalUTXOs == 0 {
+		if err := checkEmptyMappings(dbTx); err != nil {
+			return err
+		}
 	}
 	if err := dbPutIndexStats(dbTx, stats); err != nil {
 		return fmt.Errorf("failed to update index stats: %w", err)

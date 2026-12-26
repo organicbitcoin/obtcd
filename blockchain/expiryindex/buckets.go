@@ -195,6 +195,19 @@ func decodeStatsCounter(name string, encoded []byte) (uint64, error) {
 	return binary.LittleEndian.Uint64(encoded), nil
 }
 
+// Checking emptiness at the zero boundary costs one seek per bucket
+// and keeps an undercount from hiding live outputs after a last removal.
+func checkEmptyMappings(tx database.Tx) error {
+	for _, name := range expiryDataBuckets {
+		bucket := tx.Metadata().Bucket(name)
+		if bucket == nil || bucket.Cursor().First() {
+			return database.Error{ErrorCode: database.ErrCorruption,
+				Description: fmt.Sprintf("expected empty expiry index bucket %q at zero outputs", name)}
+		}
+	}
+	return nil
+}
+
 // A missing counter pair needs migration. A nonempty set always uses
 // at least one expiry key, including while a batch is being rebuilt.
 func statsForUpdate(tx database.Tx) (persistedIndexStats, error) {
@@ -205,7 +218,10 @@ func statsForUpdate(tx database.Tx) (persistedIndexStats, error) {
 	if !found {
 		return stats, fmt.Errorf("persisted expiry index stats are not initialized")
 	}
-	if stats.totalUTXOs != 0 && stats.totalExpiryKeys == 0 {
+	if stats.totalUTXOs == 0 {
+		return stats, checkEmptyMappings(tx)
+	}
+	if stats.totalExpiryKeys == 0 {
 		return stats, database.Error{ErrorCode: database.ErrCorruption, Description: "expiry index has outputs but no expiry keys"}
 	}
 	return stats, nil
