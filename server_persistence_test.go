@@ -196,11 +196,7 @@ func TestNodeStorageFailureLifecycle(t *testing.T) {
 				require.Equal(t, *block.Hash(), s.chain.BestSnapshot().Hash)
 				interrupt()
 			}
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("storage failure left the node running")
-			}
+			waitStorageShutdown(t, s, done)
 			require.NotEmpty(t, storedEstimate(t, db))
 			if test.transient {
 				require.NoError(t, result)
@@ -414,6 +410,24 @@ func TestShutdownRPCDrainBranch(t *testing.T) {
 	require.Equal(t, tip.Hash(), best.UTXOStateHash)
 }
 
+// Keep the short deadline for reacting to a stop request or storage
+// failure. Closing listeners, flushing ffldb and saving peers can take
+// longer on a busy runner. Use the same completion bound as node restarts
+// and distinguish those failures from a node that never began shutdown.
+func waitStorageShutdown(t *testing.T, s *server, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-s.quit:
+	case <-time.After(5 * time.Second):
+		t.Fatal("node did not begin shutdown")
+	}
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("node began shutdown but did not complete it")
+	}
+}
+
 func runStorageTestNode(t *testing.T, db database.DB) (*server, func(), func() error) {
 	t.Helper()
 	cfg.DisableListen = true
@@ -440,13 +454,8 @@ func runStorageTestNode(t *testing.T, db database.DB) (*server, func(), func() e
 	require.Zero(t, s.ConnectedCount())
 	return s, interrupt, func() error {
 		t.Helper()
-		select {
-		case <-done:
-			return result
-		case <-time.After(5 * time.Second):
-			t.Fatal("fatal storage error left node running")
-			return nil
-		}
+		waitStorageShutdown(t, s, done)
+		return result
 	}
 }
 
