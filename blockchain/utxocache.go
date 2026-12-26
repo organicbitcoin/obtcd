@@ -715,6 +715,9 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	// another height. Check the starting block before skipping over it.
 	// Pruning flushes before removing a checkpoint block.
 	err = s.db.View(func(tx database.Tx) error {
+		if err := checkBestMappings(tx, lastFlushNode.hash, lastFlushNode.height); err != nil {
+			return err
+		}
 		return checkUtxoTip(tx, lastFlushNode, interrupt)
 	})
 	if err != nil {

@@ -71,3 +71,41 @@ func TestDetachRecoveryRecords(t *testing.T) {
 		})
 	}
 }
+
+// A small cache can flush each replayed block. Never advance past a gap
+// in the active-chain index, even when the checkpoint and tip still exist.
+func TestReplayRecoveryRecords(t *testing.T) {
+	for _, step := range []string{"checkpoint", "first replay", "after flush"} {
+		t.Run(step, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			_, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			blocks := branchBlocks(t, chain, child, 2, 1)
+			tip := chain.bestChain.Tip()
+			broken, expected := parent, parent
+			switch step {
+			case "first replay":
+				broken = child
+			case "after flush":
+				broken, expected = blocks[0], child
+			}
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().Bucket(hashIndexBucketName).Delete(broken.Hash()[:])
+			}))
+			chain.utxoCache = newUtxoCache(db, 1)
+			err = chain.InitConsistentState(tip, nil)
+			require.True(t, database.IsCorruption(err), "%v", err)
+			require.ErrorContains(t, err, broken.Hash().String())
+			require.NoError(t, assertConsistencyState(chain, expected.Hash()))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutBlockIndex(tx, broken.Hash(), broken.Height())
+			}))
+
+			chain = restart()
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			require.NoError(t, assertConsistencyState(chain, &tip.hash))
+			require.NoError(t, chain.InvalidateBlock(blocks[0].Hash()))
+			checkSpendRecords(t, restart(), parent, child, true)
+		})
+	}
+}
