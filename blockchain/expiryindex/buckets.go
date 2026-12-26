@@ -166,6 +166,11 @@ func dbGetIndexVersion(dbTx database.Tx) (uint16, error) {
 	return version, nil
 }
 
+var errMissingIndexVersion = database.Error{
+	ErrorCode:   database.ErrCorruption,
+	Description: "missing or zero expiry index version, preserve the database and verify the indexed history",
+}
+
 // A downgrade cannot assume the layout or reset rules of a future
 // schema. Leave it intact for a compatible node to reopen.
 func checkedIndexVersion(tx database.Tx) (uint16, error) {

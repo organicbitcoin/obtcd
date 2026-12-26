@@ -239,10 +239,20 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 		return fmt.Errorf("failed to read index version: %w", err)
 	}
 	if version == 0 {
+		// Only a genuinely new index can acquire a version here. The
+		// manager may have lost its tip while the index still has rows.
+		if dbTx.Metadata().Bucket(bktExpiryMeta).Cursor().First() ||
+			checkEmptyMappings(dbTx) != nil {
+			if idx.reindexOnInit {
+				// Defer to Init so it can verify the source before reset.
+				return nil
+			}
+			return errMissingIndexVersion
+		}
 		if err := dbPutIndexVersion(dbTx, CurrentIndexVersion); err != nil {
 			return fmt.Errorf("failed to store index version: %w", err)
 		}
-	} else if version != CurrentIndexVersion {
+	} else if version != CurrentIndexVersion || idx.reindexOnInit {
 		return nil
 	}
 	_, statsInitialized, err := dbGetIndexStats(dbTx)
@@ -304,6 +314,9 @@ func (idx *ExpiryIndex) Init() error {
 		if err != nil {
 			return fmt.Errorf("failed to get index version: %w", err)
 		}
+		if version == 0 {
+			return errMissingIndexVersion
+		}
 		storedVersion = version
 
 		// Get the current tip height
@@ -327,7 +340,7 @@ func (idx *ExpiryIndex) Init() error {
 		return err
 	}
 
-	if storedVersion != 0 && storedVersion != CurrentIndexVersion {
+	if storedVersion != CurrentIndexVersion {
 		// An incompatible schema cannot be audited safely. Do not discard
 		// a potentially committed root without an operator decision.
 		if idx.params.Net == wire.ObtcMainNet && indexTipHeight >= 0 &&

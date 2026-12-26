@@ -193,3 +193,80 @@ func TestExpiryIndexTipPair(t *testing.T) {
 		})
 	}
 }
+
+// A missing manager tip can cause Create to run on an existing index.
+// Neither this path nor ordinary Init may label unknown data as current.
+func TestExpiryMissingSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(database.Tx) error
+	}{
+		{"missing", func(tx database.Tx) error {
+			return tx.Metadata().Bucket(bktExpiryMeta).Delete(keyIndexVersion)
+		}},
+		{"zero", func(tx database.Tx) error { return dbPutIndexVersion(tx, 0) }},
+		{"only mappings", func(tx database.Tx) error {
+			if err := tx.Metadata().DeleteBucket(bktExpiryMeta); err != nil {
+				return err
+			}
+			_, err := tx.Metadata().CreateBucket(bktExpiryMeta)
+			return err
+		}},
+	} {
+		for _, create := range []bool{false, true} {
+			mode := "init"
+			if create {
+				mode = "create"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				db, idx := publishedStatsFixture(t)
+				require.NoError(t, db.Update(tc.change))
+				before := readExpiryRecords(t, db)
+				source := oneRowSnapshot(t)
+				reopened, err := NewExpiryIndex(db, idx.params)
+				require.NoError(t, err)
+				reopened.SetChainAccessor(source)
+				if create {
+					err = db.Update(reopened.Create)
+				} else {
+					err = reopened.Init()
+				}
+				var dbErr database.Error
+				require.ErrorAs(t, err, &dbErr)
+				require.Equal(t, database.ErrCorruption, dbErr.ErrorCode)
+				require.False(t, reopened.initialized)
+				require.Zero(t, source.forEachCalls)
+				require.Equal(t, before, readExpiryRecords(t, db))
+
+				reopened.RequestReindex()
+				if create {
+					require.NoError(t, db.Update(reopened.Create))
+					require.Equal(t, before, readExpiryRecords(t, db))
+				}
+				require.NoError(t, reopened.Init())
+				require.NoError(t, reopened.CheckReapParent(*source.blocks[5].Hash(), 5))
+				stats, err := reopened.AuditStats()
+				require.NoError(t, err)
+				require.Equal(t, 1, stats.TotalUTXOs)
+			})
+		}
+	}
+}
+
+// A shutdown between the manager's creation transaction and Init must
+// leave an empty, versioned schema on a brand new node, even with reindex.
+func TestExpiryCreateBeforeReindexShutdown(t *testing.T) {
+	db, cleanup, err := createCoreTestDB()
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
+	require.NoError(t, err)
+	idx.RequestReindex()
+	require.NoError(t, db.Update(idx.Create))
+	reopened, err := NewExpiryIndex(db, idx.params)
+	require.NoError(t, err)
+	source := oneRowSnapshot(t)
+	reopened.SetChainAccessor(source)
+	require.NoError(t, reopened.Init())
+	require.NoError(t, reopened.CheckReapParent(*source.blocks[5].Hash(), 5))
+}
