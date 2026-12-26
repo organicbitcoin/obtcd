@@ -230,7 +230,9 @@ class RunnerTests(unittest.TestCase):
                     "./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint "
                     "./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
                     "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
-                    "./integration/rpctest ./internal/...")
+                    "./integration ./integration/rpctest ./internal/... "
+                    "./addrmgr ./connmgr ./peer ./txscript ./cmd/devnetsim "
+                    "./scripts/validationfile ./scripts/validationrpc")
         self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
         self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
         self.assertIn("python -u scripts/ci_go_test.py --check-packages", calls)

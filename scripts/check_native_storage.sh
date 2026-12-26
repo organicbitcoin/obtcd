@@ -13,7 +13,9 @@ if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
         ./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint
         ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
         ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
-        ./integration/rpctest ./internal/...
+        ./integration ./integration/rpctest ./internal/...
+        ./addrmgr ./connmgr ./peer ./txscript ./cmd/devnetsim
+        ./scripts/validationfile ./scripts/validationrpc
     )
     command=(go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}")
     inventory=(--check-packages "${packages[@]}")

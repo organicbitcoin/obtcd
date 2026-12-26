@@ -156,8 +156,10 @@ and macOS without coverage or race instrumentation. Each host checks the
 results against its own Go test list. Windows runs the native node suites,
 including `./database/...`, `./mempool`, `./netsync`, `./blockchain/...`,
 `./mining/...`, `./chaincfg`, `./wire`, `./btcjson` and `./rpcclient`.
-All three hosts exercise RPC harness startup and shutdown, internal
-helpers, `btcctl`, `addblock`, `findcheckpoint` and the UTXO export,
+All three hosts exercise peer and connection lifecycles, transaction
+scripts, local chain integration, RPC harness startup and shutdown,
+validation file and RPC helpers, `devnetsim`, `btcctl`, `addblock`,
+`findcheckpoint` and the UTXO export,
 parameter scan, fork rehearsal and shadow index commands. Unix-specific
 operator fixtures run on Linux and macOS.
 
