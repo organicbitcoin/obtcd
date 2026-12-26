@@ -145,8 +145,10 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 	}
 	var pageHeight int64
 	rows := make([]btcjson.ExpiringUTXOResult, len(page.Outputs))
+	seen := make(map[wire.OutPoint]struct{}, len(page.Outputs))
 	for i, row := range page.Outputs {
-		if _, err := decodeChainHash(row.TxID); err != nil {
+		hash, err := decodeChainHash(row.TxID)
+		if err != nil {
 			return nil, fmt.Errorf("expiry output %d transaction: %w", i, err)
 		}
 		if row.Vout == nil || row.Created == nil || row.Expiry == nil ||
@@ -161,6 +163,13 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 		if !last.before(current) {
 			return nil, fmt.Errorf("out-of-order expiry output %d", i)
 		}
+		// A single UTXO has one expiry height. Sorting alone cannot
+		// detect a second mapping at a later height.
+		outpoint := wire.OutPoint{Hash: *hash, Index: *row.Vout}
+		if _, ok := seen[outpoint]; ok {
+			return nil, fmt.Errorf("duplicate expiry outpoint at output %d", i)
+		}
+		seen[outpoint] = struct{}{}
 		last = current
 		// All rows on one page come from the same index read. Check the
 		// offset before subtracting it, including already expired outputs.

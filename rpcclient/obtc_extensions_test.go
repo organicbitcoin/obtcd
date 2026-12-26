@@ -281,6 +281,8 @@ func TestExpiringRowOrder(t *testing.T) {
 		valid      bool
 	}{
 		{"duplicate", strings.ToUpper(id), 9, 4, 1, false},
+		{"same output at two heights", strings.ToUpper(id), 9, 5, 1, false},
+		{"different output at two heights", id, 10, 5, 1, true},
 		{"earlier output", id, 8, 4, 1, false},
 		{"earlier transaction", lower, math.MaxUint32, 4, 1, false},
 		{"earlier height", higher, 0, 3, 1, false},
