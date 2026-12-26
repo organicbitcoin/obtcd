@@ -512,18 +512,6 @@ func testMemWalletLockedOutputs(r *Harness, t *testing.T) {
 	}
 }
 
-var harnessTestCases = []HarnessTestCase{
-	testSendOutputs,
-	testConnectNode,
-	testActiveHarnesses,
-	testJoinBlocks,
-	testJoinMempools, // Depends on results of testJoinBlocks
-	testGenerateAndSubmitBlock,
-	testGenerateAndSubmitBlockWithCustomCoinbaseOutputs,
-	testMemWalletReorg,
-	testMemWalletLockedOutputs,
-}
-
 // A go test -race invocation alone does not instrument the node built
 // separately by the harness. Check the actual binary used by this test.
 func requireNodeRaceBuild(t *testing.T, n *node) {
@@ -576,7 +564,22 @@ func TestHarness(t *testing.T) {
 			nodeInfo.Blocks, expectedChainHeight)
 	}
 
-	for _, testCase := range harnessTestCases {
-		testCase(mainHarness, t)
+	// Keep the node alive for the suite and expose every scenario to
+	// go test -run and the CI reporter. Each case owns its extra nodes.
+	for _, tc := range []struct {
+		name string
+		run  HarnessTestCase
+	}{
+		{"send_outputs", testSendOutputs},
+		{"connect_node", testConnectNode},
+		{"active_harnesses", testActiveHarnesses},
+		{"join_blocks", testJoinBlocks},
+		{"join_mempools", testJoinMempools},
+		{"submit_block", testGenerateAndSubmitBlock},
+		{"custom_coinbase", testGenerateAndSubmitBlockWithCustomCoinbaseOutputs},
+		{"wallet_reorg", testMemWalletReorg},
+		{"wallet_locks", testMemWalletLockedOutputs},
+	} {
+		t.Run(tc.name, func(t *testing.T) { tc.run(mainHarness, t) })
 	}
 }
