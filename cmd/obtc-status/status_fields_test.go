@@ -147,7 +147,7 @@ func TestInconsistentOptionalPreviews(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := statusFixture(labTipID)
 			plan := btcjson.GetReapPlanResult{Height: 145, Enabled: true, Active: true, Picked: 1, TaxTotal: 50, RefundTotal: 50, EstWeight: 500}
-			commitment := btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: labTipID, EnableAtHeight: 100, Active: true}
+			commitment := btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: 144, TipHash: labTipID, EnableAtHeight: 100, Active: true, ActiveAtNextHeight: true}
 			switch name {
 			case "inactive candidates":
 				plan.Active = false

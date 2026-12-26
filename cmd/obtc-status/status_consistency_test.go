@@ -25,7 +25,7 @@ func statusFixture(hash string) *fakeRPCCaller {
 			"getpeerinfo":         []btcjson.GetPeerInfoResult{},
 			"getmempoolinfo":      btcjson.GetMempoolInfoResult{Size: 1},
 			"getexpiryindexstats": btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 123, TotalExpiryKeys: 24},
-			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: hash},
+			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: 144, TipHash: hash},
 			"getreapplan":         btcjson.GetReapPlanResult{Enabled: true, Height: 145},
 		}, errs: make(map[string]error),
 	}
@@ -151,9 +151,9 @@ func TestStatusSnapshotSections(t *testing.T) {
 			case "index behind":
 				f.results["getexpiryindexstats"] = btcjson.ExpiryIndexStatsResult{TipHeight: 143}
 			case "wrong commitment hash":
-				f.results["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 144, TipHash: strings.Repeat("d", 64)}
+				f.results["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: 144, TipHash: strings.Repeat("d", 64)}
 			case "wrong commitment height":
-				f.results["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, TipHeight: 145, TipHash: hash}
+				f.results["getexpirycommitment"] = btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: 145, TipHash: hash}
 			case "stale plan":
 				f.results["getreapplan"] = btcjson.GetReapPlanResult{Enabled: true, Height: 144}
 			case "wrong header":
@@ -275,6 +275,60 @@ func TestStatusIndexBlock(t *testing.T) {
 			} else {
 				require.Empty(t, got.Warnings)
 			}
+		})
+	}
+}
+
+func TestCommitmentStatusAtGenesis(t *testing.T) {
+	for _, test := range []string{
+		"complete", "omitted height", "null height", "omitted activation", "null activation",
+		"omitted root", "short root", "nonhex root", "active too soon", "missing next activation",
+	} {
+		t.Run(test, func(t *testing.T) {
+			f := statusFixture(labTipID)
+			f.results["getexpiryindexstats"] = btcjson.ExpiryIndexStatsResult{}
+			f.results["getreapplan"] = btcjson.GetReapPlanResult{Enabled: true, Height: 1}
+			commitment := map[string]any{
+				"enabled": true, "tip_height": 0, "tip_hash": labTipID,
+				"root": strings.Repeat("AB", 32), "enable_at_height": 1,
+				"active": false, "active_at_next_height": true,
+			}
+			switch test {
+			case "omitted height":
+				delete(commitment, "tip_height")
+			case "null height":
+				commitment["tip_height"] = nil
+			case "omitted activation":
+				delete(commitment, "enable_at_height")
+			case "null activation":
+				commitment["enable_at_height"] = nil
+			case "omitted root":
+				delete(commitment, "root")
+			case "short root":
+				commitment["root"] = "ab"
+			case "nonhex root":
+				commitment["root"] = strings.Repeat("Q", 64)
+			case "active too soon":
+				commitment["active"] = true
+			case "missing next activation":
+				commitment["active_at_next_height"] = false
+			}
+			f.results["getexpirycommitment"] = commitment
+			got := &statusSnapshot{Chain: chainStatus{BestBlockHash: labTipID}}
+			(&statusCollector{rpc: f}).fillOptionalSections(context.Background(), got)
+			require.True(t, got.ExpiryIndex.Available)
+			require.True(t, got.ReapPlan.Available)
+			if test == "complete" {
+				require.Empty(t, got.Warnings)
+				require.True(t, got.ExpiryCommitment.Available)
+				require.True(t, got.ExpiryCommitment.ActiveAtNextHeight)
+				require.Equal(t, strings.Repeat("ab", 32), got.ExpiryCommitment.Root)
+				return
+			}
+			require.Len(t, got.Warnings, 1)
+			require.False(t, got.ExpiryCommitment.Available)
+			require.NotEmpty(t, got.ExpiryCommitment.Error)
+			require.Empty(t, got.ExpiryCommitment.Root)
 		})
 	}
 }

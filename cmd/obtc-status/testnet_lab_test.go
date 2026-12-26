@@ -299,7 +299,7 @@ func TestTestnetLabDetailRoutes(t *testing.T) {
 		case "getexpirycommitment":
 			result = map[string]interface{}{
 				"enabled":               true,
-				"root":                  "abc123",
+				"root":                  strings.Repeat("ab", 32),
 				"tip_height":            144,
 				"tip_hash":              "0000000000000000000000000000000000000000000000000000000000000144",
 				"enable_at_height":      100,
@@ -482,7 +482,7 @@ func labTestRPCResult(t *testing.T, method string) interface{} {
 	case "getexpirycommitment":
 		return map[string]interface{}{
 			"enabled":               true,
-			"root":                  "abc123",
+			"root":                  strings.Repeat("ab", 32),
 			"tip_height":            120,
 			"tip_hash":              "0000000000000000000000000000000000000000000000000000000000000120",
 			"enable_at_height":      100,

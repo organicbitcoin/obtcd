@@ -425,11 +425,14 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 		return err
 	}
 	var flags struct {
-		Disabled *bool   `json:"disabled"`
-		TipHash  *string `json:"tip_hash"`
-		Enabled  *bool   `json:"enabled"`
-		Active   *bool   `json:"active"`
-		Next     *bool   `json:"active_at_next_height"`
+		Disabled   *bool   `json:"disabled"`
+		TipHash    *string `json:"tip_hash"`
+		TipHeight  *int32  `json:"tip_height"`
+		Activation *int32  `json:"enable_at_height"`
+		Root       string  `json:"root"`
+		Enabled    *bool   `json:"enabled"`
+		Active     *bool   `json:"active"`
+		Next       *bool   `json:"active_at_next_height"`
 	}
 	if err := json.Unmarshal(raw, &flags); err != nil {
 		return err
@@ -449,8 +452,16 @@ func (c *statusCollector) readFeature(ctx context.Context, method string, result
 		return fmt.Errorf("%s: missing enabled flag", method)
 	case *flags.Enabled && flags.Active == nil:
 		return fmt.Errorf("%s: missing active flag", method)
-	case *flags.Enabled && method == "getexpirycommitment" && flags.Next == nil:
-		return fmt.Errorf("%s: missing active_at_next_height flag", method)
+	case *flags.Enabled && method == "getexpirycommitment":
+		if flags.Next == nil {
+			return fmt.Errorf("%s: missing active_at_next_height flag", method)
+		}
+		if flags.TipHeight == nil || flags.Activation == nil {
+			return fmt.Errorf("%s: missing tip or activation height", method)
+		}
+		if _, err := checkedBlockHash(flags.Root); err != nil {
+			return fmt.Errorf("%s: invalid commitment root", method)
+		}
 	}
 	return json.Unmarshal(raw, result)
 }
@@ -484,7 +495,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	if err := c.readFeature(ctx, "getexpirycommitment", &commitment); err != nil {
 		snapshot.ExpiryCommitment.Error = err.Error()
 		snapshot.Warnings = append(snapshot.Warnings, "getexpirycommitment failed")
-	} else if commitment.EnableAtHeight < 0 || !commitment.Enabled && (commitment.Active || commitment.ActiveAtNextHeight) {
+	} else if !commitment.ValidActivation() {
 		snapshot.ExpiryCommitment.Error = "inconsistent expiry commitment activation"
 		snapshot.Warnings = append(snapshot.Warnings, snapshot.ExpiryCommitment.Error)
 	} else if commitment.Enabled && (commitment.TipHeight != snapshot.Chain.Blocks || !strings.EqualFold(commitment.TipHash, snapshot.Chain.BestBlockHash)) {
@@ -493,7 +504,7 @@ func (c *statusCollector) fillOptionalSections(ctx context.Context, snapshot *st
 	} else {
 		snapshot.ExpiryCommitment.Available = true
 		snapshot.ExpiryCommitment.Enabled = commitment.Enabled
-		snapshot.ExpiryCommitment.Root = commitment.Root
+		snapshot.ExpiryCommitment.Root = strings.ToLower(commitment.Root)
 		snapshot.ExpiryCommitment.TipHeight = commitment.TipHeight
 		snapshot.ExpiryCommitment.TipHash = strings.ToLower(commitment.TipHash)
 		snapshot.ExpiryCommitment.EnableAtHeight = commitment.EnableAtHeight
