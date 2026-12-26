@@ -366,3 +366,45 @@ func TestNodeMainUpgradeRetry(t *testing.T) {
 	checkLegacyFile(t, dst, "original")
 	require.DirExists(t, blockDbPath(cfg.DbType))
 }
+
+func TestNodeMainDropPreflight(t *testing.T) {
+	for _, target := range []string{"address", "transaction", "filter"} {
+		t.Run(target, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			startup := append(args, "--txindex", "--addrindex", "--expiryindex")
+			want := runMaintenanceNode(t, startup)
+			command := append(args, "--droptxindex", "--dropcfindex")
+			changeMarker := func(repair bool) {
+				t.Helper()
+				db, err := database.Open(cfg.DbType, blockDbPath(cfg.DbType), blockDbNetwork())
+				require.NoError(t, err)
+				defer func() { require.NoError(t, db.Close()) }()
+				keys := map[string][]byte{
+					"address":     indexers.NewAddrIndex(db, activeNetParams.Params).Key(),
+					"transaction": indexers.NewTxIndex(db).Key(),
+					"filter":      indexers.NewCfIndex(db, activeNetParams.Params).Key(),
+				}
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					require.Equal(t, indexers.IndexState{TxIndex: true, AddrIndex: true, CfIndex: true},
+						indexers.InitializedIndexes(tx))
+					tips := tx.Metadata().Bucket([]byte("idxtips"))
+					marker := append([]byte{'d'}, keys[target]...)
+					if repair {
+						require.Equal(t, []byte("incomplete"), tips.Get(marker))
+						return tips.Delete(marker)
+					}
+					return tips.Put(marker, []byte("incomplete"))
+				}))
+			}
+			changeMarker(false)
+			os.Args = command
+			var damaged database.Error
+			require.ErrorAs(t, btcdMain(nil), &damaged)
+			require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+			require.Nil(t, logRotator)
+			changeMarker(true)
+			require.NoError(t, btcdMain(nil))
+			require.Equal(t, want, runMaintenanceNode(t, startup))
+		})
+	}
+}

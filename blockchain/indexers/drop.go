@@ -190,3 +190,48 @@ func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{
 	log.Infof("Dropped %s", name)
 	return nil
 }
+
+// DropIndexes checks the requested maintenance operations together before
+// deleting any rows. Transaction index removal always includes the dependent
+// address index. Each drop still commits in resumable batches.
+func DropIndexes(db database.DB, request IndexState, interrupt <-chan struct{}) error {
+	if request == (IndexState{}) {
+		return nil
+	}
+	if interruptRequested(interrupt) {
+		return errInterruptRequested
+	}
+
+	drops := []struct {
+		selected bool
+		key      []byte
+		name     string
+	}{
+		{request.AddrIndex || request.TxIndex, addrIndexKey, addrIndexName},
+		{request.TxIndex, txIndexKey, txIndexName},
+		{request.CfIndex, cfIndexParentBucketKey, cfIndexName},
+	}
+	err := db.View(func(tx database.Tx) error {
+		tips := tx.Metadata().Bucket(indexTipsBucketName)
+		for _, drop := range drops {
+			if drop.selected {
+				if _, err := pendingDrop(tips, drop.key, drop.name); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, drop := range drops {
+		if !drop.selected {
+			continue
+		}
+		if err := dropIndex(db, drop.key, drop.name, interrupt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
