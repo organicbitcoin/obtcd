@@ -250,10 +250,22 @@ type statusChainInfo struct {
 	InitialBlockDownload bool    `json:"initialblockdownload"`
 }
 
+// A deadline can expire while a complete reply is being decoded. Stop
+// between calls and do not publish a snapshot after the final deadline.
+func callStatusRPC(ctx context.Context, caller rpcCaller, method string, params []any, result any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := caller.Call(ctx, method, params, result); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 // Both omitted and null heights leave the invalid initial value in place.
 func readChainInfo(ctx context.Context, caller rpcCaller, network string) (*statusChainInfo, error) {
 	info := statusChainInfo{Blocks: -1, Headers: -1}
-	if err := caller.Call(ctx, "getblockchaininfo", nil, &info); err != nil {
+	if err := callStatusRPC(ctx, caller, "getblockchaininfo", nil, &info); err != nil {
 		return nil, err
 	}
 	if info.Chain == "" || network != "" && info.Chain != network {
@@ -313,23 +325,23 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 			Status string `json:"status"`
 		}
 	)
-	if err := c.rpc.Call(ctx, "getpeerinfo", nil, &peerInfo); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, "getpeerinfo", nil, &peerInfo); err != nil {
 		return nil, err
 	}
-	if err := c.rpc.Call(ctx, "getmempoolinfo", nil, &mempoolInfo); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, "getmempoolinfo", nil, &mempoolInfo); err != nil {
 		return nil, err
 	}
 	if mempoolInfo.Size < 0 || mempoolInfo.Bytes < 0 {
 		return nil, fmt.Errorf("missing or negative mempool counters")
 	}
-	if err := c.rpc.Call(ctx, "getchaintips", nil, &chainTips); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, "getchaintips", nil, &chainTips); err != nil {
 		return nil, err
 	}
 
 	var header btcjson.GetBlockHeaderVerboseResult
 	tipTimeUnix := chainInfo.MedianTime
 	var warnings []string
-	err := c.rpc.Call(ctx, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)
+	err := callStatusRPC(ctx, c.rpc, "getblockheader", []any{chainInfo.BestBlockHash, true}, &header)
 	if err == nil && header.Time > 0 && strings.EqualFold(header.Hash, chainInfo.BestBlockHash) && header.Height == chainInfo.Blocks {
 		tipTimeUnix = header.Time
 	} else {
@@ -421,7 +433,7 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 // features explicitly supplied these values before displaying them.
 func (c *statusCollector) readFeature(ctx context.Context, method string, result any) error {
 	var raw json.RawMessage
-	if err := c.rpc.Call(ctx, method, nil, &raw); err != nil {
+	if err := callStatusRPC(ctx, c.rpc, method, nil, &raw); err != nil {
 		return err
 	}
 	var fields map[string]json.RawMessage

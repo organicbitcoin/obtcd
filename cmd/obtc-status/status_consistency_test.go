@@ -439,3 +439,52 @@ func TestStatusEmptyPageIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, labTipID, got.TipHash)
 }
+
+// A reply may be completely decoded as a request deadline expires.
+// Cancel after a successful RPC call so the transport itself cannot hide
+// work the collector performs after cancellation.
+type cancelStatusReply struct {
+	rpcCaller
+	at     int
+	cancel context.CancelFunc
+	calls  []string
+}
+
+func (c *cancelStatusReply) Call(ctx context.Context, method string, params []any, result any) error {
+	c.calls = append(c.calls, method)
+	err := c.rpcCaller.Call(ctx, method, params, result)
+	if len(c.calls) == c.at {
+		c.cancel()
+	}
+	return err
+}
+
+func TestStatusSnapshotCancellation(t *testing.T) {
+	steps := []string{"getblockchaininfo", "getpeerinfo", "getmempoolinfo", "getchaintips",
+		"getblockheader", "getexpiryindexstats", "getexpirycommitment", "getreapplan", "getblockchaininfo"}
+	for at := 0; at <= len(steps); at++ {
+		name := "before start"
+		if at > 0 {
+			name = steps[at-1]
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if at == 0 {
+				cancel()
+			}
+			rpc := &cancelStatusReply{rpcCaller: statusFixture(labTipID), at: at, cancel: cancel}
+			c := statusCollector{rpc: rpc}
+			got, err := c.Snapshot(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, got)
+			require.Len(t, rpc.calls, at)
+			for i, method := range rpc.calls {
+				require.Equal(t, steps[i], method)
+			}
+			next, err := c.Snapshot(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, labTipID, next.Chain.BestBlockHash)
+		})
+	}
+}
