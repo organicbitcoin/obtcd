@@ -294,6 +294,17 @@ func (s *utxoCache) totalMemoryUsage() uint64 {
 //
 // The returned entries are NOT safe for concurrent access.
 func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error) {
+	return s.fetchEntriesInterruptible(outpoints, nil)
+}
+
+// fetchEntriesInterruptible lets startup abandon a batch of disk reads
+// without publishing a partial set of positive or negative cache entries.
+func (s *utxoCache) fetchEntriesInterruptible(outpoints []wire.OutPoint,
+	interrupt <-chan struct{}) ([]*UtxoEntry, error) {
+
+	if interrupt != nil && interruptRequested(interrupt) {
+		return nil, ErrInterruptRequested
+	}
 	entries := make([]*UtxoEntry, len(outpoints))
 	var (
 		missingOps    []wire.OutPoint
@@ -319,6 +330,9 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	// Return early and don't attempt access the database if we don't have any
 	// missing outpoints.
 	if len(missingOps) == 0 {
+		if interrupt != nil && interruptRequested(interrupt) {
+			return nil, ErrInterruptRequested
+		}
 		return entries, nil
 	}
 
@@ -331,6 +345,9 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 		}
 
 		for i := range missingOps {
+			if interrupt != nil && interruptRequested(interrupt) {
+				return ErrInterruptRequested
+			}
 			entry, err := dbFetchUtxoEntry(dbTx, utxoBucket, missingOps[i])
 			if err != nil {
 				return err
@@ -343,6 +360,10 @@ func (s *utxoCache) fetchEntries(outpoints []wire.OutPoint) ([]*UtxoEntry, error
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	if interrupt != nil && interruptRequested(interrupt) {
+		return nil, ErrInterruptRequested
 	}
 
 	// Add each of the entries to the UTXO cache and update their memory
