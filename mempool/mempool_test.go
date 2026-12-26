@@ -1812,6 +1812,7 @@ func TestRBF(t *testing.T) {
 			// expected list of transactions.
 			ctx := &testContext{t, harness}
 			replacementTx, replacedTxs := testCase.setup(ctx)
+			checkPoolSize(t, harness.txPool)
 
 			// Attempt to process the replacement transaction. If
 			// it's not a valid one, we should see the error
@@ -1845,6 +1846,7 @@ func TestRBF(t *testing.T) {
 				testPoolMembership(ctx, tx, false, !valid)
 			}
 			testPoolMembership(ctx, replacementTx, false, valid)
+			checkPoolSize(t, harness.txPool)
 		})
 		if !success {
 			break

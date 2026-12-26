@@ -74,3 +74,63 @@ func BenchmarkPoolSize(b *testing.B) {
 		}
 	}
 }
+
+// Compare the counters with a full walk while the caller owns the test pool.
+func checkPoolSize(t *testing.T, pool *TxPool) {
+	t.Helper()
+	descs := pool.TxDescs()
+	var total int64
+	for _, d := range descs {
+		total += int64(d.Tx.MsgTx().SerializeSize())
+	}
+	n, size := pool.CountAndSize()
+	require.Equal(t, len(descs), n)
+	require.Equal(t, total, size)
+}
+
+func TestPoolSizeWitnessRemoval(t *testing.T) {
+	pool := New(&Config{})
+	tx := poolSizeTx(1)
+	pool.addTransaction(blockchain.NewUtxoViewpoint(), tx, 1, 1000)
+	checkPoolSize(t, pool)
+
+	// A confirmation can identify the transaction by the same ID with
+	// different witness data. Debit the bytes actually stored in the pool.
+	blockTx := tx.MsgTx().Copy()
+	blockTx.TxIn[0].Witness = nil
+	confirmed := btcutil.NewTx(blockTx)
+	require.Equal(t, tx.Hash(), confirmed.Hash())
+	require.Less(t, blockTx.SerializeSize(), tx.MsgTx().SerializeSize())
+	pool.RemoveTransaction(confirmed, false)
+	require.Zero(t, pool.Count())
+	checkPoolSize(t, pool)
+}
+
+func TestPoolSizeConcurrentSnapshot(t *testing.T) {
+	pool := New(&Config{})
+	view := blockchain.NewUtxoViewpoint()
+	tx := poolSizeTx(1)
+	want := int64(tx.MsgTx().SerializeSize())
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for i := 0; i < 2000; i++ {
+			pool.mtx.Lock()
+			pool.addTransaction(view, tx, 1, 1000)
+			pool.mtx.Unlock()
+			pool.RemoveTransaction(tx, false)
+		}
+	}()
+	close(start)
+	for i := 0; i < 4000; i++ {
+		count, size := pool.CountAndSize()
+		if (count != 0 && count != 1) || size != int64(count)*want {
+			t.Errorf("inconsistent pool snapshot: %d transactions, %d bytes", count, size)
+			break
+		}
+	}
+	<-done
+	checkPoolSize(t, pool)
+}
