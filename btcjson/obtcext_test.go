@@ -6,6 +6,7 @@ package btcjson
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -292,6 +293,7 @@ func TestExpiryIndexStatsResult(t *testing.T) {
 		result := ExpiryIndexStatsResult{
 			Disabled:        false,
 			TipHeight:       1000,
+			TipHash:         strings.Repeat("3b", 32),
 			TotalUTXOs:      500,
 			TotalExpiryKeys: 100,
 			NetworkParams: &ExpiryParamsResult{
@@ -313,6 +315,7 @@ func TestExpiryIndexStatsResult(t *testing.T) {
 		require.NoError(err)
 		require.Equal(result.Disabled, unmarshaled.Disabled)
 		require.Equal(result.TipHeight, unmarshaled.TipHeight)
+		require.Equal(result.TipHash, unmarshaled.TipHash)
 		require.Equal(result.TotalUTXOs, unmarshaled.TotalUTXOs)
 		require.Equal(result.TotalExpiryKeys, unmarshaled.TotalExpiryKeys)
 		require.NotNil(unmarshaled.NetworkParams)
@@ -334,6 +337,7 @@ func TestExpiryIndexStatsResult(t *testing.T) {
 		err = json.Unmarshal(data, &unmarshaled)
 		require.NoError(err)
 		require.True(unmarshaled.Disabled)
+		require.NotContains(string(data), "tip_hash")
 	})
 }
 

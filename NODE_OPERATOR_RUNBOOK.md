@@ -177,8 +177,9 @@ were
 }
 ```
 
-`tip_height` describes the indexed block. Counts are live outputs and
-distinct expiry keys. The network fields give the enable and scan start
+`tip_height` describes the indexed block. Compare `tip_hash` (omitted
+from this example) to the best block hash before using the counts. They
+represent live outputs and distinct expiry keys. The network fields give the enable and scan start
 heights, maximum page size and expiry window. An enabled, active plan
 previews the **next** height. Here one input reaches expiry. The tax and
 refund total 5,000,000,000 satoshis. Weight is in weight units.

@@ -4358,7 +4358,7 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
-	stats, err := s.cfg.ExpiryIndex.GetStats()
+	stats, tip, err := s.cfg.ExpiryIndex.GetStatsWithTip()
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
@@ -4374,6 +4374,9 @@ func handleGetExpiryIndexStats(s *rpcServer, cmd interface{}, closeChan <-chan s
 		TipHeight:       stats.TipHeight,
 		TotalUTXOs:      stats.TotalUTXOs,
 		TotalExpiryKeys: stats.TotalExpiryKeys,
+	}
+	if !stats.Disabled && stats.TipHeight >= 0 {
+		result.TipHash = tip.String()
 	}
 	if !result.ValidCounts() {
 		return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,

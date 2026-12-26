@@ -769,6 +769,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetExpiryIndexStatsCmd result help.
 	"expiryindexstatsresult-disabled":          "Whether the expiry index is disabled",
+	"expiryindexstatsresult-tip_hash":          "Block hash at the indexed height, omitted until the index has a published tip",
 	"expiryindexstatsresult-tip_height":        "Current tip height indexed",
 	"expiryindexstatsresult-total_utxos":       "Total number of UTXOs tracked in the index",
 	"expiryindexstatsresult-total_expiry_keys": "Total number of unique expiry heights",

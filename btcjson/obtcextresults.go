@@ -60,6 +60,10 @@ type ExpiryIndexStatsResult struct {
 	// TipHeight is the current tip height indexed
 	TipHeight int32 `json:"tip_height"`
 
+	// TipHash identifies the block behind both counters. Older nodes,
+	// disabled indexes and unpublished snapshots omit it.
+	TipHash string `json:"tip_hash,omitempty"`
+
 	// TotalUTXOs is the total number of UTXOs tracked in the index
 	TotalUTXOs int `json:"total_utxos"`
 
