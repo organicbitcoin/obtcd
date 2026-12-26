@@ -139,6 +139,8 @@ the same package and module.
 The coverage, race and native jobs continue through the remaining
 modules after a test failure and still report the failure. The tagged
 runner does the same for modules with additional integration tests.
+The offline operator job runs every `scripts/phase6/test_*.sh` fixture
+and reports a failed run even when a later fixture passes.
 The normal Go run includes fuzz seeds and examples with expected output.
 Run performance measurements and sustained fuzzing separately.
 

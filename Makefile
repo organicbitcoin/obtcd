@@ -118,8 +118,16 @@ check-expiry-benchmarks:
 
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
-	bash scripts/phase6/test_monitor_mainnet72h_sync.sh
-	bash scripts/phase6/test_run_mainnet72h_observation.sh
+	@status=0; \
+	for suite in scripts/phase6/test_*.sh; do \
+		echo "Running $$suite"; \
+		bash "$$suite" || { \
+			code=$$?; \
+			if [ "$$code" -ge 128 ]; then exit "$$code"; fi; \
+			if [ "$$status" -eq 0 ]; then status=$$code; fi; \
+		}; \
+	done; \
+	exit "$$status"
 
 #? check-doc-links: Check handbook links and section anchors without network access
 check-doc-links:

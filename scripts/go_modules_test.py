@@ -185,6 +185,27 @@ fi
         visits = [str(Path(p).relative_to(self.root)) for p in self.log.read_text().splitlines()]
         return result, visits
 
+    def test_operator_inventory(self):
+        required = {"test_monitor_mainnet72h_sync.sh", "test_run_mainnet72h_observation.sh"}
+        names = {path.name for path in (ROOT / "scripts/phase6").glob("test_*.sh")}
+        self.assertFalse(required - names)
+        names.add("test_extra.sh")
+        folder = self.root / "scripts/phase6"
+        folder.mkdir()
+        for name in names:
+            (folder / name).write_text(
+                'echo "$0" >> "$TEST_ROOT/operators"\n'
+                'if [[ "$0" == "$FAIL_AT" ]]; then exit 23; fi\n'
+            )
+        suites = ["scripts/phase6/" + name for name in sorted(names)]
+        for failure in ("", suites[0], suites[-1]):
+            with self.subTest(failure=failure):
+                log = self.root / "operators"
+                log.write_text("")
+                result, _ = self.invoke(["make", "check-operator-tests"], failure)
+                self.assertEqual(result.returncode == 0, not failure, result.stdout)
+                self.assertCountEqual(log.read_text().splitlines(), suites)
+
     def test_exactly_once(self):
         for command in (["make", "unit"], ["make", "unit-cover"], ["make", "unit-race"],
                         ["make", "tidy-module"], ["bash", "scripts/tidy_modules.sh"]):
