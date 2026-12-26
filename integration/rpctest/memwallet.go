@@ -20,6 +20,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -542,30 +543,40 @@ func (m *memWallet) fundTx(tx *wire.MsgTx, amt btcutil.Amount,
 		// observing the specified fee rate. If we don't have enough
 		// coins from he current amount selected to pay the fee, then
 		// continue to grab more coins.
-		reqFee := btcutil.Amount(txSize * int(feeRate))
+		reqFee := btcutil.Amount(txSize) * feeRate
 		if amtSelected-reqFee < amt {
 			continue
 		}
 
-		// If we have any change left over and we should create a change
-		// output, then add an additional output to the transaction
-		// reserved for it.
-		changeVal := amtSelected - amt - reqFee
-		if changeVal > 0 && change {
-			addr, err := m.newAddress()
-			if err != nil {
-				return err
-			}
-			pkScript, err := txscript.PayToAddrScript(addr)
-			if err != nil {
-				return err
-			}
-			changeOutput := &wire.TxOut{
-				Value:    int64(changeVal),
-				PkScript: pkScript,
-			}
-			tx.AddTxOut(changeOutput)
+		if !change || amtSelected == amt+reqFee {
+			return nil
 		}
+
+		// All harness addresses are P2PKH. Size the change output and
+		// the output count before allocating another wallet address.
+		template, err := txscript.PayToAddrScript(m.coinbaseAddr)
+		if err != nil {
+			return err
+		}
+		changeOutput := wire.NewTxOut(0, template)
+		n := uint64(len(tx.TxOut))
+		extra := changeOutput.SerializeSize() +
+			wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
+		remainder := amtSelected - amt - reqFee - btcutil.Amount(extra)*feeRate
+		changeOutput.Value = int64(remainder)
+		if remainder <= 0 || mempool.IsDust(changeOutput, mempool.DefaultMinRelayTxFee) {
+			return nil
+		}
+
+		addr, err := m.newAddress()
+		if err != nil {
+			return err
+		}
+		changeOutput.PkScript, err = txscript.PayToAddrScript(addr)
+		if err != nil {
+			return err
+		}
+		tx.AddTxOut(changeOutput)
 
 		return nil
 	}

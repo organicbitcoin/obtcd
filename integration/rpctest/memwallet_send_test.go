@@ -125,3 +125,56 @@ func TestMemWalletPaymentBeforeSetup(t *testing.T) {
 	require.Error(t, err)
 	require.EqualValues(t, 100_000, w.ConfirmedBalance())
 }
+
+// A change output can also increase the size of the output count from
+// one to three bytes. Charge the requested rate for the whole transaction.
+func TestMemWalletChangeFee(t *testing.T) {
+	for _, count := range []int{1, 252, 253} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+			w.currentHeight = 120
+			const input, payment, rate = 1_000_000, 2_000, 10
+			addTestUTXO(t, w, 0, input, 1, 100)
+			w.SetRPCClient(&testWalletRPC{})
+			out := make([]*wire.TxOut, count)
+			for i := range out {
+				out[i] = newTestOutput(t, w.coinbaseAddr, payment)
+			}
+			tx, err := w.CreateTransaction(out, rate, true)
+			require.NoError(t, err)
+			require.Len(t, tx.TxOut, count+1)
+			fee := input - int64(count*payment) - tx.TxOut[count].Value
+			require.GreaterOrEqual(t, fee, int64(rate*tx.SerializeSize()))
+			// Compare with a worst-case input to avoid depending on the
+			// variable length of this particular transaction's script.
+			tx.TxIn[0].SignatureScript = make([]byte, 108)
+			require.EqualValues(t, rate*tx.SerializeSize(), fee)
+		})
+	}
+}
+
+func TestMemWalletSmallRemainder(t *testing.T) {
+	// At 10 sat/B one input and two P2PKH outputs cost at most 2270.
+	const payment = 50_000
+	for _, remaining := range []int64{0, 1, 339, 340, 885, 886} {
+		t.Run(fmt.Sprint(remaining), func(t *testing.T) {
+			w := newTestMemWallet(t, &chaincfg.ObtcRegTestParams)
+			w.currentHeight = 120
+			addTestUTXO(t, w, 0, payment+1930+remaining, 1, 100)
+			rpc := &testWalletRPC{}
+			w.SetRPCClient(rpc)
+			out := []*wire.TxOut{newTestOutput(t, w.coinbaseAddr, payment)}
+			tx, err := w.CreateTransaction(out, 10, true)
+			require.NoError(t, err)
+			if remaining < 886 {
+				require.Len(t, tx.TxOut, 1)
+				require.Empty(t, rpc.filters)
+				require.EqualValues(t, 1, w.hdIndex)
+				return
+			}
+			require.Len(t, tx.TxOut, 2)
+			require.EqualValues(t, 546, tx.TxOut[1].Value)
+			require.Len(t, rpc.filters, 1)
+		})
+	}
+}
