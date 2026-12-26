@@ -50,6 +50,7 @@ func readExpirySyncState(t *testing.T, h *rpctest.Harness, hash *chainhash.Hash,
 	plan, err := h.Client.GetReapPlan()
 	require.NoError(t, err)
 	require.Equal(t, height+1, plan.Height)
+	require.Equal(t, hash.String(), plan.ParentHash)
 	require.Positive(t, plan.Picked)
 	start, end, limit := int32(0), height+int32(stats.NetworkParams.WindowBlocks), stats.TotalUTXOs+1
 	page, err := h.Client.ListExpiring(&start, &end, &limit, nil)
@@ -90,6 +91,8 @@ func TestOBTCExpiryBranchSync(t *testing.T) {
 		require.Equal(t, left.Stats.TotalUTXOs, right.Stats.TotalUTXOs)
 		require.Equal(t, left.Stats.TotalExpiryKeys, right.Stats.TotalExpiryKeys)
 		require.NotEqual(t, left.Stats.TipHash, right.Stats.TipHash)
+		require.Equal(t, left.Plan.Height, right.Plan.Height)
+		require.NotEqual(t, left.Plan.ParentHash, right.Plan.ParentHash)
 	})
 	extension, err := b.Client.Generate(2)
 	require.NoError(t, err)

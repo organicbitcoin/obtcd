@@ -477,3 +477,34 @@ func TestReapSummaryConsistency(t *testing.T) {
 		})
 	}
 }
+
+func TestReapPlanParent(t *testing.T) {
+	id := strings.Repeat("AB", 32)
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		height  int32
+		parent  string
+		valid   bool
+	}{
+		{"older node", true, 1, "", true},
+		{"before activation", true, 1, id, true},
+		{"disabled", false, 1, id, false},
+		{"no parent at genesis", true, 0, id, false},
+		{"zero", true, 1, strings.Repeat("0", 64), false},
+		{"short", true, 1, "ab", false},
+		{"nonhex", true, 1, strings.Repeat("z", 64), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := btcjson.GetReapPlanResult{Enabled: tc.enabled, Height: tc.height, ParentHash: tc.parent}
+			got, err := FutureGetReapPlanResult(snapshotResult(replyJSON(t, plan))).Receive()
+			if !tc.valid {
+				require.Error(t, err)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, strings.ToLower(tc.parent), got.ParentHash)
+		})
+	}
+}

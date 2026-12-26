@@ -273,10 +273,25 @@ type FutureGetReapPlanResult chan *Response
 // Receive waits for the Response promised by the future and returns the REAP
 // dry-run plan.
 func (r FutureGetReapPlanResult) Receive() (*btcjson.GetReapPlanResult, error) {
-	plan, err := receiveJSON[*btcjson.GetReapPlanResult](r, "height", "enabled", "active",
+	type reply struct {
+		btcjson.GetReapPlanResult
+		Parent *string `json:"parent_hash"`
+	}
+	result, err := receiveJSON[reply](r, "height", "enabled", "active",
 		"picked", "tax_total", "refund_total", "est_weight")
 	if err != nil {
 		return nil, err
+	}
+	plan := &result.GetReapPlanResult
+	if result.Parent != nil {
+		parent, err := decodeChainHash(*result.Parent)
+		if err != nil {
+			return nil, fmt.Errorf("invalid REAP parent: %w", err)
+		}
+		if !plan.Enabled || plan.Height <= 0 || *parent == (chainhash.Hash{}) {
+			return nil, errors.New("inconsistent REAP parent")
+		}
+		plan.ParentHash = parent.String()
 	}
 	if err := plan.ValidateSummary(); err != nil {
 		return nil, err
