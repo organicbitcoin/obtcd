@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,4 +53,66 @@ func TestWalletReorgNotifications(t *testing.T) {
 	require.NoError(t, h.Client.ReconsiderBlock(hashes[0]))
 	waitForTip(146)
 	require.Equal(t, after, h.ConfirmedBalance())
+}
+
+// Exercise the harness with a real change filter and actual node notifications.
+// A disconnected payment returns to the pool and keeps its input reserved.
+func TestWalletPaymentRecovery(t *testing.T) {
+	h, err := New(&chaincfg.ObtcRegTestParams, nil, []string{"--expiryindex"}, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.TearDown()) })
+	require.NoError(t, h.SetUp(true, 1))
+	before := h.ConfirmedBalance()
+	require.Positive(t, before)
+
+	addr, err := h.NewAddress()
+	require.NoError(t, err)
+	const rate = 10
+	id, err := h.SendOutputs([]*wire.TxOut{newTestOutput(t, addr, 100_000)}, rate)
+	require.NoError(t, err)
+	require.Zero(t, h.ConfirmedBalance())
+	pending, err := h.Client.GetRawTransaction(id)
+	require.NoError(t, err)
+	tx := pending.MsgTx()
+	require.Len(t, tx.TxIn, 1)
+	require.Len(t, tx.TxOut, 2)
+	paid := btcutil.Amount(tx.TxOut[0].Value + tx.TxOut[1].Value)
+	require.GreaterOrEqual(t, before-paid, btcutil.Amount(rate*tx.SerializeSize()))
+
+	hashes, err := h.Client.Generate(1)
+	require.NoError(t, err)
+	require.Len(t, hashes, 1)
+	check := func(height int32, confirmed bool) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return h.wallet.SyncedHeight() == height
+		}, nodeSyncTimeout, 10*time.Millisecond)
+		require.NoError(t, h.waitForWallet(nodeSyncTimeout))
+		for i := range tx.TxOut {
+			coin, err := h.Client.GetTxOut(id, uint32(i), false)
+			require.NoError(t, err)
+			if confirmed {
+				require.NotNil(t, coin)
+				require.EqualValues(t, 1, coin.Confirmations)
+			} else {
+				require.Nil(t, coin)
+			}
+		}
+		pool, err := h.Client.GetRawMempool()
+		require.NoError(t, err)
+		if confirmed {
+			require.Empty(t, pool)
+			// A second coinbase of the same value just matured.
+			require.Equal(t, before+paid, h.ConfirmedBalance())
+		} else {
+			require.Equal(t, []*chainhash.Hash{id}, pool)
+			require.Zero(t, h.ConfirmedBalance())
+		}
+	}
+	start := int32(h.ActiveNet.CoinbaseMaturity) + 1
+	check(start+1, true)
+	require.NoError(t, h.Client.InvalidateBlock(hashes[0]))
+	check(start, false)
+	require.NoError(t, h.Client.ReconsiderBlock(hashes[0]))
+	check(start+1, true)
 }

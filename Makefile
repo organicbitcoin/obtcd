@@ -159,7 +159,7 @@ RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
 	TestOperatorRunbookRPCExamples/getexpiryindexstats TestOperatorRunbookRPCExamples/getreapplan \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
 	TestOBTCMempoolCounters/empty_address_page \
-	TestHarness TestRPCNodeStop TestWalletReorgNotifications \
+	TestHarness TestRPCNodeStop TestWalletReorgNotifications TestWalletPaymentRecovery \
 	TestWaitForWalletReplacement TestWalletSyncSnapshot/growth \
 	TestWalletSyncSnapshot/empty_extension \
 	TestOBTCListExpiringOrderingAndCursorContract \
