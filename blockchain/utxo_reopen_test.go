@@ -4,6 +4,7 @@
 package blockchain
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -610,23 +611,28 @@ func TestUtxoRecoveryTarget(t *testing.T) {
 	}
 }
 
+// Complete the read callback before reporting a failure or shutdown. This
+// exercises rollback when the caller has already populated local results.
+type recoveryReadDB struct {
+	database.DB
+	views int
+	at    int
+	after func() error
+}
+
+func (db *recoveryReadDB) View(fn func(database.Tx) error) error {
+	db.views++
+	if err := db.DB.View(fn); err != nil {
+		return err
+	}
+	if db.views == db.at {
+		return db.after()
+	}
+	return nil
+}
+
 // A shutdown may arrive after the checkpoint has been read but before
 // replay begins. No in-memory flush state should be published on this path.
-type stopAfterAnchorDB struct {
-	database.DB
-	stop  chan struct{}
-	views int
-}
-
-func (db *stopAfterAnchorDB) View(fn func(database.Tx) error) error {
-	db.views++
-	err := db.DB.View(fn)
-	if db.views == 2 {
-		close(db.stop)
-	}
-	return err
-}
-
 func TestRecoveryAnchorInterrupt(t *testing.T) {
 	chain, p, done := utxoCacheTestChain(t.Name())
 	defer done()
@@ -635,10 +641,14 @@ func TestRecoveryAnchorInterrupt(t *testing.T) {
 	branchBlocks(t, chain, anchor, 2, 2)
 	tip := chain.bestChain.Tip()
 
-	db := &stopAfterAnchorDB{DB: chain.db, stop: make(chan struct{})}
+	stop := make(chan struct{})
+	db := &recoveryReadDB{DB: chain.db, at: 2, after: func() error {
+		close(stop)
+		return nil
+	}}
 	cache := newUtxoCache(db, 1<<20)
 	chain.utxoCache = cache
-	err := chain.InitConsistentState(tip, db.stop)
+	err := chain.InitConsistentState(tip, stop)
 	require.ErrorIs(t, err, ErrInterruptRequested)
 	require.Equal(t, 2, db.views)
 	require.Zero(t, cache.lastFlushHash)
@@ -679,4 +689,40 @@ func TestCheckpointFinalLookupInterrupt(t *testing.T) {
 	require.ErrorIs(t, err, ErrInterruptRequested)
 	require.Zero(t, read)
 	require.NoError(t, checkCheckpointCoins(block, nil, lookup))
+}
+
+func TestUtxoReplayReadRetry(t *testing.T) {
+	for i, stage := range []string{"marker", "anchor", "block and journal", "spent input"} {
+		t.Run(stage, func(t *testing.T) {
+			db, restart, chain, parent, child := recordRollbackChain(t)
+			main, _, err := chain.ProcessBlock(child, BFNone)
+			require.NoError(t, err)
+			require.True(t, main)
+			tip := chain.bestChain.Tip()
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+
+			readErr := errors.New("temporary read failure")
+			reader := &recoveryReadDB{DB: db, at: i + 1, after: func() error { return readErr }}
+			cache := newUtxoCache(reader, 1<<20)
+			chain.utxoCache = cache
+			err = chain.InitConsistentState(tip, nil)
+			require.ErrorIs(t, err, readErr)
+			require.False(t, database.IsCorruption(err))
+			require.Equal(t, reader.at, reader.views)
+			require.Zero(t, cache.totalEntryMemory)
+			require.Zero(t, cache.cachedEntries.length())
+			require.NoError(t, assertConsistencyState(chain, parent.Hash()))
+			require.NoError(t, assertNbEntriesOnDisk(chain, 1))
+
+			// Retry with the same cache, then reopen the real database and
+			// disconnect the replayed block using its persisted journal.
+			require.NoError(t, chain.InitConsistentState(tip, nil))
+			require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+			require.NoError(t, assertConsistencyState(chain, child.Hash()))
+			reopened := restart()
+			checkSpendRecords(t, reopened, parent, child, true)
+			require.NoError(t, reopened.InvalidateBlock(child.Hash()))
+			checkSpendRecords(t, restart(), parent, child, false)
+		})
+	}
 }
