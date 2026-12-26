@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
@@ -24,13 +25,41 @@ func historyManager(db database.DB) *Manager {
 func TestManagerColdRetry(t *testing.T) {
 	_, script := testAddressAndScript(t, &chaincfg.RegressionNetParams, 1)
 	db, chain := indexResumeChainWithScript(t, 3, script)
+	all := IndexState{TxIndex: true, AddrIndex: true, CfIndex: true}
+	checkHistoryRetry(t, db, chain, func(t *testing.T) {
+		require.NoError(t, DropIndexes(db, all, nil))
+	})
+}
+
+// While the history indexes were disabled the chain moved back two
+// blocks. Retrying an interrupted offline rollback must restore the
+// same address, transaction and filter rows at the fork point.
+func TestManagerOfflineStorageRetry(t *testing.T) {
+	_, script := testAddressAndScript(t, &chaincfg.RegressionNetParams, 1)
+	db, chain := indexResumeChainWithScript(t, 3, script)
+	require.NoError(t, historyManager(db).Init(chain, nil))
+	before := optionalIndexRows(t, db)
+	two, err := chain.BlockHashByHeight(2)
+	require.NoError(t, err)
+	require.NoError(t, chain.InvalidateBlock(two))
+	require.EqualValues(t, 1, chain.BestSnapshot().Height)
+	checkHistoryRetry(t, db, chain, func(t *testing.T) {
+		require.NoError(t, chain.ReconsiderBlock(two))
+		require.NoError(t, historyManager(db).Init(chain, nil))
+		require.Equal(t, before, optionalIndexRows(t, db))
+		require.NoError(t, chain.InvalidateBlock(two))
+		require.EqualValues(t, 1, chain.BestSnapshot().Height)
+	})
+}
+
+func checkHistoryRetry(t *testing.T, db database.DB, chain *blockchain.BlockChain, reset func(*testing.T)) {
+	t.Helper()
 	traced := &dropDB{DB: db}
 	require.NoError(t, historyManager(traced).Init(chain, nil))
 	want := optionalIndexRows(t, db)
 	require.NotEmpty(t, want[string(addrIndexKey)])
 	require.Positive(t, traced.views)
 	require.Greater(t, traced.writes, 1)
-	all := IndexState{TxIndex: true, AddrIndex: true, CfIndex: true}
 	for _, op := range []struct {
 		name  string
 		count int
@@ -39,7 +68,7 @@ func TestManagerColdRetry(t *testing.T) {
 	} {
 		for at := 1; at <= op.count; at++ {
 			t.Run(fmt.Sprintf("%s/%d", op.name, at), func(t *testing.T) {
-				require.NoError(t, DropIndexes(db, all, nil))
+				reset(t)
 				failed := &dropDB{DB: db, fault: errors.New("temporary index storage failure")}
 				if op.name == "read" {
 					failed.badView = at
