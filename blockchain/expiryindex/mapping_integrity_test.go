@@ -4,6 +4,7 @@
 package expiryindex
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -203,4 +204,43 @@ func TestSpendPartialExpiryMapping(t *testing.T) {
 		delete(records[string(bktExpiryMeta)], string(keyAccumulatorState))
 	}
 	require.Equal(t, complete, restored)
+}
+
+func TestExpiryInsertPartialMapping(t *testing.T) {
+	// Losing the primary outpoint row must not let a second insert
+	// double-count an output or retain its previous strict candidate.
+	for _, remaining := range [][]byte{bktOutpoint2ReapStrict, bktReapStrictCandidates, bktExpiry2Outpoints} {
+		t.Run(string(remaining), func(t *testing.T) {
+			db, idx, cleanup := newStatsTestIndex(t)
+			defer cleanup()
+			op := statsTestOutPoint("remaining", 1)
+			put := func(tx database.Tx) error { return putTxOutMapping(tx, &op, 150, 99) }
+			require.NoError(t, db.Update(put))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				for _, name := range expiryDataBuckets {
+					if string(name) == string(remaining) {
+						continue
+					}
+					b := tx.Metadata().Bucket(name)
+					c := b.Cursor()
+					if !c.First() {
+						return fmt.Errorf("missing test row in %s", name)
+					}
+					if err := b.Delete(c.Key()); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+			before := readExpiryRecords(t, db)
+			require.ErrorContains(t, db.Update(put), "incomplete mapping")
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, ReindexExpiryIndex(db))
+			require.NoError(t, db.Update(put))
+			require.NoError(t, db.Update(put))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 1, stats.TotalUTXOs)
+		})
+	}
 }

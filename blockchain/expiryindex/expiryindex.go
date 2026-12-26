@@ -712,6 +712,13 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		}
 	}
 
+	// New outputs and replacements must own all four rows. Bulk rebuilds
+	// start with empty buckets and check for duplicate outpoints above.
+	if updateStats && (reapOutpointBucket.Get(encodedOutpoint) != nil ||
+		expiryBucket.Get(compositeKey) != nil || reapBucket.Get(reapKey) != nil) {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("incomplete mapping for expiry output %s", outpoint)}
+	}
 	newExpiryKey := updateStats && !expiryPrefixExists(expiryBucket, expiryKey)
 
 	if err := outpointBucket.Put(encodedOutpoint, encodedExpiryKey); err != nil {
