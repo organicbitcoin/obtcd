@@ -276,3 +276,66 @@ func TestREAPPreviewRetryBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestListExpiringTipRetry(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		changes int
+		cancel  bool
+	}{
+		{"one rollback", 1, false},
+		{"last attempt", maxRPCTipAttempts - 1, false},
+		{"exhausted", maxRPCTipAttempts, false},
+		{"cancelled", 1, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, err := database.Create("ffldb", filepath.Join(t.TempDir(), "expiry.db"), chaincfg.ObtcRegTestParams.Net)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, raw.Close()) })
+			db := &previewTipDB{DB: raw}
+			s := newPreviewOnDB(t, db, 10, 3)
+			chain := s.cfg.Chain
+			quit := make(chan struct{})
+			calls := 0
+			var move func() error
+			move = func() error {
+				calls++
+				require.NoError(t, chain.InvalidateBlock(&chain.BestSnapshot().Hash))
+				if test.cancel {
+					close(quit)
+				} else if calls < test.changes {
+					db.beforeView = move
+				}
+				return nil
+			}
+			db.beforeView = move
+			query := func() (interface{}, error) {
+				return handleListExpiring(s, &btcjson.ListExpiringCmd{}, quit)
+			}
+			result, err := query()
+			require.Equal(t, test.changes, calls)
+			if test.cancel {
+				require.ErrorIs(t, err, ErrClientQuit)
+				require.Nil(t, result)
+				return
+			}
+			if test.changes == maxRPCTipAttempts {
+				require.ErrorContains(t, err, "chain tip changed")
+				require.Nil(t, result)
+				result, err = query()
+			}
+			require.NoError(t, err)
+			page := result.(*btcjson.ListExpiringResult)
+			best := chain.BestSnapshot()
+			require.Equal(t, best.Hash.String(), page.TipHash)
+			require.Equal(t, best.Height, page.StartHeight)
+			require.NotEmpty(t, page.ExpiringUTXOs)
+			for _, row := range page.ExpiringUTXOs {
+				require.Equal(t, int64(row.ExpiryHeight)-int64(best.Height), row.BlocksToExpiry)
+			}
+			stable, err := query()
+			require.NoError(t, err)
+			require.Equal(t, result, stable)
+		})
+	}
+}

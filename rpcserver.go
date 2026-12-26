@@ -4144,8 +4144,28 @@ func handleListExpiring(s *rpcServer, cmd interface{}, closeChan <-chan struct{}
 		}
 	}
 
-	// Get current chain tip
-	best := s.cfg.Chain.BestSnapshot()
+	// The default range and every blocks-to-expiry value depend on the
+	// same snapshot as the scanned amounts. Recompute the entire page
+	// if the chain changes while opening or reading the index.
+	for attempt := 0; attempt < maxRPCTipAttempts; attempt++ {
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		best := s.cfg.Chain.BestSnapshot()
+		page, err := listExpiringAtTip(s, c, best, closeChan)
+		if s.requestInterrupted(closeChan) {
+			return nil, ErrClientQuit
+		}
+		if s.cfg.Chain.IsBestSnapshot(best) {
+			return page, err
+		}
+	}
+	return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
+		"chain tip changed, retry the expiry scan")
+}
+
+func listExpiringAtTip(s *rpcServer, c *btcjson.ListExpiringCmd, best *blockchain.BestState,
+	closeChan <-chan struct{}) (interface{}, error) {
 	currentHeight := best.Height
 
 	// Set default values for parameters
