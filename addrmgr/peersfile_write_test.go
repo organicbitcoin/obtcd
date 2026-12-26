@@ -67,7 +67,7 @@ func TestPeerSnapshotPublication(t *testing.T) {
 }
 
 func TestPeerSnapshotBlocked(t *testing.T) {
-	for _, kind := range []string{"directory", "symlink", "missing target", "not directory"} {
+	for _, kind := range []string{"directory", "symlink", "missing target", "not directory", "nested under file"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			a := New(dir, nil)
@@ -85,8 +85,11 @@ func TestPeerSnapshotBlocked(t *testing.T) {
 					}
 					t.Fatal(err)
 				}
-			case "not directory":
+			case "not directory", "nested under file":
 				require.NoError(t, os.WriteFile(other, nil, 0600))
+				if kind == "nested under file" {
+					other = filepath.Join(other, "data")
+				}
 				a = New(other, nil)
 			}
 			err := a.loadPeers()
@@ -171,4 +174,14 @@ func TestPeerSnapshotConcurrentSave(t *testing.T) {
 	require.Zero(t, b.nNew)
 	require.Equal(t, wire.SFNodeWitness, b.find(addr).Services())
 	require.Equal(t, a.find(addr).attempts, b.find(addr).attempts)
+}
+
+func TestPeerSnapshotNewDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node", "data")
+	a := New(dir, nil)
+	require.NoError(t, a.loadPeers())
+	require.NoDirExists(t, dir)
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	require.NoError(t, a.savePeers())
+	require.NoError(t, a.loadPeers())
 }
