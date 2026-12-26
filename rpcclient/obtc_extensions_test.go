@@ -68,7 +68,16 @@ func TestExpiryIndexStatsReplies(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, &want, got)
 	}
+	for _, keys := range []int{1, 3} {
+		want := btcjson.ExpiryIndexStatsResult{TipHeight: 8, TotalUTXOs: 3, TotalExpiryKeys: keys}
+		got, err := FutureGetExpiryIndexStatsResult(snapshotResult(replyJSON(t, want))).Receive()
+		require.NoError(t, err)
+		require.Equal(t, &want, got)
+	}
 	for _, data := range []string{"null", "{}", `{"disabled":false,"tip_height":null,"total_utxos":1,"total_expiry_keys":1}`,
+		`{"disabled":false,"tip_height":8,"total_utxos":3,"total_expiry_keys":0}`,
+		`{"disabled":false,"tip_height":8,"total_utxos":0,"total_expiry_keys":1}`,
+		`{"disabled":false,"tip_height":8,"total_utxos":3,"total_expiry_keys":4}`,
 		`{"tip_height":0,"total_utxos":0,"total_expiry_keys":0}`,
 		`{"disabled":false,"tip_height":2,"total_expiry_keys":0}`,
 		`{"disabled":false,"tip_height":2,"total_utxos":1}`,

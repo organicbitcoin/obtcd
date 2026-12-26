@@ -151,7 +151,7 @@ func (r FutureGetExpiryIndexStatsResult) Receive() (*btcjson.ExpiryIndexStatsRes
 		return nil, err
 	}
 	// An initialized but empty index may report a tip height of -1.
-	if stats.TipHeight < -1 || stats.TotalUTXOs < 0 || stats.TotalExpiryKeys < 0 {
+	if stats.TipHeight < -1 || !stats.ValidCounts() {
 		return nil, errors.New("invalid expiry index height or counters")
 	}
 	return stats, nil
