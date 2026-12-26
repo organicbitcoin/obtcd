@@ -1419,7 +1419,7 @@ func (idx *ExpiryIndex) ensurePersistedStats() error {
 		// A managed view can report the marker alongside a failed
 		// metadata read. Only a clean marker permits further deletes.
 		if errors.Is(err, errIndexClearing) && errutil.SingleCause(err) && !database.IsStorageError(err) {
-			return clearExpiryIndexBucketsBatched(idx.db, idx.interrupt)
+			return clearExpiryDataBatches(idx.db, idx.interrupt, defaultClearBatchSize, true)
 		}
 		return err
 	}

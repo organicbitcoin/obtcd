@@ -340,3 +340,52 @@ func TestExpiryClearMarkerIntegrity(t *testing.T) {
 		})
 	}
 }
+
+type expiryClearTransition struct {
+	database.DB
+	beforeWrite func()
+}
+
+func (db *expiryClearTransition) Update(fn func(database.Tx) error) error {
+	if change := db.beforeWrite; change != nil {
+		db.beforeWrite = nil
+		change()
+	}
+	return db.DB.Update(fn)
+}
+
+func TestExpiryResumeMarkerChanged(t *testing.T) {
+	for _, step := range []string{"resume", "first batch", "later batch"} {
+		t.Run(step, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			require.NoError(t, db.Update(prepareExpiryReset))
+			var before map[string]map[string]string
+			wrapped := &expiryClearTransition{DB: db}
+			change := func() {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return tx.Metadata().Bucket(bktExpiryMeta).Delete(keyStatsClearing)
+				}))
+				before = readExpiryRecords(t, db)
+			}
+			wrapped.beforeWrite = change
+			if step == "later batch" {
+				wrapped.beforeWrite = func() { wrapped.beforeWrite = change }
+			}
+			var err error
+			if step == "resume" {
+				idx.db = wrapped
+				err = idx.Init()
+			} else {
+				err = clearExpiryDataBatches(wrapped, nil, 1, true)
+			}
+			require.NotNil(t, before)
+			require.ErrorContains(t, err, "clear marker")
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, ReindexExpiryIndex(db))
+			require.NoError(t, idx.Init())
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Zero(t, stats.TotalUTXOs)
+		})
+	}
+}

@@ -117,12 +117,13 @@ func clearExpiryIndexBucketsBatchedWithSize(db database.DB,
 	if err := db.Update(resetExpiryIndexMetadata); err != nil {
 		return err
 	}
-	return clearExpiryDataBatches(db, interrupt, batchSize)
+	return clearExpiryDataBatches(db, interrupt, batchSize, false)
 }
 
 // clearExpiryDataBatches deletes rows only after the caller has invalidated
-// the published tip. Each batch either commits in full or can be retried.
-func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize int) error {
+// the published tip. Explicit resets commit a marker before the first
+// batch. A fast rebuild keeps the prior counters until its first delete.
+func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize int, marked bool) error {
 	if isInterruptRequested(interrupt) {
 		return ErrRebuildInterrupted
 	}
@@ -136,6 +137,25 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 			// previous transaction after the outer interrupt check.
 			if isInterruptRequested(interrupt) {
 				return ErrRebuildInterrupted
+			}
+			// A prior view does not authorize another batch if a different
+			// writer has since finished or changed the reset.
+			if marked || totalDeleted != 0 {
+				_, _, err := dbGetIndexStats(dbTx)
+				if err == nil {
+					return fmt.Errorf("missing expiry index clear marker")
+				}
+				if err != errIndexClearing {
+					return err
+				}
+			} else {
+				height, err := checkedTipHeight(dbTx)
+				if err != nil {
+					return err
+				}
+				if height != -1 {
+					return fmt.Errorf("expiry index republished at height %d during clear", height)
+				}
 			}
 			meta := dbTx.Metadata()
 			for _, bucketName := range expiryDataBuckets {
@@ -157,7 +177,7 @@ func clearExpiryDataBatches(db database.DB, interrupt <-chan struct{}, batchSize
 			if deleted < batchSize {
 				return finishClearingStats(dbTx)
 			}
-			if totalDeleted == 0 {
+			if !marked && totalDeleted == 0 {
 				// Bucket-by-bucket deletion temporarily breaks the forward and
 				// reverse mapping invariant. Hide counters until clearing finishes.
 				return beginClearingStats(dbTx)
@@ -287,7 +307,7 @@ func resetExpiryIndexForRebuild(db database.DB, interrupt <-chan struct{}, check
 	}); err != nil {
 		return err
 	}
-	if err := clearExpiryDataBatches(db, interrupt, defaultClearBatchSize); err != nil {
+	if err := clearExpiryDataBatches(db, interrupt, defaultClearBatchSize, true); err != nil {
 		return fmt.Errorf("failed to clear expiry index buckets: %w", err)
 	}
 	return nil
