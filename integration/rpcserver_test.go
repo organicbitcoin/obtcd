@@ -17,7 +17,6 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
 )
@@ -99,42 +98,55 @@ func testGetBlockHash(r *rpctest.Harness, t *testing.T) {
 }
 
 func testBulkClient(r *rpctest.Harness, t *testing.T) {
-	// Create a new block connecting to the current tip.
-	generatedBlockHashes, err := r.Client.Generate(20)
-	if err != nil {
-		t.Fatalf("Unable to generate block: %v", err)
-	}
-
-	var futureBlockResults []rpcclient.FutureGetBlockResult
-	for _, hash := range generatedBlockHashes {
-		futureBlockResults = append(futureBlockResults, r.BatchClient.GetBlockAsync(hash))
-	}
-
-	err = r.BatchClient.Send()
+	before, err := r.Client.GetBlockCount()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	isKnownBlockHash := func(blockHash chainhash.Hash) bool {
-		for _, hash := range generatedBlockHashes {
-			if blockHash.IsEqual(hash) {
-				return true
-			}
-		}
-		return false
+	generated, err := r.Client.Generate(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(generated) != 20 {
+		t.Fatalf("generated %d blocks, want 20", len(generated))
 	}
 
-	for _, block := range futureBlockResults {
-		msgBlock, err := block.Receive()
+	// Queue two result types per height and consume them in reverse.
+	// Membership in the batch alone would miss duplicated or swapped replies.
+	blocks := make([]rpcclient.FutureGetBlockResult, len(generated))
+	hashes := make([]rpcclient.FutureGetBlockHashResult, len(generated))
+	for i, hash := range generated {
+		blocks[i] = r.BatchClient.GetBlockAsync(hash)
+		hashes[i] = r.BatchClient.GetBlockHashAsync(before + int64(i) + 1)
+	}
+	if err := r.BatchClient.Send(); err != nil {
+		t.Fatal(err)
+	}
+	for i := len(generated) - 1; i >= 0; i-- {
+		hash, err := hashes[i].Receive()
 		if err != nil {
 			t.Fatal(err)
 		}
-		blockHash := msgBlock.Header.BlockHash()
-		if !isKnownBlockHash(blockHash) {
-			t.Fatalf("expected hash %s  to be in generated hash list", blockHash)
+		block, err := blocks[i].Receive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *hash != *generated[i] || block.BlockHash() != *generated[i] {
+			t.Fatalf("reply %d: hash %v, block %v, want %v", i, hash, block.BlockHash(), generated[i])
 		}
 	}
 
+	// A second batch on the same connection must only contain new calls.
+	count := r.BatchClient.GetBlockCountAsync()
+	if err := r.BatchClient.Send(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := count.Receive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before+int64(len(generated)) {
+		t.Fatalf("batch height %d, want %d", after, before+int64(len(generated)))
+	}
 }
 
 func calculateHashesPerSecBetweenBlockHeights(r *rpctest.Harness, t *testing.T, startHeight, endHeight int64) float64 {
