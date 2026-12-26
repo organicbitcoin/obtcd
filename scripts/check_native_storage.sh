@@ -19,6 +19,10 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestPublishReportReplacesCompleteFile --require TestGenesisSuccessStatus --require TestOfflineDirectoryIsLiteral \
         --require TestStorageCapacityErrors --require TestPruneRecoveryIncompleteScan \
         --require TestCacheFlushRetriesAfterSyncFailure --require TestFlatFileFirstAppend \
+        --require TestCacheMetadataInitializationRetry --require TestCacheMetadataWriteErrors/commit \
+        --require TestCacheBlockWriteRetry/cached_rows_across_rollover --require TestCacheCloseAtCapacity/rollover \
+        --require TestUtxoCacheStaleFlush --require TestUtxoCacheFlushBase/missing --require TestUtxoRecoveryTarget/replay \
+        --require TestNodeMainDirectoryRetry --require TestNodeStartupListenerRetry/rpc \
         --require TestInventoryBlockWriteRetry --require TestOrphanFailureLimit \
         --require TestInventoryHandoffStorageFailure --require TestOrphanTransactionStorageFailure \
         --require TestDisconnectedTransactionStorageFailure --require TestGenerateRetriesChangedParent \

@@ -218,6 +218,17 @@ retry starts at the last committed checkpoint. Normal shutdown still
 requires the final flush. The sync tests cover fatal storage errors
 while processing is paused or a block is already waiting in the queue.
 
+The storage tests run LevelDB transactions with table creation returning
+a disk-full error. They check rollback during initialization, retry cached
+and direct writes across a block file rollover, and reopen after a failed
+shutdown flush. The UTXO tests also check that a retry cannot overwrite a
+newer checkpoint. To repeat these cases locally, run
+
+```bash
+go test -count=3 -race ./database/ffldb -run '^TestCache(Metadata|BlockWriteRetry|CloseAtCapacity)'
+go test -count=3 -race ./blockchain -run '^Test(UtxoCache(StaleFlush|FlushBase)|UtxoRecoveryTarget)$'
+```
+
 Branch tests interrupt a two-block detach or reattach, restart the node
 and repeat the original operation. They check retained block data, UTXOs,
 the expiry index and the optional transaction, address and compact filter
