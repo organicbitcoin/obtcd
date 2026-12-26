@@ -68,17 +68,22 @@ func (idx *ExpiryIndex) scanExpiringAmounts(fromKey, toKey uint64, maxResults in
 	startAfter *wire.OutPoint, checkTip func(database.Tx) error, interrupted func() bool) ([]ExpiringAmount, bool, error) {
 	var rows []ExpiringAmount
 	var mappings *indexMappings
+	prepare := func(tx database.Tx) error {
+		if err := checkTip(tx); err != nil {
+			return err
+		}
+		// Check the complete set of buckets even when the first seek
+		// has no result. Reads and the cursor share one transaction.
+		var err error
+		mappings, err = readIndexMappings(tx)
+		return err
+	}
 	more, err := idx.scanExpiringUTXOs(fromKey, toKey, maxResults, startAfter,
-		checkTip, func(tx database.Tx, row ExpiringUTXO) error {
+		prepare, func(_ database.Tx, row ExpiringUTXO) error {
 			if interrupted != nil && interrupted() {
 				return context.Canceled
 			}
-			if mappings == nil {
-				var err error
-				mappings, err = readIndexMappings(tx)
-				if err != nil {
-					return err
-				}
+			if rows == nil {
 				// Allocate lazily for empty ranges, and bound the initial
 				// allocation even when a caller requests an enormous page.
 				rows = make([]ExpiringAmount, 0, min(maxResults, 1024))

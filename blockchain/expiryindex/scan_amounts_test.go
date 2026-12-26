@@ -189,3 +189,37 @@ func TestExpiringScanCompletion(t *testing.T) {
 		})
 	}
 }
+
+// An empty page is still a statement about the requested snapshot. It
+// cannot establish the absence of outputs in an incomplete index.
+func TestEmptyAmountPageRequiresMappings(t *testing.T) {
+	for _, bucket := range [][]byte{
+		bktOutpoint2Expiry, bktExpiry2Outpoints, bktReapStrictCandidates, bktOutpoint2ReapStrict,
+	} {
+		t.Run(string(bucket), func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			hash, height, err := idx.IndexTip()
+			require.NoError(t, err)
+			best := &blockchain.BestState{Hash: *hash, Height: height}
+			scan := func() ([]ExpiringAmount, bool, error) {
+				return idx.ScanExpiringAtTip(0, 0, 1, nil, best, nil)
+			}
+			rows, more, err := scan()
+			require.NoError(t, err)
+			require.Nil(t, rows)
+			require.False(t, more)
+
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return tx.Metadata().DeleteBucket(bucket)
+			}))
+			rows, more, err = scan()
+			require.Error(t, err)
+			require.Nil(t, rows)
+			require.False(t, more)
+			rows, more, err = idx.ScanExpiringUTXOsWithAmounts(0, 0, 1, nil, *hash)
+			require.Error(t, err)
+			require.Nil(t, rows)
+			require.False(t, more)
+		})
+	}
+}
