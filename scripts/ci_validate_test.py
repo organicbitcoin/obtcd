@@ -201,6 +201,7 @@ class RunnerTests(unittest.TestCase):
                      "TestNodeExpiryTipRecovery", "TestNodeExpiryBatchRestart",
                      "TestExpiryRebuildRestart/publication", "TestExpiryRebuildSameSizeRetry",
                      "TestExpiryRebuildWriterStop/publish_writer", "TestExpiryRebuildReplaced/shadow/cleanup",
+                     "TestExpiryRebuildMetadataChange/partial_counters", "TestExpiryRebuildBatchBoundaries",
                      "TestIncrementalCatchUpCommit/commit_failed", "TestIncrementalCatchUpRequiresEmptyParent/partial_rows",
                      "TestExpiryIndexTipPair/missing_height", "TestShadowRechecksDestination/cleanup_clear",
                      "TestExpiryResumeMarkerChanged", "TestExpiryClearDeleteRetry",

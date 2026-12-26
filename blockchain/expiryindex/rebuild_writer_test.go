@@ -413,3 +413,89 @@ func TestShadowRechecksDestination(t *testing.T) {
 		})
 	}
 }
+
+// A batch and its counters may already be durable while the published
+// height is still -1. A writer must not claim or discard rows after a
+// change to the metadata it committed with that batch.
+func TestExpiryRebuildMetadataChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		change     func(database.Tx) error
+	}{
+		{"older version", "version changed", func(tx database.Tx) error {
+			return dbPutIndexVersion(tx, CurrentIndexVersion-1)
+		}},
+		{"missing counters", "counters changed", removePersistedStats},
+		{"partial counters", "incomplete persisted", func(tx database.Tx) error {
+			return tx.Metadata().Bucket(bktExpiryMeta).Delete(keyStatsTotalExpiryKeys)
+		}},
+		{"changed counters", "counters changed", func(tx database.Tx) error {
+			return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: 1})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx := snapshotIndex(t)
+			source := oneRowSnapshot(t)
+			idx.SetChainAccessor(source)
+			var before map[string]map[string]string
+			idx.db = &rebuildStepDB{DB: db, at: 4, before: func() {
+				require.NoError(t, db.Update(tc.change))
+				before = readExpiryRecords(t, db)
+			}}
+			err := idx.Init()
+			require.ErrorIs(t, err, errRebuildReset)
+			require.ErrorContains(t, err, tc.want)
+			require.False(t, idx.initialized)
+			require.NotNil(t, before)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.Empty(t, source.spendJournalRequests)
+
+			retry, err := NewExpiryIndex(db, idx.params)
+			require.NoError(t, err)
+			retry.SetChainAccessor(source)
+			retry.RequestReindex()
+			require.NoError(t, retry.Init())
+			require.NoError(t, retry.CheckReapParent(*source.blocks[5].Hash(), 5))
+			stats, err := retry.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, &ExpiryIndexStats{TipHeight: 5, TotalUTXOs: 1, TotalExpiryKeys: 1}, stats)
+		})
+	}
+}
+
+// A stale clear must leave a freshly claimed destination alone. Interrupt
+// the next batch between two rows and ensure the first batch survives.
+func TestExpiryRebuildBatchBoundaries(t *testing.T) {
+	db, _ := snapshotIndex(t)
+	stop := make(chan struct{})
+	store := &rebuildStepDB{DB: db, at: 4}
+	writer := newRebuildWriter(store, stop, false)
+	require.NoError(t, writer.reset(nil))
+	rows := []rebuildBatchEntry{
+		{makeOutPoint(1, 0), 101, 10},
+		{makeOutPoint(2, 0), 102, 20},
+		{makeOutPoint(3, 0), 103, 30},
+	}
+	require.NoError(t, writer.appendBatch(rows[:1], 1))
+	before := readExpiryRecords(t, db)
+	require.ErrorContains(t, clearExpiryDataBatches(db, nil, 1, false), "reset changed")
+	require.Equal(t, before, readExpiryRecords(t, db))
+
+	writes := 0
+	store.wrap = func(meta database.Bucket) database.Bucket {
+		return retryBucket{meta, func() error {
+			writes++
+			if writes == 4 {
+				close(stop)
+			}
+			return nil
+		}}
+	}
+	require.ErrorIs(t, writer.appendBatch(rows[1:], 3), ErrRebuildInterrupted)
+	require.Equal(t, 4, writes, "only the first row's four mappings may be staged")
+	require.Equal(t, before, readExpiryRecords(t, db))
+	require.Equal(t, persistedIndexStats{totalUTXOs: 1, totalExpiryKeys: 1}, writer.committed)
+	require.ErrorIs(t, writer.appendBatch(rows[1:], 3), ErrRebuildInterrupted)
+	require.Equal(t, 4, store.writes, "a stopped scan must not open another transaction")
+	require.Equal(t, before, readExpiryRecords(t, db))
+}

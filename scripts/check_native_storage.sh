@@ -72,6 +72,7 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestRebuildAmountSourceBranch/same_height --require TestExpiryCreateBeforeReindexShutdown \
         --require TestExpiryRebuildRestart/publication --require TestExpiryRebuildSameSizeRetry \
         --require TestExpiryRebuildWriterStop/publish_writer --require TestExpiryRebuildReplaced/shadow/cleanup \
+        --require TestExpiryRebuildMetadataChange/partial_counters --require TestExpiryRebuildBatchBoundaries \
         --require TestIncrementalCatchUpCommit/commit_failed --require TestIncrementalCatchUpRequiresEmptyParent/partial_rows \
         --require TestExpiryIndexTipPair/missing_height --require TestShadowRechecksDestination/cleanup_clear \
         --require TestExpiryResumeMarkerChanged --require TestExpiryClearDeleteRetry \
