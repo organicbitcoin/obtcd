@@ -330,3 +330,46 @@ func TestDiagnosticConcurrentReaders(t *testing.T) {
 	read(hash)
 	require.Equal(t, calls, f.count("getblock"))
 }
+
+func TestDiagnosticReplyCancellation(t *testing.T) {
+	genesis := chaincfg.ObtcRegTestParams.GenesisBlock
+	id := genesis.BlockHash().String()
+	ref := blockRef{hash: id, height: 0}
+	for _, test := range []struct {
+		name, method string
+		reply        any
+		read         func(context.Context, rpcCaller) error
+	}{
+		{"best", "getbestblockhash", id, func(ctx context.Context, rpc rpcCaller) error {
+			_, err := resolveBlock(ctx, rpc, "", "")
+			return err
+		}},
+		{"height", "getblockhash", id, func(ctx context.Context, rpc rpcCaller) error {
+			_, err := resolveBlock(ctx, rpc, "0", "")
+			return err
+		}},
+		{"verbose", "getblock", map[string]any{"height": 0, "hash": id}, func(ctx context.Context, rpc rpcCaller) error {
+			_, _, err := fetchVerboseBlock(ctx, rpc, ref)
+			return err
+		}},
+		{"raw", "getblock", diagnosticRaw(genesis), func(ctx context.Context, rpc rpcCaller) error {
+			_, err := fetchRawBlock(ctx, rpc, id)
+			return err
+		}},
+		{"expiry", "listexpiring", btcjson.ListExpiringResult{ExpiringUTXOs: []btcjson.ExpiringUTXOResult{}}, func(ctx context.Context, rpc rpcCaller) error {
+			_, err := fetchExpiryPage(ctx, rpc, 0, 0, 1)
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f := &fakeRPCCaller{results: map[string]any{test.method: test.reply}}
+			rpc := &cancelStatusReply{rpcCaller: f, at: 1, cancel: cancel}
+			require.ErrorIs(t, test.read(ctx, rpc), context.Canceled)
+			require.ErrorIs(t, test.read(ctx, rpc), context.Canceled)
+			require.Equal(t, []string{test.method}, rpc.calls)
+			require.NoError(t, test.read(context.Background(), rpc))
+		})
+	}
+}

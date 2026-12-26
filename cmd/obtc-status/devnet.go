@@ -353,7 +353,7 @@ func resolveBlock(ctx context.Context, caller rpcCaller, height, hash string) (b
 		method, params = "getblockhash", []any{h}
 	}
 	var blockHash string
-	if err := caller.Call(ctx, method, params, &blockHash); err != nil {
+	if err := callStatusRPC(ctx, caller, method, params, &blockHash); err != nil {
 		return ref, err
 	}
 	id, err := checkedBlockHash(blockHash)
@@ -387,7 +387,7 @@ func fetchPrettyBlockJSON(ctx context.Context, caller rpcCaller, ref blockRef, m
 
 func fetchVerboseBlock(ctx context.Context, caller rpcCaller, ref blockRef) (json.RawMessage, string, error) {
 	var raw json.RawMessage
-	if err := caller.Call(ctx, "getblock", []any{ref.hash, 2}, &raw); err != nil {
+	if err := callStatusRPC(ctx, caller, "getblock", []any{ref.hash, 2}, &raw); err != nil {
 		return nil, "", err
 	}
 	var meta struct {

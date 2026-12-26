@@ -33,7 +33,7 @@ func fetchExpiryPage(ctx context.Context, caller rpcCaller, start, end int32, li
 			Amount    *int64  `json:"amount_sat"`
 		} `json:"expiring_utxos"`
 	}
-	if err := caller.Call(ctx, "listexpiring", []any{start, end, limit}, &page); err != nil {
+	if err := callStatusRPC(ctx, caller, "listexpiring", []any{start, end, limit}, &page); err != nil {
 		return nil, err
 	}
 	if page.Start == nil || page.End == nil || page.Total == nil || page.Rows == nil {

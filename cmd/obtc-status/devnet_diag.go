@@ -620,7 +620,7 @@ func buildChainState(ctx context.Context, caller rpcCaller, tip diagnosticTip, p
 
 func fetchRawBlock(ctx context.Context, caller rpcCaller, blockHash string) (*wire.MsgBlock, error) {
 	var rawHex string
-	if err := caller.Call(ctx, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
+	if err := callStatusRPC(ctx, caller, "getblock", []interface{}{blockHash, 0}, &rawHex); err != nil {
 		return nil, err
 	}
 	data, err := hex.DecodeString(strings.TrimSpace(rawHex))
