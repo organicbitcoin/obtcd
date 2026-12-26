@@ -16,6 +16,9 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"runtime/trace"
+	"strings"
+
+	"github.com/btcsuite/btcd/addrmgr"
 )
 
 // serveProfile owns the listener until shutdown. Keep the redirect local
@@ -61,6 +64,25 @@ type fileProfiles struct {
 	cpuRunning, traceRunning, collectHeap bool
 }
 
+// Check the directory entry before O_CREATE so even a failed attempt
+// cannot leave a new empty peer cache or configuration file behind.
+func sameProfileEntry(output, node string) bool {
+	if node == "" {
+		return false
+	}
+	a, b := filepath.Base(output), filepath.Base(node)
+	foldCase := runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+	if a != b && (!foldCase || !strings.EqualFold(a, b)) {
+		return false
+	}
+	parent, err := os.Stat(filepath.Dir(output))
+	if err != nil {
+		return false
+	}
+	other, err := os.Stat(filepath.Dir(node))
+	return err == nil && os.SameFile(parent, other)
+}
+
 // Open all destinations before truncating any. Comparing the open files
 // also detects hard links and symlinks to the same output.
 func (p *fileProfiles) open(c *config) error {
@@ -76,9 +98,24 @@ func (p *fileProfiles) open(c *config) error {
 		{path: c.MemoryProfile, out: &p.heap},
 		{path: c.TraceProfile, out: &p.execution},
 	}
+	var logPath, peersPath string
+	if c.LogDir != "" {
+		logPath = filepath.Join(c.LogDir, defaultLogFilename)
+	}
+	if c.DataDir != "" {
+		peersPath = filepath.Join(c.DataDir, addrmgr.PeersFileName)
+	}
+	nodeFiles := []struct{ name, path string }{
+		{"configuration", c.ConfigFile}, {"log", logPath}, {"peer snapshot", peersPath},
+	}
 	for i, dest := range outputs {
 		if dest.path == "" {
 			continue
+		}
+		for _, node := range nodeFiles {
+			if sameProfileEntry(dest.path, node.path) {
+				return fmt.Errorf("profile %q uses the node %s file", dest.path, node.name)
+			}
 		}
 		file, err := os.OpenFile(dest.path, os.O_CREATE|os.O_WRONLY, 0o666)
 		if err != nil {
@@ -99,13 +136,7 @@ func (p *fileProfiles) open(c *config) error {
 	}
 	// Keep an accidentally reused node file and all previous profiles
 	// intact. Compare identities so alternate spellings work as well.
-	var logPath string
-	if c.LogDir != "" {
-		logPath = filepath.Join(c.LogDir, defaultLogFilename)
-	}
-	for _, node := range []struct{ name, path string }{
-		{"configuration", c.ConfigFile}, {"log", logPath},
-	} {
+	for _, node := range nodeFiles {
 		if node.path == "" {
 			continue
 		}

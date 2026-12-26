@@ -152,26 +152,34 @@ func TestProfileRuntime(t *testing.T) {
 }
 
 func TestProfileNodeFiles(t *testing.T) {
-	for _, target := range []string{"configuration", "log"} {
+	for _, target := range []string{"configuration", "log", "peer snapshot"} {
 		t.Run(target, func(t *testing.T) {
 			dir := t.TempDir()
 			c := &config{
 				ConfigFile: filepath.Join(dir, "node.conf"),
 				LogDir:     dir,
+				DataDir:    dir,
 				CPUProfile: filepath.Join(dir, "old.cpu"),
 			}
 			logPath := filepath.Join(dir, defaultLogFilename)
-			c.TraceProfile = c.ConfigFile
-			if target == "log" {
-				c.TraceProfile = logPath
-			}
-			for _, path := range []string{c.ConfigFile, logPath, c.CPUProfile} {
+			peers := filepath.Join(dir, "peers.json")
+			files := []string{c.ConfigFile, logPath, peers, c.CPUProfile}
+			for _, path := range files {
 				require.NoError(t, os.WriteFile(path, []byte("keep"), 0600))
+			}
+			switch target {
+			case "configuration":
+				c.TraceProfile = c.ConfigFile
+			case "log":
+				c.TraceProfile = logPath
+			case "peer snapshot":
+				c.TraceProfile = filepath.Join(dir, "trace")
+				require.NoError(t, os.Link(peers, c.TraceProfile))
 			}
 			var p fileProfiles
 			err := p.open(c)
 			require.NoError(t, p.stop())
-			for _, path := range []string{c.ConfigFile, logPath, c.CPUProfile} {
+			for _, path := range files {
 				data, readErr := os.ReadFile(path)
 				require.NoError(t, readErr)
 				require.Equal(t, "keep", string(data), path)
@@ -191,4 +199,31 @@ func checkProfileFile(t *testing.T, path string) {
 	require.NoError(t, reader.Close())
 	require.NoError(t, err)
 	require.NotEmpty(t, profile)
+}
+
+func TestProfileMissingNodeFile(t *testing.T) {
+	dir := t.TempDir()
+	c := &config{ConfigFile: filepath.Join(dir, "node.conf"), LogDir: dir, DataDir: dir}
+	for _, path := range []string{c.ConfigFile, filepath.Join(dir, defaultLogFilename), filepath.Join(dir, "peers.json")} {
+		c.MemoryProfile = path
+		var p fileProfiles
+		err := p.open(c)
+		require.NoError(t, p.stop())
+		require.ErrorContains(t, err, "uses the node")
+		require.NoFileExists(t, path)
+	}
+}
+
+func TestProfileDistinctPeerDirectories(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "peers.json")
+	require.NoError(t, os.WriteFile(path, []byte("saved"), 0600))
+	other := filepath.Join(t.TempDir(), "peers.json")
+	var profiles fileProfiles
+	require.NoError(t, profiles.start(&config{DataDir: dir, MemoryProfile: other}))
+	require.NoError(t, profiles.stop())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "saved", string(data))
+	checkProfileFile(t, other)
 }

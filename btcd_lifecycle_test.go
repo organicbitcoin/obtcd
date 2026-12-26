@@ -233,3 +233,28 @@ func TestNodeMainLoggingRetry(t *testing.T) {
 	require.Equal(t, btclog.LevelInfo, peerLog.Level())
 	require.Nil(t, logRotator)
 }
+
+func TestNodeMainPeerProfileRetry(t *testing.T) {
+	args := append(nodeMainArgs(t), "--dropcfindex")
+	dir := filepath.Join(defaultHomeDir, "data", netName(&obtcRegTestParams))
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	peers := filepath.Join(dir, "peers.json")
+	os.Args = append(args, "--memprofile="+peers)
+	require.ErrorContains(t, btcdMain(nil), "peer snapshot")
+	require.NoFileExists(t, peers)
+	require.Nil(t, logRotator)
+
+	// A maintenance invocation starts profiling before it opens the
+	// database. A conflict must leave the previous snapshot intact.
+	require.NoError(t, os.WriteFile(peers, []byte("previous"), 0600))
+	require.ErrorContains(t, btcdMain(nil), "peer snapshot")
+	require.NoDirExists(t, blockDbPath(cfg.DbType))
+	profile := filepath.Join(dir, "heap")
+	os.Args = append(args, "--memprofile="+profile)
+	require.NoError(t, btcdMain(nil))
+	checkProfileFile(t, profile)
+	require.DirExists(t, blockDbPath(cfg.DbType))
+	data, err := os.ReadFile(peers)
+	require.NoError(t, err)
+	require.Equal(t, "previous", string(data))
+}

@@ -26,6 +26,9 @@ import (
 	"github.com/btcsuite/btcd/wire"
 )
 
+// PeersFileName is the address snapshot in the node's network data directory.
+const PeersFileName = "peers.json"
+
 // AddrManager provides a concurrency safe address manager for caching potential
 // peers on the bitcoin network.
 type AddrManager struct {
@@ -1065,7 +1068,7 @@ func unspecifiedLocalAddress(ip net.IP) *wire.NetAddressV2 {
 // Use Start to begin processing asynchronous address updates.
 func New(dataDir string, lookupFunc func(string) ([]net.IP, error)) *AddrManager {
 	am := AddrManager{
-		peersFile:      filepath.Join(dataDir, "peers.json"),
+		peersFile:      filepath.Join(dataDir, PeersFileName),
 		lookupFunc:     lookupFunc,
 		rand:           rand.New(rand.NewSource(time.Now().UnixNano())),
 		quit:           make(chan struct{}),
