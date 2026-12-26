@@ -340,11 +340,10 @@ func TestNodeCheckpointRestart(t *testing.T) {
 	require.EqualValues(t, 146, stale.Height)
 	require.Equal(t, base.Hash(), stale.UTXOStateHash)
 
-	// A readable tip is insufficient when the first block after the
-	// checkpoint is missing rollback data. Preserve both the checkpoint
-	// and the working index until this intermediate record is restored.
+	// The tip can be readable while the recovery point or a subsequent
+	// replay block is missing a record. Neither normal startup nor an
+	// explicit rebuild should advance any index from this partial restore.
 	var first *chainhash.Hash
-	var saved []byte
 	var indexed expiryForkState
 	withRestartDB(t, func(db database.DB) {
 		first, err = blockchain.HashByHeightFromDB(db, 145)
@@ -352,26 +351,46 @@ func TestNodeCheckpointRestart(t *testing.T) {
 		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
 		require.NoError(t, err)
 		indexed = readExpiryIndexState(t, idx)
-		require.NoError(t, db.Update(func(tx database.Tx) error {
-			bucket := tx.Metadata().Bucket([]byte("spendjournal"))
-			saved = slices.Clone(bucket.Get(first[:]))
-			require.NotEmpty(t, saved)
-			return bucket.Delete(first[:])
-		}))
 	})
-	bad := append(slices.Clone(args), "--reindex-expiry")
-	require.ErrorContains(t, requireNodeStartupError(t, bad), first.String())
-	withRestartDB(t, func(db database.DB) {
-		after, err := blockchain.BestSnapshotFromDB(db)
-		require.NoError(t, err)
-		require.Equal(t, stale, after)
-		idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
-		require.NoError(t, err)
-		require.Equal(t, indexed, readExpiryIndexState(t, idx))
-		require.NoError(t, db.Update(func(tx database.Tx) error {
-			return tx.Metadata().Bucket([]byte("spendjournal")).Put(first[:], saved)
-		}))
-	})
+	rebuild := append(slices.Clone(args), "--reindex-expiry")
+	for _, tc := range []struct {
+		name, bucket string
+		hash         *chainhash.Hash
+	}{
+		{"journal", "spendjournal", first},
+		{"anchor", "hashidx", base.Hash()},
+		{"replay", "hashidx", first},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var saved []byte
+			withRestartDB(t, func(db database.DB) {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					bucket := tx.Metadata().Bucket([]byte(tc.bucket))
+					saved = slices.Clone(bucket.Get(tc.hash[:]))
+					require.NotEmpty(t, saved)
+					return bucket.Delete(tc.hash[:])
+				}))
+			})
+			for _, startup := range [][]string{args, rebuild} {
+				err := requireNodeStartupError(t, startup)
+				require.True(t, database.IsCorruption(err), "%v", err)
+				require.ErrorContains(t, err, tc.hash.String())
+				withRestartDB(t, func(db database.DB) {
+					after, err := blockchain.BestSnapshotFromDB(db)
+					require.NoError(t, err)
+					require.Equal(t, stale, after)
+					idx, err := expiryindex.NewExpiryIndex(db, activeNetParams.Params)
+					require.NoError(t, err)
+					require.Equal(t, indexed, readExpiryIndexState(t, idx))
+				})
+			}
+			withRestartDB(t, func(db database.DB) {
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					return tx.Metadata().Bucket([]byte(tc.bucket)).Put(tc.hash[:], saved)
+				}))
+			})
+		})
+	}
 	var recovered expiryForkState
 	for i := 0; i < 2; i++ {
 		withRestartNode(t, args, func(s *server) {
