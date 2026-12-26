@@ -36,6 +36,8 @@ def run(root, required):
     # unittest discovery skips subdirectories without __init__.py. Keep
     # their qualified names so two tools can have identically named tests.
     files = set(root.rglob("*_test.py")) | set(root.rglob("test_*.py"))
+    # The Go event reporter is a command. Its tests live in ci_validate_test.py.
+    files.discard(root / "ci_go_test.py")
     suite = unittest.TestSuite()
     loader = unittest.TestLoader()
     complete = True

@@ -84,3 +84,9 @@ class PythonRunner(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No Python tests discovered in nested/test_empty.py", result.stderr)
         self.assertIn("Ran 1 test", result.stderr)
+
+    def test_only_the_top_level_go_reporter_is_a_command(self):
+        result = self.invoke({"ci_go_test.py": None, "tools/ci_go_test.py": "pass"},
+                             ["tools.ci_go_test.Case"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Ran 1 test", result.stderr)
