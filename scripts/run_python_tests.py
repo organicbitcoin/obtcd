@@ -4,8 +4,10 @@
 
 """Run the scripts' unittest suites and fail if coverage of the tools disappears."""
 
+from importlib import import_module
 from pathlib import Path
 import sys
+import traceback
 import unittest
 
 
@@ -17,6 +19,7 @@ REQUIRED = {
     "go_modules_test.CoverageProfiles",
     "go_modules_test.ModuleCommands",
     "go_modules_test.ModuleInventory",
+    "python_runner_test.PythonRunner",
 }
 
 
@@ -29,14 +32,37 @@ def test_classes(suite):
 
 
 def run(root, required):
-    suite = unittest.TestLoader().discover(str(root), pattern="*_test.py")
+    root = Path(root).resolve()
+    # unittest discovery skips subdirectories without __init__.py. Keep
+    # their qualified names so two tools can have identically named tests.
+    files = set(root.rglob("*_test.py")) | set(root.rglob("test_*.py"))
+    suite = unittest.TestSuite()
+    loader = unittest.TestLoader()
+    imported = True
+    sys.path.insert(0, str(root))
+    try:
+        for path in sorted(files):
+            name = ".".join(path.relative_to(root).with_suffix("").parts)
+            try:
+                module = import_module(name)
+                if Path(module.__file__).resolve() != path.resolve():
+                    raise ImportError(f"{name} resolved to {module.__file__}, expected {path}")
+                suite.addTests(loader.loadTestsFromModule(module))
+            except Exception:
+                imported = False
+                traceback.print_exc()
+    finally:
+        sys.path.pop(0)
+    for error in loader.errors:
+        print(error, file=sys.stderr)
     missing = required.difference(test_classes(suite))
     result = unittest.TextTestRunner().run(suite)
     if missing:
         print("Missing Python test suites:", ", ".join(sorted(missing)), file=sys.stderr)
     for test, reason in result.skipped:
         print(f"Skipped {test}: {reason}", file=sys.stderr)
-    return bool(result.testsRun and result.wasSuccessful() and not missing and not result.skipped)
+    return bool(imported and not loader.errors and result.testsRun and
+                result.wasSuccessful() and not missing and not result.skipped)
 
 
 if __name__ == "__main__":
