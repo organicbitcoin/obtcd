@@ -4,6 +4,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -327,5 +328,22 @@ func TestExpiryRPCCancellation(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestListExpiringIndexHeight(t *testing.T) {
+	s := newPreviewRPC(t, 3, 4)
+	for _, start := range []int32{3, 1000} {
+		cmd := btcjson.NewListExpiringCmd(&start, nil, nil, nil)
+		want, err := handleListExpiring(s, cmd, nil)
+		require.NoError(t, err)
+		restore := changeExpiryTip(t, s, "tip-height", binary.LittleEndian.AppendUint32(nil, 2))
+		result, err := handleListExpiring(s, cmd, nil)
+		restore()
+		require.ErrorContains(t, err, "expiry index at 2/")
+		require.Nil(t, result)
+		retry, err := handleListExpiring(s, cmd, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, retry)
 	}
 }

@@ -1109,7 +1109,7 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 // scanExpiringUTXOs keeps both scan variants on the same exclusive cursor and
 // lets callers resolve related data in the same read transaction.
 func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
-	maxResults int, startAfter *wire.OutPoint, tipHash *chainhash.Hash,
+	maxResults int, startAfter *wire.OutPoint, checkTip func(database.Tx) error,
 	visit func(database.Tx, ExpiringUTXO) error) (bool, error) {
 
 	if idx.disabled {
@@ -1123,13 +1123,9 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 	var hasMore bool
 
 	err := idx.db.View(func(dbTx database.Tx) error {
-		if tipHash != nil {
-			hash, err := dbGetAccumulatorTipHash(dbTx)
-			if err != nil {
+		if checkTip != nil {
+			if err := checkTip(dbTx); err != nil {
 				return err
-			}
-			if hash != *tipHash {
-				return fmt.Errorf("expiry index tip changed, retry the scan")
 			}
 		}
 		expiryBucket := dbTx.Metadata().Bucket(bktExpiry2Outpoints)

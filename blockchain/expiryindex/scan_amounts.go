@@ -6,8 +6,10 @@ package expiryindex
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
@@ -25,10 +27,43 @@ type ExpiringAmount struct {
 func (idx *ExpiryIndex) ScanExpiringUTXOsWithAmounts(fromKey, toKey uint64,
 	maxResults int, startAfter *wire.OutPoint, tipHash chainhash.Hash) ([]ExpiringAmount, bool, error) {
 
+	check := func(tx database.Tx) error {
+		hash, err := dbGetAccumulatorTipHash(tx)
+		if err != nil {
+			return err
+		}
+		if hash != tipHash {
+			return fmt.Errorf("expiry index tip changed, retry the scan")
+		}
+		return nil
+	}
+	return idx.scanExpiringAmounts(fromKey, toKey, maxResults, startAfter, check, nil)
+}
+
+// ScanExpiringAtTip reads one amount page at the supplied chain snapshot.
+// The optional interrupted callback must not block or access the database.
+// Cancellation discards the entire page and returns context.Canceled.
+func (idx *ExpiryIndex) ScanExpiringAtTip(fromKey, toKey uint64, maxResults int,
+	startAfter *wire.OutPoint, best *blockchain.BestState, interrupted func() bool) ([]ExpiringAmount, bool, error) {
+	if best == nil {
+		return nil, false, fmt.Errorf("missing chain snapshot")
+	}
+	if interrupted != nil && interrupted() {
+		return nil, false, context.Canceled
+	}
+	check := func(tx database.Tx) error { return idx.CheckIndexTip(tx, best.Hash, best.Height) }
+	return idx.scanExpiringAmounts(fromKey, toKey, maxResults, startAfter, check, interrupted)
+}
+
+func (idx *ExpiryIndex) scanExpiringAmounts(fromKey, toKey uint64, maxResults int,
+	startAfter *wire.OutPoint, checkTip func(database.Tx) error, interrupted func() bool) ([]ExpiringAmount, bool, error) {
 	var rows []ExpiringAmount
 	var mappings *indexMappings
 	more, err := idx.scanExpiringUTXOs(fromKey, toKey, maxResults, startAfter,
-		&tipHash, func(tx database.Tx, row ExpiringUTXO) error {
+		checkTip, func(tx database.Tx, row ExpiringUTXO) error {
+			if interrupted != nil && interrupted() {
+				return context.Canceled
+			}
 			if mappings == nil {
 				var err error
 				mappings, err = readIndexMappings(tx)

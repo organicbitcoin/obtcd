@@ -5,8 +5,10 @@
 package expiryindex
 
 import (
+	"context"
 	"testing"
 
+	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/stretchr/testify/require"
@@ -116,4 +118,31 @@ func TestExpiringAmountPageMappings(t *testing.T) {
 			require.False(t, more)
 		})
 	}
+}
+
+func TestExpiringScanStopsBetweenRows(t *testing.T) {
+	_, idx := publishedStatsFixture(t)
+	hash, height, err := idx.IndexTip()
+	require.NoError(t, err)
+	tip := &blockchain.BestState{Hash: *hash, Height: height}
+	scan := func(stop func() bool) ([]ExpiringAmount, bool, error) {
+		return idx.ScanExpiringAtTip(0, 1000, 3, nil, tip, stop)
+	}
+	want, _, err := scan(nil)
+	require.NoError(t, err)
+	require.Len(t, want, 3)
+	for stopAt := 1; stopAt <= 4; stopAt++ {
+		calls := 0
+		got, more, err := scan(func() bool { calls++; return calls == stopAt })
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, stopAt, calls)
+		require.Nil(t, got)
+		require.False(t, more)
+		retry, _, err := scan(nil)
+		require.NoError(t, err)
+		require.Equal(t, want, retry)
+	}
+	tip = nil
+	_, _, err = scan(nil)
+	require.ErrorContains(t, err, "missing chain snapshot")
 }

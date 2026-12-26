@@ -4252,10 +4252,9 @@ func listExpiringAtTip(s *rpcServer, c *btcjson.ListExpiringCmd, best *blockchai
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
-	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringUTXOsWithAmounts(
-		fromKey, toKey, maxResults, startAfter, best.Hash)
-	// The read transaction cannot be interrupted. Skip formatting the
-	// page if the caller left while the index was being read.
+	scanned, hasMore, err := s.cfg.ExpiryIndex.ScanExpiringAtTip(
+		fromKey, toKey, maxResults, startAfter, best, func() bool { return s.requestInterrupted(closeChan) })
+	// Recheck after the transaction, including empty pages.
 	if s.requestInterrupted(closeChan) {
 		return nil, ErrClientQuit
 	}
