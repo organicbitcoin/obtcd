@@ -347,6 +347,11 @@ func TestManagerCommitTip(t *testing.T) {
 	require.NoError(t, manager.Init(chain, nil))
 	assertIndexerTip(t, db, idx, child.Hash(), 1)
 	undo := func(tx database.Tx) error { return manager.DisconnectBlock(tx, child, nil) }
+	// Neither a failure to verify the current tip nor a failure to
+	// verify the prospective parent may remove the child's index row.
+	reject = child
+	require.ErrorIs(t, db.Update(undo), failure)
+	assertIndexerTip(t, db, idx, child.Hash(), 1)
 	reject = genesis
 	require.ErrorIs(t, db.Update(undo), failure)
 	assertIndexerTip(t, db, idx, child.Hash(), 1)

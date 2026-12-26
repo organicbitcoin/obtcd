@@ -291,3 +291,38 @@ func TestFilterResumeContents(t *testing.T) {
 		})
 	}
 }
+
+func TestManagerPreservesProgressOnInvalidTip(t *testing.T) {
+	db, chain := indexResumeChain(t, 1)
+	genesis, err := chain.BlockHashByHeight(0)
+	require.NoError(t, err)
+	child, err := chain.BlockByHeight(1)
+	require.NoError(t, err)
+	idx := &testTipSourceIndexer{}
+	initIndexesAtTip(t, db, genesis, 0, idx)
+	manager := NewManager(db, []Indexer{idx})
+	for _, tc := range []struct {
+		name   string
+		hash   *chainhash.Hash
+		height int32
+	}{
+		{"missing hash", nil, 1},
+		{"negative height", &chainhash.Hash{}, -2},
+		{"nonempty uninitialized tip", &chainhash.Hash{0xa}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx.hash, idx.height = tc.hash, tc.height
+			require.Error(t, manager.syncIndexerTip(chain, idx, nil))
+			assertIndexerTip(t, db, idx, genesis, 0)
+			err := db.Update(func(tx database.Tx) error {
+				return dbPutIndexerTip(tx, idx.Key(), idx.hash, idx.height)
+			})
+			var assertion AssertError
+			require.ErrorAs(t, err, &assertion)
+			assertIndexerTip(t, db, idx, genesis, 0)
+		})
+	}
+	// The last valid tip must remain usable for the next update.
+	require.NoError(t, db.Update(func(tx database.Tx) error { return manager.ConnectBlock(tx, child, nil) }))
+	assertIndexerTip(t, db, idx, child.Hash(), 1)
+}
