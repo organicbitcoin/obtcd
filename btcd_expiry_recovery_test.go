@@ -31,6 +31,8 @@ func TestNodeExpiryTipRecovery(t *testing.T) {
 		name, key string
 		value     []byte
 	}{
+		{"missing version", "version", nil},
+		{"zero version", "version", []byte{0, 0}},
 		{"missing height", "tip-height", nil},
 		{"zero hash", "accumulator-tip-hash", make([]byte, chainhash.HashSize)},
 		{"unfinished writer", "rebuild-writer", binary.LittleEndian.AppendUint64(nil, 1)},
