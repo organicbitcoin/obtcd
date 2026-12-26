@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the default Go build on each native host. Windows uses a package
-# list because the Unix operator fixtures require shell file descriptors.
+# Windows runs the entire root module with Git Bash. Linux and macOS
+# include nested modules with POSIX-only validation wrapper fixtures.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")/.."
@@ -8,17 +8,8 @@ export PYTHONUTF8=1
 
 if [[ "${RUNNER_OS:-}" == Windows || "${OS:-}" == Windows_NT ]]; then
     python=python
-    packages=(
-        ./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient .
-        ./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint
-        ./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan
-        ./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow
-        ./integration ./integration/rpctest ./internal/...
-        ./addrmgr ./connmgr ./peer ./txscript ./cmd/devnetsim
-        ./scripts/validationfile ./scripts/validationrpc
-    )
-    command=(go test -mod=readonly -json -count=1 -timeout=10m "${packages[@]}")
-    inventory=(--check-packages "${packages[@]}")
+    command=(go test -mod=readonly -json -count=1 -timeout=20m ./...)
+    inventory=(--check-packages ./...)
 else
     python=python3
     command=(bash scripts/for_each_go_module.sh go test -mod=readonly -json -count=1 -timeout=20m ./...)
@@ -84,6 +75,9 @@ fi
         --require TestChainSnapshotBlocks --require TestBlockTransactionEntries --require TestBatchLegacyGetBlock \
         --require TestUTXOReadCompletion --require TestInitialCheckpointWriteInterrupt --require TestReplayFlushInterrupt \
         --require TestNodeMainDatabaseRestore --require TestNodeMainBlockFileFlushFailure \
+        --require TestActionWaitForInheritedPipe --require TestGetChainTips \
+        --require TestRescanFilterSnapshot --require TestRescanDetachedDuringRead \
+        --require TestRescanChunkProgress --require TestRescanFilterCancellation/outputs \
         --require TestNodeMainUpgradeRetry --require TestNodeMainReuseMaintenance \
         --require TestNodeMainOutputRetry --require TestNodeMainLoggingRetry \
         --require TestNodeMainDropPreflight/transaction --require TestNodeMainDropPreflight/filter \

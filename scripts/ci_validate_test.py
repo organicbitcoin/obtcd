@@ -195,6 +195,9 @@ class RunnerTests(unittest.TestCase):
                      "TestChainSnapshotBlocks", "TestBlockTransactionEntries", "TestBatchLegacyGetBlock",
                      "TestUTXOReadCompletion", "TestInitialCheckpointWriteInterrupt", "TestReplayFlushInterrupt",
                      "TestNodeMainDatabaseRestore", "TestNodeMainBlockFileFlushFailure",
+                     "TestActionWaitForInheritedPipe", "TestGetChainTips",
+                     "TestRescanFilterSnapshot", "TestRescanDetachedDuringRead",
+                     "TestRescanChunkProgress", "TestRescanFilterCancellation/outputs",
                      "TestNodeMainUpgradeRetry", "TestNodeMainReuseMaintenance",
                      "TestNodeMainOutputRetry", "TestNodeMainLoggingRetry",
                      "TestNodeMainDropPreflight/transaction", "TestNodeMainDropPreflight/filter",
@@ -226,16 +229,9 @@ class RunnerTests(unittest.TestCase):
         run = self.invoke("", runner_os="Windows")
         self.assertEqual(run.returncode, 0, run.stdout)
         calls = self.calls.read_text(encoding="utf-8")
-        packages = ("./database/... ./mempool ./netsync ./blockchain/... ./mining/... ./wire ./btcjson ./rpcclient . "
-                    "./chaincfg ./cmd/btcctl ./cmd/internal/... ./cmd/addblock ./cmd/findcheckpoint "
-                    "./cmd/obtc-utxo-export ./cmd/obtc-reap-param-scan "
-                    "./cmd/obtc-fork-rehearsal ./cmd/obtc-expiryindex-shadow "
-                    "./integration ./integration/rpctest ./internal/... "
-                    "./addrmgr ./connmgr ./peer ./txscript ./cmd/devnetsim "
-                    "./scripts/validationfile ./scripts/validationrpc")
-        self.assertIn("go test -mod=readonly -json -count=1 -timeout=10m " + packages, calls)
-        self.assertIn("scripts/ci_go_test.py --check-packages " + packages, calls)
-        self.assertIn("python -u scripts/ci_go_test.py --check-packages", calls)
+        self.assertIn("go test -mod=readonly -json -count=1 -timeout=20m ./...", calls.splitlines())
+        self.assertIn("python -u scripts/ci_go_test.py --check-packages ./... --require ", calls)
+        self.assertIn("--require TestActionWaitForInheritedPipe", calls)
         self.assertIn("--require TestRecoveryCheckpointAnchor", calls)
         self.assertNotIn("--check-modules default", calls)
 
@@ -243,7 +239,7 @@ class RunnerTests(unittest.TestCase):
         for host, fail in (
             ("Linux", "go test -mod=readonly -json -count=1 -timeout=20m"),
             ("macOS", "python3 -u scripts/ci_go_test.py --check-modules default"),
-            ("Windows", "go test -mod=readonly -json -count=1 -timeout=10m"),
+            ("Windows", "go test -mod=readonly -json -count=1 -timeout=20m"),
             ("Windows", "python -u scripts/ci_go_test.py --check-packages"),
         ):
             with self.subTest(host=host, fail=fail):

@@ -153,15 +153,12 @@ branch crosses the first REAP, disconnects, and becomes active again.
 
 The **Build Matrix** runs the default Go tests in every module on Linux
 and macOS without coverage or race instrumentation. Each host checks the
-results against its own Go test list. Windows runs the native node suites,
-including `./database/...`, `./mempool`, `./netsync`, `./blockchain/...`,
-`./mining/...`, `./chaincfg`, `./wire`, `./btcjson` and `./rpcclient`.
-All three hosts exercise peer and connection lifecycles, transaction
-scripts, local chain integration, RPC harness startup and shutdown,
-validation file and RPC helpers, `devnetsim`, `btcctl`, `addblock`,
-`findcheckpoint` and the UTXO export,
-parameter scan, fork rehearsal and shadow index commands. Unix-specific
-operator fixtures run on Linux and macOS.
+results against its own Go test list. Windows runs every default
+test in the root module with Git Bash, including the status dashboard,
+node integration tests and command-line tools. The native job uses
+`./...` so new root packages enter the inventory automatically. The
+nested validation module includes POSIX shell fixtures that run on
+Linux and macOS.
 
 The native suites cover disk errors, prune recovery,
 index rebuilds, RPC retries, shutdown and report publication. A regtest
