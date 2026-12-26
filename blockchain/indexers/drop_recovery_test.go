@@ -230,3 +230,30 @@ func TestDropTxIndexMaintainsDependencies(t *testing.T) {
 	require.NoError(t, DropCfIndex(db, nil))
 	initIndexesAtTip(t, db, &chainhash.Hash{}, -1, tx, addr, cf)
 }
+
+func TestDropIndexWithoutTip(t *testing.T) {
+	for _, kind := range []string{"tx", "filter", "address"} {
+		for _, missing := range []string{"tip", "tips bucket", "primary and tip"} {
+			if missing == "primary and tip" && kind != "tx" {
+				continue
+			}
+			t.Run(kind+"/"+missing, func(t *testing.T) {
+				db, idx, roots := dropFixture(t, kind)
+				require.NoError(t, db.Update(func(tx database.Tx) error {
+					meta := tx.Metadata()
+					if missing == "tips bucket" {
+						return meta.DeleteBucket(indexTipsBucketName)
+					}
+					if missing == "primary and tip" {
+						if err := meta.DeleteBucket(idx.Key()); err != nil {
+							return err
+						}
+					}
+					return meta.Bucket(indexTipsBucketName).Delete(idx.Key())
+				}))
+				require.NoError(t, dropIndex(db, idx.Key(), idx.Name(), nil))
+				assertDropFinished(t, db, idx, roots)
+			})
+		}
+	}
+}

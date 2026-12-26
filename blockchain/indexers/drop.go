@@ -96,35 +96,51 @@ func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{
 	if interruptRequested(interrupt) {
 		return errInterruptRequested
 	}
+	roots := [][]byte{key}
+	if bytes.Equal(key, txIndexKey) {
+		roots = append(roots, idByHashIndexBucketName, hashByIDIndexBucketName)
+	}
 	marker := indexDropKey(key)
 	var dropping bool
 	err := db.Update(func(tx database.Tx) error {
-		tips := tx.Metadata().Bucket(indexTipsBucketName)
-		if tips == nil {
-			return nil
-		}
-		if pending := tips.Get(marker); pending != nil {
-			if !bytes.Equal(pending, key) {
-				return database.Error{ErrorCode: database.ErrCorruption,
-					Description: fmt.Sprintf("invalid drop marker for %s", name)}
+		meta := tx.Metadata()
+		tips := meta.Bucket(indexTipsBucketName)
+		if tips != nil {
+			if pending := tips.Get(marker); pending != nil {
+				if !bytes.Equal(pending, key) {
+					return database.Error{ErrorCode: database.ErrCorruption,
+						Description: fmt.Sprintf("invalid drop marker for %s", name)}
+				}
+				dropping = true
+				return nil
 			}
-			dropping = true
+			dropping = tips.Get(key) != nil
+		}
+
+		// After a partial restore, buckets may survive without a tip.
+		// An explicit drop must clear those too or recreation will fail.
+		for _, root := range roots {
+			if meta.Bucket(root) != nil {
+				dropping = true
+				break
+			}
+		}
+		if !dropping {
 			return nil
 		}
-		if tips.Get(key) == nil {
-			return nil
+		if tips == nil {
+			var err error
+			tips, err = meta.CreateBucket(indexTipsBucketName)
+			if err != nil {
+				return err
+			}
 		}
-		dropping = true
 		return tips.Put(marker, key)
 	})
 	if err != nil || !dropping {
 		return err
 	}
 	log.Infof("Dropping all %s entries. This might take a while...", name)
-	roots := [][]byte{key}
-	if bytes.Equal(key, txIndexKey) {
-		roots = append(roots, idByHashIndexBucketName, hashByIDIndexBucketName)
-	}
 	var paths [][][]byte
 	err = db.View(func(tx database.Tx) error {
 		var err error
