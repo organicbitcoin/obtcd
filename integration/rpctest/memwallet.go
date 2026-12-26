@@ -264,6 +264,11 @@ func (m *memWallet) IngestBlock(height int32, header *wire.BlockHeader, filtered
 // ingestBlock updates the wallet's internal utxo state based on the outputs
 // created and destroyed within each block.
 func (m *memWallet) ingestBlock(update *chainUpdate) {
+	// A repeated connect must not replace the original undo record.
+	// Missing intermediate updates also prevent a complete snapshot.
+	if update.blockHeight <= m.currentHeight || update.blockHeight != m.currentHeight+1 {
+		return
+	}
 	// Update the latest synced height, then process each filtered
 	// transaction in the block creating and destroying utxos within
 	// the wallet as a result.
