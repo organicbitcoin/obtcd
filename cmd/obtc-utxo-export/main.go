@@ -49,21 +49,26 @@ type config struct {
 }
 
 func main() {
-	cfg, err := parseConfig(os.Args[1:])
-	if errors.Is(err, flag.ErrHelp) {
-		return
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		os.Exit(2)
-	}
-	if err := run(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "obtc-utxo-export: %v\n", err)
-		os.Exit(1)
-	}
+	os.Exit(command(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func parseConfig(args []string) (*config, error) {
+func command(args []string, stdout, stderr io.Writer) int {
+	cfg, err := parseFlags(args, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "configuration error: %v\n", err)
+		return 2
+	}
+	if err := runWithOutput(cfg, stdout); err != nil {
+		fmt.Fprintf(stderr, "obtc-utxo-export: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func parseFlags(args []string, stderr io.Writer) (*config, error) {
 	cfg := &config{
 		Network:     "obtcmainnet",
 		Source:      "rpc",
@@ -74,6 +79,7 @@ func parseConfig(args []string) (*config, error) {
 		StartHeight: 0,
 	}
 	fs := flag.NewFlagSet("obtc-utxo-export", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	fs.StringVar(&cfg.Network, "network", cfg.Network, "network: obtcmainnet|obtcmainnet72h|obtctestnet|obtcregtest")
 	fs.StringVar(&cfg.Source, "source", cfg.Source, "export source: rpc|btcd-db")
 	fs.StringVar(&cfg.RPCServer, "rpcserver", "", "RPC server host:port")
@@ -156,10 +162,6 @@ func parseConfig(args []string) (*config, error) {
 		return nil, errors.New("--reap-start-height must be >= 0 or -1")
 	}
 	return cfg, nil
-}
-
-func run(cfg *config) error {
-	return runWithOutput(cfg, os.Stdout)
 }
 
 func runWithOutput(cfg *config, out io.Writer) error {
