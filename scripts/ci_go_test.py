@@ -79,6 +79,21 @@ def run_tagged(tag):
     return status
 
 
+def parse_event(line):
+    """Apply the same field checks during discovery and execution."""
+    event = json.loads(line)
+    if not isinstance(event, dict) or not event.get("Action") or any(
+        not isinstance(event[field], str)
+        for field in ("Action", "Output", "Package", "Test") if field in event
+    ):
+        raise ValueError("missing action or invalid event fields")
+    # Build output can use ImportPath instead. Test lifecycle
+    # events need a package to identify the run they belong to.
+    if event["Action"] in ("start", "run", "pass", "fail", "skip") and not event.get("Package"):
+        raise ValueError("missing test package")
+    return event
+
+
 def listed_tests(module, packages, *flags):
     """Let Go select runnable tests, fuzz targets and examples with output."""
     cmd = ["go", "test", "-mod=readonly", "-json", "-list", "^(Test|Fuzz|Example)",
@@ -92,11 +107,13 @@ def listed_tests(module, packages, *flags):
     found = Counter()
     selected = set()
     for line in result.stdout.splitlines():
-        event = json.loads(line)
-        if event.get("Action") == "start":
+        event = parse_event(line)
+        if event["Action"] == "start":
             selected.add((module, event["Package"]))
         name = event.get("Output", "").strip()
         if event.get("Action") == "output" and re.fullmatch(r"(?:Test|Fuzz|Example)\w*", name):
+            if not event.get("Package"):
+                raise ValueError(f"missing package for listed test {name}")
             found[(module, event["Package"], name)] += 1
     return found, selected
 
@@ -141,10 +158,11 @@ def check_report(args, log):
     module = None
     for number, line in enumerate(sys.stdin, 1):
         # Keep make diagnostics and the per-module markers in the job log.
-        if not line.startswith("{"):
+        content = line.lstrip()
+        if not content.startswith("{"):
             sys.stdout.write(line)
-            if line.startswith("Go module "):
-                module = line.strip().removeprefix("Go module ")
+            if content.startswith("Go module "):
+                module = content.strip().removeprefix("Go module ")
                 if module in modules:
                     print("Repeated Go module", module, file=sys.stderr)
                     failed += 1
@@ -154,16 +172,7 @@ def check_report(args, log):
         # Drain the entire pipe even after a truncated record. Exiting early
         # can stop the upstream go test process and hide later modules.
         try:
-            event = json.loads(line)
-            if not event.get("Action") or any(
-                not isinstance(event[field], str)
-                for field in ("Action", "Output", "Package", "Test") if field in event
-            ):
-                raise ValueError("missing action or invalid event fields")
-            # Build output can use ImportPath instead. Test lifecycle
-            # events need a package to identify the run they belong to.
-            if event["Action"] in ("start", "run", "pass", "fail", "skip") and not event.get("Package"):
-                raise ValueError("missing test package")
+            event = parse_event(line)
         except ValueError as err:
             print(f"Invalid Go test event on line {number}: {err}", file=sys.stderr)
             failed += 1
@@ -248,7 +257,7 @@ def check_report(args, log):
     def include_tests(directory, packages, *flags):
         try:
             tests, selected = listed_tests(directory, packages, *flags)
-        except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
+        except (subprocess.CalledProcessError, ValueError) as error:
             print(f"Cannot list tests in module {directory}: {error}", file=sys.stderr)
             unlisted.add(directory)
             return

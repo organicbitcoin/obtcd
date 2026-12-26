@@ -146,6 +146,10 @@ if [[ $1 == list ]]; then
     exit 0
 fi
 if [[ " $* " == *" -list "* ]]; then
+    if [[ "$FAIL_AT" == "listing" ]]; then
+        echo '{"Action":"output","Output":null,"Package":"sample"}'
+        exit 0
+    fi
     echo '{"Action":"start","Package":"sample"}'
     for name in $TEST_TAGGED_NAMES; do
         printf '{"Action":"output","Output":"%s","Package":"sample"}\\n' "$name"
@@ -378,6 +382,14 @@ fi
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Go test run failed", result.stdout)
         self.assertEqual(outer.read_text(encoding="utf-8"), "real results\n")
+
+    def test_broken_listing_still_reports_completed_tests(self):
+        result, _ = self.invoke(["make", "unit-rpctest"], "listing")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Cannot list tests in module .", result.stdout)
+        self.assertNotIn("Traceback", result.stdout)
+        self.assertIn(f"Passed {len(self.tagged_tests)} top-level tests", result.stdout)
+        self.assertIn("Go test run failed", result.stdout)
 
     def test_tagged_runner_failure_after_passes(self):
         for target in ("unit-rpctest", "unit-rpctest-race"):

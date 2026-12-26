@@ -675,6 +675,18 @@ class GoTestReport(unittest.TestCase):
                 self.assertIn("Passed 1 top-level", summary)
                 self.assertIn("Go test run failed", summary)
 
+    def test_indented_events_preserve_failures_and_later_results(self):
+        normal = self.package_run(self.completed("pass", "TestLater"))
+        indented = ["  " + line for line in normal.splitlines()]
+        run, _ = self.invoke(indented, "--require", "TestLater")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        for event in (self.event("build-fail"), '{"Action":"fail"', '{}'):
+            with self.subTest(event=event):
+                run, summary = self.invoke(["  " + event, normal], "--compact")
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("Passed 1 top-level", summary)
+                self.assertIn("Go test run failed", summary)
+
     def test_incomplete_or_failed_runs(self):
         passed = self.completed("pass", "TestA")
         complete = self.package_run(passed)
