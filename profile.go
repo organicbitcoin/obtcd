@@ -108,6 +108,13 @@ func checkProfileDatabase(c *config, dbDir string) error {
 		if sameProfileEntry(path, dbDir) || pathutil.Overlap(output, db) {
 			return fmt.Errorf("profile %q uses the block database %q", path, dbDir)
 		}
+		linked, err := pathutil.LinkedWithin(db, output)
+		if err != nil {
+			return fmt.Errorf("check profile %q against block database: %w", path, err)
+		}
+		if linked {
+			return fmt.Errorf("profile %q is linked to a file in the block database %q", path, dbDir)
+		}
 	}
 	return nil
 }

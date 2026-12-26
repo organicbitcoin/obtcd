@@ -64,3 +64,42 @@ func containsPath(parent, child string) bool {
 func Overlap(a, b string) bool {
 	return containsPath(a, b) || containsPath(b, a)
 }
+
+// LinkedWithin checks whether an existing regular file also has a name
+// under dir. It is for outputs opened in place. An atomic rename would
+// replace only the destination entry and does not need this check.
+func LinkedWithin(dir, output string) (bool, error) {
+	file, err := os.Stat(output)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !file.Mode().IsRegular() || !mayHaveLinks(output, file) {
+		return false, nil
+	}
+
+	found := false
+	err = filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			if path == dir && os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if os.SameFile(info, file) {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found, err
+}

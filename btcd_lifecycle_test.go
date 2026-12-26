@@ -308,7 +308,7 @@ func TestNodeMainGenerationRestart(t *testing.T) {
 // Pointing an output at storage must not truncate an existing block file
 // or create a file where ffldb expects to create a directory.
 func TestNodeMainDatabaseProfileRetry(t *testing.T) {
-	for _, path := range []string{"database root", "block file", "metadata", "new block file"} {
+	for _, path := range []string{"database root", "block file", "linked block", "metadata", "new block file"} {
 		t.Run(path, func(t *testing.T) {
 			args := nodeMainArgs(t)
 			data := filepath.Join(defaultHomeDir, "data", netName(&obtcRegTestParams))
@@ -321,6 +321,9 @@ func TestNodeMainDatabaseProfileRetry(t *testing.T) {
 				switch path {
 				case "block file":
 					output = filepath.Join(root, "000000000.fdb")
+				case "linked block":
+					output = filepath.Join(data, "saved-block")
+					require.NoError(t, os.Link(filepath.Join(root, "000000000.fdb"), output))
 				case "metadata":
 					output = filepath.Join(root, "metadata", "CURRENT")
 				case "new block file":
@@ -334,7 +337,6 @@ func TestNodeMainDatabaseProfileRetry(t *testing.T) {
 			}
 			os.Args = append(args, "--dropcfindex", "--memprofile="+output)
 			err := btcdMain(nil)
-			require.ErrorContains(t, err, "block database")
 			require.Nil(t, logRotator)
 			if before == nil {
 				require.NoFileExists(t, output)
@@ -343,6 +345,7 @@ func TestNodeMainDatabaseProfileRetry(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, before, after)
 			}
+			require.ErrorContains(t, err, "block database")
 			profile := filepath.Join(data, "blocks_ffldb.heap")
 			os.Args = append(args, "--dropcfindex", "--memprofile="+profile)
 			require.NoError(t, btcdMain(nil))

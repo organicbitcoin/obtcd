@@ -43,3 +43,27 @@ func TestOverlap(t *testing.T) {
 	_, err := Resolve("unresolved")
 	require.Error(t, err)
 }
+
+func TestLinkedWithin(t *testing.T) {
+	root := t.TempDir()
+	db, file := filepath.Join(root, "store"), filepath.Join(root, "profile")
+	check := func(want bool) {
+		t.Helper()
+		found, err := LinkedWithin(db, file)
+		require.NoError(t, err)
+		require.Equal(t, want, found)
+	}
+	check(false)
+	require.NoError(t, os.WriteFile(file, []byte("data"), 0600))
+	require.NoError(t, os.Link(file, filepath.Join(root, "elsewhere")))
+	check(false)
+	sub := filepath.Join(db, "metadata")
+	require.NoError(t, os.MkdirAll(sub, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(sub, "similar"), []byte("data"), 0600))
+	check(false)
+	link := filepath.Join(sub, "table")
+	require.NoError(t, os.Link(file, link))
+	check(true)
+	require.NoError(t, os.Remove(link))
+	check(false)
+}
