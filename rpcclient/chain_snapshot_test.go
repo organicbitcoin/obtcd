@@ -209,3 +209,30 @@ func TestBlockTransactionEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockTransactionDetails(t *testing.T) {
+	block := chainhash.Hash{0xab}.String()
+	tx := rpcTransaction(true)
+	other := tx.Copy()
+	other.TxOut[0].Value++
+	id := tx.TxHash().String()
+	valid := fmt.Sprintf(`{"txid":%q,"hex":%q,"blockhash":%q}`, id, encodeTxHex(t, tx), block)
+	for _, field := range []string{"tx", "rawtx"} {
+		t.Run(field, func(t *testing.T) {
+			for _, bad := range []string{
+				fmt.Sprintf(`{"txid":%q,"hex":%q}`, id, encodeTxHex(t, other)),
+				fmt.Sprintf(`{"txid":%q,"hex":"00"}`, id),
+				fmt.Sprintf(`{"txid":%q,"blockhash":%q}`, id, chainhash.Hash{2}.String()),
+			} {
+				raw := fmt.Sprintf(`{"hash":%q,%q:[%s,%s]}`, block, field, valid, bad)
+				result, err := (FutureGetBlockVerboseTxResult{hash: block, Response: snapshotResult(raw)}).Receive()
+				require.ErrorContains(t, err, "transaction 1")
+				require.Nil(t, result)
+			}
+			raw := fmt.Sprintf(`{"hash":%q,%q:[%s]}`, strings.ToUpper(block), field, valid)
+			result, err := (FutureGetBlockVerboseTxResult{hash: block, Response: snapshotResult(raw)}).Receive()
+			require.NoError(t, err)
+			require.NotNil(t, result)
+		})
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -307,8 +308,11 @@ func (r FutureGetBlockVerboseTxResult) Receive() (*btcjson.GetBlockVerboseTxResu
 	}
 	for _, entries := range [][]btcjson.TxRawResult{blockResult.Tx, blockResult.RawTx} {
 		for i := range entries {
-			if _, err := decodeChainHash(entries[i].Txid); err != nil {
+			if err := checkTxDetails(&entries[i], ""); err != nil {
 				return nil, fmt.Errorf("getblock transaction %d: %w", i, err)
+			}
+			if parent := entries[i].BlockHash; parent != "" && !strings.EqualFold(parent, blockResult.Hash) {
+				return nil, fmt.Errorf("getblock transaction %d belongs to another block", i)
 			}
 		}
 	}
