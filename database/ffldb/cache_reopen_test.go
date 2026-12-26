@@ -4,6 +4,7 @@
 package ffldb
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -20,25 +21,26 @@ import (
 
 // Exercise actual LevelDB files with a controllable table creation
 // failure, and use the normal driver to reopen the result.
-func metadataFileDB(t *testing.T, path string) (*db, *metadataSpace, func()) {
+func metadataFileDB(t *testing.T, path string) (*db, *metadataSpace, func() error) {
 	t.Helper()
 	disk, err := storage.OpenFile(filepath.Join(path, metadataDbName), false)
 	require.NoError(t, err)
 	space := &metadataSpace{Storage: disk}
-	closeDisk := sync.OnceFunc(func() { require.NoError(t, disk.Close()) })
-	t.Cleanup(closeDisk)
+	closeDisk := sync.OnceValue(disk.Close)
+	t.Cleanup(func() { require.NoError(t, closeDisk()) })
 	store, _, err := newBlockStore(path, chaincfg.ObtcRegTestParams.Net)
 	require.NoError(t, err)
 	ldb, err := leveldb.Open(space, nil)
 	require.NoError(t, err)
 	cache := newDbCache(ldb, store, defaultCacheSize, defaultFlushSecs)
 	handle := &db{store: store, cache: cache}
-	stop := sync.OnceFunc(func() {
-		space.full.Store(false)
-		require.NoError(t, handle.Close())
-		closeDisk()
+	stop := sync.OnceValue(func() error {
+		return errors.Join(handle.Close(), closeDisk())
 	})
-	t.Cleanup(stop)
+	t.Cleanup(func() {
+		space.full.Store(false)
+		_ = stop()
+	})
 	_, err = reconcileDB(handle, true)
 	require.NoError(t, err)
 	// Catch a return to a buffered initialization before the test's
@@ -138,11 +140,73 @@ func TestCacheBlockWriteRetry(t *testing.T) {
 
 			require.NoError(t, handle.Update(write))
 			check(handle, true)
-			closeDB()
+			require.NoError(t, closeDB())
 			reopened, err := database.Open(dbType, path, params.Net)
 			require.NoError(t, err)
 			defer reopened.Close()
 			check(reopened, true)
+		})
+	}
+}
+
+// A final metadata flush can fail after new flat-file bytes were synced.
+// The old checkpoint must still be readable after the failed close, and
+// the normal open path must discard just the uncommitted block suffix.
+func TestCacheCloseAtCapacity(t *testing.T) {
+	for _, mode := range []string{"same file", "rollover"} {
+		t.Run(mode, func(t *testing.T) {
+			path := t.TempDir()
+			handle, space, closeDB := metadataFileDB(t, path)
+			params := chaincfg.ObtcRegTestParams
+			genesis := btcutil.NewBlock(params.GenesisBlock.Copy())
+			msg := params.GenesisBlock.Copy()
+			msg.Header.Nonce++
+			next := btcutil.NewBlock(msg)
+			key := []byte("durable-tip")
+			put := func(block *btcutil.Block) func(database.Tx) error {
+				return func(tx database.Tx) error {
+					if err := tx.StoreBlock(block); err != nil {
+						return err
+					}
+					return tx.Metadata().Put(key, block.Hash()[:])
+				}
+			}
+			require.NoError(t, handle.Update(put(genesis)))
+			require.NoError(t, handle.cache.flush())
+			cursor := handle.store.writeCursor
+			number, offset := cursor.curFileNum, cursor.curOffset
+			if mode == "rollover" {
+				handle.store.maxBlockFileSize = offset
+			}
+			require.NoError(t, handle.Update(put(next)))
+			require.NoError(t, handle.View(func(tx database.Tx) error {
+				require.Equal(t, next.Hash()[:], tx.Metadata().Get(key))
+				return nil
+			}))
+			space.full.Store(true)
+			require.ErrorIs(t, closeDB(), syscall.ENOSPC)
+			space.full.Store(false)
+
+			reopened, err := database.Open(dbType, path, params.Net)
+			require.NoError(t, err)
+			defer reopened.Close()
+			require.NoError(t, reopened.View(func(tx database.Tx) error {
+				require.Equal(t, genesis.Hash()[:], tx.Metadata().Get(key))
+				available, err := tx.HasBlock(next.Hash())
+				require.NoError(t, err)
+				require.False(t, available)
+				got, err := tx.FetchBlock(genesis.Hash())
+				require.NoError(t, err)
+				want, err := genesis.Bytes()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+				return nil
+			}))
+			length, err := blockFileSize(path, number)
+			require.NoError(t, err)
+			require.Equal(t, offset, length)
+			require.NoFileExists(t, blockFilePath(path, number+1))
+			require.NoError(t, reopened.Update(put(next)))
 		})
 	}
 }
