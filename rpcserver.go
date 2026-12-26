@@ -4432,12 +4432,14 @@ func reapPlanAtTip(s *rpcServer, best *blockchain.BestState,
 	closeChan <-chan struct{}) (interface{}, error) {
 
 	nextHeight := int32(0)
+	var parentHash string
 	if best != nil {
 		if best.Height == math.MaxInt32 {
 			return nil, btcjson.NewRPCError(btcjson.ErrRPCInternal.Code,
 				"REAP preview exceeds the maximum block height")
 		}
 		nextHeight = best.Height + 1
+		parentHash = best.Hash.String()
 	}
 
 	// Index must be present.
@@ -4472,10 +4474,11 @@ func reapPlanAtTip(s *rpcServer, best *blockchain.BestState,
 	// Check activation.
 	if nextHeight < expiryParams.EnableAtHeight {
 		return &btcjson.GetReapPlanResult{
-			Height:  nextHeight,
-			Enabled: true,
-			Active:  false,
-			Reason:  fmt.Sprintf("REAP not yet active; activates at height %d", expiryParams.EnableAtHeight),
+			Height:     nextHeight,
+			ParentHash: parentHash,
+			Enabled:    true,
+			Active:     false,
+			Reason:     fmt.Sprintf("REAP not yet active; activates at height %d", expiryParams.EnableAtHeight),
 		}, nil
 	}
 
@@ -4505,7 +4508,7 @@ func reapPlanAtTip(s *rpcServer, best *blockchain.BestState,
 			"chain or expiry index tip changed, retry the REAP preview")
 	}
 	return &btcjson.GetReapPlanResult{
-		Height: nextHeight, Enabled: true, Active: true,
+		Height: nextHeight, ParentHash: parentHash, Enabled: true, Active: true,
 		Picked: summary.Picked, TaxTotal: summary.TaxTotal,
 		RefundTotal: summary.RefundTotal, EstWeight: summary.EstWeight,
 		MarkerHash: summary.MarkerHash,

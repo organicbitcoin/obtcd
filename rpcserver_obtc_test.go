@@ -406,7 +406,7 @@ func TestHandleGetReapPlanNoExpiredUTXOs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := result.(*btcjson.GetReapPlanResult)
-	want := btcjson.GetReapPlanResult{Height: 110, Enabled: true, Active: true}
+	want := btcjson.GetReapPlanResult{Height: 110, ParentHash: s.cfg.Chain.BestSnapshot().Hash.String(), Enabled: true, Active: true}
 	if *got != want {
 		t.Fatalf("active preview with no expired outputs: got %+v, want %+v", got, want)
 	}

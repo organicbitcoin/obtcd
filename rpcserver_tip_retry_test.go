@@ -121,6 +121,8 @@ func TestREAPPreviewDuringTipChange(t *testing.T) {
 	require.NoError(t, err)
 	plan := result.(*btcjson.GetReapPlanResult)
 	require.Equal(t, int32(109), plan.Height)
+	require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), plan.ParentHash)
+	require.NotEqual(t, original.Hash.String(), plan.ParentHash)
 	require.True(t, plan.Enabled)
 	require.False(t, plan.Active)
 	quit := make(chan struct{})

@@ -19,7 +19,7 @@ It does not switch off the consensus commitment requirements when omitted.
 | `listexpiring` | Optional positional `start_height`, `end_height`, `max_results`, `start_after`, `min_amount_sat` | Scans an inclusive range of expiry heights. The default begins at the tip and goes 144 blocks ahead. The requested page defaults to 1,000 scanned rows and is bounded by the network batch limit. |
 | `getexpirycommitment` | None | Compare `tip_hash` and `tip_height` before comparing `root`. Distinguish `active` at this tip from `active_at_next_height`. |
 | `getblocktemplate` | Optional request object with `mode` and `capabilities` | Use the [custom coinbase instructions](../../MINER_OPERATOR_REAP_NOTES.md#building-a-custom-coinbase). When active, `default_expiry_commitment` contains the complete hex script for the template parent. A returned `coinbasetxn` already contains that script. |
-| `getreapplan` | None | A read-only next-block projection. Inspect `enabled`, `active`, `reason`, `height`, `picked`, `tax_total`, `refund_total`, `est_weight` and optional `marker_hash`. Totals are in satoshis. |
+| `getreapplan` | None | A read-only next-block projection. When enabled, `height` is the proposed block height and `parent_hash` identifies the block it would extend. Older nodes may omit `parent_hash`. Inspect `active`, `reason`, `picked`, `tax_total`, `refund_total`, `est_weight` and optional `marker_hash`. Totals are in satoshis. |
 
 `getblockchaininfo` reports `chainwork` as the cumulative work through
 `bestblockhash` in hexadecimal. The block, work and deployment states

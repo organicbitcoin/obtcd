@@ -112,6 +112,9 @@ type GetReapPlanResult struct {
 	// Height is the next block height the plan is computed for.
 	Height int32 `json:"height"`
 
+	// ParentHash identifies the branch at Height-1. Older nodes omit it.
+	ParentHash string `json:"parent_hash,omitempty"`
+
 	// Enabled is true when an expiry index is available and OBTC params are set.
 	Enabled bool `json:"enabled"`
 

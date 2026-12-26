@@ -784,6 +784,7 @@ var helpDescsEnUS = map[string]string{
 
 	// GetReapPlanCmd result help.
 	"getreapplanresult-height":       "Next block height the plan is computed for",
+	"getreapplanresult-parent_hash":  "Block hash at height minus one for this preview (optional)",
 	"getreapplanresult-enabled":      "True when expiry index and OBTC params are available",
 	"getreapplanresult-active":       "True when REAP enforcement is active at the next block height",
 	"getreapplanresult-reason":       "Human-readable explanation when enabled or active is false (optional)",

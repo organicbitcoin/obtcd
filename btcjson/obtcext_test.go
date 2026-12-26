@@ -393,6 +393,7 @@ func TestGetReapPlanResult(t *testing.T) {
 	t.Run("active plan with inputs", func(t *testing.T) {
 		result := GetReapPlanResult{
 			Height:      145,
+			ParentHash:  strings.Repeat("12", 32),
 			Enabled:     true,
 			Active:      true,
 			Picked:      3,
@@ -408,6 +409,7 @@ func TestGetReapPlanResult(t *testing.T) {
 		var got GetReapPlanResult
 		require.NoError(t, json.Unmarshal(data, &got))
 		require.Equal(t, result.Height, got.Height)
+		require.Equal(t, result.ParentHash, got.ParentHash)
 		require.Equal(t, result.Enabled, got.Enabled)
 		require.Equal(t, result.Active, got.Active)
 		require.Equal(t, result.Picked, got.Picked)
