@@ -458,3 +458,41 @@ func TestNodeLogDataRetry(t *testing.T) {
 		})
 	}
 }
+
+// Legacy regtest resets its database on every start. Reject a configuration
+// in the reset path while the operator can still move it out of the way.
+func TestNodeRegressionConfigRetry(t *testing.T) {
+	for _, name := range []string{"database file", "inside database"} {
+		t.Run(name, func(t *testing.T) {
+			args := nodeMainArgs(t)
+			for i, arg := range args {
+				if arg == "--obtcregtest" {
+					args[i] = "--regtest"
+				}
+			}
+			db := filepath.Join(defaultHomeDir, "data", netName(&regressionNetParams), "blocks_ffldb")
+			input := db
+			if name == "inside database" {
+				input = filepath.Join(db, "settings", "node.conf")
+			}
+			const settings = "maxpeers=3\n"
+			legacyFile(t, input, settings)
+			os.Args = append(args, "--configfile="+input)
+			t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
+			_, _, err := loadConfig()
+			require.ErrorContains(t, err, "configuration")
+			require.ErrorContains(t, err, "block database")
+			require.Nil(t, logRotator)
+			checkLegacyFile(t, input, settings)
+
+			moved := filepath.Join(defaultHomeDir, "moved.conf")
+			require.NoError(t, os.Rename(input, moved))
+			withRestartNode(t, append(args, "--configfile="+moved), func(s *server) {
+				require.Equal(t, 3, cfg.MaxPeers)
+				require.Zero(t, s.chain.BestSnapshot().Height)
+			})
+			checkLegacyFile(t, moved, settings)
+			require.DirExists(t, db)
+		})
+	}
+}

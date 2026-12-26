@@ -1372,6 +1372,16 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
+	// Legacy regtest removes the database file or directory on startup.
+	// Keep the configuration used to start the node outside that reset.
+	if cfg.RegressionTest {
+		db := cfg.blockDbPath(cfg.DbType, selectedNet)
+		if err := checkDatabaseOutputs(db, "configuration", cfg.ConfigFile); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
+		}
+	}
+
 	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
 	if err := checkLogFile(&cfg, selectedNet, logFile); err != nil {
 		fmt.Fprintln(os.Stderr, err)
