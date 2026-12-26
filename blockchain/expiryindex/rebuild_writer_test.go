@@ -93,8 +93,21 @@ func TestExpiryRebuildWriterStop(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, AccumulatorSnapshot{TipHeight: -1, Root: NewMuHash().Digest()}, snap)
 
-			// Offline counters can describe the interrupted batch. No
-			// amount page may be advertised at this unpublished tip.
+			// Offline counters can describe the interrupted batch, but
+			// RPC statistics and amount pages require a stable snapshot.
+			partial, err := idx.GetStats()
+			require.NoError(t, err)
+			require.Equal(t, stats, partial)
+			live, hash, err := idx.GetStatsWithTip()
+			if tc.committed == 0 {
+				// With no committed rows discard restores a clean empty index.
+				require.NoError(t, err)
+				require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, live)
+			} else {
+				require.Error(t, err)
+				require.Nil(t, live)
+			}
+			require.Zero(t, hash)
 			rows, more, err := idx.ScanExpiringUTXOsWithAmounts(0, math.MaxUint64, 1, nil, snap.TipHash)
 			require.Error(t, err)
 			require.Nil(t, rows)
@@ -108,6 +121,10 @@ func TestExpiryRebuildWriterStop(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, &ExpiryIndexStats{TipHeight: 5, TotalUTXOs: 1, TotalExpiryKeys: 1}, stats)
 			require.NoError(t, retry.CheckReapParent(*source.blocks[5].Hash(), 5))
+			live, hash, err = retry.GetStatsWithTip()
+			require.NoError(t, err)
+			require.Equal(t, stats, live)
+			require.Equal(t, *source.blocks[5].Hash(), hash)
 			rows, more, err = retry.ScanExpiringUTXOsWithAmounts(0, math.MaxUint64, 1, nil, *source.blocks[5].Hash())
 			require.NoError(t, err)
 			require.Len(t, rows, 1)

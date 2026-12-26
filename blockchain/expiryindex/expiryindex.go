@@ -1269,8 +1269,8 @@ func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
 }
 
 // GetStatsWithTip reads the counters and their block hash from one
-// database snapshot. Disabled and unpublished indexes have no block hash.
-// GetStats remains available for offline inspection of the counters alone.
+// database snapshot. Disabled and newly created empty indexes have no
+// block hash. Use GetStats for offline inspection of unfinished batches.
 func (idx *ExpiryIndex) GetStatsWithTip() (*ExpiryIndexStats, chainhash.Hash, error) {
 	return idx.readStats(true)
 }
@@ -1292,6 +1292,10 @@ func (idx *ExpiryIndex) readStats(includeHash bool) (*ExpiryIndexStats, chainhas
 			tip, err = checkedTipHash(dbTx, tipHeight)
 			if err != nil {
 				return err
+			}
+			if tipHeight == -1 {
+				stats.TipHeight = tipHeight
+				return checkEmptyIndexTip(dbTx)
 			}
 		}
 		persisted, initialized, err := dbGetIndexStats(dbTx)
