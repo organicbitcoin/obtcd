@@ -697,6 +697,9 @@ func putTxOutMappingInternal(dbTx database.Tx, outpoint *wire.OutPoint,
 		if err := stats.recordRemoval(dbTx, expiryBucket, oldExpiryKey); err != nil {
 			return err
 		}
+		if err := stats.checkCounts(); err != nil {
+			return err
+		}
 	}
 
 	if stats.totalUTXOs == math.MaxUint64 {

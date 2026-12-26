@@ -440,3 +440,41 @@ func TestExpiryReplacementUndercount(t *testing.T) {
 		require.Equal(t, int(replacement-100)+1, stats.TotalExpiryKeys)
 	}
 }
+
+func TestExpiryReplacementKeyCount(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		second, storedKeys, actualKeys uint64
+	}{
+		{"missing height", 101, 1, 2},
+		{"extra height", 100, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx, done := newStatsTestIndex(t)
+			defer done()
+			a, b := makeOutPoint(1, 0), makeOutPoint(2, 0)
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				if err := putTxOutMapping(tx, &a, 100, 10); err != nil {
+					return err
+				}
+				if err := putTxOutMapping(tx, &b, tc.second, 20); err != nil {
+					return err
+				}
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: tc.storedKeys})
+			}))
+			before := readExpiryRecords(t, db)
+			replace := func(tx database.Tx) error { return putTxOutMapping(tx, &a, 100, 11) }
+			var damaged database.Error
+			require.ErrorAs(t, db.Update(replace), &damaged)
+			require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				return dbPutIndexStats(tx, persistedIndexStats{totalUTXOs: 2, totalExpiryKeys: tc.actualKeys})
+			}))
+			require.NoError(t, db.Update(replace))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.EqualValues(t, tc.actualKeys, stats.TotalExpiryKeys)
+		})
+	}
+}

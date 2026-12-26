@@ -230,15 +230,26 @@ func statsForUpdate(tx database.Tx) (persistedIndexStats, error) {
 	return stats, nil
 }
 
+// checkCounts also applies between removal and insertion during a
+// replacement. Re-inserting an output can mask an impossible key count.
+func (stats persistedIndexStats) checkCounts() error {
+	if stats.totalUTXOs != 0 && stats.totalExpiryKeys == 0 {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: "cannot store expiry index outputs without expiry keys"}
+	}
+	if stats.totalExpiryKeys > stats.totalUTXOs {
+		return database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid expiry index stats: expiry keys %d exceed UTXOs %d",
+				stats.totalExpiryKeys, stats.totalUTXOs)}
+	}
+	return nil
+}
+
 // dbPutIndexStats stores both counters in the same database transaction as
 // the index mutation they describe.
 func dbPutIndexStats(dbTx database.Tx, stats persistedIndexStats) error {
-	if stats.totalUTXOs != 0 && stats.totalExpiryKeys == 0 {
-		return fmt.Errorf("cannot store expiry index outputs without expiry keys")
-	}
-	if stats.totalExpiryKeys > stats.totalUTXOs {
-		return fmt.Errorf("invalid expiry index stats: expiry keys %d exceed UTXOs %d",
-			stats.totalExpiryKeys, stats.totalUTXOs)
+	if err := stats.checkCounts(); err != nil {
+		return err
 	}
 	if err := dbPutIndexMeta(dbTx, keyStatsTotalUTXOs,
 		encodeStatsCounter(stats.totalUTXOs)); err != nil {
