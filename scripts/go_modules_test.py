@@ -6,6 +6,7 @@
 
 import os
 from pathlib import Path
+from unittest.mock import patch
 import shutil
 import subprocess
 import tempfile
@@ -25,10 +26,13 @@ class CoverageProfiles(unittest.TestCase):
             for package, base in (("app", root), ("appcmd", root / "cmd")):
                 base.mkdir(exist_ok=True)
                 (base / "go.mod").write_text(f"module {package}\n\ngo 1.24.0\n")
-                (base / "a.go").write_text(f"package {package}\n")
+                (base / "a.go").write_text(
+                    f"package {package}\nfunc A() int {{ return 1 }}\n"
+                    "func Pair(x int) int { x++; x++; return x }\n"
+                )
                 (base / "coverage.txt").write_text(
-                    f"mode: atomic\n{package}/a.go:1.1,2.2 3 0\n"
-                    f"{package}/a.go:1.1,2.2 3 2\n{package}/a.go:3.1,4.2 1 0\n"
+                    f"mode: atomic\n{package}/a.go:3.22,3.44 3 0\n"
+                    f"{package}/a.go:3.22,3.44 3 2\n{package}/a.go:2.14,2.26 1 0\n"
                 )
             text = report(root)
             self.assertIn("| `cmd` | 3 | 4 | 75.00% |", text)
@@ -56,6 +60,31 @@ class CoverageProfiles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing coverage for sample/b.go"):
                 report(root)
 
+    def test_cross_target_profile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            (root / "a.go").write_text("package sample\nfunc A() int { return 1 }\n")
+            (root / "a_test.go").write_text(
+                'package sample\nimport "testing"\nfunc TestA(t *testing.T) { t.Fatal() }\n'
+            )
+            (root / "coverage.txt").write_text("mode: atomic\nsample/a.go:2.14,2.26 1 1\n")
+            with patch.dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="1"):
+                self.assertIn("100.00%", report(root))
+            self.assertTrue((root / "a_test.go").exists())
+
+    def test_partial_source_and_stale_ranges(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "coverage.txt"
+            row = "mode: atomic\npkg/x.go:2.14,2.26 1 1\n"
+            layout = {"pkg/x.go:2.14,2.26": 1, "pkg/x.go:3.22,3.44": 3}
+            for tail, reason in (("", "missing coverage for pkg/x.go:3.22"),
+                                 ("pkg/x.go:3.22,3.45 3 1", "unexpected source"),
+                                 ("pkg/x.go:3.22,3.44 1 1", "wrong statement count")):
+                with self.subTest(tail=tail), self.assertRaisesRegex(ValueError, reason):
+                    path.write_text(row + tail)
+                    statements(path, layout)
+
     def test_reject_incomplete_or_unrelated_profiles(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "coverage.txt"
@@ -64,7 +93,7 @@ class CoverageProfiles(unittest.TestCase):
                         "pkg/x.go:1.1,2.1 1 1\npkg/x.go:1.1,2.1 2 0"):
                 with self.subTest(row=row), self.assertRaises(ValueError):
                     path.write_text("mode: atomic\n" + row)
-                    statements(path, {"pkg/x.go": "x.go"})
+                    statements(path, {"pkg/x.go:1.1,2.1": 1})
 
 
 class ModuleCommands(unittest.TestCase):

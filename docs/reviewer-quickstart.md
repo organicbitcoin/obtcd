@@ -214,9 +214,10 @@ target platforms.
 The **Unit coverage** job reports per-module and total statement coverage
 in the Actions summary. It counts each source range once across test
 binaries in a module. The separate race, recovery and tagged runs do not
-contribute to this total. The report checks source files against the
-selected Go build. Files with only declarations or documentation can
-legitimately have no coverage rows.
+contribute to this total. An independent Go instrumentation pass checks
+every source range and its statement count for the selected build. It
+runs without test binaries so the same check works on downloaded profiles.
+Files with only declarations or documentation can have no coverage rows.
 
 Download the `go-coverage-<commit>` artifact within 14 days and extract
 it at the matching checkout's root. The commit for a pull request run
