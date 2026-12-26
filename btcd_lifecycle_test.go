@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btclog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -206,4 +207,29 @@ func TestNodeMainOutputRetry(t *testing.T) {
 	checkConfig()
 	require.Equal(t, 2, cfg.MaxPeers)
 	require.DirExists(t, blockDbPath(cfg.DbType))
+}
+
+func TestNodeMainLoggingRetry(t *testing.T) {
+	args := nodeMainArgs(t)
+	logs := filepath.Join(defaultHomeDir, "logs")
+	setLogLevels("warn")
+	for _, flag := range []string{"--debuglevel=no-such-level", "--profile=1",
+		"--prune=100", "--blockmaxsize=987", "--txindex"} {
+		os.Args = append(args, "--droptxindex", flag)
+		require.Error(t, btcdMain(nil), flag)
+		require.Nil(t, logRotator)
+		require.Equal(t, btclog.LevelWarn, peerLog.Level(), flag)
+		require.Equal(t, btclog.LevelWarn, btcdLog.Level(), flag)
+		require.NoDirExists(t, logs)
+	}
+	// A subsystem override starts from the node defaults on a fresh
+	// invocation, even after a previous run set a global log level.
+	os.Args = append(args, "--dropcfindex")
+	require.NoError(t, btcdMain(nil))
+	require.Equal(t, btclog.LevelError, peerLog.Level())
+	os.Args = append(args, "--dropcfindex", "--debuglevel=BTCD=trace")
+	require.NoError(t, btcdMain(nil))
+	require.Equal(t, btclog.LevelTrace, btcdLog.Level())
+	require.Equal(t, btclog.LevelInfo, peerLog.Level())
+	require.Nil(t, logRotator)
 }

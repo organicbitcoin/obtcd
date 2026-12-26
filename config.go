@@ -265,23 +265,29 @@ func supportedSubsystems() []string {
 	return subsystems
 }
 
-// parseAndSetDebugLevels attempts to parse the specified debug level and set
-// the levels accordingly.  An appropriate error is returned if anything is
-// invalid.
+// parseAndSetDebugLevels applies an RPC update to the running node.
 func parseAndSetDebugLevels(debugLevel string) error {
+	apply, err := parseDebugLevels(debugLevel)
+	if err != nil {
+		return err
+	}
+	apply()
+	return nil
+}
+
+// parseDebugLevels validates a complete specification without touching the
+// running loggers. Startup applies it only after opening the new log succeeds.
+func parseDebugLevels(debugLevel string) (func(), error) {
 	// When the specified string doesn't have any delimiters, treat it as
 	// the log level for all subsystems.
 	if !strings.Contains(debugLevel, ",") && !strings.Contains(debugLevel, "=") {
 		// Validate debug log level.
 		if !validLogLevel(debugLevel) {
 			str := "The specified debug level [%v] is invalid"
-			return fmt.Errorf(str, debugLevel)
+			return nil, fmt.Errorf(str, debugLevel)
 		}
 
-		// Change the logging level for all subsystems.
-		setLogLevels(debugLevel)
-
-		return nil
+		return func() { setLogLevels(debugLevel) }, nil
 	}
 
 	// Validate the full list before applying any changes. As with the
@@ -292,29 +298,29 @@ func parseAndSetDebugLevels(debugLevel string) error {
 		if !ok {
 			str := "The specified debug level contains an invalid " +
 				"subsystem/level pair [%v]"
-			return fmt.Errorf(str, logLevelPair)
+			return nil, fmt.Errorf(str, logLevelPair)
 		}
 
 		// Validate subsystem.
 		if _, exists := subsystemLoggers[subsysID]; !exists {
 			str := "The specified subsystem [%v] is invalid -- " +
 				"supported subsystems %v"
-			return fmt.Errorf(str, subsysID, supportedSubsystems())
+			return nil, fmt.Errorf(str, subsysID, supportedSubsystems())
 		}
 
 		// Validate log level.
 		if !validLogLevel(logLevel) {
 			str := "The specified debug level [%v] is invalid"
-			return fmt.Errorf(str, logLevel)
+			return nil, fmt.Errorf(str, logLevel)
 		}
 
 		levels[subsysID] = logLevel
 	}
-	for subsystem, level := range levels {
-		setLogLevel(subsystem, level)
-	}
-
-	return nil
+	return func() {
+		for subsystem, level := range levels {
+			setLogLevel(subsystem, level)
+		}
+	}, nil
 }
 
 // validDbType returns whether or not dbType is a supported database type.
@@ -783,24 +789,8 @@ func loadConfig() (*config, []string, error) {
 	cfg.LogDir = cleanAndExpandPath(cfg.LogDir)
 	cfg.LogDir = filepath.Join(cfg.LogDir, netName(selectedNet))
 
-	// Appending startup diagnostics to the configuration would prevent
-	// the next restart. Check the actual file selected by the pre-parser.
-	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
-	if logInfo, err := os.Stat(logFile); err == nil {
-		configInfo, err := os.Stat(preCfg.ConfigFile)
-		if err == nil && os.SameFile(logInfo, configInfo) {
-			err = fmt.Errorf("log file %q is also the configuration file", logFile)
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-	}
-	if err := initLogRotator(logFile); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return nil, nil, err
-	}
-
-	// Parse, validate, and set debug log level(s).
-	if err := parseAndSetDebugLevels(cfg.DebugLevel); err != nil {
+	applyLevels, err := parseDebugLevels(cfg.DebugLevel)
+	if err != nil {
 		err := fmt.Errorf("%s: %v", funcName, err.Error())
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprintln(os.Stderr, usageMessage)
@@ -925,10 +915,6 @@ func loadConfig() (*config, []string, error) {
 	if (cfg.RPCUser == "" || cfg.RPCPass == "") &&
 		(cfg.RPCLimitUser == "" || cfg.RPCLimitPass == "") {
 		cfg.DisableRPC = true
-	}
-
-	if cfg.DisableRPC {
-		btcdLog.Infof("RPC service is disabled")
 	}
 
 	// Default RPC to listen on localhost only.
@@ -1337,6 +1323,29 @@ func loadConfig() (*config, []string, error) {
 		fmt.Fprintln(os.Stderr, err)
 		fmt.Fprintln(os.Stderr, usageMessage)
 		return nil, nil, err
+	}
+
+	// Appending startup diagnostics to the configuration would prevent
+	// the next restart. Check the actual file selected by the pre-parser.
+	logFile := filepath.Join(cfg.LogDir, defaultLogFilename)
+	if logInfo, err := os.Stat(logFile); err == nil {
+		configInfo, err := os.Stat(preCfg.ConfigFile)
+		if err == nil && os.SameFile(logInfo, configInfo) {
+			err = fmt.Errorf("log file %q is also the configuration file", logFile)
+			fmt.Fprintln(os.Stderr, err)
+			return nil, nil, err
+		}
+	}
+	if err := initLogRotator(logFile); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
+	}
+
+	// Startup overrides begin with the defaults for this invocation.
+	setLogLevels(defaultLogLevel)
+	applyLevels()
+	if cfg.DisableRPC {
+		btcdLog.Infof("RPC service is disabled")
 	}
 
 	// Warn about missing config file only after all other configuration is
