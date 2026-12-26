@@ -66,3 +66,17 @@ func BenchmarkFeeSnapshot(b *testing.B) {
 		ef.Save()
 	}
 }
+
+func TestFeeObservationOrder(t *testing.T) {
+	var a, b observedTransaction
+	require.Zero(t, compareFeeObservations(&a, &b))
+	for i := range a.hash {
+		a.hash[i] = 0xff
+		b.hash[i] = 0x01
+		require.Greater(t, a.hash.String(), b.hash.String())
+		require.Positive(t, compareFeeObservations(&a, &b))
+		require.Negative(t, compareFeeObservations(&b, &a))
+		// Lower-order bytes should not influence the next comparison.
+		a, b = b, a
+	}
+}

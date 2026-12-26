@@ -12,8 +12,8 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -707,19 +707,15 @@ func (ef *FeeEstimator) validateRollbackHistory() error {
 // restored with data from an earlier session of the program.
 type FeeEstimatorState []byte
 
-// observedTxSet is a set of txs that can that is sorted
-// by hash. It exists for serialization purposes so that
-// a serialized state always comes out the same.
-type observedTxSet []*observedTransaction
-
-func (q observedTxSet) Len() int { return len(q) }
-
-func (q observedTxSet) Less(i, j int) bool {
-	return strings.Compare(q[i].hash.String(), q[j].hash.String()) < 0
-}
-
-func (q observedTxSet) Swap(i, j int) {
-	q[i], q[j] = q[j], q[i]
+// compareFeeObservations preserves the version-one order of displayed
+// transaction IDs without formatting two strings for every comparison.
+func compareFeeObservations(a, b *observedTransaction) int {
+	for i := len(a.hash) - 1; i >= 0; i-- {
+		if a.hash[i] != b.hash[i] {
+			return int(a.hash[i]) - int(b.hash[i])
+		}
+	}
+	return 0
 }
 
 // Save records the current state of the FeeEstimator to a []byte that
@@ -749,7 +745,7 @@ func (ef *FeeEstimator) Save() FeeEstimatorState {
 		txCount++
 	}
 
-	sort.Sort(observedTxSet(ots))
+	slices.SortFunc(ots, compareFeeObservations)
 
 	txCount = 0
 	observed := make(map[*observedTransaction]uint32)
