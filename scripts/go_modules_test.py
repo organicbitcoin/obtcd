@@ -179,6 +179,9 @@ fi
             TEST_TAGGED_SUBTESTS=" ".join(self.tagged_subtests),
             TEST_LOG=str(self.log), TEST_ROOT=str(self.root), FAIL_AT=fail,
         )
+        # The generated test events include deliberate failures. Keep them
+        # in the subprocess log and out of the parent job's Actions summary.
+        env.pop("GITHUB_STEP_SUMMARY", None)
         result = subprocess.run(
             command, cwd=self.root, env=env, text=True, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=15,
@@ -265,6 +268,19 @@ fi
         result, _ = self.invoke(["make", "unit"], str(self.root / "btcutil"))
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "tagged").exists())
+
+    def test_fixtures_preserve_actions_summary(self):
+        outer = self.root / "job-summary.md"
+        outer.write_text("real results\n", encoding="utf-8")
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(outer)):
+            result, _ = self.invoke(["make", "unit-rpctest"])
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("Verified", result.stdout)
+            self.tagged_subtests = self.tagged_subtests[:-1]
+            result, _ = self.invoke(["make", "unit-rpctest-race"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Go test run failed", result.stdout)
+        self.assertEqual(outer.read_text(encoding="utf-8"), "real results\n")
 
     def test_tagged_runner_failure_after_passes(self):
         for target in ("unit-rpctest", "unit-rpctest-race"):
