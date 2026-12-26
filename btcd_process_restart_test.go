@@ -215,7 +215,7 @@ const (
 )
 
 // The block body, optional indexes and UTXO view must agree on every
-// reopen. Check both the new refund and the output it replaces.
+// reopen. Check both the new output and the output it replaces.
 func checkRestartIndexes(t *testing.T, s *server, block *btcutil.Block, state restartBlockState) {
 	t.Helper()
 	require.Len(t, block.Transactions(), 2)
@@ -262,11 +262,11 @@ func checkRestartIndexes(t *testing.T, s *server, block *btcutil.Block, state re
 	header, err := s.cfIndex.FilterHeaderByBlockHash(block.Hash(), wire.GCSFilterRegular)
 	require.NoError(t, err)
 	require.Equal(t, connected, len(header) != 0)
-	reap := block.Transactions()[1]
-	require.Len(t, reap.MsgTx().TxIn, 1)
-	old := reap.MsgTx().TxIn[0].PreviousOutPoint
-	refund := wire.OutPoint{Hash: *reap.Hash()}
-	for op, unspent := range map[wire.OutPoint]bool{old: !connected, refund: connected} {
+	spend := block.Transactions()[1]
+	require.Len(t, spend.MsgTx().TxIn, 1)
+	old := spend.MsgTx().TxIn[0].PreviousOutPoint
+	created := wire.OutPoint{Hash: *spend.Hash()}
+	for op, unspent := range map[wire.OutPoint]bool{old: !connected, created: connected} {
 		entry, err := s.chain.FetchUtxoEntry(op)
 		require.NoError(t, err)
 		require.Equal(t, unspent, entry != nil && !entry.IsSpent(), op)

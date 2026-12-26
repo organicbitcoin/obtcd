@@ -40,7 +40,7 @@ func feeRestartArgs(t *testing.T) []string {
 	t.Helper()
 	addr, err := btcutil.NewAddressScriptHash([]byte{txscript.OP_TRUE}, &chaincfg.ObtcRegTestParams)
 	require.NoError(t, err)
-	return append(nodeMainArgs(t), "--miningaddr="+addr.EncodeAddress(), "--txindex", "--expiryindex")
+	return append(nodeMainArgs(t), "--miningaddr="+addr.EncodeAddress(), "--txindex", "--addrindex", "--expiryindex")
 }
 
 func checkRestartRate(t *testing.T, s *server, want mempool.BtcPerKilobyte) {
@@ -63,9 +63,11 @@ func TestNodePaidFeeRestart(t *testing.T) {
 	var payment *btcutil.Tx
 	var paid *btcutil.Block
 	var want mempool.BtcPerKilobyte
+	var before, after expiryForkState
 	withRestartNode(t, args, func(s *server) {
 		generateRestartBlocks(t, s, uint32(chaincfg.ObtcRegTestParams.CoinbaseMaturity)+1)
 		checkRestartRate(t, s, 0)
+		before = restartExpiryState(t, s)
 		payment = feeRestartPayment(t, s, 1, fee)
 		want = mempool.NewSatoshiPerByte(fee, uint32(mempool.GetTxVirtualSize(payment))).ToBtcPerKb()
 		require.Positive(t, want)
@@ -73,25 +75,40 @@ func TestNodePaidFeeRestart(t *testing.T) {
 		paid = generateRestartBlocks(t, s, 1)
 		require.Len(t, paid.Transactions(), 2)
 		require.Equal(t, payment.Hash(), paid.Transactions()[1].Hash())
+		after = restartExpiryState(t, s)
+		checkRestartIndexes(t, s, paid, blockActive)
 		require.True(t, s.txMemPool.IsEmpty())
 		checkRestartRate(t, s, want)
 	})
 	withRestartNode(t, args, func(s *server) {
 		checkRestartRate(t, s, want)
+		require.Equal(t, after, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, paid, blockActive)
 		require.NoError(t, s.chain.InvalidateBlock(paid.Hash()))
+		require.Equal(t, before, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, paid, blockDetached)
 		checkRestartRate(t, s, 0)
 		require.True(t, s.txMemPool.HaveTransaction(payment.Hash()))
 		n, size := s.txMemPool.CountAndSize()
 		require.Equal(t, 1, n)
 		require.EqualValues(t, payment.MsgTx().SerializeSize(), size)
+	})
+	// Stop with a disconnected transaction. The saved fee window
+	// retains its observation across the restart of the empty pool.
+	withRestartNode(t, args, func(s *server) {
+		require.True(t, s.txMemPool.IsEmpty())
+		checkRestartRate(t, s, 0)
+		require.Equal(t, before, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, paid, blockDetached)
 		require.NoError(t, s.chain.ReconsiderBlock(paid.Hash()))
+		require.Equal(t, after, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, paid, blockActive)
 		checkRestartRate(t, s, want)
 		require.True(t, s.txMemPool.IsEmpty())
 	})
 	withRestartNode(t, args, func(s *server) {
 		checkRestartRate(t, s, want)
-		_, hash, err := s.txIndex.FetchTransaction(payment.Hash())
-		require.NoError(t, err)
-		require.Equal(t, paid.Hash(), hash)
+		require.Equal(t, after, restartExpiryState(t, s))
+		checkRestartIndexes(t, s, paid, blockActive)
 	})
 }
