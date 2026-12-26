@@ -261,3 +261,48 @@ func TestExpiryRebuildIncompleteMappings(t *testing.T) {
 		})
 	}
 }
+
+// A shutdown during the very first transaction must preserve the
+// complete old index, even after the initial interrupt check passed.
+func TestExpiryRebuildStopBeforeReset(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stopAt int
+	}{
+		{"waiting", 0},
+		{"accumulator", 1},
+		{"height", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			before := readExpiryRecords(t, db)
+			source := oneRowSnapshot(t)
+			idx.chain = source
+			stop := make(chan struct{})
+			idx.SetInterrupt(stop)
+			writes := 0
+			idx.db = &rebuildStepDB{DB: db, at: 1, wrap: func(meta database.Bucket) database.Bucket {
+				if tc.stopAt == 0 {
+					close(stop)
+				}
+				return retryBucket{meta, func() error {
+					writes++
+					if writes == tc.stopAt {
+						close(stop)
+					}
+					return nil
+				}}
+			}}
+			require.ErrorIs(t, idx.fastRebuildFromUTXO(5), ErrRebuildInterrupted)
+			require.True(t, idx.interruptRequested())
+			if tc.stopAt == 0 {
+				require.Zero(t, writes)
+			}
+			require.Equal(t, before, readExpiryRecords(t, db))
+			require.Zero(t, source.forEachCalls)
+			idx.SetInterrupt(nil)
+			require.NoError(t, idx.fastRebuildFromUTXO(5))
+			require.NoError(t, idx.CheckReapParent(*source.blocks[5].Hash(), 5))
+		})
+	}
+}

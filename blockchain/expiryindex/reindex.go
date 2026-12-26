@@ -114,10 +114,21 @@ func (w *rebuildWriter) fastClear(batchSize int) error {
 	// A fresh rebuild can repair an incomplete layout. Establish it
 	// atomically with the reset before allowing any deletion batches.
 	if err := db.Update(func(tx database.Tx) error {
+		// A snapshot can still retain the last good tip here. A
+		// standalone clear deliberately invalidates it before stopping.
+		if w.id != nil && isInterruptRequested(w.interrupt) {
+			return ErrRebuildInterrupted
+		}
 		if err := resetExpiryIndexMetadata(tx); err != nil {
 			return err
 		}
-		return createExpiryIndexBuckets(tx)
+		if err := createExpiryIndexBuckets(tx); err != nil {
+			return err
+		}
+		if w.id != nil && isInterruptRequested(w.interrupt) {
+			return ErrRebuildInterrupted
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
