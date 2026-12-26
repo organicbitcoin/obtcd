@@ -5,6 +5,8 @@
 package rpcclient
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -99,4 +101,33 @@ func TestIncompleteChainStatistics(t *testing.T) {
 	require.Error(t, err)
 	_, err = FutureGetDifficultyResult(snapshotResult(`null`)).Receive()
 	require.Error(t, err)
+}
+
+func TestChainTipsSnapshot(t *testing.T) {
+	id := chainhash.Hash{0xab}.String()
+	other := chainhash.Hash{0xcd}.String()
+	active := fmt.Sprintf(`{"hash":%q,"height":3,"branchlen":0,"status":"active"}`, id)
+	fork := fmt.Sprintf(`{"hash":%q,"height":4,"branchlen":2,"status":"valid-fork"}`, other)
+	decode := func(rows ...string) error {
+		t.Helper()
+		tips, err := FutureGetChainTipsResult(snapshotResult("[" + strings.Join(rows, ",") + "]")).Receive()
+		if err != nil {
+			require.Nil(t, tips)
+		} else {
+			require.Len(t, tips, len(rows))
+		}
+		return err
+	}
+	require.NoError(t, decode(fork, active))
+	require.NoError(t, decode(active, strings.Replace(fork, "valid-fork", "unknown", 1)))
+	require.Error(t, decode())
+	require.Error(t, decode(fork))
+	require.Error(t, decode(active, strings.Replace(active, id, other, 1)))
+	require.Error(t, decode(active, strings.Replace(fork, other, strings.ToUpper(id), 1)))
+	require.Error(t, decode(strings.Replace(active, `"height":3,`, "", 1)))
+	require.Error(t, decode(strings.Replace(active, `"branchlen":0`, `"branchlen":null`, 1)))
+	require.Error(t, decode(strings.Replace(active, `"branchlen":0`, `"branchlen":1`, 1)))
+	for _, length := range []string{"-1", "0", "5"} {
+		require.Error(t, decode(active, strings.Replace(fork, `"branchlen":2`, `"branchlen":`+length, 1)))
+	}
 }
