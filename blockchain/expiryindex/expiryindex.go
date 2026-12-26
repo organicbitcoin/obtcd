@@ -276,6 +276,14 @@ func (idx *ExpiryIndex) Init() error {
 		return fmt.Errorf("expiry parameters not available for network")
 	}
 
+	// Validate the source before an explicit reset or a schema upgrade
+	// can invalidate a previously published index.
+	if idx.chain != nil {
+		if err := checkRebuildHeight(idx.chain.BestHeight()); err != nil {
+			return err
+		}
+	}
+
 	if idx.reindexOnInit {
 		if err := idx.requireChain(); err != nil {
 			return err
@@ -1470,9 +1478,20 @@ type ExpiryIndexStats struct {
 	TotalExpiryKeys int
 }
 
+// The only allowed negative source height is the empty-chain marker.
+func checkRebuildHeight(height int32) error {
+	if height < -1 {
+		return fmt.Errorf("%w: invalid source height %d", errRebuildSnapshot, height)
+	}
+	return nil
+}
+
 // smartRebuild determines the optimal strategy for building/updating the index
 func (idx *ExpiryIndex) smartRebuild(indexTipHeight int32) error {
 	chainTipHeight := idx.getChainTipHeight()
+	if err := checkRebuildHeight(chainTipHeight); err != nil {
+		return err
+	}
 
 	// Calculate the lag between index and chain
 	lag := int64(chainTipHeight) - int64(indexTipHeight)
@@ -1525,7 +1544,8 @@ func (idx *ExpiryIndex) tryFastRebuildOrFallback(chainTipHeight int32) error {
 	}
 	// A tip of -1 can coexist with committed batches from a partial build.
 	// Never replay over those mappings if clearing the index failed.
-	if errors.Is(err, ErrRebuildInterrupted) || errors.Is(err, errRebuildReset) || errors.Is(err, errRebuildSnapshot) {
+	if chainTipHeight < 0 || errors.Is(err, ErrRebuildInterrupted) ||
+		errors.Is(err, errRebuildReset) || errors.Is(err, errRebuildSnapshot) {
 		return err
 	}
 
@@ -1580,6 +1600,13 @@ func (idx *ExpiryIndex) fastRebuildFromUTXO(chainTipHeight int32) error {
 	}
 	if idx.interruptRequested() {
 		return ErrRebuildInterrupted
+	}
+
+	if err := checkRebuildHeight(chainTipHeight); err != nil {
+		return err
+	}
+	if best := idx.chain.BestHeight(); best != chainTipHeight {
+		return fmt.Errorf("%w: source height %d changed to %d", errRebuildSnapshot, chainTipHeight, best)
 	}
 
 	startTime := time.Now()

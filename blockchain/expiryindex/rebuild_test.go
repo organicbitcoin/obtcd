@@ -6,6 +6,7 @@ package expiryindex
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -18,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 type rebuildMockChain struct {
@@ -629,45 +631,41 @@ func TestClearIndexBuckets(t *testing.T) {
 	}
 }
 
-// TestRebuildErrorHandling tests error handling in rebuild functions
+// A failed source lookup must not erase a good index or persist a height
+// below the -1 marker used for an empty index.
 func TestRebuildErrorHandling(t *testing.T) {
-	db, teardown, err := createRebuildTestDB()
-	if err != nil {
-		t.Fatalf("Failed to create test database: %v", err)
-	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		t.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Test with uninitialized index (no buckets)
-	err = idx.smartRebuild(-1)
-	if err != nil {
-		t.Logf("Expected error for uninitialized index: %v", err)
-	} else {
-		t.Log("smartRebuild handled uninitialized index gracefully")
-	}
-
-	// Create index properly
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		t.Fatalf("Failed to create index: %v", err)
-	}
-
-	// Test with invalid chain tip height
-	err = idx.tryFastRebuildOrFallback(-100)
-	if err != nil {
-		t.Logf("Expected error for negative chain tip: %v", err)
-	} else {
-		t.Log("tryFastRebuildOrFallback handled negative tip gracefully")
+	for _, path := range []string{"startup", "explicit", "fast", "fallback", "changed height"} {
+		t.Run(path, func(t *testing.T) {
+			db, idx := publishedStatsFixture(t)
+			before := readExpiryRecords(t, db)
+			source := &rebuildMockChain{bestHeight: math.MinInt32}
+			idx.chain = source
+			var err error
+			switch path {
+			case "startup":
+				err = idx.Init()
+			case "explicit":
+				idx.RequestReindex()
+				err = idx.Init()
+			case "fast":
+				err = idx.fastRebuildFromUTXO(source.bestHeight)
+			case "fallback":
+				err = idx.tryFastRebuildOrFallback(source.bestHeight)
+			case "changed height":
+				source.bestHeight = 13
+				err = idx.tryFastRebuildOrFallback(12)
+			}
+			require.ErrorIs(t, err, errRebuildSnapshot)
+			require.Zero(t, source.forEachCalls)
+			require.Empty(t, source.spendJournalRequests)
+			require.Equal(t, before, readExpiryRecords(t, db))
+			stats, err := idx.AuditStats()
+			require.NoError(t, err)
+			require.Equal(t, 3, stats.TotalUTXOs)
+		})
 	}
 }
 
-// TestIndexConsistencyAfterRebuild tests that index remains consistent after rebuild attempts
 func TestFastRebuildFromUTXODirect(t *testing.T) {
 	db, teardown, err := createRebuildTestDB()
 	if err != nil {
