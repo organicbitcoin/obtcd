@@ -2843,6 +2843,28 @@ func closeListeners(listeners []net.Listener) error {
 	return result
 }
 
+// bindListeners keeps any working address. When none of the configured
+// addresses can be bound, return the actual errors to the startup caller.
+func bindListeners(addrs []net.Addr, listen func(string, string) (net.Listener, error),
+	warnf func(string, ...interface{})) ([]net.Listener, error) {
+
+	var failures []error
+	listeners := make([]net.Listener, 0, len(addrs))
+	for _, addr := range addrs {
+		listener, err := listen(addr.Network(), addr.String())
+		if err != nil {
+			warnf("Can't listen on %s: %v", addr, err)
+			failures = append(failures, err)
+			continue
+		}
+		listeners = append(listeners, listener)
+	}
+	if len(listeners) == 0 && len(failures) != 0 {
+		return nil, errors.Join(failures...)
+	}
+	return listeners, nil
+}
+
 // setupRPCListeners returns a slice of listeners that are configured for use
 // with the RPC server depending on the configuration settings for listen
 // addresses and TLS.
@@ -2879,16 +2901,10 @@ func setupRPCListeners() ([]net.Listener, error) {
 		return nil, err
 	}
 
-	listeners := make([]net.Listener, 0, len(netAddrs))
-	for _, addr := range netAddrs {
-		listener, err := listenFunc(addr.Network(), addr.String())
-		if err != nil {
-			rpcsLog.Warnf("Can't listen on %s: %v", addr, err)
-			continue
-		}
-		listeners = append(listeners, listener)
+	listeners, err := bindListeners(netAddrs, listenFunc, rpcsLog.Warnf)
+	if err != nil {
+		return nil, fmt.Errorf("RPCS: No valid listen address: %w", err)
 	}
-
 	return listeners, nil
 }
 
@@ -3293,14 +3309,9 @@ func initListeners(amgr *addrmgr.AddrManager, listenAddrs []string, services wir
 		return nil, nil, err
 	}
 
-	listeners := make([]net.Listener, 0, len(netAddrs))
-	for _, addr := range netAddrs {
-		listener, err := net.Listen(addr.Network(), addr.String())
-		if err != nil {
-			srvrLog.Warnf("Can't listen on %s: %v", addr, err)
-			continue
-		}
-		listeners = append(listeners, listener)
+	listeners, err := bindListeners(netAddrs, net.Listen, srvrLog.Warnf)
+	if err != nil {
+		return nil, nil, fmt.Errorf("no valid listen address: %w", err)
 	}
 
 	var nat NAT
