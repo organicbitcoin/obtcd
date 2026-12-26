@@ -10,6 +10,7 @@ package integration
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -917,6 +918,53 @@ func TestOBTCListExpiringOrderingAndCursorContract(t *testing.T) {
 
 	require.Equal(t, fullPage.ExpiringUTXOs, paginated,
 		"cursor pagination under min_amount_sat filter should preserve ordering and membership")
+
+	t.Run("multiple heights", func(t *testing.T) {
+		// Adjacent coinbases are below the filter. Compute the visible
+		// rows and each continuation independently from the raw scan.
+		end := startHeight + 3
+		raw, err := r.Client.ListExpiring(&startHeight, &end, &maxResults, nil)
+		require.NoError(t, err)
+		require.Nil(t, raw.NextOutpoint)
+		require.Equal(t, tip.String(), raw.TipHash)
+		rows := raw.ExpiringUTXOs
+		require.GreaterOrEqual(t, len(rows), 6)
+		require.EqualValues(t, end, rows[len(rows)-1].ExpiryHeight)
+
+		for _, size := range []int{1, 2, 3} {
+			start := startHeight
+			var after *string
+			var visible []btcjson.ExpiringUTXOResult
+			for i := 0; i < len(rows); i += size {
+				stop := min(i+size, len(rows))
+				want := make([]btcjson.ExpiringUTXOResult, 0, size)
+				for _, row := range rows[i:stop] {
+					if row.AmountSat >= minAmount {
+						want = append(want, row)
+					}
+				}
+				page, err := r.Client.ListExpiring(&start, &end, &size, after, &minAmount)
+				require.NoError(t, err)
+				require.Equal(t, tip.String(), page.TipHash)
+				require.Equal(t, want, page.ExpiringUTXOs, "offset %d, size %d", i, size)
+				visible = append(visible, page.ExpiringUTXOs...)
+				if stop == len(rows) {
+					require.Nil(t, page.NextHeight)
+					require.Nil(t, page.NextOutpoint)
+					break
+				}
+				last := rows[stop-1]
+				require.NotNil(t, page.NextHeight)
+				require.NotNil(t, page.NextOutpoint)
+				require.EqualValues(t, last.ExpiryHeight, *page.NextHeight)
+				require.Equal(t, fmt.Sprintf("%s:%d", last.TxID, last.Vout), *page.NextOutpoint)
+				start = *page.NextHeight
+				upper := strings.ToUpper(*page.NextOutpoint)
+				after = &upper
+			}
+			require.Equal(t, fullPage.ExpiringUTXOs, visible)
+		}
+	})
 }
 
 // A single regression node must be able to serve a custom coinbase without
