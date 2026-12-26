@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
 
 // Finish reports delayed write errors before the caller publishes a file.
@@ -33,5 +35,5 @@ func Publish(path string, write func(io.Writer) error) error {
 	if err := Finish(f, write(f)); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return pathutil.ReplaceFile(f.Name(), path)
 }
