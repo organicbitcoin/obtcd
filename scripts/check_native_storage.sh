@@ -44,6 +44,10 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestRawTransactionDuringConfirmation --require TestAddressHistoryDuringConfirmation \
         --require TestTransactionQueriesDuringBranchChange --require TestAddressPageIndexFailure \
         --require TestBatchTransactionIdentity --require TestExpiryIndexStatsReplies --require TestRawTransactionReads \
+        --require TestExpiryStatsWithTip --require TestExpiryRPCStatsReportedTip \
+        --require TestExpiryIndexStatsBlockIdentity --require TestRPCExportStatisticsBranch \
+        --require TestStatusIndexBlock/other_branch --require TestIndexStatisticsBlock/different_branch \
+        --require TestNodeMainDatabaseProfileRetry/block_file --require TestNodeMainGenerationRestart \
         --require TestExpiringRequestBounds --require TestExpiringCursorProgress \
         --require TestExpiringRowOrder --require TestRPCExportExpiryKeyCounts \
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \

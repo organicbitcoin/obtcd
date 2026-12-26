@@ -105,7 +105,7 @@ class ModuleInventory(unittest.TestCase):
 
 
 class ModuleCommands(unittest.TestCase):
-    tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync",
+    tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync", "TestExpiryValidatorCLI",
                     "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
                     "TestHarness", "TestRPCNodeStop", "TestWalletSyncSnapshot",
                     "TestWalletReorgNotifications", "TestWaitForWalletReplacement",
