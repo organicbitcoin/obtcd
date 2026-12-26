@@ -58,6 +58,10 @@ func TestExpiryIndexFailedView(t *testing.T) {
 	require.ErrorIs(t, err, failure)
 	require.Nil(t, amounts)
 	require.False(t, more)
+	stats, tip, err := idx.GetStatsWithTip()
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, stats)
+	require.Zero(t, tip)
 	for _, read := range []func() (*ExpiryIndexStats, error){idx.GetStats, idx.AuditStats} {
 		stats, err := read()
 		require.ErrorIs(t, err, failure)
@@ -84,4 +88,72 @@ func TestReapPrefixReadCompletion(t *testing.T) {
 	got, err = idx.ReapPrefixForBlock(*parent, math.MaxInt32, inputs)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+// Advance the durable tip as soon as the read transaction closes. Reading
+// the block hash in a second view would pair it with the older counters.
+type advanceStatsView struct {
+	database.DB
+	after func()
+	views int
+}
+
+func (db *advanceStatsView) View(fn func(database.Tx) error) error {
+	db.views++
+	if err := db.DB.View(fn); err != nil {
+		return err
+	}
+	if db.views == 1 {
+		db.after()
+	}
+	return nil
+}
+
+func TestExpiryStatsWithTip(t *testing.T) {
+	db, idx := snapshotIndex(t)
+	stats, hash, err := idx.GetStatsWithTip()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+	require.Zero(t, hash)
+	idx.disabled = true
+	stats, hash, err = idx.GetStatsWithTip()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{Disabled: true}, stats)
+	require.Zero(t, hash)
+	idx.disabled = false
+
+	first := oneRowSnapshot(t)
+	idx.SetChainAccessor(first)
+	require.NoError(t, idx.Init())
+	want, err := idx.AuditStats()
+	require.NoError(t, err)
+	next := createTestBlock(t, 6)
+	next.MsgBlock().Header.PrevBlock = *first.blocks[5].Hash()
+	wrapped := &advanceStatsView{DB: db, after: func() {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return idx.ConnectBlock(tx, next, nil)
+		}))
+	}}
+	idx.db = wrapped
+	stats, hash, err = idx.GetStatsWithTip()
+	require.NoError(t, err)
+	require.Equal(t, 1, wrapped.views)
+	require.Equal(t, want, stats)
+	require.Equal(t, *first.blocks[5].Hash(), hash)
+	stats, hash, err = idx.GetStatsWithTip()
+	require.NoError(t, err)
+	require.Equal(t, 2, wrapped.views)
+	require.EqualValues(t, 6, stats.TipHeight)
+	require.Equal(t, *next.Hash(), hash)
+	audited, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, audited, stats)
+	require.NoError(t, db.Update(func(tx database.Tx) error { return dbPutAccumulatorTipHash(tx, nil) }))
+	stats, hash, err = idx.GetStatsWithTip()
+	require.ErrorContains(t, err, "tip hash")
+	require.Nil(t, stats)
+	require.Zero(t, hash)
+	stats, err = idx.GetStats()
+	require.NoError(t, err)
+	require.Equal(t, audited, stats)
 }

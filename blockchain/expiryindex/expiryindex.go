@@ -1251,16 +1251,35 @@ func findOutPointStartIndex(outpoints []*wire.OutPoint, startAfter *wire.OutPoin
 // GetStats returns statistics about the expiry index using persisted counters.
 // The read cost is constant regardless of the number of indexed UTXOs.
 func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
+	stats, _, err := idx.readStats(false)
+	return stats, err
+}
+
+// GetStatsWithTip reads the counters and their block hash from one
+// database snapshot. Disabled and unpublished indexes have no block hash.
+// GetStats remains available for offline inspection of the counters alone.
+func (idx *ExpiryIndex) GetStatsWithTip() (*ExpiryIndexStats, chainhash.Hash, error) {
+	return idx.readStats(true)
+}
+
+func (idx *ExpiryIndex) readStats(includeHash bool) (*ExpiryIndexStats, chainhash.Hash, error) {
 	if idx.disabled {
-		return &ExpiryIndexStats{Disabled: true}, nil
+		return &ExpiryIndexStats{Disabled: true}, chainhash.Hash{}, nil
 	}
 
 	var stats ExpiryIndexStats
+	var tip chainhash.Hash
 
 	err := idx.db.View(func(dbTx database.Tx) error {
 		tipHeight, err := checkedTipHeight(dbTx)
 		if err != nil {
 			return err
+		}
+		if includeHash {
+			tip, err = checkedTipHash(dbTx, tipHeight)
+			if err != nil {
+				return err
+			}
 		}
 		persisted, initialized, err := dbGetIndexStats(dbTx)
 		if err != nil {
@@ -1274,9 +1293,9 @@ func (idx *ExpiryIndex) GetStats() (*ExpiryIndexStats, error) {
 	})
 
 	if err != nil {
-		return nil, err
+		return nil, chainhash.Hash{}, err
 	}
-	return &stats, nil
+	return &stats, tip, nil
 }
 
 // AuditStats performs a full scan of the index and verifies that the persisted
