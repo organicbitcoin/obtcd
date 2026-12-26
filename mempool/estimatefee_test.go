@@ -42,6 +42,7 @@ type estimateFeeTester struct {
 	ef      *FeeEstimator
 	t       *testing.T
 	version int32
+	nonce   uint32
 	height  int32
 	last    *lastBlock
 }
@@ -68,31 +69,35 @@ func expectedFeePerKilobyte(t *TxDesc) BtcPerKilobyte {
 }
 
 func (eft *estimateFeeTester) newBlock(txs []*wire.MsgTx) {
-	eft.height++
-
-	block := btcutil.NewBlock(&wire.MsgBlock{
-		Transactions: txs,
-	})
-	block.SetHeight(eft.height)
-
+	eft.t.Helper()
+	// Give each registration a distinct block identity, including
+	// replacements mined at a previously used height.
+	eft.nonce++
+	block := feeWindowBlock(eft.height+1, eft.nonce, txs...)
+	if err := eft.ef.RegisterBlock(block); err != nil {
+		eft.t.Fatalf("register block %d: %v", block.Height(), err)
+	}
+	eft.height = block.Height()
 	eft.last = &lastBlock{block.Hash(), eft.last}
-
-	eft.ef.RegisterBlock(block)
 }
 
 func (eft *estimateFeeTester) rollback() {
+	eft.t.Helper()
 	if eft.last == nil {
-		return
+		eft.t.Fatal("no fee history to roll back")
 	}
-
-	err := eft.ef.Rollback(eft.last.hash)
-
-	if err != nil {
-		eft.t.Errorf("Could not rollback: %v", err)
+	if err := eft.ef.Rollback(eft.last.hash); err != nil {
+		eft.t.Fatalf("roll back block %d: %v", eft.height, err)
 	}
-
 	eft.height--
 	eft.last = eft.last.prev
+	if got := eft.ef.LastKnownHeight(); got != eft.height {
+		eft.t.Fatalf("height after rollback is %d, want %d", got, eft.height)
+	}
+	if eft.last != nil && len(eft.ef.dropped) > 0 &&
+		!eft.ef.TracksTip(eft.height, *eft.last.hash) {
+		eft.t.Fatalf("unexpected fee history branch at %d", eft.height)
+	}
 }
 
 // TestEstimateFee tests basic functionality in the FeeEstimator.
@@ -261,15 +266,18 @@ func (eft *estimateFeeTester) estimates() [estimateFeeDepth]BtcPerKilobyte {
 	// Generate estimates
 	var estimates [estimateFeeDepth]BtcPerKilobyte
 	for i := 0; i < estimateFeeDepth; i++ {
-		estimates[i], _ = eft.ef.EstimateFee(uint32(i + 1))
+		fee, err := eft.ef.EstimateFee(uint32(i + 1))
+		if err != nil {
+			eft.t.Fatalf("estimate for %d blocks: %v", i+1, err)
+		}
+		estimates[i] = fee
 	}
 
 	// Check that all estimated fee results go in descending order.
 	for i := 1; i < estimateFeeDepth; i++ {
 		if estimates[i] > estimates[i-1] {
-			eft.t.Error("Estimates not in descending order; got ",
-				estimates[i], " for estimate ", i, " and ", estimates[i-1], " for ", (i - 1))
-			panic("invalid state.")
+			eft.t.Fatalf("estimate %d (%v) exceeds estimate %d (%v)",
+				i+1, estimates[i], i, estimates[i-1])
 		}
 	}
 
