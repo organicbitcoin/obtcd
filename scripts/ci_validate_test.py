@@ -121,6 +121,9 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("run: make check-python-tests", workflow_text)
         self.assertIn("run: make check-go-workspace", workflow_text)
         self.assertIn("make check-go-workspace", calls.splitlines())
+        self.assertIn("make check-local-rpctest", calls.splitlines())
+        self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
+                      "        run: make check-local-rpctest", workflow_text)
         for text in (calls, workflow_text):
             self.assertIn("go test -mod=readonly -json -count=1 ./chaincfg ./wire", text)
             self.assertIn("--check-packages ./chaincfg ./wire", text)
@@ -360,6 +363,7 @@ class RunnerTests(unittest.TestCase):
             ("python3 scripts/ci_coverage.py", "Unit coverage"),
             ("make unit-race", "Unit race"),
             ("make check-go-workspace", "Local Go modules"),
+            ("make check-local-rpctest", "Local Go modules"),
             ("make check-chain-recovery", "Chain recovery"),
             ("make check-expiry-benchmarks", "Chain recovery"),
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
@@ -384,6 +388,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_independent_recovery_and_tool_checks(self):
         for command, expected in (
+            ("make check-go-workspace", ("make check-local-rpctest",)),
             ("make check-chain-recovery", ("make check-expiry-benchmarks",)),
             ("go test -mod=readonly -json -count=1 ./chaincfg ./wire",
              ("make check-doc-links", "make check-obtc-parameters", "make check-python-tests",
