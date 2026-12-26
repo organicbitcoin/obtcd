@@ -289,7 +289,7 @@ func TestGeneratedBlockCount(t *testing.T) {
 		rpcStep{"generate", "[2]", duplicate},
 		rpcStep{"generatetoaddress", fmt.Sprintf("[2,%q]", addr.EncodeAddress()), one},
 		rpcStep{"generatetoaddress", fmt.Sprintf("[1,%q]", addr.EncodeAddress()), two},
-		rpcStep{"getrawmempool", "[false]", duplicate},
+		rpcStep{"generatetoaddress", fmt.Sprintf("[2,%q]", addr.EncodeAddress()), duplicate},
 	)
 	for _, n := range []uint32{2, 1, 2} {
 		blocks, err := c.Generate(n)
@@ -302,7 +302,7 @@ func TestGeneratedBlockCount(t *testing.T) {
 	extra, err := c.GenerateToAddress(1, addr, nil)
 	require.Error(t, err)
 	require.Nil(t, extra)
-	txs, err := c.GetRawMempool()
+	repeated, err := c.GenerateToAddress(2, addr, nil)
 	require.ErrorContains(t, err, "duplicate")
-	require.Nil(t, txs)
+	require.Nil(t, repeated)
 }

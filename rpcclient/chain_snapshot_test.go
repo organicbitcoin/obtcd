@@ -279,3 +279,12 @@ func TestHeaderPageContinuity(t *testing.T) {
 	require.ErrorContains(t, err, "limit")
 	require.Nil(t, headers)
 }
+
+func TestMempoolSnapshotOrderAndMultiplicity(t *testing.T) {
+	a, b := chainhash.Hash{0xab}, chainhash.Hash{1}
+	ids := []string{a.String(), b.String(), strings.ToUpper(a.String())}
+	client := scriptedRPC(t, rpcStep{"getrawmempool", "[false]", replyJSON(t, ids)})
+	got, err := client.GetRawMempool()
+	require.NoError(t, err)
+	require.Equal(t, []*chainhash.Hash{&a, &b, &a}, got)
+}

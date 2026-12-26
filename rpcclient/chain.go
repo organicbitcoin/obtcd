@@ -42,33 +42,14 @@ func receiveHash(future chan *Response) (*chainhash.Hash, error) {
 	return decodeChainHash(value)
 }
 
-func receiveHashes(future chan *Response, method string) ([]*chainhash.Hash, error) {
-	reply, err := receiveResponse(future)
-	if err != nil {
-		return nil, err
-	}
-	ids, err := decodeJSON[[]string](reply.result)
-	if err != nil {
-		return nil, err
-	}
-	// Only generatetoaddress allows a partial result when it exhausts
-	// the configured attempt limit.
-	if count := reply.requestedCount; count != nil {
-		if int64(len(ids)) > *count || (method == "generate" && int64(len(ids)) != *count) {
-			return nil, fmt.Errorf("%s returned %d block hashes, expected %d", method, len(ids), *count)
-		}
-	}
+func decodeHashes(ids []string, method string) ([]*chainhash.Hash, error) {
 	hashes := make([]*chainhash.Hash, len(ids))
-	seen := make(map[chainhash.Hash]struct{}, len(ids))
 	for i, id := range ids {
-		hashes[i], err = decodeChainHash(id)
+		hash, err := decodeChainHash(id)
 		if err != nil {
 			return nil, fmt.Errorf("%s entry %d: %w", method, i, err)
 		}
-		if _, ok := seen[*hashes[i]]; ok {
-			return nil, fmt.Errorf("%s duplicate entry %d", method, i)
-		}
-		seen[*hashes[i]] = struct{}{}
+		hashes[i] = hash
 	}
 	return hashes, nil
 }
@@ -887,7 +868,11 @@ type FutureGetRawMempoolResult chan *Response
 // Receive waits for the Response promised by the future and returns the hashes
 // of all transactions in the memory pool.
 func (r FutureGetRawMempoolResult) Receive() ([]*chainhash.Hash, error) {
-	return receiveHashes(r, "getrawmempool")
+	ids, err := receiveJSON[[]string](r)
+	if err != nil {
+		return nil, err
+	}
+	return decodeHashes(ids, "getrawmempool")
 }
 
 // GetRawMempoolAsync returns an instance of a type that can be used to get the
