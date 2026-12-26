@@ -144,7 +144,7 @@ func (b *BlockChain) activateBestBranch(tips []*blockNode) error {
 		}
 
 		detach, attach := b.getReorganizeNodes(best)
-		oldBlocks, newBlocks, spent, err := b.verifyReorganizationValidity(detach, attach)
+		data, err := b.verifyReorganizationValidity(detach, attach)
 		err = b.flushBranchStatus(err)
 		if err != nil {
 			if _, invalid := err.(RuleError); invalid && b.index.NodeStatus(best).KnownInvalid() {
@@ -157,7 +157,7 @@ func (b *BlockChain) activateBestBranch(tips []*blockNode) error {
 		if b.index.NodeStatus(best).KnownInvalid() {
 			continue
 		}
-		err = b.applyReorganization(detach, attach, oldBlocks, newBlocks, spent, nil)
+		err = b.applyReorganization(detach, attach, data, nil)
 		if err == ErrReorganizationChanged && b.index.NodeStatus(best).KnownInvalid() {
 			// A notification allowed another operator action to withdraw
 			// the preferred fork. Include the newly detached tip as well.
