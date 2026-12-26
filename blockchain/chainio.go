@@ -1200,6 +1200,20 @@ func dbPutUtxoStateConsistency(dbTx database.Tx, hash *chainhash.Hash) error {
 	return dbTx.Metadata().Put(utxoStateConsistencyKeyName, hash[:])
 }
 
+// readUtxoCheckpoint distinguishes legacy databases without a marker from
+// incomplete restores containing a marker of the wrong length.
+func readUtxoCheckpoint(tx database.Tx) (*chainhash.Hash, error) {
+	raw := tx.Metadata().Get(utxoStateConsistencyKeyName)
+	if raw == nil {
+		return nil, nil
+	}
+	hash, err := chainhash.NewHash(raw)
+	if err != nil {
+		return nil, corruptBlockIndex("corrupt UTXO state consistency hash length %d", len(raw))
+	}
+	return hash, nil
+}
+
 // dbFetchUtxoStateConsistency uses an existing database transaction to retrieve
 // the utxo state consistency status from the database.  The code is 0 when
 // nothing was found.

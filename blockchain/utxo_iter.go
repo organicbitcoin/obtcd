@@ -108,18 +108,9 @@ func bestSnapshotInTx(dbTx database.Tx) (*DBBestSnapshot, error) {
 		Height:    int32(state.height),
 		TotalTxns: state.totalTxns,
 	}
-	utxoStateHashBytes := dbFetchUtxoStateConsistency(dbTx)
-	if utxoStateHashBytes != nil {
-		if len(utxoStateHashBytes) != chainhash.HashSize {
-			return nil, database.Error{
-				ErrorCode: database.ErrCorruption,
-				Description: fmt.Sprintf("corrupt UTXO state consistency hash length %d",
-					len(utxoStateHashBytes)),
-			}
-		}
-		var utxoStateHash chainhash.Hash
-		copy(utxoStateHash[:], utxoStateHashBytes)
-		snapshot.UTXOStateHash = &utxoStateHash
+	snapshot.UTXOStateHash, err = readUtxoCheckpoint(dbTx)
+	if err != nil {
+		return nil, err
 	}
 	return snapshot, nil
 }

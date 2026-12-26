@@ -635,10 +635,14 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	}
 
 	// Load the consistency status from the database.
-	var statusBytes []byte
+	var statusHash *chainhash.Hash
 	if err := s.db.View(func(dbTx database.Tx) error {
-		statusBytes = dbFetchUtxoStateConsistency(dbTx)
-		if bytes.Equal(statusBytes, tip.hash[:]) {
+		var err error
+		statusHash, err = readUtxoCheckpoint(dbTx)
+		if err != nil {
+			return err
+		}
+		if statusHash != nil && *statusHash == tip.hash {
 			return checkUtxoTip(dbTx, tip, interrupt)
 		}
 		return nil
@@ -652,7 +656,7 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	// Older databases predate caching. A missing marker can also be the
 	// result of a partial restore. Verify the tip in the writer before
 	// labeling this UTXO table as current.
-	if statusBytes == nil {
+	if statusHash == nil {
 		err := s.db.Update(func(dbTx database.Tx) error {
 			if interruptRequested(interrupt) {
 				return ErrInterruptRequested
@@ -674,11 +678,6 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 		return nil
 	}
 
-	statusHash, err := chainhash.NewHash(statusBytes)
-	if err != nil {
-		return err
-	}
-
 	// If state is consistent, we are done.
 	if statusHash.IsEqual(&tip.hash) {
 		log.Debugf("UTXO state consistent at (%d:%v)", tip.height, tip.hash)
@@ -696,25 +695,21 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 
 	lastFlushNode := b.index.LookupNode(statusHash)
 	if lastFlushNode == nil {
-		return AssertError(fmt.Sprintf("unknown UTXO recovery point %s", statusHash))
+		return corruptBlockIndex("unknown UTXO recovery point %s", statusHash)
 	}
 	log.Infof("Reconstructing UTXO state after an unclean shutdown. The UTXO state is "+
 		"consistent at block %s (%d) but the chainstate is at block %s (%d),  This may "+
 		"take a long time...", statusHash.String(), lastFlushNode.height,
 		tip.hash.String(), tip.height)
 
-	// Even though this should always be true, make sure the fetched hash is in
-	// the best chain.
-	fork := b.bestChain.FindFork(lastFlushNode)
-	if fork == nil || fork != lastFlushNode {
-		return AssertError(fmt.Sprintf("last utxo consistency status contains "+
-			"hash that is not in best chain: %v", statusHash))
+	if !b.bestChain.Contains(lastFlushNode) {
+		return corruptBlockIndex("UTXO recovery point %s is not in the active chain", statusHash)
 	}
 
 	// A marker can name a valid ancestor while the table belongs to
 	// another height. Check the starting block before skipping over it.
 	// Pruning flushes before removing a checkpoint block.
-	err = s.db.View(func(tx database.Tx) error {
+	err := s.db.View(func(tx database.Tx) error {
 		if err := checkBestMappings(tx, lastFlushNode.hash, lastFlushNode.height); err != nil {
 			return err
 		}
