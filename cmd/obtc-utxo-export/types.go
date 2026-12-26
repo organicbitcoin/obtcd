@@ -30,6 +30,8 @@ type exportManifest struct {
 	UTXOStateConsistent          bool      `json:"utxo_state_consistent,omitempty"`
 	RowCount                     int64     `json:"row_count"`
 	StatsTotalUTXOs              int       `json:"stats_total_utxos"`
+	StatsTotalExpiryKeys         int       `json:"stats_total_expiry_keys,omitempty"`
+	ScannedExpiryKeys            int64     `json:"scanned_expiry_keys,omitempty"`
 	SumAmountSat                 int64     `json:"sum_amount_sat"`
 	MissingAmountCount           int64     `json:"missing_amount_count"`
 	DuplicateOutpointCount       int64     `json:"duplicate_outpoint_count"`

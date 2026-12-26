@@ -267,17 +267,18 @@ func exportOnline(cfg *config) (string, *exportManifest, error) {
 	// not report a window.
 	partial := stats.NetworkParams == nil || cfg.partialRange(chainInfo.Blocks, endHeight, stats.NetworkParams.WindowBlocks)
 	manifest := &exportManifest{
-		PartialRange:    partial,
-		Network:         cfg.Network,
-		Source:          "rpc-expiryindex",
-		SnapshotHeight:  chainInfo.Blocks,
-		SnapshotHash:    chainInfo.BestBlockHash,
-		StatsTotalUTXOs: stats.TotalUTXOs,
-		StartHeight:     int32(cfg.StartHeight),
-		EndHeight:       int32(endHeight),
-		PageSize:        pageSize,
-		ExportStartedAt: startedAt,
-		OutputFile:      utxoPath,
+		PartialRange:         partial,
+		Network:              cfg.Network,
+		Source:               "rpc-expiryindex",
+		SnapshotHeight:       chainInfo.Blocks,
+		SnapshotHash:         chainInfo.BestBlockHash,
+		StatsTotalUTXOs:      stats.TotalUTXOs,
+		StatsTotalExpiryKeys: stats.TotalExpiryKeys,
+		StartHeight:          int32(cfg.StartHeight),
+		EndHeight:            int32(endHeight),
+		PageSize:             pageSize,
+		ExportStartedAt:      startedAt,
+		OutputFile:           utxoPath,
 	}
 
 	if err := scanExpiryPages(client, manifest, writer); err != nil {
@@ -420,6 +421,11 @@ func validateManifest(manifest *exportManifest) error {
 		manifest.RowCount != int64(manifest.StatsTotalUTXOs) {
 		problems = append(problems, fmt.Sprintf("row_count=%d stats_total_utxos=%d",
 			manifest.RowCount, manifest.StatsTotalUTXOs))
+	}
+	if manifest.Source == "rpc-expiryindex" && manifest.SnapshotStable && !manifest.PartialRange &&
+		manifest.ScannedExpiryKeys != int64(manifest.StatsTotalExpiryKeys) {
+		problems = append(problems, fmt.Sprintf("scanned_expiry_keys=%d stats_total_expiry_keys=%d",
+			manifest.ScannedExpiryKeys, manifest.StatsTotalExpiryKeys))
 	}
 	if manifest.DuplicateOutpointCount != 0 {
 		problems = append(problems, fmt.Sprintf("duplicate_outpoint_count=%d", manifest.DuplicateOutpointCount))

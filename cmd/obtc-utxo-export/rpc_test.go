@@ -140,6 +140,9 @@ func TestRPCExportPagination(t *testing.T) {
 	}
 	var m exportManifest
 	readReport(t, manifestPathFor(cfg.OutDir, 7, tip.BestBlockHash), &m)
+	if m.ScannedExpiryKeys != 2 || m.StatsTotalExpiryKeys != 2 {
+		t.Fatalf("wrong expiry key counts: %+v", m)
+	}
 	if !m.PageTipHashes {
 		t.Fatal("missing per-page tip checks")
 	}
@@ -511,6 +514,53 @@ func TestRPCExportPageTipEmpty(t *testing.T) {
 			}
 			if m.PageTipHashes != (tc.hash != "") {
 				t.Error("wrong tip metadata indicator")
+			}
+		})
+	}
+}
+
+func TestRPCExportExpiryKeyCounts(t *testing.T) {
+	tip := testExportTip(7)
+	for _, tc := range []struct {
+		name      string
+		second    uint64
+		keys      int
+		wantError bool
+	}{
+		{"height spans pages", 144, 1, false},
+		{"new height", 145, 2, false},
+		{"missing height", 144, 2, true},
+		{"extra height", 145, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := exportPage(0, 151, true, testExportRow(144, 1, 2))
+			next := exportPage(144, 151, false, testExportRow(tc.second, 2, 3))
+			cfg := exportConfig(t, false, []exportReply{
+				{"getblockchaininfo", "", tip},
+				{"getexpiryindexstats", "", exportStats(2, tc.keys)},
+				{"listexpiring", "[0,151,1]", first},
+				{"listexpiring", fmt.Sprintf("[144,151,1,%q]", *first.NextOutpoint), next},
+				{"getblockchaininfo", "", tip},
+			}, "--no-preview", "--page-size=1")
+			path := utxoPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash)
+			if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := run(cfg)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "scanned_expiry_keys=") {
+					t.Fatalf("unexpected result: %v", err)
+				}
+				checkPreviousSnapshot(t, path)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m exportManifest
+			readReport(t, manifestPathFor(cfg.OutDir, tip.Blocks, tip.BestBlockHash), &m)
+			if m.ScannedExpiryKeys != int64(tc.keys) || m.StatsTotalExpiryKeys != tc.keys || m.RowCount != 2 {
+				t.Fatalf("wrong counts: %+v", m)
 			}
 		})
 	}

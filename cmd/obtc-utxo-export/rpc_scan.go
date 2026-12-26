@@ -92,6 +92,11 @@ func scanExpiryPages(client *rpcclient.Client, m *exportManifest, writer *jsonlG
 			if m.DuplicateOutpointCount != 0 || m.OrderViolationCount != 0 {
 				return fmt.Errorf("listexpiring page %d is out of order or repeats an outpoint", m.Pages)
 			}
+			// The RPC is ordered by expiry height across page boundaries.
+			// Count changes without retaining a set of all heights.
+			if previous == nil || previous.ExpiryHeight != row.ExpiryHeight {
+				m.ScannedExpiryKeys++
+			}
 			if err := writer.WriteJSON(row); err != nil {
 				return err
 			}
