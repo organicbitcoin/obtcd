@@ -331,8 +331,8 @@ func (c *statusCollector) snapshotAtTip(ctx context.Context, chainInfo *statusCh
 	if err := callStatusRPC(ctx, c.rpc, "getmempoolinfo", nil, &mempoolInfo); err != nil {
 		return nil, err
 	}
-	if mempoolInfo.Size < 0 || mempoolInfo.Bytes < 0 {
-		return nil, fmt.Errorf("missing or negative mempool counters")
+	if !mempoolInfo.ValidCounts() {
+		return nil, fmt.Errorf("missing or inconsistent mempool counters")
 	}
 	if err := callStatusRPC(ctx, c.rpc, "getchaintips", nil, &chainTips); err != nil {
 		return nil, err

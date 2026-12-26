@@ -32,6 +32,8 @@ func TestStatusGenesisAndIncompleteFields(t *testing.T) {
 		{"missing active height", "getchaintips", "height", "omit"},
 		{"missing active branch length", "getchaintips", "branchlen", "omit"},
 		{"null active branch length", "getchaintips", "branchlen", nil},
+		{"empty pool with bytes", "getmempoolinfo", "bytes", 190},
+		{"transactions without bytes", "getmempoolinfo", "size", 1},
 		{"size omitted", "getmempoolinfo", "size", "omit"},
 		{"size null", "getmempoolinfo", "size", nil},
 		{"size negative", "getmempoolinfo", "size", -1},

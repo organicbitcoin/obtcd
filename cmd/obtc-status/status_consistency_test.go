@@ -23,7 +23,7 @@ func statusFixture(hash string) *fakeRPCCaller {
 			"getblockheader":      btcjson.GetBlockHeaderVerboseResult{Hash: hash, Height: 144, Time: 2000},
 			"getchaintips":        []*btcjson.GetChainTipsResult{{Height: 144, Status: "active", Hash: hash}},
 			"getpeerinfo":         []btcjson.GetPeerInfoResult{},
-			"getmempoolinfo":      btcjson.GetMempoolInfoResult{Size: 1},
+			"getmempoolinfo":      btcjson.GetMempoolInfoResult{Size: 1, Bytes: 190},
 			"getexpiryindexstats": btcjson.ExpiryIndexStatsResult{TipHeight: 144, TotalUTXOs: 123, TotalExpiryKeys: 24},
 			"getexpirycommitment": btcjson.GetExpiryCommitmentResult{Enabled: true, Root: strings.Repeat("ab", 32), TipHeight: 144, TipHash: hash},
 			"getreapplan":         btcjson.GetReapPlanResult{Enabled: true, Height: 145},
@@ -77,7 +77,7 @@ func TestStatusSnapshotReorg(t *testing.T) {
 					hash = strings.Repeat("a", 64)
 				}
 				f.results = statusFixture(hash).results
-				f.results["getmempoolinfo"] = btcjson.GetMempoolInfoResult{Size: 27}
+				f.results["getmempoolinfo"] = btcjson.GetMempoolInfoResult{Size: 27, Bytes: 5130}
 			}}
 			c := statusCollector{rpc: hook}
 			got, err := c.Snapshot(context.Background())

@@ -766,8 +766,8 @@ func (r FutureGetMempoolInfoResult) Receive() (*btcjson.GetMempoolInfoResult, er
 	if err != nil {
 		return nil, err
 	}
-	if info.Size < 0 || info.Bytes < 0 {
-		return nil, fmt.Errorf("negative mempool count or size")
+	if !info.ValidCounts() {
+		return nil, fmt.Errorf("inconsistent mempool count or size")
 	}
 	return info, nil
 }

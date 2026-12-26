@@ -444,6 +444,12 @@ type GetMempoolInfoResult struct {
 	Bytes int64 `json:"bytes"`
 }
 
+// ValidCounts checks that both counters describe the same pool. Each
+// transaction contributes at least one byte to the serialized size.
+func (m GetMempoolInfoResult) ValidCounts() bool {
+	return (m.Size == 0 && m.Bytes == 0) || (m.Size > 0 && m.Bytes >= m.Size)
+}
+
 // NetworksResult models the networks data from the getnetworkinfo command.
 type NetworksResult struct {
 	Name                      string `json:"name"`
