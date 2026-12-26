@@ -274,3 +274,38 @@ func TestNodeMainReuseMaintenance(t *testing.T) {
 		require.Equal(t, indexers.IndexState{TxIndex: true, CfIndex: true}, indexes)
 	}
 }
+
+// A legacy database beside an active ffldb should be reported without
+// changing either the selected chain or the inactive data.
+func TestNodeAlternateDatabaseNotice(t *testing.T) {
+	args := append(restartMiningArgs(t), "--debuglevel=warn")
+	net := netName(&obtcRegTestParams)
+	base := filepath.Join(defaultHomeDir, "data", net)
+	sqlite := filepath.Join(base, "blocks_sqlite.db")
+	leveldb := filepath.Join(base, "blocks_leveldb")
+	current := filepath.Join(leveldb, "CURRENT")
+	legacyFile(t, sqlite, "old sqlite")
+	legacyFile(t, current, "old leveldb")
+
+	var tip blockchain.BestState
+	withRestartNode(t, args, func(s *server) {
+		generateRestartBlocks(t, s, 3)
+		tip = *s.chain.BestSnapshot()
+	})
+	log, err := os.ReadFile(filepath.Join(defaultHomeDir, "logs", net, defaultLogFilename))
+	require.NoError(t, err)
+	for _, want := range []string{
+		"multiple block chain databases", filepath.Join(base, "blocks_ffldb"),
+		sqlite, leveldb,
+	} {
+		require.Contains(t, string(log), want)
+	}
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, tip.Hash, s.chain.BestSnapshot().Hash)
+		require.Equal(t, tip.Height, s.chain.BestSnapshot().Height)
+		generateRestartBlocks(t, s, 1)
+		require.EqualValues(t, 4, s.chain.BestSnapshot().Height)
+	})
+	checkLegacyFile(t, sqlite, "old sqlite")
+	checkLegacyFile(t, current, "old leveldb")
+}
