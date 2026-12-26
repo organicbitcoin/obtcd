@@ -5,9 +5,13 @@
 package main
 
 import (
+	"context"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -295,4 +299,40 @@ func TestNodeExplicitDefaultPath(t *testing.T) {
 			require.Equal(t, 37, c.MaxPeers)
 		})
 	}
+}
+
+// A service can start the node through PATH from an unrelated directory.
+// The sample installed with the executable must be the one that is used.
+func TestNodeConfigFromPath(t *testing.T) {
+	if len(os.Args) == 4 && os.Args[2] == "--" && os.Args[3] == "first-run" {
+		require.Equal(t, filepath.Base(os.Args[0]), os.Args[0])
+		require.NoError(t, createDefaultConfigFile("node.conf"))
+		return
+	}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	bin, work := t.TempDir(), t.TempDir()
+	name := filepath.Base(executable)
+	installed := filepath.Join(bin, name)
+	in, err := os.Open(executable)
+	require.NoError(t, err)
+	defer in.Close()
+	out, err := os.OpenFile(installed, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	require.NoError(t, err)
+	_, err = io.Copy(out, in)
+	require.NoError(t, out.Close())
+	require.NoError(t, err)
+
+	const bundled = "maxpeers=31\n"
+	legacyFile(t, filepath.Join(bin, sampleConfigFilename), bundled)
+	legacyFile(t, filepath.Join(work, sampleConfigFilename), "maxpeers=9\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, "-test.run=^TestNodeConfigFromPath$", "--", "first-run")
+	cmd.Dir = work
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	checkLegacyFile(t, filepath.Join(work, "node.conf"), bundled)
+	checkLegacyFile(t, filepath.Join(work, sampleConfigFilename), "maxpeers=9\n")
 }

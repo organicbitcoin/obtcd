@@ -1442,8 +1442,18 @@ var errConfigSampleMissing = errors.New("configuration sample is not installed")
 // createDefaultConfigFile copies sample-btcd.conf to the given destination path,
 // and populates it with some randomly generated RPC username and password.
 func createDefaultConfigFile(destinationPath string) error {
-	// We assume sample config file path is same as binary
-	path, err := filepath.Abs(filepath.Dir(os.Args[0]))
+	// Commands started via PATH can have only the program name in
+	// argv[0]. In that case the working directory is unrelated to the
+	// installation. Keep explicit paths, including paths through a link.
+	executable := os.Args[0]
+	if filepath.Base(executable) == executable {
+		resolved, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("locate installed configuration sample: %w", err)
+		}
+		executable = resolved
+	}
+	path, err := filepath.Abs(filepath.Dir(executable))
 	if err != nil {
 		return err
 	}
