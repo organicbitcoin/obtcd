@@ -208,6 +208,10 @@ class RunnerTests(unittest.TestCase):
                      "TestPreviewSummaryFailure", "TestExportOutputFailure", "TestRPCExportIntermediateTip",
                      "TestRehearsalCLI", "TestShadowCommand", "TestSingleCause",
                      "TestHarnessNodeFailure", "TestHarnessChildIgnoresInterrupt",
+                     "TestHarnessRegistryWhileDraining/single", "TestHarnessRegistryWhileDraining/all",
+                     "TestMemWalletConnectSequence", "TestMemWalletReplacementIdentity",
+                     "TestHarnessWalletOwnsQueuedTransactions", "TestWaitForWalletReplacement",
+                     "TestHeaderPageContinuity", "TestRescanBlockRequestOrder",
                      "TestHarnessTearDownAllFailures", "TestOperatorBranchTransactionRetry"):
             self.assertIn("--require " + name, calls)
         self.assertNotIn("docker", calls)

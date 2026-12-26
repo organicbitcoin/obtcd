@@ -121,8 +121,8 @@ make unit-rpctest
 
 The reporter matches top-level tests and their counts to `go test -list`
 for each module or tagged package. Missing results, unexpected repetitions,
-skips (including subtests) and unfinished runs fail the job. A repeated
-start before the matching result also fails, even for a subtest. The normal Go
+skips (including subtests) and unfinished runs fail the job. Every start
+must have one matching completion, including for subtests. The normal Go
 run includes fuzz seeds and examples with expected output. Run benchmarks
 and sustained fuzzing separately.
 
@@ -146,7 +146,10 @@ they build. The harness verifies the node's build information. An
 unexpected node exit or a forced stop after the shutdown timeout fails
 the test. `TestRPCNodeStop` sends `stop` over HTTP and WebSocket to
 separate regtest nodes. It checks each reply, exit status, UTXO
-checkpoint and expiry index tip before any restart.
+checkpoint and expiry index tip before any restart. The two RPC runs use
+the same list of mandatory scenarios in the Makefile. They also check
+that the test wallet follows the active block hash and balance when a
+branch crosses the first REAP, disconnects, and becomes active again.
 
 The **Build Matrix** runs the default Go tests in every module on Linux
 and macOS without coverage or race instrumentation. Each host checks the

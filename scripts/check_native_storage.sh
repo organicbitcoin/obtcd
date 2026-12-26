@@ -97,4 +97,8 @@ fi
         --require TestPreviewSummaryFailure --require TestExportOutputFailure --require TestRPCExportIntermediateTip \
         --require TestRehearsalCLI --require TestShadowCommand --require TestSingleCause \
         --require TestHarnessNodeFailure --require TestHarnessChildIgnoresInterrupt \
+        --require TestHarnessRegistryWhileDraining/single --require TestHarnessRegistryWhileDraining/all \
+        --require TestMemWalletConnectSequence --require TestMemWalletReplacementIdentity \
+        --require TestHarnessWalletOwnsQueuedTransactions --require TestWaitForWalletReplacement \
+        --require TestHeaderPageContinuity --require TestRescanBlockRequestOrder \
         --require TestHarnessTearDownAllFailures --require TestOperatorBranchTransactionRetry
