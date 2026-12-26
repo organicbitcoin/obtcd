@@ -326,3 +326,70 @@ func TestManagerPreservesProgressOnInvalidTip(t *testing.T) {
 	require.NoError(t, db.Update(func(tx database.Tx) error { return manager.ConnectBlock(tx, child, nil) }))
 	assertIndexerTip(t, db, idx, child.Hash(), 1)
 }
+
+func TestManagerResumesOnlyAtStoredHeight(t *testing.T) {
+	db, chain := indexResumeChain(t, 3)
+	var events []string
+	idx := &resumeIndex{name: "history", hook: func(event string) error {
+		events = append(events, event)
+		return nil
+	}}
+	manager := NewManager(db, []Indexer{idx})
+	require.NoError(t, manager.Init(chain, nil))
+	tip := chain.BestSnapshot()
+	write := func(height int32) {
+		t.Helper()
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return dbPutIndexerTip(tx, idx.Key(), &tip.Hash, height)
+		}))
+	}
+	for _, height := range []int32{tip.Height - 1, tip.Height + 1} {
+		write(height)
+		events = nil
+		err := manager.Init(chain, nil)
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.ErrorContains(t, err, "active height")
+		require.Equal(t, []string{"history init"}, events)
+		assertIndexerTip(t, db, idx, &tip.Hash, height)
+	}
+
+	write(tip.Height)
+	events = nil
+	require.NoError(t, manager.Init(chain, nil))
+	require.Equal(t, []string{"history init"}, events)
+	assertIndexerTip(t, db, idx, &tip.Hash, tip.Height)
+}
+
+func TestManagerRequiresTipBeforeChangingRows(t *testing.T) {
+	db, chain := indexResumeChain(t, 1)
+	child, err := chain.BlockByHeight(1)
+	require.NoError(t, err)
+	var events []string
+	idx := &resumeIndex{name: "history", hook: func(event string) error {
+		events = append(events, event)
+		return nil
+	}}
+	manager := NewManager(db, []Indexer{idx})
+	require.NoError(t, manager.Init(chain, nil))
+	events = nil
+	for _, connect := range []bool{false, true} {
+		// Restore the missing progress record by rolling the transaction
+		// back. Check that the callback did not run even temporarily.
+		err := db.Update(func(tx database.Tx) error {
+			require.NoError(t, tx.Metadata().Bucket(indexTipsBucketName).Delete(idx.Key()))
+			if connect {
+				return manager.ConnectBlock(tx, child, nil)
+			}
+			return manager.DisconnectBlock(tx, child, nil)
+		})
+		require.True(t, database.IsCorruption(err), "%v", err)
+		require.Empty(t, events)
+		assertIndexerTip(t, db, idx, child.Hash(), 1)
+	}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return manager.DisconnectBlock(tx, child, nil)
+	}))
+	require.NoError(t, manager.Init(chain, nil))
+	require.Equal(t, []string{"history remove 1", "history init", "history add 1"}, events)
+	assertIndexerTip(t, db, idx, child.Hash(), 1)
+}
