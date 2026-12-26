@@ -53,6 +53,8 @@ bash scripts/for_each_go_module.sh --keep-going go test -mod=readonly -json -cou
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
         --require TestFastRebuildSourceAtReset --require TestExpiryClearMarkerIntegrity \
         --require TestNodeExpiryTipRecovery --require TestNodeExpiryBatchRestart \
+        --require TestNodeExpiryTipRecovery/missing_version --require TestExpiryMissingSchema/only_mappings/create \
+        --require TestRebuildAmountSourceBranch/same_height --require TestExpiryCreateBeforeReindexShutdown \
         --require TestExpiryRebuildRestart/publication --require TestExpiryRebuildSameSizeRetry \
         --require TestExpiryRebuildWriterStop/publish_writer --require TestExpiryRebuildReplaced/shadow/cleanup \
         --require TestIncrementalCatchUpCommit/commit_failed --require TestIncrementalCatchUpRequiresEmptyParent/partial_rows \
