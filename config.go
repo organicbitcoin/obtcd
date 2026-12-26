@@ -33,6 +33,7 @@ import (
 	"github.com/btcsuite/btcd/database"
 	_ "github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/internal/configfile"
+	"github.com/btcsuite/btcd/internal/pathutil"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/netsync"
 	"github.com/btcsuite/btcd/peer"
@@ -1412,6 +1413,15 @@ func (c *config) checkConfigPath(network *params) error {
 		db := c.blockDbPath(c.DbType, network)
 		if err := checkDatabaseOutputs(db, "configuration", c.ConfigFile); err != nil {
 			return err
+		}
+		// The reset also removes links under the database. Check the
+		// configured path before resolving its links to external files.
+		entry, err := filepath.Abs(c.ConfigFile)
+		if err != nil {
+			return fmt.Errorf("resolve configuration %q: %w", c.ConfigFile, err)
+		}
+		if pathutil.Overlap(db, entry) {
+			return fmt.Errorf("configuration %q uses a link in the block database %q", c.ConfigFile, db)
 		}
 	}
 

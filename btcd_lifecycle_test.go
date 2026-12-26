@@ -463,7 +463,7 @@ func TestNodeLogDataRetry(t *testing.T) {
 // Legacy regtest resets its database on every start. Reject a configuration
 // in the reset path while the operator can still move it out of the way.
 func TestNodeRegressionConfigRetry(t *testing.T) {
-	for _, name := range []string{"database file", "inside database"} {
+	for _, name := range []string{"database file", "inside database", "file link", "directory link"} {
 		t.Run(name, func(t *testing.T) {
 			args := nodeMainArgs(t)
 			for i, arg := range args {
@@ -472,12 +472,31 @@ func TestNodeRegressionConfigRetry(t *testing.T) {
 				}
 			}
 			db := filepath.Join(defaultHomeDir, "data", netName(&regressionNetParams), "blocks_ffldb")
-			input := db
-			if name == "inside database" {
-				input = filepath.Join(db, "settings", "node.conf")
-			}
 			const settings = "maxpeers=3\n"
-			legacyFile(t, input, settings)
+			input := db
+			moved := filepath.Join(defaultHomeDir, "moved.conf")
+			switch name {
+			case "file link", "directory link":
+				// Resetting the link would invalidate the next startup
+				// even though the target itself is outside the database.
+				settingsDir := filepath.Join(defaultHomeDir, "settings")
+				moved = filepath.Join(settingsDir, "node.conf")
+				legacyFile(t, moved, settings)
+				require.NoError(t, os.MkdirAll(db, 0700))
+				if name == "file link" {
+					input = filepath.Join(db, "node.conf")
+					require.NoError(t, os.Symlink(moved, input))
+				} else {
+					link := filepath.Join(db, "settings")
+					require.NoError(t, os.Symlink(settingsDir, link))
+					input = filepath.Join(link, "node.conf")
+				}
+			default:
+				if name == "inside database" {
+					input = filepath.Join(db, "settings", "node.conf")
+				}
+				legacyFile(t, input, settings)
+			}
 			os.Args = append(args, "--configfile="+input)
 			t.Cleanup(func() { require.NoError(t, closeLogRotator()) })
 			_, _, err := loadConfig()
@@ -486,8 +505,9 @@ func TestNodeRegressionConfigRetry(t *testing.T) {
 			require.Nil(t, logRotator)
 			checkLegacyFile(t, input, settings)
 
-			moved := filepath.Join(defaultHomeDir, "moved.conf")
-			require.NoError(t, os.Rename(input, moved))
+			if name == "database file" || name == "inside database" {
+				require.NoError(t, os.Rename(input, moved))
+			}
 			withRestartNode(t, append(args, "--configfile="+moved), func(s *server) {
 				require.Equal(t, 3, cfg.MaxPeers)
 				require.Zero(t, s.chain.BestSnapshot().Height)
