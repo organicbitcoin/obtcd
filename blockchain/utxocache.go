@@ -668,6 +668,9 @@ func checkCheckpointCoins(block *btcutil.Block, interrupt <-chan struct{},
 		if err != nil {
 			return err
 		}
+		if interruptRequested(interrupt) {
+			return ErrInterruptRequested
+		}
 		if got != nil && got.IsSpent() {
 			got = nil
 		}
@@ -784,6 +787,10 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	})
 	if err != nil {
 		return fmt.Errorf("verify UTXO recovery point: %w", err)
+	}
+
+	if interruptRequested(interrupt) {
+		return ErrInterruptRequested
 	}
 
 	// Pruning must retain the blocks needed to replay from the persisted

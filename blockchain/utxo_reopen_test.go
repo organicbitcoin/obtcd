@@ -609,3 +609,74 @@ func TestUtxoRecoveryTarget(t *testing.T) {
 		})
 	}
 }
+
+// A shutdown may arrive after the checkpoint has been read but before
+// replay begins. No in-memory flush state should be published on this path.
+type stopAfterAnchorDB struct {
+	database.DB
+	stop  chan struct{}
+	views int
+}
+
+func (db *stopAfterAnchorDB) View(fn func(database.Tx) error) error {
+	db.views++
+	err := db.DB.View(fn)
+	if db.views == 2 {
+		close(db.stop)
+	}
+	return err
+}
+
+func TestRecoveryAnchorInterrupt(t *testing.T) {
+	chain, p, done := utxoCacheTestChain(t.Name())
+	defer done()
+	anchor := branchBlocks(t, chain, btcutil.NewBlock(p.GenesisBlock), 2, 1)[1]
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	branchBlocks(t, chain, anchor, 2, 2)
+	tip := chain.bestChain.Tip()
+
+	db := &stopAfterAnchorDB{DB: chain.db, stop: make(chan struct{})}
+	cache := newUtxoCache(db, 1<<20)
+	chain.utxoCache = cache
+	err := chain.InitConsistentState(tip, db.stop)
+	require.ErrorIs(t, err, ErrInterruptRequested)
+	require.Equal(t, 2, db.views)
+	require.Zero(t, cache.lastFlushHash)
+	require.Zero(t, cache.lastFlushTime)
+	require.NoError(t, assertConsistencyState(chain, anchor.Hash()))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 2))
+
+	require.NoError(t, chain.InitConsistentState(tip, nil))
+	require.Equal(t, *anchor.Hash(), cache.lastFlushHash)
+	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
+	require.NoError(t, assertConsistencyState(chain, &tip.hash))
+	require.NoError(t, assertNbEntriesOnDisk(chain, 4))
+}
+
+func TestCheckpointFinalLookupInterrupt(t *testing.T) {
+	block, source := sameBlockSpends(8)
+	view := NewUtxoViewpoint()
+	view.entries[source] = NewUtxoEntry(wire.NewTxOut(100000, []byte{0x51}), 10, false)
+	require.NoError(t, view.connectTransactions(block, nil))
+	lookup := func(op wire.OutPoint) (*UtxoEntry, error) {
+		return view.LookupEntry(op), nil
+	}
+	read := 0
+	count := func(op wire.OutPoint) (*UtxoEntry, error) {
+		read++
+		return lookup(op)
+	}
+	require.NoError(t, checkCheckpointCoins(block, nil, count))
+	require.Positive(t, read)
+	stop := make(chan struct{})
+	err := checkCheckpointCoins(block, stop, func(op wire.OutPoint) (*UtxoEntry, error) {
+		read--
+		if read == 0 {
+			close(stop)
+		}
+		return lookup(op)
+	})
+	require.ErrorIs(t, err, ErrInterruptRequested)
+	require.Zero(t, read)
+	require.NoError(t, checkCheckpointCoins(block, nil, lookup))
+}
