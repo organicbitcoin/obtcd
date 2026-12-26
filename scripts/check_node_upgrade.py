@@ -259,16 +259,25 @@ def main():
     options = parser.parse_args()
     if options.height <= 2 * WINDOW or options.timeout < 1:
         parser.error("--height must exceed 288 and --timeout must be positive")
+    if options.old_node.samefile(options.new_node):
+        parser.error("select distinct old and new node executables")
     try:
         with tempfile.TemporaryDirectory(prefix="obtc-upgrade-") as directory:
             exercise(Path(directory), options)
     except subprocess.CalledProcessError as error:
         sys.exit(f"btcctl failed: {error.stderr.strip()}")
-    except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError,
-            KeyError, TypeError, IndexError) as error:
+    except subprocess.TimeoutExpired as error:
+        sys.exit(f"Timed out after {error.timeout} seconds waiting for {error.cmd[0]}")
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, IndexError) as error:
         sys.exit(f"Upgrade check failed: {error}")
     print("Node upgrade and rollback passed.")
 
 
+def interrupted(signum, frame):
+    # Unwind running() and TemporaryDirectory when a job is cancelled.
+    sys.exit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupted)
     main()
