@@ -108,6 +108,7 @@ def main():
     observed = Counter()
     top_level = set()
     subtest_parents = set()
+    tested_packages = set()
     running = set()
     passed = subtests = skipped = failed = 0
     modules = {}
@@ -131,7 +132,19 @@ def main():
         name = event.get("Test")
         package = event.get("Package")
         key = (module or ".", package, name)
+        package_key = (key[0], package, None)
+        if name and action in ("run", "pass", "fail", "skip"):
+            tested_packages.add(package_key)
+            if package_key not in running:
+                print(f"Test outside package run for {package}.{name} in module {key[0]}", file=sys.stderr)
+                failed += 1
+        if action == "skip" and not name and package_key in tested_packages:
+            print(f"Package with test results was skipped: {package} in module {key[0]}", file=sys.stderr)
+            failed += 1
         if action in ("start", "run"):
+            if not package or (action == "run") != bool(name):
+                print("Invalid Go test start", package, name, file=sys.stderr)
+                failed += 1
             # A second start before the first result must not collapse
             # into one successful run in the set below.
             if key in running:

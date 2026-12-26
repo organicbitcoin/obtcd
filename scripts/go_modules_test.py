@@ -133,10 +133,12 @@ if [[ " $* " == *" -list "* ]]; then
     exit 0
 fi
 if [[ " $* " == *" -tags=rpctest "* ]]; then
+    echo '{"Action":"start","Package":"sample"}'
     for name in $TEST_TAGGED_SUBTESTS $TEST_TAGGED_NAMES; do
         printf '{"Action":"run","Test":"%s","Package":"sample"}\\n' "$name"
         printf '{"Action":"pass","Test":"%s","Package":"sample"}\\n' "$name"
     done
+    echo '{"Action":"pass","Package":"sample"}'
     echo "$CGO_ENABLED $OBTC_RPCTEST_RACE $GOFLAGS $GORACE" >> "$TEST_ROOT/tag-env"
     echo "$*" >> "$TEST_ROOT/tagged"
     if [[ "$FAIL_AT" == "tagged" ]]; then exit 23; fi
