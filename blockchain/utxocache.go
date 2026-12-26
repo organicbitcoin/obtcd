@@ -391,8 +391,8 @@ func (s *utxoCache) replayBlock(block *btcutil.Block, journal []SpentTxOut) erro
 		// gap in the restored data. Preserve any underlying I/O errors.
 		if _, missing := err.(AssertError); missing {
 			return database.Error{ErrorCode: database.ErrCorruption,
-				Description: fmt.Sprintf("cannot replay block %s at height %d: %v",
-					block.Hash(), block.Height(), err),
+				Description: fmt.Sprintf("cannot replay block %s at height %d",
+					block.Hash(), block.Height()),
 				Err: err}
 		}
 		return err
@@ -505,9 +505,13 @@ func putRecoveryPoint(tx database.Tx, hash *chainhash.Hash, interrupt <-chan str
 	return nil
 }
 
-func (s *utxoCache) finishFlush(bestState *BestState) {
+func (s *utxoCache) clearEntries() {
 	s.cachedEntries.deleteMaps()
 	s.totalEntryMemory = 0
+}
+
+func (s *utxoCache) finishFlush(bestState *BestState) {
+	s.clearEntries()
 	s.lastFlushHash = bestState.Hash
 	s.lastFlushTime = time.Now()
 }
@@ -675,7 +679,7 @@ func checkCheckpointCoins(block *btcutil.Block, interrupt <-chan struct{},
 //
 // It needs to be ensured that the chainView passed to this method does not
 // get changed during the execution of this method.
-func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct{}) error {
+func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct{}) (result error) {
 	s := b.utxoCache
 
 	if interruptRequested(interrupt) {
@@ -778,6 +782,14 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 	if b.bestChain.Tip() != tip {
 		return AssertError("UTXO recovery tip does not match the active chain")
 	}
+	// Only startup replay can discard an uncommitted batch. Keep the
+	// last successful flush and forget both staged writes and cached
+	// misses, so a retry starts at the durable recovery point.
+	defer func() {
+		if result != nil {
+			s.clearEntries()
+		}
+	}()
 	for node := lastFlushNode; node != tip; {
 		if interruptRequested(interrupt) {
 			return ErrInterruptRequested

@@ -331,7 +331,9 @@ func TestReplayEarlierInput(t *testing.T) {
 		bucket := tx.Metadata().Bucket(utxoSetBucketName)
 		return dbPutUtxoEntry(bucket, op, NewUtxoEntry(reward.MsgTx().TxOut[0], parent.Height(), true))
 	}))
-	chain = restart()
+	// The first attempt read this missing output. Retry without a new
+	// cache to ensure the negative lookup is not reused after repair.
+	require.NoError(t, chain.InitConsistentState(chain.bestChain.Tip(), nil))
 	require.NoError(t, chain.FlushUtxoCache(FlushRequired))
 	require.NoError(t, assertConsistencyState(chain, child.Hash()))
 	require.NoError(t, chain.InvalidateBlock(child.Hash()))

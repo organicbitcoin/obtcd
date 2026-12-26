@@ -192,7 +192,9 @@ func TestReplayFlushInterrupt(t *testing.T) {
 			require.NoError(t, assertConsistencyState(chain, p.GenesisHash))
 			require.NoError(t, assertNbEntriesOnDisk(chain, 0))
 
-			chain.utxoCache = newUtxoCache(db, 1<<20)
+			require.Zero(t, chain.utxoCache.cachedEntries.length())
+			require.Zero(t, chain.utxoCache.totalEntryMemory)
+			chain.utxoCache.db = db
 			require.NoError(t, chain.InitConsistentState(tip, nil))
 			require.NoError(t, assertConsistencyState(chain, &tip.hash))
 			require.NoError(t, assertNbEntriesOnDisk(chain, 4))
