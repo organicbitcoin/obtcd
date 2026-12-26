@@ -6,6 +6,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/internal/configfile"
 	flags "github.com/jessevdk/go-flags"
 )
 
@@ -307,7 +309,7 @@ func loadConfig(args []string, out, stderr io.Writer) (*config, []string, error)
 		}
 
 		err := createDefaultConfigFile(path, serverConfigPath)
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrExist) {
 			fmt.Fprintf(stderr, "Error creating a default config file: %v\n", err)
 		}
 	case statErr != nil:
@@ -436,27 +438,14 @@ func createDefaultConfigFile(destinationPath, serverConfigPath string) error {
 	noTLSRegexp := regexp.MustCompile(`(?m)^\s*notls=(0|1)(?:\s|$)`)
 	noTLSSubmatches := noTLSRegexp.FindSubmatch(content)
 
-	// Create the destination directory if it does not exists
-	err = os.MkdirAll(filepath.Dir(destinationPath), 0700)
-	if err != nil {
-		return err
-	}
-
-	// Create the destination file and write the rpcuser and rpcpass to it
-	dest, err := os.OpenFile(destinationPath,
-		os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	defer dest.Close()
-
 	destString := fmt.Sprintf("rpcuser=%s\nrpcpass=%s\n",
 		string(userSubmatches[1]), string(passSubmatches[1]))
 	if noTLSSubmatches != nil {
 		destString += fmt.Sprintf("notls=%s\n", noTLSSubmatches[1])
 	}
 
-	dest.WriteString(destString)
-
-	return nil
+	return configfile.Create(destinationPath, func(dest io.Writer) error {
+		_, err := io.WriteString(dest, destString)
+		return err
+	})
 }
