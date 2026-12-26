@@ -324,3 +324,58 @@ func TestGBTLongPollAfterDeadline(t *testing.T) {
 		})
 	}
 }
+
+// A template can become too far ahead of the adjusted clock while a
+// client waits for a new parent. Every path out of long polling must
+// reject that work and leave the template lock available for a retry.
+func TestGBTLongPollClockRecovery(t *testing.T) {
+	s, _ := newLongPollRPC(t)
+	state := s.gbtValueState
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	request := func(id string) (interface{}, error) {
+		return handleGetBlockTemplateRequest(s, &btcjson.TemplateRequest{LongPollID: id}, ctx.Done())
+	}
+	initial, err := request("")
+	require.NoError(t, err)
+	id := initial.(*btcjson.GetBlockTemplateResult).LongPollID
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	var result interface{}
+	var pollErr error
+	go func() {
+		defer close(done)
+		result, pollErr = request(id)
+	}()
+	require.Eventually(t, func() bool {
+		state.Lock()
+		defer state.Unlock()
+		return len(state.notifyMap) == 1
+	}, 2*time.Second, time.Millisecond)
+	state.Lock()
+	clock := state.timeSource
+	state.timeSource = fixedGBTClock{clock, clock.AdjustedTime().Add(-24 * time.Hour)}
+	state.Unlock()
+	extendExpiryBranch(t, s, 9)
+	<-done
+	requireQueryCode(t, pollErr, btcjson.ErrRPCOutOfRange)
+	require.Nil(t, result)
+
+	for _, old := range []string{"", "old-format", id} {
+		got, err := request(old)
+		requireQueryCode(t, err, btcjson.ErrRPCOutOfRange)
+		require.Nil(t, got)
+	}
+	state.Lock()
+	state.timeSource = clock
+	remaining := len(state.notifyMap)
+	state.Unlock()
+	require.Zero(t, remaining)
+	got, err := request(id)
+	require.NoError(t, err)
+	recovered := got.(*btcjson.GetBlockTemplateResult)
+	require.NotEqual(t, id, recovered.LongPollID)
+	require.Equal(t, s.cfg.Chain.BestSnapshot().Hash.String(), recovered.PreviousHash)
+	require.LessOrEqual(t, recovered.CurTime, recovered.MaxTime)
+	require.NotNil(t, recovered.SubmitOld)
+	require.False(t, *recovered.SubmitOld)
+}
