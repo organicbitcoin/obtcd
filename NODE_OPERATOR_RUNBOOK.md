@@ -231,6 +231,10 @@ addresses and personal identifiers from reports.
    the copy isolated. Recover from a verified backup or synchronize a fresh
    directory on the authorized test network. Retain the failing copy for review.
 
+Choose separate output files for `--cpuprofile`, `--memprofile` and
+`--traceprofile`. A conflict with the node configuration, active log or
+`peers.json` stops startup. Select a different output path and retry.
+
 Older databases can require a one-time full counter scan. See [index
 storage](blockchain/expiryindex/README.md) before classifying a slow first
 start as a stalled process.
@@ -266,6 +270,13 @@ the [backup and recovery procedure](#backup-and-recovery). Do not use
 invalidation, check the current best hash and `getchaintips` before retrying.
 Earlier disconnects can already have committed.
 
+Before detaching a branch, the node checks the fork block and the
+intermediate restart points, including height mappings, spend journals
+and the UTXOs that each parent would expose. A missing fork journal can
+stop the operation even when the current tip loads successfully. After
+restoring a consistent backup, confirm the best hash, index tips and a
+sample of transaction lookups before resuming the operation.
+
 ### Interrupted index rebuild or delayed pruning
 
 Startup checks the block ID mappings and every transaction location in
@@ -289,14 +300,26 @@ options and exits. Earlier versions could exit after the first drop.
 - `--droptxindex` removes the address index first, then the transaction index.
 - `--dropcfindex` removes the compact filter index independently.
 
-Each index can commit changes separately. After an interruption, repeat
-the same request to finish the remaining work. Remove these options before
-restarting the node. Recreating historical indexes requires the corresponding
-blocks, so check the available history before dropping indexes on a pruned
-node. Use `--reindex-expiry` in a separate startup. Missing tables in an
-enabled transaction, address or compact filter index stop initialization
-before the expiry reset. The node rechecks the recovered UTXO checkpoint
-in the same transaction that marks the old expiry index for rebuilding.
+The node checks the selected drop markers before starting removals.
+An explicit drop can remove leftover index tables even when their tip
+record is missing. Each index can commit changes separately.
+After an interruption, repeat the same request to finish the remaining
+work. Remove these options before restarting the node. Recreating
+historical indexes requires the corresponding blocks, so check the
+available history before dropping indexes on a pruned node.
+
+Use `--reindex-expiry` in a separate startup. Missing tables in an enabled
+transaction, address or compact filter index stop initialization before
+the expiry reset. The node rechecks the recovered UTXO checkpoint in the
+same transaction that marks the old expiry index for rebuilding.
+
+If shutdown interrupts the initial reset before it commits, the old index
+stays intact. After that commit a marker can remain between deletion
+batches. The index withholds statistics while the marker is present.
+A normal restart can resume the clear. If startup reports an inconsistent
+marker or a missing mapping table, preserve the stopped copy and check
+the storage and backup history before following the recovery procedure.
+Keep the marker and all index tables together.
 
 If startup reports `failed to clear expiry index for rebuild`, preserve
 the error and the stopped database. The node refuses to replay blocks

@@ -110,6 +110,7 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(f"python3 -u scripts/ci_go_test.py --check-modules {mode}", calls)
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
+        self.assertIn("make check-expiry-benchmarks", calls.splitlines())
         self.assertIn("make unit-rpctest", calls.splitlines())
         self.assertIn("make unit-rpctest-race", calls.splitlines())
         self.assertIn("make check-operator-tests", calls)
@@ -126,6 +127,7 @@ class RunnerTests(unittest.TestCase):
         commands = [line.strip() for line in workflow_text.splitlines()]
         self.assertIn("run: make unit-rpctest", commands)
         self.assertIn("run: make unit-rpctest-race", commands)
+        self.assertIn("run: make check-expiry-benchmarks", commands)
         for mode in ("cover", "race"):
             self.assertIn(f"unit-{mode} GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules {mode}", workflow_text)
         for binary in ("btcd", "btcctl"):
@@ -169,11 +171,14 @@ class RunnerTests(unittest.TestCase):
                      "TestInterruptedClearReadFailure", "TestExpirySchemaUpgradeRecovery",
                      "TestFastRebuildSourceAtReset", "TestExpiryClearMarkerIntegrity",
                      "TestExpiryResumeMarkerChanged", "TestExpiryClearDeleteRetry",
+                     "TestExpiryClearMetadataRetry", "TestExpiryClearStopDuringReset",
+                     "TestExpiryResumeMarkerChanged/counter_restored", "TestExpiryBenchmarkBlocks",
                      "TestExpiryClearStopDuringBatch/final_counters", "TestExpiryClearVersionChanged",
                      "TestExpiryFastClearResetChanged", "TestExpiryReplacementKeyCount",
                      "TestExpiryClearMissingBucket", "TestExpiryFreshClearRestoresLayout",
                      "TestExpiryClearLayoutRollback", "TestNodeMainPeerProfileRetry",
                      "TestPublishConcurrentWriters", "TestPeerSnapshotBlocked/not_directory",
+                     "TestPeerSnapshotDirectoryRetry", "TestRPCExportWriteRetry", "TestExportRowAmountBoundary",
                      "TestNewerExpirySchemaPreserved", "TestShadowResetRecovery", "TestNodeExpirySchemaRestart",
                      "TestStartupAtomicRecordRepair", "TestStartupStorageVersions", "TestStartupPreservesIncompleteChainState",
                      "TestBlockSnapshotReadFailure", "TestGenesisStartupInterrupt", "TestGenesisRecordRollback",
@@ -267,6 +272,7 @@ class RunnerTests(unittest.TestCase):
             ("python3 scripts/ci_coverage.py", "Unit coverage"),
             ("make unit-race", "Unit race"),
             ("make check-chain-recovery", "Chain recovery"),
+            ("make check-expiry-benchmarks", "Chain recovery"),
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
             ("python3 -u scripts/ci_go_test.py --check-modules race", "Unit race"),
             ("python3 -u scripts/ci_go_test.py --require TestFullBlocks", "Chain recovery"),

@@ -188,6 +188,7 @@ job_recovery() {
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/amount_pages \
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
             --require TestNodeRefundHistoryRestart/rounds-70 || return 1
+    run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || return 1
 }
 
 job_obtc_tests() {

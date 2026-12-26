@@ -7,18 +7,16 @@ package expiryindex
 import (
 	"crypto/rand"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
-	_ "github.com/btcsuite/btcd/database/ffldb"
+	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/stretchr/testify/require"
 )
 
 // BenchmarkOutPointEncoding benchmarks OutPoint encoding/decoding
@@ -117,157 +115,150 @@ func BenchmarkExpiryCompositeKeyEncoding(b *testing.B) {
 	})
 }
 
-// BenchmarkConnectBlock benchmarks block connection performance
+// newBenchIndex starts with an empty parent at height 149. Keep the
+// regtest activation settings so the blocks exercise commitment checks.
+func newBenchIndex(t testing.TB, blocks, txCount int) *ExpiryIndex {
+	t.Helper()
+	db, idx, cleanup := newStatsTestIndex(t)
+	t.Cleanup(cleanup)
+	if err := idx.Init(); err != nil {
+		t.Fatalf("initialize benchmark index: %v", err)
+	}
+	seedSafetyTip(t, db, idx, 149, chainhash.DoubleHashH([]byte("bench-parent")))
+	for i := 0; i < blocks; i++ {
+		block, spent := createBenchBlock(t, idx, txCount)
+		if err := db.Update(func(tx database.Tx) error {
+			return idx.ConnectBlock(tx, block, spent)
+		}); err != nil {
+			t.Fatalf("seed block %d: %v", block.Height(), err)
+		}
+	}
+	return idx
+}
+
+// Each regular transaction spends a distinct pre-index output and adds
+// two spendable outputs. Record the spent coins for the untimed rollback.
+func createBenchBlock(t testing.TB, idx *ExpiryIndex, txCount int) (*btcutil.Block, []blockchain.SpentTxOut) {
+	t.Helper()
+	parent, err := idx.GetAccumulatorSnapshot()
+	if err != nil {
+		t.Fatalf("read benchmark parent: %v", err)
+	}
+	height := parent.TipHeight + 1
+	coinbase := wire.NewMsgTx(1)
+	coinbase.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: wire.MaxPrevOutIndex},
+		[]byte(fmt.Sprintf("bench-%d", height)), nil))
+	coinbase.AddTxOut(wire.NewTxOut(50_0000_0000, []byte{txscript.OP_TRUE}))
+	coinbase.AddTxOut(wire.NewTxOut(0, BuildExpiryCommitmentScript(parent.Root)))
+
+	txs := []*wire.MsgTx{coinbase}
+	spent := make([]blockchain.SpentTxOut, 0, txCount-1)
+	label := fmt.Sprintf("bench-input-%d", height)
+	for i := 1; i < txCount; i++ {
+		prev := statsTestOutPoint(label, uint32(i))
+		tx := wire.NewMsgTx(1)
+		tx.AddTxIn(wire.NewTxIn(&prev, nil, nil))
+		tx.AddTxOut(wire.NewTxOut(1_000_000, []byte{txscript.OP_TRUE}))
+		tx.AddTxOut(wire.NewTxOut(999_000, []byte{txscript.OP_TRUE}))
+		txs = append(txs, tx)
+		spent = append(spent, blockchain.SpentTxOut{
+			Amount: 2_000_000, PkScript: []byte{txscript.OP_TRUE},
+		})
+	}
+	msg := &wire.MsgBlock{
+		Header: wire.BlockHeader{
+			Version: 1, PrevBlock: parent.TipHash,
+			Timestamp: time.Unix(int64(height), 0), Bits: 0x207fffff,
+		},
+		Transactions: txs,
+	}
+	block := btcutil.NewBlock(msg)
+	block.SetHeight(height)
+	msg.Header.MerkleRoot = blockchain.CalcMerkleRoot(block.Transactions(), false)
+	return block, spent
+}
+
+// TestExpiryBenchmarkBlocks exercises the benchmark fixtures in normal CI.
+func TestExpiryBenchmarkBlocks(t *testing.T) {
+	idx := newBenchIndex(t, 2, 3)
+	parent, err := idx.GetAccumulatorSnapshot()
+	require.NoError(t, err)
+	require.EqualValues(t, 151, parent.TipHeight)
+	require.True(t, idx.isCommitmentActive(parent.TipHeight))
+	rows, more, err := idx.ScanExpiringUTXOs(0, 1_000_000, 100, nil)
+	require.NoError(t, err)
+	require.False(t, more)
+	require.Len(t, rows, 10) // Two blocks with one coinbase and four regular outputs each.
+
+	block, spent := createBenchBlock(t, idx, 3)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, idx.CheckTemplateCommitment(block, block.Height()))
+		require.NoError(t, idx.db.Update(func(tx database.Tx) error {
+			return idx.ConnectBlock(tx, block, spent)
+		}))
+		stats, err := idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, 15, stats.TotalUTXOs)
+		require.Equal(t, 3, stats.TotalExpiryKeys)
+		require.NoError(t, idx.db.Update(func(tx database.Tx) error {
+			return idx.DisconnectBlock(tx, block, spent)
+		}))
+		restored, err := idx.GetAccumulatorSnapshot()
+		require.NoError(t, err)
+		require.Equal(t, parent, restored)
+		stats, err = idx.AuditStats()
+		require.NoError(t, err)
+		require.Equal(t, 10, stats.TotalUTXOs)
+		require.Equal(t, 2, stats.TotalExpiryKeys)
+	}
+}
+
+// Measure the database commit, restoring the parent outside the timer.
 func BenchmarkConnectBlock(b *testing.B) {
-	db, teardown, err := createBenchDB()
-	if err != nil {
-		b.Fatalf("Failed to create test database: %v", err)
-	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		b.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Create and initialize index
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		b.Fatalf("Failed to create index: %v", err)
-	}
-
-	err = idx.Init()
-	if err != nil {
-		b.Fatalf("Failed to initialize index: %v", err)
-	}
-
-	// Create test blocks with varying transaction counts
-	blocks := []*btcutil.Block{
-		createBenchBlock(b, 150, 1),   // 1 tx
-		createBenchBlock(b, 151, 10),  // 10 txs
-		createBenchBlock(b, 152, 100), // 100 txs
-		createBenchBlock(b, 153, 500), // 500 txs
-	}
-
-	for _, block := range blocks {
-		txCount := len(block.Transactions())
-		b.Run("TxCount", func(b *testing.B) {
+	for _, txCount := range []int{1, 10, 100, 500} {
+		b.Run(fmt.Sprintf("TxCount_%d", txCount), func(b *testing.B) {
+			idx := newBenchIndex(b, 0, txCount)
+			block, spent := createBenchBlock(b, idx, txCount)
+			b.ResetTimer()
 			b.ReportMetric(float64(txCount), "txs/block")
-
 			for i := 0; i < b.N; i++ {
-				err = db.Update(func(dbTx database.Tx) error {
-					spentTxOuts := []blockchain.SpentTxOut{}
-					return idx.ConnectBlock(dbTx, block, spentTxOuts)
-				})
-				if err != nil {
-					b.Fatalf("Failed to connect block: %v", err)
+				if err := idx.db.Update(func(tx database.Tx) error {
+					return idx.ConnectBlock(tx, block, spent)
+				}); err != nil {
+					b.Fatalf("connect block: %v", err)
 				}
+				b.StopTimer()
+				if err := idx.db.Update(func(tx database.Tx) error {
+					return idx.DisconnectBlock(tx, block, spent)
+				}); err != nil {
+					b.Fatalf("restore benchmark parent: %v", err)
+				}
+				b.StartTimer()
 			}
 		})
 	}
 }
 
-// BenchmarkScanExpiringUTXOs benchmarks UTXO scanning performance
 func BenchmarkScanExpiringUTXOs(b *testing.B) {
-	db, teardown, err := createBenchDB()
-	if err != nil {
-		b.Fatalf("Failed to create test database: %v", err)
-	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		b.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Create and initialize index
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		b.Fatalf("Failed to create index: %v", err)
-	}
-
-	err = idx.Init()
-	if err != nil {
-		b.Fatalf("Failed to initialize index: %v", err)
-	}
-
-	// Add some test data by connecting blocks
-	for height := int32(150); height < 160; height++ {
-		block := createBenchBlock(b, height, 100) // 100 txs per block
-		err = db.Update(func(dbTx database.Tx) error {
-			spentTxOuts := []blockchain.SpentTxOut{}
-			return idx.ConnectBlock(dbTx, block, spentTxOuts)
-		})
-		if err != nil {
-			b.Fatalf("Failed to connect block %d: %v", height, err)
-		}
-	}
-
-	// Benchmark different scan sizes
-	scanSizes := []int{10, 100, 1000, 10000}
-
-	for _, maxResults := range scanSizes {
-		b.Run("MaxResults", func(b *testing.B) {
-			b.ReportMetric(float64(maxResults), "max_results")
-
+	idx := newBenchIndex(b, 10, 100)
+	for _, limit := range []int{10, 100, 1000, 10000} {
+		b.Run(fmt.Sprintf("MaxResults_%d", limit), func(b *testing.B) {
+			b.ReportMetric(float64(limit), "max_results")
 			for i := 0; i < b.N; i++ {
-				_, _, err := idx.ScanExpiringUTXOs(0, 1000000, maxResults, nil)
-				if err != nil {
-					b.Fatalf("Failed to scan UTXOs: %v", err)
+				if _, _, err := idx.ScanExpiringUTXOs(0, 1_000_000, limit, nil); err != nil {
+					b.Fatalf("scan UTXOs: %v", err)
 				}
 			}
 		})
 	}
 }
 
-// BenchmarkGetStats benchmarks statistics gathering
 func BenchmarkGetStats(b *testing.B) {
-	db, teardown, err := createBenchDB()
-	if err != nil {
-		b.Fatalf("Failed to create test database: %v", err)
-	}
-	defer teardown()
-
-	idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-	if err != nil {
-		b.Fatalf("Failed to create ExpiryIndex: %v", err)
-	}
-
-	// Create and initialize index
-	err = db.Update(func(dbTx database.Tx) error {
-		return idx.Create(dbTx)
-	})
-	if err != nil {
-		b.Fatalf("Failed to create index: %v", err)
-	}
-
-	err = idx.Init()
-	if err != nil {
-		b.Fatalf("Failed to initialize index: %v", err)
-	}
-
-	// Add some test data
-	for height := int32(150); height < 155; height++ {
-		block := createBenchBlock(b, height, 50)
-		err = db.Update(func(dbTx database.Tx) error {
-			spentTxOuts := []blockchain.SpentTxOut{}
-			return idx.ConnectBlock(dbTx, block, spentTxOuts)
-		})
-		if err != nil {
-			b.Fatalf("Failed to connect block %d: %v", height, err)
-		}
-	}
-
+	idx := newBenchIndex(b, 5, 50)
 	b.ResetTimer()
-
 	for i := 0; i < b.N; i++ {
-		_, err := idx.GetStats()
-		if err != nil {
-			b.Fatalf("Failed to get stats: %v", err)
+		if _, err := idx.GetStats(); err != nil {
+			b.Fatalf("get stats: %v", err)
 		}
 	}
 }
@@ -277,20 +268,8 @@ func BenchmarkGetStats(b *testing.B) {
 func BenchmarkGetStatsScaling(b *testing.B) {
 	for _, total := range []int{1, 1000, 100000} {
 		b.Run(fmt.Sprintf("UTXOs_%d", total), func(b *testing.B) {
-			db, teardown, err := createBenchDB()
-			if err != nil {
-				b.Fatalf("create database: %v", err)
-			}
+			db, idx, teardown := newStatsTestIndex(b)
 			defer teardown()
-			idx, err := NewExpiryIndex(db, &chaincfg.ObtcRegTestParams)
-			if err != nil {
-				b.Fatalf("create index: %v", err)
-			}
-			if err := db.Update(func(dbTx database.Tx) error {
-				return idx.Create(dbTx)
-			}); err != nil {
-				b.Fatalf("initialize index: %v", err)
-			}
 
 			const batchSize = 1000
 			for start := 0; start < total; start += batchSize {
@@ -307,7 +286,6 @@ func BenchmarkGetStatsScaling(b *testing.B) {
 						if err := putTxOutMappingWithoutStats(
 							dbTx, &op, uint64(i%100), int64(i+1),
 						); err != nil {
-
 							return err
 						}
 					}
@@ -347,114 +325,4 @@ func BenchmarkGetStatsScaling(b *testing.B) {
 			})
 		})
 	}
-}
-
-// createBenchBlock creates a test block for benchmarking with specified transaction count
-func createBenchBlock(b *testing.B, height int32, txCount int) *btcutil.Block {
-	// Create a block header
-	prevHash := chainhash.Hash{}
-	rand.Read(prevHash[:])
-	merkleRoot := chainhash.Hash{}
-	rand.Read(merkleRoot[:])
-
-	header := &wire.BlockHeader{
-		Version:    1,
-		PrevBlock:  prevHash,
-		MerkleRoot: merkleRoot,
-		Timestamp:  time.Now(),
-		Bits:       0x207fffff,
-		Nonce:      0,
-	}
-
-	// Create transactions
-	var transactions []*wire.MsgTx
-
-	// Coinbase transaction (always first)
-	coinbaseTx := &wire.MsgTx{
-		Version: 1,
-		TxIn: []*wire.TxIn{
-			{
-				PreviousOutPoint: wire.OutPoint{Index: 0xffffffff},
-				SignatureScript:  []byte{0x00, 0x00},
-				Sequence:         0xffffffff,
-			},
-		},
-		TxOut: []*wire.TxOut{
-			{
-				Value:    5000000000,   // 50 BTC
-				PkScript: []byte{0x51}, // OP_1
-			},
-		},
-		LockTime: 0,
-	}
-	transactions = append(transactions, coinbaseTx)
-
-	// Add regular transactions
-	for i := 1; i < txCount; i++ {
-		// Create random input
-		inputHash := chainhash.Hash{}
-		rand.Read(inputHash[:])
-
-		tx := &wire.MsgTx{
-			Version: 1,
-			TxIn: []*wire.TxIn{
-				{
-					PreviousOutPoint: wire.OutPoint{
-						Hash:  inputHash,
-						Index: uint32(i % 10),
-					},
-					SignatureScript: []byte{0x47, 0x30, 0x44}, // Mock signature
-					Sequence:        0xffffffff,
-				},
-			},
-			TxOut: []*wire.TxOut{
-				{
-					Value:    1000000,                  // 0.01 BTC
-					PkScript: []byte{0x76, 0xa9, 0x14}, // Mock P2PKH
-				},
-				{
-					Value:    999000,                   // Change output
-					PkScript: []byte{0x76, 0xa9, 0x14}, // Mock P2PKH
-				},
-			},
-			LockTime: 0,
-		}
-		transactions = append(transactions, tx)
-	}
-
-	// Create block
-	msgBlock := &wire.MsgBlock{
-		Header:       *header,
-		Transactions: transactions,
-	}
-
-	block := btcutil.NewBlock(msgBlock)
-	block.SetHeight(height)
-
-	return block
-}
-
-// createBenchDB creates a temporary database for benchmarking
-func createBenchDB() (database.DB, func(), error) {
-	// Create temporary directory
-	tmpDir, err := os.MkdirTemp("", "expiryindex_bench_")
-	if err != nil {
-		return nil, nil, err
-	}
-
-	dbPath := filepath.Join(tmpDir, "bench.db")
-
-	// Create database
-	db, err := database.Create("ffldb", dbPath, wire.TestNet3)
-	if err != nil {
-		os.RemoveAll(tmpDir)
-		return nil, nil, err
-	}
-
-	teardown := func() {
-		db.Close()
-		os.RemoveAll(tmpDir)
-	}
-
-	return db, teardown, nil
 }

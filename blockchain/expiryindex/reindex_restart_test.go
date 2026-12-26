@@ -355,7 +355,7 @@ func (db *expiryClearTransition) Update(fn func(database.Tx) error) error {
 }
 
 func TestExpiryResumeMarkerChanged(t *testing.T) {
-	for _, step := range []string{"resume", "first batch", "later batch"} {
+	for _, step := range []string{"resume", "first batch", "later batch", "counter restored"} {
 		t.Run(step, func(t *testing.T) {
 			db, idx := publishedStatsFixture(t)
 			require.NoError(t, db.Update(prepareExpiryReset))
@@ -363,12 +363,16 @@ func TestExpiryResumeMarkerChanged(t *testing.T) {
 			wrapped := &expiryClearTransition{DB: db}
 			change := func() {
 				require.NoError(t, db.Update(func(tx database.Tx) error {
-					return tx.Metadata().Bucket(bktExpiryMeta).Delete(keyStatsClearing)
+					meta := tx.Metadata().Bucket(bktExpiryMeta)
+					if step == "counter restored" {
+						return meta.Put(keyStatsTotalUTXOs, encodeStatsCounter(3))
+					}
+					return meta.Delete(keyStatsClearing)
 				}))
 				before = readExpiryRecords(t, db)
 			}
 			wrapped.beforeWrite = change
-			if step == "later batch" {
+			if step == "later batch" || step == "counter restored" {
 				wrapped.beforeWrite = func() { wrapped.beforeWrite = change }
 			}
 			var err error
@@ -380,6 +384,11 @@ func TestExpiryResumeMarkerChanged(t *testing.T) {
 			}
 			require.NotNil(t, before)
 			require.ErrorContains(t, err, "clear marker")
+			if step == "counter restored" {
+				var damaged database.Error
+				require.ErrorAs(t, err, &damaged)
+				require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+			}
 			require.Equal(t, before, readExpiryRecords(t, db))
 			require.NoError(t, ReindexExpiryIndex(db))
 			require.NoError(t, idx.Init())

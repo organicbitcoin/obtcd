@@ -73,10 +73,17 @@ func readExpiryRecords(t *testing.T, db database.DB) map[string]map[string]strin
 	return records
 }
 
-// Use real database transactions. A failed operation must preserve every
-// previous row, including both counters, the serialized state and tip.
-// The first attempt beyond the last write must commit on the same database.
 func retryExpiryWrites(t *testing.T, db database.DB, update func(database.Tx) error) {
+	t.Helper()
+	retryExpiryOperation(t, db, func(wrapped database.DB) error {
+		return wrapped.Update(update)
+	})
+}
+
+// Each operation must fit in one transaction. A failed write must preserve
+// every previous row, including both counters, the serialized state and tip.
+// The first attempt beyond the last write must commit on the same database.
+func retryExpiryOperation(t *testing.T, db database.DB, run func(database.DB) error) {
 	t.Helper()
 	before := readExpiryRecords(t, db)
 	failure := errors.New("storage unavailable")
@@ -91,7 +98,7 @@ func retryExpiryWrites(t *testing.T, db database.DB, update func(database.Tx) er
 				return nil
 			}}
 		}}
-		err := wrapped.Update(update)
+		err := run(wrapped)
 		if err == nil {
 			require.Positive(t, writes)
 			require.Equal(t, failAt-1, writes, "write failure was ignored")

@@ -49,11 +49,14 @@ fi
         --require TestInterruptedClearReadFailure --require TestExpirySchemaUpgradeRecovery \
         --require TestFastRebuildSourceAtReset --require TestExpiryClearMarkerIntegrity \
         --require TestExpiryResumeMarkerChanged --require TestExpiryClearDeleteRetry \
+        --require TestExpiryClearMetadataRetry --require TestExpiryClearStopDuringReset \
+        --require TestExpiryResumeMarkerChanged/counter_restored --require TestExpiryBenchmarkBlocks \
         --require TestExpiryClearStopDuringBatch/final_counters --require TestExpiryClearVersionChanged \
         --require TestExpiryFastClearResetChanged --require TestExpiryReplacementKeyCount \
         --require TestExpiryClearMissingBucket --require TestExpiryFreshClearRestoresLayout \
         --require TestExpiryClearLayoutRollback --require TestNodeMainPeerProfileRetry \
         --require TestPublishConcurrentWriters --require TestPeerSnapshotBlocked/not_directory \
+        --require TestPeerSnapshotDirectoryRetry --require TestRPCExportWriteRetry --require TestExportRowAmountBoundary \
         --require TestNewerExpirySchemaPreserved --require TestShadowResetRecovery --require TestNodeExpirySchemaRestart \
         --require TestStartupAtomicRecordRepair --require TestStartupStorageVersions --require TestStartupPreservesIncompleteChainState \
         --require TestBlockSnapshotReadFailure --require TestGenesisStartupInterrupt --require TestGenesisRecordRollback \

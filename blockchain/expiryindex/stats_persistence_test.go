@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newStatsTestIndex(t *testing.T) (database.DB, *ExpiryIndex, func()) {
+func newStatsTestIndex(t testing.TB) (database.DB, *ExpiryIndex, func()) {
 	t.Helper()
 	db, teardown, err := createCoreTestDB()
 	if err != nil {

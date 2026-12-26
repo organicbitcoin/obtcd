@@ -108,6 +108,10 @@ check-chain-recovery:
 		-run '^(TestFullBlocks|TestSingleExpiryKeyTheoreticalMaxPressure|TestNodeRefundHistoryRestart)$$' \
 		./blockchain ./blockchain/expiryindex .
 
+#? check-expiry-benchmarks: Run each expiry benchmark twice to check its fixture and reuse
+check-expiry-benchmarks:
+	go test -mod=readonly -count=1 -run '^$$' -bench=. -benchtime=2x -timeout=10m ./blockchain/expiryindex
+
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
 	bash scripts/phase6/test_monitor_mainnet72h_sync.sh
@@ -198,6 +202,7 @@ tidy-module:
 	check-go-modules \
 	check-ci-runner \
 	check-chain-recovery \
+	check-expiry-benchmarks \
 	check-operator-tests \
 	check-doc-links \
 	check-obtc-parameters \

@@ -185,3 +185,38 @@ func TestPeerSnapshotNewDirectory(t *testing.T) {
 	require.NoError(t, a.savePeers())
 	require.NoError(t, a.loadPeers())
 }
+
+func TestPeerSnapshotDirectoryRetry(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	link := filepath.Join(dir, "current")
+	offline := filepath.Join(dir, "offline")
+	require.NoError(t, os.Mkdir(data, 0700))
+	if err := os.Symlink(data, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+
+	// A new snapshot below a working directory link is optional.
+	a := New(link, nil)
+	require.NoError(t, a.loadPeers())
+	require.NoError(t, a.savePeers())
+	original, err := os.ReadFile(a.peersFile)
+	require.NoError(t, err)
+
+	// Losing the directory must block publication even after it returns.
+	require.NoError(t, os.Rename(data, offline))
+	b := New(link, nil)
+	loadErr := b.loadPeers()
+	require.Error(t, loadErr)
+	require.NoError(t, os.Rename(offline, data))
+	require.ErrorIs(t, b.savePeers(), loadErr)
+	preserved, err := os.ReadFile(b.peersFile)
+	require.NoError(t, err)
+	require.Equal(t, original, preserved)
+	require.NoError(t, b.loadPeers())
+	require.NoError(t, b.savePeers())
+	require.NoError(t, New(data, nil).loadPeers())
+}

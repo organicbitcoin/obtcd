@@ -7,6 +7,7 @@ package expiryindex
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/btcsuite/btcd/database"
@@ -193,6 +194,58 @@ func TestExpiryFreshClearRestoresLayout(t *testing.T) {
 			require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
 		})
 	}
+}
+
+func TestExpiryClearMetadataRetry(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	before := readExpiryRecords(t, db)
+
+	// Reset removes the old counters before writing the clear marker.
+	// A failed removal must leave both counters and the old tip intact.
+	retryExpiryWrites(t, db, prepareExpiryReset)
+	marked := readExpiryRecords(t, db)
+	for _, name := range expiryDataBuckets {
+		require.Equal(t, before[string(name)], marked[string(name)])
+	}
+	_, err := idx.GetStats()
+	require.ErrorIs(t, err, errIndexClearing)
+
+	// The fixture fits in the final batch. Until both zero counters are
+	// stored and the marker is removed, all row deletions must roll back.
+	retryExpiryOperation(t, db, func(wrapped database.DB) error {
+		return clearExpiryDataBatches(wrapped, nil, defaultClearBatchSize, true)
+	})
+	// Check the committed result before Init has a chance to resume it.
+	stats, err := idx.GetStats()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+	require.NoError(t, idx.Init())
+	stats, err = idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
+}
+
+func TestExpiryClearStopDuringReset(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	before := readExpiryRecords(t, db)
+	stop := make(chan struct{})
+	interrupt := sync.OnceFunc(func() { close(stop) })
+	wrapped := reindexInterceptDB{DB: db, wrapMetadata: func(meta database.Bucket) database.Bucket {
+		return retryBucket{meta, func() error {
+			interrupt()
+			return nil
+		}}
+	}}
+	require.ErrorIs(t, ReindexExpiryIndexWithInterrupt(wrapped, stop), ErrRebuildInterrupted)
+	require.Equal(t, before, readExpiryRecords(t, db))
+	stats, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.EqualValues(t, 12, stats.TipHeight)
+	require.Equal(t, 3, stats.TotalUTXOs)
+	require.NoError(t, ReindexExpiryIndex(db))
+	stats, err = idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, &ExpiryIndexStats{TipHeight: -1}, stats)
 }
 
 func TestExpiryClearLayoutRollback(t *testing.T) {

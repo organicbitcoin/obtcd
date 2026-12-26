@@ -145,6 +145,9 @@ jobs:
               --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
               --require TestNodeRefundHistoryRestart/rounds-70
 
+      - name: Check expiry benchmark fixtures and repeated block connections
+        run: make check-expiry-benchmarks
+
   test-obtc:
     name: OBTC Integration Tests
     runs-on: ubuntu-latest

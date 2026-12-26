@@ -50,8 +50,24 @@ Each page includes `tip_hash`, the chain tip checked inside the index
 read transaction. Compare it to the expected block hash on every page,
 including empty pages, and restart the report if it changes. Older nodes
 omit the field. Comparing just the heights cannot detect a change of
-block at the same height. Listing order
-is not the canonical amount-ordered mining prefix.
+block at the same height.
+
+Rows sort by expiry height, then by the displayed transaction ID in
+lowercase, then by the numeric output index. At the same height and
+transaction ID, output 10 follows output 9. The mining prefix uses
+a separate amount order. Without a positive amount filter the cursor
+identifies the last visible row. With a filter it can identify a later
+row. The Go client rejects repeated or decreasing positions and checks
+the explicit bounds, result limit and minimum amount on each reply.
+
+For `getexpiryindexstats`, an empty index has both counters at zero.
+Otherwise `total_expiry_keys` counts distinct heights and ranges from
+one to `total_utxos`. Several outputs can share a height. When an RPC
+export covers the complete index at a stable tip, `obtc-utxo-export`
+checks both the row count and the number of distinct heights before
+publishing the snapshot. Its manifest records nonzero height counts
+as `scanned_expiry_keys` and `stats_total_expiry_keys`. Partial ranges
+and moving-tip samples can cover fewer heights.
 
 For a stale preview, refresh the chain and index tips before retrying.
 A planning estimate does not guarantee inclusion or exact serialized weight.
