@@ -257,3 +257,38 @@ func TestDropIndexWithoutTip(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeDropChecksAllMarkers(t *testing.T) {
+	params := &chaincfg.ObtcRegTestParams
+	db := createIndexersTestDB(t, params)
+	addr, cf := NewAddrIndex(db, params), NewCfIndex(db, params)
+	tip := &chainhash.Hash{12}
+	initIndexesAtTip(t, db, tip, 3, addr, cf)
+	mark := func(value []byte) {
+		t.Helper()
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			tips := tx.Metadata().Bucket(indexTipsBucketName)
+			if err := tips.Put(indexDropKey(addr.Key()), addr.Key()); err != nil {
+				return err
+			}
+			return tips.Put(indexDropKey(cf.Key()), value)
+		}))
+	}
+	mark(addr.Key())
+	tracked := &dropDB{DB: db}
+	m := NewManager(tracked, []Indexer{addr, cf})
+	var damaged database.Error
+	require.ErrorAs(t, m.maybeFinishDrops(nil), &damaged)
+	require.Equal(t, database.ErrCorruption, damaged.ErrorCode)
+	require.Zero(t, tracked.writes)
+	assertIndexerTip(t, db, addr, tip, 3)
+	assertIndexerTip(t, db, cf, tip, 3)
+
+	mark(cf.Key())
+	require.NoError(t, m.maybeFinishDrops(nil))
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		require.Empty(t, InitializedIndexes(tx))
+		require.False(t, CfIndexDropPending(tx))
+		return nil
+	}))
+}

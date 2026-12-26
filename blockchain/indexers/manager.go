@@ -268,10 +268,8 @@ func indexDropKey(idxKey []byte) []byte {
 	return dropKey
 }
 
-// maybeFinishDrops determines if each of the enabled indexes are in the middle
-// of being dropped and finishes dropping them when the are.  This is necessary
-// because dropping and index has to be done in several atomic steps rather than
-// one big atomic step due to the massive number of entries.
+// maybeFinishDrops validates all enabled drop markers in one snapshot
+// before resuming the first batch of any interrupted drop.
 func (m *Manager) maybeFinishDrops(interrupt <-chan struct{}) error {
 	indexNeedsDrop := make([]bool, len(m.enabledIndexes))
 	err := m.db.View(func(dbTx database.Tx) error {
@@ -285,10 +283,11 @@ func (m *Manager) maybeFinishDrops(interrupt <-chan struct{}) error {
 		// Mark the indexer as requiring a drop if one is already in
 		// progress.
 		for i, indexer := range m.enabledIndexes {
-			dropKey := indexDropKey(indexer.Key())
-			if indexesBucket.Get(dropKey) != nil {
-				indexNeedsDrop[i] = true
+			pending, err := pendingDrop(indexesBucket, indexer.Key(), indexer.Name())
+			if err != nil {
+				return err
 			}
+			indexNeedsDrop[i] = pending
 		}
 
 		return nil

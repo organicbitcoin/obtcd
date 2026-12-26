@@ -90,6 +90,22 @@ func dropIndexBucket(db database.DB, path [][]byte, batchSize int, interrupt <-c
 	}
 }
 
+// pendingDrop validates both the marker name and the index it names.
+func pendingDrop(tips database.Bucket, key []byte, name string) (bool, error) {
+	if tips == nil {
+		return false, nil
+	}
+	pending := tips.Get(indexDropKey(key))
+	if pending == nil {
+		return false, nil
+	}
+	if !bytes.Equal(pending, key) {
+		return false, database.Error{ErrorCode: database.ErrCorruption,
+			Description: fmt.Sprintf("invalid drop marker for %s", name)}
+	}
+	return true, nil
+}
+
 // dropIndex drops an optional index in resumable batches. The tip and drop
 // marker remain together until all primary and auxiliary buckets are gone.
 func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{}) error {
@@ -105,17 +121,12 @@ func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{
 	err := db.Update(func(tx database.Tx) error {
 		meta := tx.Metadata()
 		tips := meta.Bucket(indexTipsBucketName)
-		if tips != nil {
-			if pending := tips.Get(marker); pending != nil {
-				if !bytes.Equal(pending, key) {
-					return database.Error{ErrorCode: database.ErrCorruption,
-						Description: fmt.Sprintf("invalid drop marker for %s", name)}
-				}
-				dropping = true
-				return nil
-			}
-			dropping = tips.Get(key) != nil
+		pending, err := pendingDrop(tips, key, name)
+		if err != nil || pending {
+			dropping = pending
+			return err
 		}
+		dropping = tips != nil && tips.Get(key) != nil
 
 		// After a partial restore, buckets may survive without a tip.
 		// An explicit drop must clear those too or recreation will fail.
@@ -129,7 +140,6 @@ func dropIndex(db database.DB, key []byte, name string, interrupt <-chan struct{
 			return nil
 		}
 		if tips == nil {
-			var err error
 			tips, err = meta.CreateBucket(indexTipsBucketName)
 			if err != nil {
 				return err
