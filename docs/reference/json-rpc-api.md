@@ -67,6 +67,12 @@ The indexed block can lag behind the chain tip. The field is absent on
 older nodes, when the index is disabled or while the tip is unpublished
 (height −1).
 
+When present, the optional `tip_hash` in `listexpiring` and
+`getexpiryindexstats` and the `parent_hash` in `getreapplan` must each
+identify a block with 64 hexadecimal digits. The Go client rejects
+`null`, an empty string and the all-zero hash. It accepts a missing
+field for compatibility with older nodes.
+
 An empty index has both counters at zero.
 Otherwise `total_expiry_keys` counts distinct heights and ranges from
 one to `total_utxos`. Several outputs can share a height. When an RPC

@@ -508,3 +508,36 @@ func TestReapPlanParent(t *testing.T) {
 		})
 	}
 }
+
+// Older nodes omit these fields. A returned field, including on an
+// empty page, must identify a real block before tools can use it.
+func TestExpiryOptionalBlockHashes(t *testing.T) {
+	for _, tc := range []struct {
+		name, field, body string
+		read              func(string) (any, error)
+	}{
+		{"page", "tip_hash", `"start_height":1,"end_height":2,"total_results":0,"expiring_utxos":[]`,
+			func(data string) (any, error) {
+				return FutureListExpiringResult(snapshotResult(data)).Receive()
+			}},
+		{"statistics", "tip_hash", `"disabled":false,"tip_height":1,"total_utxos":0,"total_expiry_keys":0`,
+			func(data string) (any, error) {
+				return FutureGetExpiryIndexStatsResult(snapshotResult(data)).Receive()
+			}},
+		{"plan", "parent_hash", `"enabled":true,"height":2,"active":false,"picked":0,"tax_total":0,"refund_total":0,"est_weight":0`,
+			func(data string) (any, error) {
+				return FutureGetReapPlanResult(snapshotResult(data)).Receive()
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, err := tc.read("{" + tc.body + "}")
+			require.NoError(t, err)
+			require.NotNil(t, old)
+			for _, value := range []string{"null", `""`, "0", `"` + strings.Repeat("0", 64) + `"`} {
+				result, err := tc.read(fmt.Sprintf(`{%s,%q:%s}`, tc.body, tc.field, value))
+				require.Error(t, err, value)
+				require.Nil(t, result)
+			}
+		})
+	}
+}

@@ -5,6 +5,7 @@
 package rpcclient
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"github.com/btcsuite/btcd/btcjson"
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/internal/rpcwire"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -22,12 +24,12 @@ import (
 // explicitly so a partial row never turns into a different outpoint or
 // a synthetic zero amount. Decode the whole page in one pass.
 type expiryPage struct {
-	TipHash      *string `json:"tip_hash"`
-	Start        *int32  `json:"start_height"`
-	End          *int32  `json:"end_height"`
-	Total        *int    `json:"total_results"`
-	NextHeight   *int32  `json:"next_height"`
-	NextOutpoint *string `json:"next_outpoint"`
+	TipHash      json.RawMessage `json:"tip_hash"`
+	Start        *int32          `json:"start_height"`
+	End          *int32          `json:"end_height"`
+	Total        *int            `json:"total_results"`
+	NextHeight   *int32          `json:"next_height"`
+	NextOutpoint *string         `json:"next_outpoint"`
 	Outputs      []struct {
 		TxID      string  `json:"txid"`
 		Vout      *uint32 `json:"vout"`
@@ -131,13 +133,9 @@ func (r FutureListExpiringResult) Receive() (*btcjson.ListExpiringResult, error)
 			return nil, errors.New("expiry page exceeds requested limit")
 		}
 	}
-	var tipHash string
-	if page.TipHash != nil {
-		tip, err := decodeChainHash(*page.TipHash)
-		if err != nil {
-			return nil, fmt.Errorf("invalid expiry page tip: %w", err)
-		}
-		tipHash = tip.String()
+	tipHash, err := rpcwire.OptionalBlockHash(page.TipHash)
+	if err != nil {
+		return nil, fmt.Errorf("invalid expiry page tip: %w", err)
 	}
 	last, err := expiryStart(*page.Start, query)
 	if err != nil {
@@ -225,7 +223,7 @@ func (r FutureGetExpiryIndexStatsResult) Receive() (*btcjson.ExpiryIndexStatsRes
 	// present but incomplete hash. The index may lag the active chain.
 	type reply struct {
 		btcjson.ExpiryIndexStatsResult
-		Hash *string `json:"tip_hash"`
+		Hash json.RawMessage `json:"tip_hash"`
 	}
 	result, err := receiveJSON[reply](r,
 		"disabled", "tip_height", "total_utxos", "total_expiry_keys")
@@ -236,15 +234,12 @@ func (r FutureGetExpiryIndexStatsResult) Receive() (*btcjson.ExpiryIndexStatsRes
 	if stats.TipHeight < -1 || !stats.ValidCounts() {
 		return nil, errors.New("invalid expiry index height or counters")
 	}
-	if result.Hash != nil {
-		hash, err := decodeChainHash(*result.Hash)
-		if err != nil {
-			return nil, fmt.Errorf("invalid expiry index tip: %w", err)
-		}
-		if stats.Disabled || stats.TipHeight < 0 || *hash == (chainhash.Hash{}) {
-			return nil, errors.New("inconsistent expiry index tip hash")
-		}
-		stats.TipHash = hash.String()
+	stats.TipHash, err = rpcwire.OptionalBlockHash(result.Hash)
+	if err != nil {
+		return nil, fmt.Errorf("invalid expiry index tip: %w", err)
+	}
+	if stats.TipHash != "" && (stats.Disabled || stats.TipHeight < 0) {
+		return nil, errors.New("inconsistent expiry index tip hash")
 	}
 	return stats, nil
 }
@@ -275,7 +270,7 @@ type FutureGetReapPlanResult chan *Response
 func (r FutureGetReapPlanResult) Receive() (*btcjson.GetReapPlanResult, error) {
 	type reply struct {
 		btcjson.GetReapPlanResult
-		Parent *string `json:"parent_hash"`
+		Parent json.RawMessage `json:"parent_hash"`
 	}
 	result, err := receiveJSON[reply](r, "height", "enabled", "active",
 		"picked", "tax_total", "refund_total", "est_weight")
@@ -283,15 +278,12 @@ func (r FutureGetReapPlanResult) Receive() (*btcjson.GetReapPlanResult, error) {
 		return nil, err
 	}
 	plan := &result.GetReapPlanResult
-	if result.Parent != nil {
-		parent, err := decodeChainHash(*result.Parent)
-		if err != nil {
-			return nil, fmt.Errorf("invalid REAP parent: %w", err)
-		}
-		if !plan.Enabled || plan.Height <= 0 || *parent == (chainhash.Hash{}) {
-			return nil, errors.New("inconsistent REAP parent")
-		}
-		plan.ParentHash = parent.String()
+	plan.ParentHash, err = rpcwire.OptionalBlockHash(result.Parent)
+	if err != nil {
+		return nil, fmt.Errorf("invalid REAP parent: %w", err)
+	}
+	if plan.ParentHash != "" && (!plan.Enabled || plan.Height <= 0) {
+		return nil, errors.New("inconsistent REAP parent")
 	}
 	if err := plan.ValidateSummary(); err != nil {
 		return nil, err
