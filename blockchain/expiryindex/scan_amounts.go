@@ -94,5 +94,10 @@ func (idx *ExpiryIndex) scanExpiringAmounts(fromKey, toKey uint64, maxResults in
 	if err != nil {
 		return nil, false, err
 	}
+	// The range can be empty, or cancellation can arrive during the
+	// final seek or while the database completes the read transaction.
+	if interrupted != nil && interrupted() {
+		return nil, false, context.Canceled
+	}
 	return rows, more, nil
 }

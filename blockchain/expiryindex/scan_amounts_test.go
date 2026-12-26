@@ -146,3 +146,40 @@ func TestExpiringScanStopsBetweenRows(t *testing.T) {
 	_, _, err = scan(nil)
 	require.ErrorContains(t, err, "missing chain snapshot")
 }
+
+// A shutdown may be observed while advancing past the last row, including
+// the lookahead that creates a continuation or a seek over an empty range.
+func TestExpiringScanCompletion(t *testing.T) {
+	db, idx := publishedStatsFixture(t)
+	hash, height, err := idx.IndexTip()
+	require.NoError(t, err)
+	tip := &blockchain.BestState{Hash: *hash, Height: height}
+	for _, tc := range []struct {
+		name        string
+		from        uint64
+		limit       int
+		empty, more bool
+	}{
+		{"empty", 1001, 1, true, false},
+		{"continuation", 0, 1, false, true},
+		{"last", 0, 1000, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopped := false
+			wrapped := &advanceStatsView{DB: db, after: func() { stopped = true }}
+			idx.db = wrapped
+			t.Cleanup(func() { idx.db = db })
+			rows, more, err := idx.ScanExpiringAtTip(tc.from, 2000, tc.limit, nil, tip,
+				func() bool { return stopped })
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, rows)
+			require.False(t, more)
+			require.Equal(t, 1, wrapped.views)
+
+			rows, more, err = idx.ScanExpiringAtTip(tc.from, 2000, tc.limit, nil, tip, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.empty, len(rows) == 0)
+			require.Equal(t, tc.more, more)
+		})
+	}
+}
