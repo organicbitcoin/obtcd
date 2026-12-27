@@ -12,6 +12,7 @@ import unittest
 
 
 REQUIRED = {
+    "check_node_upgrade_test.UpgradeCheck",
     "check_obtc_parameters_test.DriftCheckTestCase",
     "check_website_parameters_test.WebsiteParameterTest",
     "ci_validate_test.GoTestReport",
@@ -19,7 +20,9 @@ REQUIRED = {
     "go_modules_test.CoverageProfiles",
     "go_modules_test.ModuleCommands",
     "go_modules_test.ModuleInventory",
+    "phase6.check_observation_test.ObservationWindow",
     "python_runner_test.PythonRunner",
+    "release_artifacts_test.ReleaseArtifacts",
 }
 
 

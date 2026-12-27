@@ -20,6 +20,31 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CoverageProfiles(unittest.TestCase):
+    def test_nested_replacement_belongs_only_to_its_own_profile(self):
+        with tempfile.TemporaryDirectory(prefix="coverage checkout ") as temp:
+            root = Path(temp)
+            sibling = root / "sibling"
+            sibling.mkdir()
+            (root / "go.mod").write_text(
+                "module example.org/app\n\ngo 1.24.0\n"
+                "require example.org/app/sibling v1.0.0\n"
+                "replace example.org/app/sibling => ./sibling\n")
+            (sibling / "go.mod").write_text("module example.org/app/sibling\n\ngo 1.24.0\n")
+            (sibling / "other.go").write_text("package sibling\nfunc Value() int {return 1}\n")
+            (root / "caller.go").write_text(
+                'package app\nimport "example.org/app/sibling"\n'
+                'func Call() int {return sibling.Value()}\n')
+            (root / "caller_test.go").write_text(
+                'package app\nimport "testing"\nfunc TestCall(t *testing.T) {Call()}\n')
+            env = dict(os.environ, GOWORK="off", GOPROXY="off")
+            for base in (root, sibling):
+                subprocess.run(["bash", ROOT / "scripts/cover_go_module.sh", "go", "test"],
+                               env=env, cwd=base, capture_output=True, check=True, timeout=90)
+            with patch("ci_coverage.module_directories", return_value=[".", "sibling"]):
+                text = report(root)
+            self.assertIn("| `.` | 1 | 1 | 100.00% |", text)
+            self.assertIn("| `sibling` | 0 | 1 | 0.00% |", text)
+
     def test_summarize_all_modules(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -108,7 +133,8 @@ class ModuleInventory(unittest.TestCase):
 
 
 class ModuleCommands(unittest.TestCase):
-    tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryBranchSync", "TestExpiryValidatorCLI",
+    tagged_tests = ("TestOBTCChainSnapshotRPC", "TestOBTCExpiryActivationRecovery",
+                    "TestOBTCExpiryBranchSync", "TestExpiryValidatorCLI",
                     "TestOperatorRunbookRPCExamples", "TestOBTCChainReadTransports", "TestPrune", "TestOBTCMempoolCounters",
                     "TestHarness", "TestRpcServer", "TestRPCNodeStop", "TestWalletSyncSnapshot",
                     "TestWalletReorgNotifications", "TestWalletPaymentRecovery", "TestWaitForWalletReplacement",
@@ -134,12 +160,16 @@ class ModuleCommands(unittest.TestCase):
             (self.root / path).mkdir(parents=True, exist_ok=True)
             (self.root / path / "go.mod").touch()
         shutil.copy(ROOT / "Makefile", self.root)
-        for script in ("tidy_modules.sh", "for_each_go_module.sh", "ci_go_test.py"):
+        for script in ("tidy_modules.sh", "for_each_go_module.sh", "cover_go_module.sh", "ci_go_test.py"):
             shutil.copy(ROOT / "scripts" / script, self.root / "scripts")
         go = self.root / "go"
         go.write_text("""#!/bin/bash
 if [[ $1 == env ]]; then exit 0; fi
 if [[ $1 == list ]]; then
+    if [[ "$*" == "list -mod=readonly ./..." ]]; then
+        echo 'sample'
+        echo 'sample/child'
+    fi
     if [[ $PWD == "$TEST_ROOT" && " $* " == *" -tags=rpctest "* ]]; then
         echo 'sample node_test.go'
     fi
@@ -177,7 +207,7 @@ fi
 echo "$PWD" >> "$TEST_LOG"
 if [[ $PWD == "$FAIL_AT" ]]; then exit "$TEST_FAIL_CODE"; fi
 if [[ " $* " == *" -coverprofile=coverage.txt "* ]]; then
-    [[ " $* " == *" -coverpkg=./... "* ]] || exit 24
+    [[ " $* " == *" -coverpkg=sample,sample/child "* ]] || exit 24
     echo 'github.com/btcsuite/btcd/btcec/v2/example.go:1.1,2.1 1 1' > coverage.txt
 fi
 """, encoding="utf-8")

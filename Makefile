@@ -20,9 +20,6 @@ GOBUILD := go build -v
 GOINSTALL := go install -v 
 GOTEST := go test -v
 EACH_MODULE := bash scripts/for_each_go_module.sh
-# Measure the checked-out sources in each module. Matching the whole import
-# prefix also instruments released dependency versions from the module cache.
-COVER_FLAGS = -coverprofile=coverage.txt -covermode=atomic -coverpkg=./...
 
 # Linting uses a lot of memory, so keep it under control by limiting the number
 # of workers if requested.
@@ -101,6 +98,10 @@ check-python-tests:
 check-go-modules:
 	python3 scripts/go_modules_test.py
 
+#? check-btcutil: Exercise block caches through the node and replay module imports
+check-btcutil:
+	bash scripts/check_btcutil.sh
+
 #? check-go-workspace: Test local modules together with shuffled test order
 check-go-workspace:
 	bash scripts/check_go_workspace.sh
@@ -112,6 +113,10 @@ check-local-rpctest:
 #? check-ci-runner: Exercise failure reporting in the local CI runner
 check-ci-runner:
 	python3 scripts/ci_validate_test.py
+
+#? check-release-upgrade: Exercise packaged MC1 and candidate binaries on loopback
+check-release-upgrade:
+	bash scripts/check_release_upgrade.sh
 
 #? check-chain-recovery: Exercise deep reorganizations, refund replay and a large expiry bucket
 check-chain-recovery:
@@ -161,7 +166,7 @@ unit:
 	exit "$$result"
 
 # Share the required integration scenarios between native and race builds.
-RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryBranchSync \
+RPCTEST_REQUIRED := TestOBTCChainSnapshotRPC TestOBTCExpiryActivationRecovery TestOBTCExpiryBranchSync \
 	TestOBTCExpiryBranchSync/same_height TestExpiryValidatorCLI \
 	TestOperatorRunbookRPCExamples/getexpiryindexstats TestOperatorRunbookRPCExamples/getreapplan \
 	TestOBTCChainReadTransports TestPrune TestOBTCMempoolCounters \
@@ -192,7 +197,7 @@ unit-rpctest-race:
 #? unit-cover: Run unit coverage tests
 unit-cover:
 	@$(call print, "Running unit coverage tests.")
-	$(EACH_MODULE) --keep-going $(GOTEST) -count=1 -timeout=20m $(COVER_FLAGS) ./...
+	$(EACH_MODULE) --keep-going bash "$(CURDIR)/scripts/cover_go_module.sh" $(GOTEST)
 
 	# Only the Coveralls upload needs a repository-relative v2 path.
 	sed 's|^$(PKG)/btcec/v2/|$(PKG)/btcec/|' btcec/coverage.txt > btcec/coveralls.txt
@@ -235,9 +240,11 @@ tidy-module:
 	check \
 	check-python-tests \
 	check-go-modules \
+	check-btcutil \
 	check-go-workspace \
 	check-local-rpctest \
 	check-ci-runner \
+	check-release-upgrade \
 	check-chain-recovery \
 	check-expiry-benchmarks \
 	check-operator-tests \

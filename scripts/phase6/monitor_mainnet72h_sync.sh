@@ -19,7 +19,7 @@ NOTLS=0
 UPLOAD=0
 STRICT=0
 MAX_LAG_BLOCKS=2
-ACTIVATION_HEIGHT=956566
+ACTIVATION_HEIGHT=""
 NODES=()
 
 usage() {
@@ -32,8 +32,10 @@ Usage:
 Options:
   --network <name>             OBTC network (default: obtcmainnet72h)
   --network=<name>
-  --node <name|rpcserver|role> Node to check; repeatable
-  --node=<name|rpcserver|role>
+  --node <name|rpcserver|role[|commit]>  Node to check (repeatable)
+  --node=<name|rpcserver|role[|commit]>
+                               Add the deployed source commit for a window
+                               check. Also captures the expiry commitment.
   --rpcuser <user>             RPC username shared by all nodes
   --rpcuser=<user>
   --rpcpass <pass>             RPC password shared by all nodes
@@ -50,7 +52,7 @@ Options:
   --s3-uri=<s3://bucket/prefix>
   --aws-profile <profile>      AWS profile for upload (default: obtc-testnet-deployer)
   --aws-profile=<profile>
-  --activation-height <height> REAP activation height (default: 956566)
+  --activation-height <height> REAP preview activation (default: selected network)
   --activation-height=<height>
   --max-lag-blocks <n>         no-go lag threshold (default: 2)
   --max-lag-blocks=<n>
@@ -192,9 +194,13 @@ positive_int() {
     [[ "$1" =~ ^[0-9]+$ ]]
 }
 
+# getreapplan describes the next block and starts previewing at
+# ExpiryParams.EnableAtHeight, before the first expiring output is due.
 case "${NETWORK}" in
-    obtcmainnet72h|obtcmainnet|obtctestnet)
-        ;;
+    obtcmainnet72h) default_activation=956566 ;;
+    obtcmainnet)    default_activation=1002016 ;;
+    obtctestnet)    default_activation=100 ;;
+    obtcregtest)    default_activation=110 ;;
     *)
         echo "[ERROR] unsupported --network: ${NETWORK}" >&2
         exit 1
@@ -227,6 +233,7 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
+ACTIVATION_HEIGHT="${ACTIVATION_HEIGHT:-$default_activation}"
 positive_int "${ACTIVATION_HEIGHT}" || {
     echo "[ERROR] --activation-height must be a non-negative integer" >&2
     exit 1
@@ -246,7 +253,10 @@ ts="$(date -u +"%Y%m%dT%H%M%SZ")"
 RUN_ID="${RUN_ID:-mainnet72h-reap-956542-${ts}}"
 SNAPSHOT_DIR="${OUT_DIR%/}/${RUN_ID}/automation/${ts}"
 RAW_DIR="${SNAPSHOT_DIR}/raw"
-mkdir -p "${RAW_DIR}"
+# Keep each sample separate even when two collectors start in the same second.
+mkdir -p "${OUT_DIR%/}/${RUN_ID}/automation"
+mkdir "${SNAPSHOT_DIR}"
+mkdir "${RAW_DIR}"
 
 btcctl_args() {
     local rpcserver="$1"
@@ -299,7 +309,7 @@ json_string() {
 
 node_json_files=()
 for node in "${NODES[@]}"; do
-    IFS='|' read -r node_name rpcserver role extra <<<"${node}"
+    IFS='|' read -r node_name rpcserver role commit <<<"${node}"
     if [[ -z "${node_name}" || -z "${rpcserver}" ]]; then
         echo "[ERROR] --node must use name|rpcserver|role: ${node}" >&2
         exit 1
@@ -308,10 +318,25 @@ for node in "${NODES[@]}"; do
 
     safe_name="$(printf '%s' "${node_name}" | tr -c 'A-Za-z0-9_.-' '_')"
     node_dir="${RAW_DIR}/${safe_name}"
-    mkdir -p "${node_dir}"
+    # Two distinct labels can map to the same filename. Never overwrite an
+    # earlier result and then count its replacement as two agreeing nodes.
+    if ! mkdir "${node_dir}"; then
+        echo "[ERROR] cannot create distinct node directory for ${node_name}" >&2
+        exit 1
+    fi
 
     method_rows=()
-    for method in getblockchaininfo getpeerinfo getchaintips getmempoolinfo getmininginfo getexpiryindexstats getreapplan; do
+    methods=(getblockchaininfo getpeerinfo getchaintips getmempoolinfo getmininginfo getexpiryindexstats getreapplan)
+    commitment_file=/dev/null
+    if [[ -n "${commit}" ]]; then
+        if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "[ERROR] expected full commit ID for ${node_name}" >&2
+            exit 1
+        fi
+        methods+=(getexpirycommitment)
+        commitment_file="${node_dir}/getexpirycommitment.json"
+    fi
+    for method in "${methods[@]}"; do
         out_file="${node_dir}/${method}.json"
         err_file="${node_dir}/${method}.err"
         meta="$(run_rpc "${rpcserver}" "${method}" "${out_file}" "${err_file}")"
@@ -326,6 +351,8 @@ for node in "${NODES[@]}"; do
     jq -n \
         --arg name "${node_name}" \
         --arg role "${role}" \
+        --arg commit "${commit}" \
+        --slurpfile commitment "${commitment_file}" \
         --arg rpcserver "${rpcserver}" \
         --arg captured_at "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
         --slurpfile chain "${node_dir}/getblockchaininfo.json" \
@@ -354,7 +381,16 @@ for node in "${NODES[@]}"; do
           reap_tax_total:($reap[0].tax_total // null),
           reap_est_weight:($reap[0].est_weight // null),
           rpc_methods:$methods
-        }' >"${node_status}"
+        } + (if $commit == "" then {} else {
+          commit:$commit,
+          chain:$chain[0].chain,
+          expiry_tip_hash:$expiry[0].tip_hash,
+          expiry_total_keys:$expiry[0].total_expiry_keys,
+          expiry_commitment:$commitment[0],
+          reap_parent_hash:$reap[0].parent_hash,
+          reap_refund_total:$reap[0].refund_total,
+          reap_marker_hash:($reap[0].marker_hash // "")
+        } end)' >"${node_status}"
     node_json_files+=("${node_status}")
 done
 
@@ -390,7 +426,7 @@ jq -n \
     def expiry_disabled:
       [$nodes[0][] | select(.expiry_disabled == true) | .name];
     def inactive_after_activation:
-      [$nodes[0][] | select(.height != null and .height >= $activation_height and .reap_active != true) | .name];
+      [$nodes[0][] | select(.height != null and (.height + 1) >= $activation_height and .reap_active != true) | .name];
     def rpc_failed:
       [$nodes[0][] | select(.ok != true) | .name];
     {

@@ -34,6 +34,13 @@ go build -o ./btcd .
 go build -o ./btcctl ./cmd/btcctl
 ```
 
+Keep the full checkout, including the `btcutil` directory. The node and
+the replay tools use the block and transaction caches from that directory
+even with `GOWORK=off`. Go resolves replacements in the main module only.
+Another repository importing the node as a dependency must check its
+own module selection. Run `make check-btcutil` here to test both the
+node and the replay tools against their selected implementations.
+
 To install into your Go binary directory instead of keeping local build
 artifacts:
 

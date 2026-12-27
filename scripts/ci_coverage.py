@@ -68,7 +68,7 @@ def statement_layout(module):
         overlay = probe.with_name("layout.json")
         tests = {str(path): "" for path in module.resolve().rglob("*_test.go")}
         overlay.write_text(json.dumps({"Replace": tests}), encoding="utf-8")
-        # Cover each package once. The measured run uses -coverpkg=./...
+        # Cover each package once. The measured run uses explicit -coverpkg lists
         # and repeats these same ranges for each importing test binary.
         command = ["go", "test", "-mod=readonly", "-run=^$", "-count=1",
                    "-overlay=" + str(overlay), "-covermode=atomic",

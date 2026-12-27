@@ -122,6 +122,8 @@ checks for the existing suites and fails if any test is skipped.
 ```bash
 set -eo pipefail
 make check-python-tests check-operator-tests
+make check-btcutil
+make check-release-upgrade
 make check-go-workspace
 make check-local-rpctest
 make unit-cover GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules cover
@@ -132,8 +134,14 @@ make unit-rpctest
 make unit-rpctest-race
 ```
 
-The standalone jobs use each module's declared dependencies. A separate
-Linux job runs all seven modules in a temporary Go workspace so that
+The standalone jobs use each module's declared dependencies. The node
+and `scripts/validation` explicitly select the in-tree `btcutil`. The
+`check-btcutil` target replays the same cache tests from both module
+roots. This catches dependency drift even if the nested module passes
+its own tests. The standalone PSBT module retains its own dependency
+versions.
+
+A separate Linux job runs all seven modules in a temporary Go workspace so that
 the node also runs against the sibling modules in this checkout. It
 builds with `-trimpath`, shuffles the test order and prints the seed for
 each package. To repeat a failure, run
@@ -215,6 +223,47 @@ To isolate an individual RPC scenario, use the subtest name from the log.
 go test -tags=rpctest -count=1 -run '^TestRpcServer$/^batch_blocks$' ./integration
 go test -tags=rpctest -count=1 -run '^TestHarness$/^wallet_reorg$' ./integration/rpctest
 ```
+
+### Packaged node upgrade and rollback
+
+`make check-release-upgrade` requires Git history containing the
+[MC1 source](https://github.com/organicbitcoin/obtcd/commit/a69906c5e350a931d34e3894eb612ec9076baa5c),
+Go, Bash, Python 3, jq and the checksum utilities used by the release and
+monitoring scripts. For a shallow clone, fetch the
+`v0.1.0-mainnet-candidate.1` tag first. The job builds that revision and
+the current checkout with their respective packagers. It runs the
+resulting node and CLI binaries on loopback with temporary data.
+
+Two current nodes first exercise the monitor at heights 108, 109 and
+110 on an isolated chain. These samples cover the transitions when
+the commitment is inactive, active for the next block and active for
+the current block. The upgrade test starts with separate data.
+
+The old node saves a database at height 144. The new node must recover
+that height offline, process the first expiring coinbase at 145 and
+stay in agreement with the old observer. At 2,016 a new node syncs from
+scratch. Another rebuilds the expiry index. The test compares their
+monitor samples, restores the old binary with its matching height-144
+backup, lets it catch up and verifies one further block.
+
+The second upgrade uses a copy of that old database at height 2,017,
+after several expiry periods. The new node mines 144 blocks. The old
+node reopens the untouched copy, catches up and mines another block.
+The restarted candidate and three running nodes must agree at 2,162.
+Use `OBTC_UPGRADE_HEIGHT=432 make check-release-upgrade` for a shorter
+check. The height setting must exceed 288. These local samples do not
+count towards a public observation window.
+
+To exercise a branch switch across the earlier commitment activation,
+run the following test. It checks which parent state each coinbase
+commits to, then compares a new node with both existing nodes after the
+winning branch is extended.
+
+```bash
+go test -tags=rpctest -count=1 -run '^TestOBTCExpiryActivationRecovery$' ./integration
+```
+
+### Native checks
 
 The **Build Matrix** runs the default Go tests in all seven modules on
 Linux, macOS and Windows without coverage or race instrumentation.
@@ -348,7 +397,9 @@ target platforms.
 
 The **Unit coverage** job reports per-module and total statement coverage
 in the Actions summary. It counts each source range once across test
-binaries in a module. The separate race, recovery and tagged runs do not
+binaries in a module. Each run supplies the exact package names from
+`go list ./...` so that a nested replacement is only counted in its own
+module. The separate race, recovery and tagged runs do not
 contribute to this total. An independent Go instrumentation pass checks
 every source range and its statement count for the selected build. It
 runs without test binaries so the same check works on downloaded profiles.

@@ -5,6 +5,7 @@
 package chaincfg
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -705,5 +706,65 @@ func TestOBTCDeploymentsConfigured(t *testing.T) {
 func TestValidateOBTCNamespaceIsolationDirect(t *testing.T) {
 	if err := validateOBTCNamespaceIsolation(); err != nil {
 		t.Fatalf("namespace isolation validation failed: %v", err)
+	}
+}
+
+// TestOBTCRehearsalSettings checks the startup diagnostics for a rehearsal
+// profile that inherited one production setting. Keep these cases serial:
+// the startup check reads the package's registered network profiles.
+func TestOBTCRehearsalSettings(t *testing.T) {
+	fields := []struct {
+		label     string
+		copyField func(dst, src *Params)
+	}{
+		{"DefaultPort", func(d, s *Params) { d.DefaultPort = s.DefaultPort }},
+		{"Bech32 HRP", func(d, s *Params) { d.Bech32HRPSegwit = s.Bech32HRPSegwit }},
+		{"PubKeyHashAddrID", func(d, s *Params) { d.PubKeyHashAddrID = s.PubKeyHashAddrID }},
+		{"ScriptHashAddrID", func(d, s *Params) { d.ScriptHashAddrID = s.ScriptHashAddrID }},
+		{"PrivateKeyID", func(d, s *Params) { d.PrivateKeyID = s.PrivateKeyID }},
+		{"WitnessPubKeyHashAddrID", func(d, s *Params) { d.WitnessPubKeyHashAddrID = s.WitnessPubKeyHashAddrID }},
+		{"WitnessScriptHashAddrID", func(d, s *Params) { d.WitnessScriptHashAddrID = s.WitnessScriptHashAddrID }},
+		{"HDPrivateKeyID", func(d, s *Params) { d.HDPrivateKeyID = s.HDPrivateKeyID }},
+		{"HDPublicKeyID", func(d, s *Params) { d.HDPublicKeyID = s.HDPublicKeyID }},
+		{"HDCoinType", func(d, s *Params) { d.HDCoinType = s.HDCoinType }},
+	}
+	const rehearsal = "obtc mainnet 72h rehearsal"
+	original := ObtcMainNet72hParams
+	restore := func() { ObtcMainNet72hParams = original }
+	for _, source := range []struct {
+		name   string
+		params *Params
+	}{
+		{"obtc mainnet", &ObtcMainNetParams},
+		{"bitcoin mainnet", &MainNetParams},
+	} {
+		for _, field := range fields {
+			t.Run(source.name+"/"+field.label, func(t *testing.T) {
+				t.Cleanup(restore)
+				field.copyField(&ObtcMainNet72hParams, source.params)
+				err := validateOBTCNamespaceIsolation()
+				if err == nil {
+					t.Fatal("startup accepted a duplicate network setting")
+				}
+				message := err.Error()
+				// The production name is also a prefix of the rehearsal name.
+				withoutRehearsal := strings.Replace(message, rehearsal, "", 1)
+				if withoutRehearsal == message || !strings.Contains(withoutRehearsal, source.name) ||
+					!strings.Contains(message, field.label+" collision") {
+					t.Fatalf("expected the setting and both network names, got %v", err)
+				}
+			})
+		}
+	}
+	t.Run("identical HD version bytes", func(t *testing.T) {
+		t.Cleanup(restore)
+		ObtcMainNet72hParams.HDPublicKeyID = original.HDPrivateKeyID
+		err := validateOBTCNamespaceIsolation()
+		if err == nil || !strings.Contains(err.Error(), rehearsal+" has identical HD") {
+			t.Fatalf("expected a diagnostic naming the rehearsal profile, got %v", err)
+		}
+	})
+	if err := validateOBTCNamespaceIsolation(); err != nil {
+		t.Fatalf("restored profiles failed startup validation: %v", err)
 	}
 }

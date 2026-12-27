@@ -43,7 +43,7 @@ Usage:
   scripts/ci-validate.sh [--quick|--full] [--release] [--docker-only] [--help]
 
 Options:
-  --quick        Run the default profile (build, coverage, race, workspace, recovery, OBTC smoke, rpctest, quality and build matrix).
+  --quick        Run the default profile (build, coverage, race, workspace, upgrade, recovery, OBTC smoke, rpctest, quality and build matrix).
   --full         Run the full main workflow simulation (default).
   --release      Include the release/tag workflow local simulation.
   --docker-only  Run only the release/tag workflow local simulation.
@@ -183,9 +183,14 @@ job_unit_race() {
 
 job_workspace() {
     local result=0
+    run_cmd "Checking standalone block cache dependencies" make check-btcutil || result=1
     run_cmd "Testing the local modules together" make check-go-workspace || result=1
     run_cmd "Testing RPC integration with local modules" make check-local-rpctest || result=1
     return "${result}"
+}
+
+job_release_upgrade() {
+    run_cmd "Testing upgrade, cold sync and rollback" make check-release-upgrade
 }
 
 job_recovery() {
@@ -327,6 +332,7 @@ main() {
         run_job "Unit coverage" job_unit_cover
         run_job "Unit race" job_unit_race
         run_job "Local Go modules" job_workspace
+        run_job "Packaged node upgrade and rollback" job_release_upgrade
         run_job "Chain recovery" job_recovery
         run_job "OBTC smoke" job_obtc_tests
         run_job "RPC integration (rpctest)" job_rpctest

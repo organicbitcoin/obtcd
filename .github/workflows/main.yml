@@ -31,6 +31,26 @@ jobs:
       - name: Build
         run: make build
 
+  release-upgrade:
+    name: Packaged node upgrade and rollback
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source with the MC1 baseline
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: '**/go.sum'
+
+      - name: Exercise packaged nodes on regtest
+        run: make check-release-upgrade
+
   test-cover:
     name: Unit coverage
     runs-on: ubuntu-latest
@@ -137,7 +157,11 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache-dependency-path: '**/go.sum'
 
+      - name: Check standalone block cache dependencies
+        run: make check-btcutil
+
       - name: Test the node with all modules from this checkout
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-go-workspace
 
       - name: Run RPC integration tests with local Go modules
