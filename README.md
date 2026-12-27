@@ -4,19 +4,15 @@
 [![ISC License](https://img.shields.io/badge/license-ISC-blue.svg)](http://copyfree.org)
 [![Documentation](https://img.shields.io/badge/docs-reference-blue.svg)](docs/index.md)
 
-**OBTC is a separate Bitcoin-derived experiment in which UTXOs have an
-explicit lifecycle.** It keeps Bitcoin's UTXO model but adds a new rule: very
-old outputs must be spent or renewed. It does not change Bitcoin.
+[**What is OBTC?**](https://www.organicbitcoin.org/) · [Project status](https://www.organicbitcoin.org/mainnet-candidate.html) · [**Get involved**](https://www.organicbitcoin.org/get-involved.html)
 
-[Operator handbook](docs/index.md) ·
-[Learn](docs/reviewer-quickstart.md) ·
-[Build](docs/contributing/QUICKSTART.md) ·
-[Test](#test) ·
-[Contribute](CONTRIBUTING.md) ·
-[Report an issue](https://github.com/organicbitcoin/obtcd/issues/new/choose) ·
-[Review the design](EXTERNAL_REVIEW_PACKET.md) ·
-[Website](https://organicbitcoin.org) ·
-[Whitepaper](https://organicbitcoin.org/whitepaper.html)
+**Organic Bitcoin (OBTC) is an independent experiment.** It asks what
+happens when a payment expires unless its holder spends or renews it.
+Bitcoin itself is unchanged.
+
+This repository contains the OBTC full node. Start with the
+[node and wallet handbook](docs/index.md) for setup or the
+[security policy](SECURITY.md) for sensitive reports.
 
 ## OBTC in one minute
 
@@ -28,16 +24,16 @@ that its keys are lost or that its value has been abandoned.
 
 Under the current candidate design:
 
-1. A UTXO has a lifecycle window of `362,880` blocks, approximately 6.9 years
-   at ten minutes per block.
+1. The proposed mainnet window for a new output is `362,880` blocks, about
+   6.9 years at ten minutes per block. Test networks use shorter windows.
 2. Before expiry, its holder can spend it normally or renew it into a fresh
    output.
 3. After expiry, ordinary spending is rejected. The output becomes eligible
    for deterministic processing called **REAP** (Reclaim Expired Assets
    Protocol).
-4. For an output of at least 720 satoshis, REAP sends 70% back to its original
-   locking script and 30% to the proof-of-work security budget. Smaller outputs
-   go entirely to that budget.
+4. For an output of at least 720 satoshis, 30% goes to the proof-of-work
+   security budget, rounded down to whole satoshis. The rest returns to the
+   original locking script. Smaller positive outputs go entirely to that budget.
 
 REAP ordering and limits are consensus rules verified by full nodes; miners do
 not choose arbitrary expired outputs. The experiment tests whether this makes
@@ -47,21 +43,12 @@ That tradeoff is the question OBTC exists to test, not a settled claim.
 
 ## Run it locally
 
-Start with the [one-page contributor quickstart](docs/contributing/QUICKSTART.md).
-These local checks need Go 1.24.0 or newer and Git, but no wallet, coins,
-public peers, or RPC server:
+Follow the [first local check](docs/contributing/QUICKSTART.md) to build
+and test the node without a wallet, coins or peers. You need Git and Go
+1.24.0 or newer.
 
-```bash
-git clone https://github.com/organicbitcoin/obtcd.git
-cd obtcd
-go build -o ./btcd .
-go test ./chaincfg ./wire -count=1
-go test ./blockchain/expiryindex -run '^TestConnectDisconnectTxOutRoundTrip$' -count=1
-```
-
-For external network testing, follow the
-[Public Testnet Self-Test](docs/limited-public-testnet-user-test.md). Public
-testnet coins have no real-world value.
+For a node without coins, follow the [testnet setup guide](docs/testnet-join.md).
+Transfers require an invitation. Testnet coins have no real-world value.
 
 ## Current status and boundaries
 
@@ -84,7 +71,7 @@ announced no public mainnet launch date.
 
 Useful places to continue:
 
-- **New to the idea:** [plain-language overview](https://organicbitcoin.org/overview.html)
+- **New to the idea:** [plain-language overview](https://www.organicbitcoin.org/overview.html)
 - **Technical reviewer:** [external review packet](EXTERNAL_REVIEW_PACKET.md)
   and [reviewer primer](OBTC_REVIEWER_PRIMER.md)
 - **Protocol tests:** [review test vectors](REVIEW_TEST_VECTORS.md) and
@@ -174,24 +161,13 @@ go test ./mining -run 'REAP|Accounting|Witness' -count=1
 
 ## Public testnet entry
 
-Use [Public Testnet Self-Test](docs/limited-public-testnet-user-test.md) as the
-canonical public testnet self-test entry for external node and wallet testers.
-It covers `obtcd` and `obtcwallet` builds, seed peers, node startup, wallet
-creation, invited test coin transfers, `obtc.getexpiry`, `obtc.renew`, and the
-no-value testnet coin boundary.
+Use the [testnet setup guide](docs/testnet-join.md) for the node
+configuration, peer names and ports. Keep RPC on loopback. Syncing a
+node requires no test coins.
 
-The lower-level [Testnet Join Guide](docs/testnet-join.md) remains available for
-seed candidates and operator-oriented network details.
-
-Check these entries against your private testnet configuration. Keep RPC on
-loopback and use separate credentials as described in the join guide.
-
-```ini
-rpclisten=127.0.0.1:19528
-addpeer=seed1.testnet.organicbitcoin.org:19527
-addpeer=seed2.testnet.organicbitcoin.org:19527
-addpeer=seed3.testnet.organicbitcoin.org:19527
-```
+For a transfer and renewal, arrange coins with the inviting operator
+before starting the [node and wallet exercise](docs/limited-public-testnet-user-test.md).
+There is no public faucet or open test coin request queue.
 
 ## Documentation
 
@@ -211,22 +187,15 @@ For an optional isolated two-node devnet demo and additional scenarios:
 ./scripts/devnet-up.sh stop
 ```
 
-Public testnet coins have no real-world value. There is no public faucet at
-this stage; test coins are sent manually for node, wallet, expiry, and renewal
-testing.
-
 ## Issues
 
-Use this repository's issue tracker for contributor reports, invited-reviewer test feedback, manual
-test coin issuance coordination, node bugs, release evidence,
-mainnet-candidate blockers, mining-template review, and operator feedback.
-There is no public faucet or open public test coin request queue:
+For node operation, DNS or sponsorship, start with
+[Get involved](https://www.organicbitcoin.org/get-involved.html).
+Use the [node issue chooser](https://github.com/organicbitcoin/obtcd/issues/new/choose)
+for non-sensitive reports or invited testnet follow-up.
 
-<https://github.com/organicbitcoin/obtcd/issues>
-
-For first contributions, browse `good first issue` and `help wanted` in the
-current issue list and follow [CONTRIBUTING.md](CONTRIBUTING.md). Report
-sensitive findings through the private channel described in [SECURITY.md](SECURITY.md).
+Read [the security policy](SECURITY.md) for private reporting and
+[the change guidelines](CONTRIBUTING.md) for proposed changes.
 
 ## Upstream attribution
 

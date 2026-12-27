@@ -16,16 +16,15 @@ in the wrong area can cost people a significant amount of money.  For this
 reason, the btcd suite has a formalized and rigorous development process which
 is outlined on this page.
 
-We highly encourage code contributions, however it is imperative that you adhere
-to the guidelines established on this page.
+For proposed OBTC changes, follow the [project guidelines](../../CONTRIBUTING.md)
+and use the following conventions for code review.
 
 ## Valuable, focused contributions
 
 Focused documentation fixes, reproducible bug reports, test improvements, and
-small usability changes are welcome when they materially improve correctness
-or contributor experience. Automated typo churn, speculative rewrites, and
-changes without a clear project benefit may be closed because every pull
-request requires maintainer review.
+small usability changes should materially improve correctness or usability.
+Maintainers may close repetitive typo fixes, speculative rewrites or changes
+without a clear project benefit.
 
 First-time contributors do not need to understand the entire protocol. Changes
 to consensus, signatures, REAP, Replay Protection, expiry, reorganizations,
@@ -35,12 +34,8 @@ path and review expectations.
 
 ## Minimum Recommended Skillset
 
-The following list is a set of core competencies that we recommend you possess
-before you really start attempting to contribute code to the project.  These are
-not hard requirements as we will gladly accept code contributions as long as
-they follow the guidelines set forth on this page.  That said, if you don't have
-the following basic qualifications you will likely find it quite difficult to
-contribute.
+For changes to the node, the following skills are useful. The level of
+experience needed depends on the affected component.
 
 - A reasonable understanding of bitcoin at a high level (see the
   [Required Reading](#required-reading) section for the original white paper)

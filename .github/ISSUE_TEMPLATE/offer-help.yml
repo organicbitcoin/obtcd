@@ -7,7 +7,7 @@ body:
       value: |
         **Your issue and GitHub handle will be public.** Add a short title, pick an option and write one sentence.
         Leave out contact details, server addresses, private endpoints, credentials, wallet data and payment information.
-        Read [project status](https://www.organicbitcoin.org/mainnet-candidate.html) for the review stage. Use the [security policy](https://www.organicbitcoin.org/security.html) for sensitive reports.
+        Read [Get involved](https://www.organicbitcoin.org/get-involved.html) for the commitments. Use the [security policy](https://www.organicbitcoin.org/security.html) for sensitive reports.
   - type: dropdown
     id: interest
     attributes:
