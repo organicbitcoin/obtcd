@@ -783,6 +783,11 @@ func (stats *persistedIndexStats) recordRemoval(tx database.Tx, bucket database.
 
 func expiryPrefixExists(expiryBucket database.Bucket, expiryKey uint64) bool {
 	prefix := expiryCompositePrefix(expiryKey)
+	// A reorganization can add and remove many outputs in one transaction.
+	// Prefer a bounded lookup when the database provides one.
+	if b, ok := expiryBucket.(interface{ HasKeyPrefix([]byte) bool }); ok {
+		return b.HasKeyPrefix(prefix)
+	}
 	cursor := expiryBucket.Cursor()
 	return cursor.Seek(prefix) && bytes.HasPrefix(cursor.Key(), prefix)
 }
