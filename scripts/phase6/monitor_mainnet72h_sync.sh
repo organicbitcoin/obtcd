@@ -18,6 +18,7 @@ AWS_PROFILE="${AWS_PROFILE:-obtc-testnet-deployer}"
 NOTLS=0
 UPLOAD=0
 STRICT=0
+PARALLEL_NODES=0
 MAX_LAG_BLOCKS=2
 ACTIVATION_HEIGHT=""
 NODES=()
@@ -58,6 +59,7 @@ Options:
   --max-lag-blocks=<n>
   --notls                      pass --notls to btcctl
   --upload                     upload this monitor snapshot to S3
+  --parallel-nodes             collect nodes concurrently (default: sequential)
   --strict                     exit non-zero on no-go conditions
   -h, --help                   show this help
 
@@ -172,6 +174,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --upload)
             UPLOAD=1
+            shift
+            ;;
+        --parallel-nodes)
+            PARALLEL_NODES=1
             shift
             ;;
         --strict)
@@ -307,6 +313,9 @@ json_string() {
     jq -Rn --arg v "$1" '$v'
 }
 
+# Validate all node specifications and reserve distinct destinations before
+# starting any requests. The final summary follows command-line order.
+node_dirs=()
 node_json_files=()
 for node in "${NODES[@]}"; do
     IFS='|' read -r node_name rpcserver role commit <<<"${node}"
@@ -314,8 +323,6 @@ for node in "${NODES[@]}"; do
         echo "[ERROR] --node must use name|rpcserver|role: ${node}" >&2
         exit 1
     fi
-    role="${role:-observer}"
-
     safe_name="$(printf '%s' "${node_name}" | tr -c 'A-Za-z0-9_.-' '_')"
     node_dir="${RAW_DIR}/${safe_name}"
     # Two distinct labels can map to the same filename. Never overwrite an
@@ -325,14 +332,25 @@ for node in "${NODES[@]}"; do
         exit 1
     fi
 
+    if [[ -n "${commit}" && ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "[ERROR] expected full commit ID for ${node_name}" >&2
+        exit 1
+    fi
+    node_dirs+=("${node_dir}")
+    node_json_files+=("${SNAPSHOT_DIR}/${safe_name}.status.json")
+done
+
+# One writer per directory. RPCs on each node keep their original order.
+collect_node() {
+    local node_name rpcserver role commit
+    local node_dir="$2" node_status="$3"
+    local methods method_rows commitment_file method out_file err_file meta
+    IFS='|' read -r node_name rpcserver role commit <<<"$1"
+    role="${role:-observer}"
     method_rows=()
     methods=(getblockchaininfo getpeerinfo getchaintips getmempoolinfo getmininginfo getexpiryindexstats getreapplan)
     commitment_file=/dev/null
     if [[ -n "${commit}" ]]; then
-        if [[ ! "${commit}" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "[ERROR] expected full commit ID for ${node_name}" >&2
-            exit 1
-        fi
         methods+=(getexpirycommitment)
         commitment_file="${node_dir}/getexpirycommitment.json"
     fi
@@ -347,7 +365,6 @@ for node in "${NODES[@]}"; do
             '{method:$method,status:$meta[0].status,latency_ms:$meta[0].latency_ms,error:($error|rtrimstr("\n"))}')")
     done
 
-    node_status="${SNAPSHOT_DIR}/${safe_name}.status.json"
     jq -n \
         --arg name "${node_name}" \
         --arg role "${role}" \
@@ -391,8 +408,29 @@ for node in "${NODES[@]}"; do
           reap_refund_total:$reap[0].refund_total,
           reap_marker_hash:($reap[0].marker_hash // "")
         } end)' >"${node_status}"
-    node_json_files+=("${node_status}")
+}
+
+pids=()
+for i in "${!NODES[@]}"; do
+    if [[ ${PARALLEL_NODES} -eq 1 ]]; then
+        collect_node "${NODES[i]}" "${node_dirs[i]}" "${node_json_files[i]}" &
+        pids+=("$!")
+    else
+        collect_node "${NODES[i]}" "${node_dirs[i]}" "${node_json_files[i]}"
+    fi
 done
+if [[ ${PARALLEL_NODES} -eq 1 ]]; then
+    # Always reap every worker. A partial set must never become a summary,
+    # checksum manifest or upload, even when the last worker succeeded.
+    failed=0
+    for pid in "${pids[@]}"; do
+        wait "${pid}" || failed=1
+    done
+    if [[ ${failed} -ne 0 ]]; then
+        echo "[ERROR] failed to collect all node reports" >&2
+        exit 1
+    fi
+fi
 
 nodes_json="${SNAPSHOT_DIR}/nodes.json"
 jq -s '.' "${node_json_files[@]}" >"${nodes_json}"
