@@ -147,16 +147,62 @@ func TestSharedShardTransitions(t *testing.T) {
 			return err
 		}))
 	}
-	apply(rows[:127], nil)
-	verifyRows(t, db, rows[:127], live)
-	apply(rows[127:128], nil)
-	verifyRows(t, db, rows[:128], live)
-	apply(rows[128:], nil)
-	verifyRows(t, db, rows, live)
-	apply(nil, rows[127:])
-	verifyRows(t, db, rows[:127], live)
-	apply(nil, rows[:127])
+	at := 0
+	for _, end := range []int{63, 64, 127, 128, 255, 256} {
+		apply(rows[at:end], nil)
+		verifyRows(t, db, rows[:end], live)
+		at = end
+	}
+	for _, end := range []int{255, 128, 127, 64, 63, 0} {
+		apply(nil, rows[end:at])
+		verifyRows(t, db, rows[:end], live)
+		at = end
+	}
 	require.Empty(t, live)
+}
+
+// All outputs of one transaction have the same route and live in
+// one shard. The other ranges are empty. A single spend can still
+// change the required partition count and must be exactly reversible.
+func TestSharedManyOutputs(t *testing.T) {
+	db := testStore(t)
+	live := testSeals{}
+	base := testCoin(1, 21)
+	rows := make([]Coin, 128)
+	for i := range rows {
+		rows[i] = base
+		rows[i].Point.Index = uint32(i)
+		rows[i].Amount += int64(i)
+	}
+	size := 0
+	for _, step := range []struct{ end, parts int }{
+		{63, 1}, {64, 2}, {128, 4}, {127, 2}, {63, 1}, {128, 4},
+	} {
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			b := NewBatch(tx)
+			for i := size; i < step.end; i++ {
+				require.NoError(t, b.Add(rows[i]))
+			}
+			for i := step.end; i < size; i++ {
+				_, err := b.Spend(rows[i].Point, &rows[i])
+				require.NoError(t, err)
+			}
+			_, err := b.Apply(live)
+			if err != nil {
+				return err
+			}
+			x, err := openTables(tx)
+			require.NoError(t, err)
+			k := key(uint32(base.Height))
+			require.EqualValues(t, step.parts, be.Uint32(x.coins.Get(k)))
+			for i := 1; i < step.parts; i++ {
+				require.Nil(t, x.coins.Get(childKey(k, i)))
+			}
+			return nil
+		}))
+		size = step.end
+		verifyRows(t, db, rows[:size], live)
+	}
 }
 
 func TestSharedRejectInvalidRows(t *testing.T) {
@@ -313,4 +359,89 @@ func TestSharedShardIntegrity(t *testing.T) {
 		require.ErrorIs(t, err, stop)
 	}
 	verifyRows(t, db, rows, live)
+}
+
+// A tag shared across heights is legal. The same full transaction at
+// multiple origins is not, even if the remaining output numbers differ.
+// Simulate locally sealed pages so this exercises the cross-table audit.
+func TestSharedAuditOrigins(t *testing.T) {
+	db := testStore(t)
+	first := testCoin(4, 3)
+	second := testCoin(7, 9)
+	live := testSeals{}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b := NewBatch(tx)
+		require.NoError(t, b.Add(first))
+		require.NoError(t, b.Add(second))
+		_, err := b.Apply(live)
+		return err
+	}))
+	visit := func(Coin) error { return nil }
+	stop := errors.New("stop before commit")
+	for _, index := range []uint32{0, 3} {
+		err := db.Update(func(tx database.Tx) error {
+			x, err := openTables(tx)
+			require.NoError(t, err)
+			dup := first
+			dup.Height = second.Height
+			dup.Point.Index = index
+			require.ErrorContains(t, NewBatch(tx).Add(dup), "origin")
+			page, err := encodeCoins(second.Height, []Coin{dup})
+			require.NoError(t, err)
+			require.NoError(t, x.coins.Put(key(uint32(second.Height)), page.root))
+			_, err = Lookup(tx, first.Point, true)
+			require.ErrorContains(t, err, "ambiguous")
+			_, err = Audit(tx, 9, testSeals{}, visit, func() bool { return false })
+			require.ErrorContains(t, err, "ambiguous")
+			return stop
+		})
+		require.ErrorIs(t, err, stop)
+	}
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		_, err := Audit(tx, 8, testSeals{}, visit, func() bool { return false })
+		require.ErrorContains(t, err, "height or output limit")
+		_, err = Audit(tx, 9, testSeals{}, func(Coin) error { return stop }, func() bool { return false })
+		require.ErrorIs(t, err, stop)
+		// Interrupt route loading, page validation, output delivery and
+		// the final check for unreachable routes.
+		for _, where := range []int{1, 2, 3, 6} {
+			calls := 0
+			_, err = Audit(tx, 9, testSeals{}, visit, func() bool { calls++; return calls == where })
+			require.ErrorContains(t, err, "interrupted")
+		}
+		return nil
+	}))
+	verifyRows(t, db, []Coin{first, second}, live)
+}
+
+func TestSharedGuardBinding(t *testing.T) {
+	db := testStore(t)
+	a, b := testCoin(7, 8).Point.Hash, testCoin(8, 9).Point.Hash
+	parent, undo := [32]byte{1}, [32]byte{2}
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		require.NoError(t, SaveGuard(tx, a, parent, undo))
+		require.Error(t, SaveGuard(tx, a, parent, undo))
+		return nil
+	}))
+	stop := errors.New("discard staged records")
+	err := db.Update(func(tx database.Tx) error {
+		guards := tx.Metadata().Bucket(guardName)
+		require.NoError(t, guards.Put(b[:], bytes.Clone(guards.Get(a[:]))))
+		require.ErrorContains(t, CheckGuard(tx, b, undo, &parent), "checksum mismatch")
+		require.ErrorContains(t, CheckGuard(tx, a, [32]byte{}, nil), "checksum mismatch")
+		require.NoError(t, guards.Put(a[:], parent[:]))
+		_, err := HasGuard(tx, a)
+		require.ErrorContains(t, err, "length")
+		require.Error(t, CheckGuard(tx, a, undo, &parent))
+		return stop
+	})
+	require.ErrorIs(t, err, stop)
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		require.NoError(t, CheckGuard(tx, a, undo, nil))
+		require.NoError(t, CheckGuard(tx, a, undo, &parent))
+		has, err := HasGuard(tx, a)
+		require.NoError(t, err)
+		require.False(t, has)
+		return nil
+	}))
 }

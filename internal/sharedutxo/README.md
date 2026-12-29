@@ -65,9 +65,10 @@ uses a different format and must have its own directory.
   several remaining outputs store a single full hash and coinbase flag,
   followed by their complete output records. Counts and output numbers
   are uint32, script lengths are uint16 and flags are one byte.
-* A small height fits in one page. At 128 distinct live transactions it
-  splits into hash ranges. The number of ranges doubles at each subsequent
-  doubling up to 256. The height directory authenticates individual shards.
+* A creation height with fewer than 64 live outputs fits in one page.
+  At 64 outputs it splits into two hash ranges. The number of ranges
+  doubles as the live count doubles, up to 256 ranges. All outputs of a
+  transaction stay in one range. The directory authenticates each shard.
   Spending an output rewrites the directory and only changed shards.
   Crossing a partition boundary can rewrite the whole height.
 * The first 20 hash bits select a routing page. Its ordered pairs of a
@@ -102,8 +103,8 @@ accumulator covers the complete pages and routes. Each retained block has
 a 64-byte guard that binds the parent state to the full block and every
 spend journal field. A rollback must reconstruct the same parent state,
 including amounts, flags and scripts. Pruning removes the corresponding
-guards and journals. A deeper reorg
-needs a trusted recovery copy or a new sync.
+guards and journals. A deeper reorg needs a trusted recovery copy or a
+new sync.
 
 On startup the node checks the selected network and checkpoint. It reads
 the contiguous active blocks back to the pruning boundary, decodes each

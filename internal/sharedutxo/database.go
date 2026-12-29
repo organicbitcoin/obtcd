@@ -146,8 +146,9 @@ func Open(path string, p *chaincfg.Params) (database.DB, error) {
 	}
 	m := append([]byte(markerName), key(uint32(p.Net))...)
 	m = append(m, p.GenesisHash[:]...)
-	// Refuse early development databases that did not seal journal data.
-	m = append(m, 2)
+	// Earlier private fixtures used transaction-count splits or did
+	// not seal journal data. Never interpret them as this layout.
+	m = append(m, 3)
 	marker := filepath.Join(path, markerName)
 	st, err := os.Lstat(path)
 	fresh := errors.Is(err, os.ErrNotExist)

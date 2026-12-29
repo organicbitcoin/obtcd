@@ -28,8 +28,13 @@ type encodedHeight struct {
 const maxParts = 256
 const childDomain = byte(3)
 
-func partCount(groups int) int {
-	return min(maxParts, 1<<bits.Len(uint(groups/128)))
+// Choose the number of hash ranges from the live output count. A
+// transaction with many outputs contributes its real row count here
+// but still occupies a single range and stores its hash only once.
+const splitOutputs = 64
+
+func partCount(outputs int) int {
+	return min(maxParts, 1<<bits.Len(uint(outputs/splitOutputs)))
 }
 
 func partIndex(h chainhash.Hash, n int) int { return int(h[0]) * n / 256 }
@@ -60,7 +65,7 @@ func encodeCoins(h int32, rows []Coin) (encodedHeight, error) {
 			return zero, errRows
 		}
 	}
-	n := partCount(countTransactions(rows))
+	n := partCount(len(rows))
 	k := key(uint32(h))
 	dir := be.AppendUint32(nil, uint32(n))
 	if n == 1 {
@@ -93,7 +98,7 @@ func encodeCoins(h int32, rows []Coin) (encodedHeight, error) {
 }
 
 // A point read may select just its shard. Writers and full scans validate
-// all the ranges and the unique partition implied by the live txid count.
+// all the ranges and the unique partition implied by the live output count.
 func decodeCoins(k, raw []byte, get func([]byte) []byte, target *chainhash.Hash) ([]Coin, error) {
 	data, err := openPage(pageDomain, k, raw)
 	if err != nil {
@@ -109,7 +114,7 @@ func decodeCoins(k, raw []byte, get func([]byte) []byte, target *chainhash.Hash)
 	}
 	if n == 1 {
 		rows, err := decodeRows(h, data[4:])
-		if err != nil || partCount(countTransactions(rows)) != 1 {
+		if err != nil || partCount(len(rows)) != 1 {
 			return nil, errRows
 		}
 		return rows, nil
@@ -142,7 +147,7 @@ func decodeCoins(k, raw []byte, get func([]byte) []byte, target *chainhash.Hash)
 		}
 		rows = append(rows, part...)
 	}
-	if target == nil && partCount(countTransactions(rows)) != n {
+	if target == nil && partCount(len(rows)) != n {
 		return nil, errRows
 	}
 	return rows, nil
