@@ -6,6 +6,7 @@
 package ffldb
 
 import (
+	"encoding/binary"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -13,7 +14,9 @@ import (
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 func TestSharedLayout(t *testing.T) {
@@ -24,6 +27,8 @@ func TestSharedLayout(t *testing.T) {
 	for level, size := range []int64{8 << 20, 64 << 20, 640 << 20, 16 << 30} {
 		require.Equal(t, size, shared.GetCompactionTotalSize(level))
 	}
+	require.True(t, shared.GetDisableSeeksCompaction())
+	shared.DisableSeeksCompaction = false
 	shared.CompactionTotalSize = 0
 	shared.CompactionTotalSizeMultiplierPerLevel = nil
 	require.Equal(t, ordinary, shared)
@@ -89,4 +94,112 @@ func TestSharedFlushOnCommit(t *testing.T) {
 		require.NoError(t, reader.Rollback())
 		require.NoError(t, stop())
 	}
+}
+
+// A new writer and a real compaction run after the reader starts.
+// Every continuation must stay on the old snapshot, including keys
+// deleted or replaced by the newer commit.
+func TestSharedCursorSnapshot(t *testing.T) {
+	handle, err := OpenShared(t.TempDir(), wire.ObtcRegNet, true)
+	require.NoError(t, err)
+	defer handle.Close()
+	ldb := handle.(*db).cache.ldb
+	table := []byte("table")
+	const n = 3*sharedCursorBatch + 27
+	key := func(i int) []byte { return binary.BigEndian.AppendUint32(nil, uint32(i*3)) }
+	write := func(change bool) error {
+		return handle.Update(func(tx database.Tx) error {
+			if err := FlushOnCommit(tx); err != nil {
+				return err
+			}
+			b, err := tx.Metadata().CreateBucketIfNotExists(table)
+			if err != nil {
+				return err
+			}
+			for i := range n {
+				if change && i%2 == 0 {
+					err = b.Delete(key(i))
+				} else {
+					v := key(i)
+					if change {
+						v = key(i + n)
+					}
+					err = b.Put(key(i), v)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	require.NoError(t, write(false))
+	reader, err := handle.Begin(false)
+	require.NoError(t, err)
+	defer reader.Rollback()
+	cur, err := NewSharedCursor(reader.Metadata().Bucket(table))
+	require.NoError(t, err)
+	defer cur.Release()
+	require.True(t, cur.First())
+	first := cur.cur
+	require.NoError(t, write(true))
+	require.NoError(t, ldb.CompactRange(util.Range{}))
+	for i := range n {
+		if i != 0 {
+			require.True(t, cur.Next())
+		}
+		require.Equal(t, key(i), cur.Key())
+		require.Equal(t, key(i), cur.Value())
+		if i == sharedCursorBatch {
+			require.NotSame(t, first, cur.cur)
+		}
+	}
+	require.False(t, cur.Next())
+	cur.Release()
+	var stats leveldb.DBStats
+	require.NoError(t, ldb.Stats(&stats))
+	require.Zero(t, stats.AliveIterators)
+	require.NoError(t, handle.View(func(tx database.Tx) error {
+		c, err := NewSharedCursor(tx.Metadata().Bucket(table))
+		if err != nil {
+			return err
+		}
+		defer c.Release()
+		i := 1
+		for ok := c.Seek(key(0)); ok; ok = c.Next() {
+			require.Equal(t, key(i), c.Key())
+			require.Equal(t, key(i+n), c.Value())
+			i += 2
+		}
+		require.Equal(t, n, i)
+		return nil
+	}))
+}
+
+// A seek landing on the following key must abort the whole writer,
+// even when its callback treats a false cursor result as end of scan.
+func TestSharedCursorMissingContinuation(t *testing.T) {
+	handle, err := OpenShared(t.TempDir(), wire.ObtcRegNet, true)
+	require.NoError(t, err)
+	defer handle.Close()
+	name := []byte("private")
+	err = handle.Update(func(tx database.Tx) error {
+		out, err := tx.Metadata().CreateBucket(name)
+		require.NoError(t, err)
+		require.NoError(t, out.Put([]byte{1}, []byte{2}))
+		require.NoError(t, out.Put([]byte{3}, []byte{4}))
+		cur, err := NewSharedCursor(out)
+		require.NoError(t, err)
+		defer cur.Release()
+		require.True(t, cur.First())
+		raw := cur.cur.rawKey()
+		raw[len(raw)-1] = 2
+		require.False(t, cur.resume(raw))
+		return nil
+	})
+	require.ErrorContains(t, err, "lost its continuation")
+	require.NoError(t, handle.View(func(tx database.Tx) error {
+		require.Nil(t, tx.Metadata().Bucket(name))
+		return nil
+	}))
 }

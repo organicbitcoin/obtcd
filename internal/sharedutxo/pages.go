@@ -22,6 +22,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -234,7 +235,11 @@ func Scan(tx database.Tx, first, last int32, visit func(int32, []Coin) (bool, er
 	if last < 1 || first > last {
 		return nil
 	}
-	cur := t.coins.Cursor()
+	cur, err := ffldb.NewSharedCursor(t.coins)
+	if err != nil {
+		return err
+	}
+	defer cur.Release()
 	for ok := cur.Seek(key(uint32(max(first, 1)))); ok; ok = cur.Next() {
 		k := cur.Key()
 		if len(k) != 4 || be.Uint32(k) > math.MaxInt32 {

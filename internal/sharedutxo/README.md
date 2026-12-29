@@ -90,6 +90,13 @@ pages less likely to accumulate at the measured size. The tradeoff can
 be more frequent rewrites. The thresholds do not reserve space or cap
 usage. LevelDB block compression stays off.
 
+A long audit can pin obsolete table files during a rewrite. A shared
+scan releases its physical iterator every 256 records, seeks the exact
+continuation key and checks that it is still present in the same logical
+transaction snapshot. A mismatch fails the transaction. Reads do not
+trigger extra compactions in this mode. Size-driven compaction continues.
+A long-lived reader can still delay pruning and cleanup.
+
 ## Safety and limits
 
 Changes to the active chain, undo journal, shared pages, expiry accumulator,

@@ -13,6 +13,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/database/ffldb"
 )
 
 // The directory key is a full creation height. Small heights store
@@ -155,7 +156,7 @@ func decodeCoins(k, raw []byte, get func([]byte) []byte, target *chainhash.Hash)
 
 // Consume children alongside the root so full scans also reject surplus
 // or orphaned records. Cursor-backed key/value buffers can be reused by Next.
-func cursorHeight(cur database.Cursor) ([]Coin, [32]byte, error) {
+func cursorHeight(cur *ffldb.SharedCursor) ([]Coin, [32]byte, error) {
 	k := bytes.Clone(cur.Key())
 	v := bytes.Clone(cur.Value())
 	rows, err := decodeCoins(k, v, func(want []byte) []byte {

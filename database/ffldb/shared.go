@@ -29,6 +29,9 @@ func OpenShared(path string, network wire.BitcoinNet, create bool) (database.DB,
 func sharedLayout(o *opt.Options) {
 	o.CompactionTotalSize = 8 << 20
 	o.CompactionTotalSizeMultiplierPerLevel = []float64{1: 8, 2: 80, 3: 2048}
+	// A full verification pass should not itself trigger table rewrites.
+	// Size-driven compaction still runs, including after an unclean exit.
+	o.DisableSeeksCompaction = true
 }
 
 // FlushOnCommit requests the existing block-file sync and direct LevelDB

@@ -335,7 +335,9 @@ func verifyFixture(t *testing.T, db database.DB, dir, want string, n int64) {
 	defer func() { require.NoError(t, tx.Rollback()) }()
 	x, err := openTables(tx)
 	require.NoError(t, err)
-	cur := x.routes.Cursor()
+	cur, err := ffldb.NewSharedCursor(x.routes)
+	require.NoError(t, err)
+	defer cur.Release()
 	flush := func() {
 		if len(paths) == 0 {
 			return

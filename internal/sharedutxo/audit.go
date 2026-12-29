@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/txscript"
 )
 
@@ -71,12 +72,16 @@ func auditPages(tx database.Tx, tip int32, set PageSet, visit func(Coin) error, 
 	}
 	routes := make(auditRoutes)
 	var count int64
-	cur := t.routes.Cursor()
-	for ok := cur.First(); ok; ok = cur.Next() {
+	pathCursor, err := ffldb.NewSharedCursor(t.routes)
+	if err != nil {
+		return d, err
+	}
+	defer pathCursor.Release()
+	for ok := pathCursor.First(); ok; ok = pathCursor.Next() {
 		if interrupted() {
 			return d, errors.New("shared audit interrupted")
 		}
-		k, v := cur.Key(), cur.Value()
+		k, v := pathCursor.Key(), pathCursor.Value()
 		actual, err := decodeRoutes(k, v)
 		if err != nil {
 			return d, err
@@ -92,7 +97,12 @@ func auditPages(tx database.Tx, tip int32, set PageSet, visit func(Coin) error, 
 		routes[be.Uint32(k)] = group
 		set.Add(v[len(v)-32:])
 	}
-	cur = t.coins.Cursor()
+	pathCursor.Release()
+	cur, err := ffldb.NewSharedCursor(t.coins)
+	if err != nil {
+		return d, err
+	}
+	defer cur.Release()
 	for ok := cur.First(); ok; ok = cur.Next() {
 		if interrupted() {
 			return d, errors.New("shared audit interrupted")
@@ -139,7 +149,17 @@ func Empty(tx database.Tx) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	coins, paths := t.coins.Cursor().First(), t.routes.Cursor().First()
+	coinsCur, err := ffldb.NewSharedCursor(t.coins)
+	if err != nil {
+		return false, err
+	}
+	defer coinsCur.Release()
+	pathsCur, err := ffldb.NewSharedCursor(t.routes)
+	if err != nil {
+		return false, err
+	}
+	defer pathsCur.Release()
+	coins, paths := coinsCur.First(), pathsCur.First()
 	if coins != paths {
 		return false, errors.New("inconsistent shared table presence")
 	}
