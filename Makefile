@@ -129,6 +129,14 @@ check-chain-recovery:
 check-expiry-benchmarks:
 	go test -mod=readonly -count=1 -run '^$$' -bench=. -benchtime=2x -timeout=10m ./blockchain/expiryindex
 
+#? check-test-snapshot: Test operator-pinned bootstrap with isolated regtest nodes
+check-test-snapshot:
+	@case "$$(go env GOOS)" in \
+		darwin|linux) go test -mod=readonly -tags obtcsnapshot -count=1 -run '^TestSnapshot' \
+			. ./internal/testsnapshot ./blockchain/expiryindex/compact ./cmd/obtc-snapshot ;; \
+		*) echo "Test snapshots require Linux or macOS" ;; \
+	esac
+
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
 	@status=0; \
@@ -247,6 +255,7 @@ tidy-module:
 	check-release-upgrade \
 	check-chain-recovery \
 	check-expiry-benchmarks \
+	check-test-snapshot \
 	check-operator-tests \
 	check-doc-links \
 	check-obtc-parameters \

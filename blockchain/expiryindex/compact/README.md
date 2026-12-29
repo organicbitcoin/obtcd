@@ -1,9 +1,13 @@
 # Compact expiry index experiments
 
-The package is isolated from node startup, synchronization, block validation,
-mining and RPC dispatch. All formats, APIs and limits here are experimental.
-The [offline command](../../../cmd/obtc-expiryindex-compact/README.md) includes
-a reproducible fixture. Keep every experiment separate from production data.
+Ordinary builds keep the compact formats out of validation and mining.
+The [offline command](../../../cmd/obtc-expiryindex-compact/README.md)
+includes a reproducible fixture. A separate
+[tagged test snapshot](../../../cmd/obtc-snapshot/README.md) can bootstrap
+disposable OBTC testnet or regtest nodes and maintain packed mirror pages
+in the chain transaction. That path keeps v6 authoritative and uses a
+dedicated namespace. The independent shadow and overlay APIs below still
+reject node databases. All formats, APIs and limits are experimental.
 
 ## What must survive
 

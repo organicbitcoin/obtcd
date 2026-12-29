@@ -46,52 +46,15 @@ func (s *Shadow) apply(ctx context.Context, previous Revision, next Tip, edits [
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := s.state
-	delta := int64(next.Height) - int64(state.Tip.Height)
-	if previous != revision(s.state, s.root, s.marker) || next.Height < 0 || next.Hash == ([32]byte{}) ||
-		next.Hash == state.Tip.Hash || delta != 1 && delta != -1 {
-		return Revision{}, errors.New("stale revision or nonadjacent compact tip")
-	}
-	state.Tip = next
-	mh := expiryindex.NewMuHash()
-	if err := mh.Deserialize(state.State[:]); err != nil {
+	state, err := s.transition(ctx, previous, next, edits, wantRoot)
+	if err != nil {
 		return Revision{}, err
 	}
-	highest := state.Window + uint64(max(previous.Tip.Height, next.Height))
-	for _, edit := range edits {
-		if err := ctx.Err(); err != nil {
-			return Revision{}, err
-		}
-		r := edit.Row
-		if !validRow(r, state.Window, highest) {
-			return Revision{}, errors.New("invalid compact edit")
-		}
-		// On attach the outputs created by the block are new. On detach it
-		// is precisely those outputs that must be removed.
-		if edit.Remove == (delta < 0) && r.ExpiryKey != highest {
-			return Revision{}, errors.New("wrong creation height for block output")
-		}
-		b := canonical(r)
-		if edit.Remove {
-			if state.Rows == 0 {
-				return Revision{}, errors.New("compact count underflow")
-			}
-			mh.Remove(b[:44])
-			state.Rows--
-		} else {
-			mh.Add(b[:44])
-			state.Rows++
-		}
-	}
-	if mh.Digest() != wantRoot {
-		return Revision{}, errors.New("unexpected post-update expiry root")
-	}
-	copy(state.State[:], mh.Serialize())
 
 	var dirs [2]directory
 	var marker []byte
 	var routes map[wire.OutPoint]routedPoint
-	err := s.db.Update(func(tx database.Tx) error {
+	err = s.db.Update(func(tx database.Tx) error {
 		root, buckets, err := shadowBuckets(tx, s.marker)
 		if err != nil {
 			return err
@@ -249,4 +212,54 @@ func (s *Shadow) editTable(ctx context.Context, b database.Bucket, t table,
 		return nil, errors.New("compact edit count mismatch")
 	}
 	return append(out, old...), nil
+}
+
+// transition computes an adjacent accumulator state without publishing
+// anything. Both the offline and the tagged transactional mirror use the
+// same amount, height, row count and root checks.
+func (s *Shadow) transition(ctx context.Context, previous Revision, next Tip, edits []Edit,
+	wantRoot [32]byte) (shadowState, error) {
+
+	state := s.state
+	delta := int64(next.Height) - int64(state.Tip.Height)
+	if previous != revision(s.state, s.root, s.marker) || next.Height < 0 || next.Hash == ([32]byte{}) ||
+		next.Hash == state.Tip.Hash || delta != 1 && delta != -1 {
+		return shadowState{}, errors.New("stale revision or nonadjacent compact tip")
+	}
+	state.Tip = next
+	mh := expiryindex.NewMuHash()
+	if err := mh.Deserialize(state.State[:]); err != nil {
+		return shadowState{}, err
+	}
+	highest := state.Window + uint64(max(previous.Tip.Height, next.Height))
+	for _, edit := range edits {
+		if err := ctx.Err(); err != nil {
+			return shadowState{}, err
+		}
+		r := edit.Row
+		if !validRow(r, state.Window, highest) {
+			return shadowState{}, errors.New("invalid compact edit")
+		}
+		// On attach the outputs created by the block are new. On detach it
+		// is precisely those outputs that must be removed.
+		if edit.Remove == (delta < 0) && r.ExpiryKey != highest {
+			return shadowState{}, errors.New("wrong creation height for block output")
+		}
+		b := canonical(r)
+		if edit.Remove {
+			if state.Rows == 0 {
+				return shadowState{}, errors.New("compact count underflow")
+			}
+			mh.Remove(b[:44])
+			state.Rows--
+		} else {
+			mh.Add(b[:44])
+			state.Rows++
+		}
+	}
+	if mh.Digest() != wantRoot {
+		return shadowState{}, errors.New("unexpected post-update expiry root")
+	}
+	copy(state.State[:], mh.Serialize())
+	return state, nil
 }

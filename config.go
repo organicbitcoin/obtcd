@@ -115,6 +115,7 @@ func minUint32(a, b uint32) uint32 {
 //
 // See loadConfig for details on the configuration load process.
 type config struct {
+	SnapshotOptions
 	AddCheckpoints       []string      `long:"addcheckpoint" description:"Add a custom checkpoint in '<height>:<hash>' format with a positive height"`
 	AddPeers             []string      `short:"a" long:"addpeer" description:"Add a peer to connect with at startup"`
 	AddrIndex            bool          `long:"addrindex" description:"Maintain a full address-based transaction index which makes the searchrawtransactions RPC available"`
@@ -1374,6 +1375,10 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
+	if err := cfg.checkSnapshot(selectedNet); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
+	}
 	if err := cfg.checkConfigPath(selectedNet); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return nil, nil, err

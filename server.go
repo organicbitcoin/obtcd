@@ -3044,7 +3044,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	// Create an index manager if any of the optional indexes are enabled.
 	var indexManager blockchain.IndexManager
 	if len(indexes) > 0 {
-		indexManager = indexers.NewManager(db, indexes)
+		indexManager = cfg.snapshotManager(&s, indexers.NewManager(db, indexes))
 	}
 
 	// Merge given checkpoints with the default ones unless they are disabled.

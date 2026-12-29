@@ -199,6 +199,10 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-expiry-benchmarks
 
+      - name: Check test snapshot bootstrap and recovery on regtest
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: make check-test-snapshot
+
   test-obtc:
     name: OBTC Integration Tests
     runs-on: ubuntu-latest
