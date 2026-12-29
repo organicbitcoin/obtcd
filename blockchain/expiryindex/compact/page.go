@@ -64,7 +64,7 @@ func comparePoint(a, b Row) int {
 }
 
 // canonical uses the existing commitment encoding for the first 44 bytes. The
-// last eight bytes bind the amount in scratch files and row digests.
+// last eight bytes bind the amount in sort checksums and row digests.
 func canonical(r Row) [rowSize]byte {
 	var b [rowSize]byte
 	copy(b[:], r.OutPoint.Hash[:])
@@ -145,6 +145,22 @@ func popVarint(p *[]byte) (uint64, error) {
 // decodePage checks bounds, canonical encoding, page membership and strict
 // ordering before returning rows.
 func decodePage(t table, key uint64, count uint32, buf []byte, window, highest uint64) ([]Row, error) {
+	rows, err := decodePacked(t, key, count, buf)
+	if err != nil {
+		return nil, err
+	}
+	for i, r := range rows {
+		if !validRow(r, window, highest) || t.key(r) != key || i > 0 && comparePoint(rows[i-1], r) >= 0 {
+			return nil, fmt.Errorf("misplaced, invalid or duplicate row in page %d", key)
+		}
+	}
+	return rows, nil
+}
+
+// decodePacked handles the shared row encoding. A page must also pass its
+// key and order checks. A temporary sort chunk instead has an independent
+// digest of the original full rows and can span many keys.
+func decodePacked(t table, key uint64, count uint32, buf []byte) ([]Row, error) {
 	if count == 0 || count > maxPageRows || len(buf) < int(count)*2+32 || len(buf) > int(count)*maxEncodedRow {
 		return nil, errors.New("invalid compact page size")
 	}
@@ -181,9 +197,6 @@ func decodePage(t table, key uint64, count uint32, buf []byte, window, highest u
 			if err != nil {
 				return nil, err
 			}
-		}
-		if !validRow(*r, window, highest) || t.key(*r) != key || i > 0 && comparePoint(rows[i-1], *r) >= 0 {
-			return nil, fmt.Errorf("misplaced, invalid or duplicate row in page %d", key)
 		}
 	}
 	if len(buf) != 0 {

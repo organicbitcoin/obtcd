@@ -59,15 +59,35 @@ accumulator. It differs from the SHA-256 of the entire file.
 requires two identical passes to number all occupied heights before writing
 routes. `BuildLocator` converts a verified dual snapshot. Raw txid prefixes
 must be nondecreasing. Output order within each prefix is normalized. Sorted
-runs use 52 bytes per row in one checksummed scratch file. No build replaces
-an existing path. Completed output is synced, closed, reopened and verified
-before publication by hard link.
+runs share one scratch file. Each group of at most 1,024 rows uses the
+packed encoding with explicit expiry keys. The merge verifies the original
+full-width row checksum of a group before exposing any of its rows. No build
+replaces an existing path. Completed output is synced, closed, reopened and
+verified before publication by hard link.
 
 `Open` and `OpenLocator` check a retained seal and authenticate pages on
 read. Run `Verify` to check every page, including untouched data. These
 checks bind bytes to a trusted build. They cannot establish trust in a
 third-party checkpoint by themselves. Check the original UTXO source, chain
 tip, v6 root and a separately computed amount-inclusive digest.
+
+### Reading a pruned node copy
+
+`BuildLocatorFromUTXODB` accepts a caller-owned database handle for an
+offline copy of a cleanly stopped node. Pass the raw input count, network,
+tip, expected v6 root and a separately verified amount-inclusive point
+digest in `Config`. The point digest is SHA-256 over concatenated indexed
+rows ordered by raw txid then numeric output number. Each row is raw txid,
+LE32 output number, BE64 expiry key and BE64 amount. All eligible coinbase
+outputs count, even before maturity.
+
+This path checks the genesis mapping and verifies the durable checkpoint
+in the same read transaction as each of two UTXO scans. It avoids a separate
+export file. It still needs the tip block and a complete primary UTXO view.
+The checkpoint checks do not prove the validity of all history. Supply
+independent pins and verify the source first. A genesis check alone cannot
+distinguish networks sharing a genesis block. Use a separate output directory
+and keep the source unchanged until verification is complete.
 
 ## Writable experiments
 
@@ -91,7 +111,9 @@ A locator overlay derives a separate in-memory map of all non-base live
 insertions from the verified expiry deltas on every reopen. Original routes
 remain immutable. Every candidate is checked against the live expiry page.
 The map changes only after the DB transaction succeeds. The point page count
-continues to describe the base routing table.
+continues to describe the base routing table. During a single batch of edits,
+each of the base and live lookup views may reuse its most recently verified
+expiry page. These pages never cross transaction boundaries.
 
 ### Applying one transition
 

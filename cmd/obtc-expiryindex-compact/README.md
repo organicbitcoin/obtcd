@@ -80,6 +80,10 @@ digest covers each complete indexed row in raw txid and numeric output
 order. A seal supplied alongside an untrusted file establishes no provenance.
 A compact expiry file cannot stand in for the primary UTXO set.
 
+The [Go API](../../blockchain/expiryindex/compact/README.md#reading-a-pruned-node-copy)
+can scan an offline UTXO database copy directly with both verification pins.
+The command itself only accepts a row file or an existing sealed index.
+
 ## Files and space
 
 | Artifact | Retain | Measurement |
@@ -94,7 +98,7 @@ reopen. The outer seal identifies the source file. The revision seal inside
 `shadow` pins the DB state. Neither includes future growth, retained redo
 files, filesystem allocation overhead or the rest of a node.
 
-Budget up to 52 scratch bytes per indexed row for external sorting, in
+Budget up to 56 scratch bytes per indexed row for external sorting, in
 addition to the source and output. Keep previous files until verification
 and recovery have both succeeded. Work in a trusted directory on a filesystem
 supporting hard links. Interrupted builds can leave hidden scratch files or

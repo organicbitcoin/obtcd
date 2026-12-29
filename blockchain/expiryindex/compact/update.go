@@ -146,7 +146,7 @@ func (s *Shadow) apply(ctx context.Context, previous Revision, next Tip, edits [
 		if p.live.ExpiryKey == 0 || p.live == p.base {
 			delete(s.inserts, op)
 		} else {
-			s.inserts[op] = p.live
+			s.inserts[op] = insertValue{expiry: p.live.ExpiryKey, amount: p.live.Amount}
 		}
 	}
 	s.state, s.pages, s.root, s.marker = state, dirs, wantRoot, marker

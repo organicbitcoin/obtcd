@@ -52,6 +52,13 @@ func (s *Shadow) routed() bool {
 	return s.base != nil && string(s.base.meta.Magic[:]) == locatorMagic
 }
 
+// An inserted row's complete outpoint is already the map key. Retain the
+// other two exact fields for comparison against the live expiry page.
+type insertValue struct {
+	expiry uint64
+	amount int64
+}
+
 // indexInserts runs only after reconstruct has checked this complete delta.
 // A move across heights has one deletion and one insertion. Only the latter
 // belongs in the map. A row returned to the base disappears from both.
@@ -65,7 +72,7 @@ func (s *Shadow) indexInserts(delta []byte) error {
 		if len(s.inserts) >= maxRoutedInserts {
 			return errors.New("compact locator insert limit reached")
 		}
-		s.inserts[r.OutPoint] = r
+		s.inserts[r.OutPoint] = insertValue{expiry: r.ExpiryKey, amount: r.Amount}
 	}
 	return nil
 }
@@ -78,14 +85,15 @@ type routedPoint struct {
 
 // resolve checks an original or inserted output against the current expiry
 // mapping.
-func (s *Shadow) resolve(v reader, op wire.OutPoint) (routedPoint, error) {
-	original, _, err := (&Locator{s.base}).Lookup(op)
+func (s *Shadow) resolve(base, v reader, op wire.OutPoint) (routedPoint, error) {
+	original, _, err := (&Locator{s.base}).lookup(base, op)
 	if err != nil {
 		return routedPoint{}, err
 	}
-	candidate, added := s.inserts[op]
-	if !added {
-		candidate = original
+	candidate := original
+	value, added := s.inserts[op]
+	if added {
+		candidate = Row{OutPoint: op, ExpiryKey: value.expiry, Amount: value.amount}
 	}
 	if candidate.ExpiryKey == 0 {
 		return routedPoint{}, nil
@@ -102,12 +110,40 @@ func (s *Shadow) resolve(v reader, op wire.OutPoint) (routedPoint, error) {
 	return routedPoint{base: original, live: live}, nil
 }
 
+// batchReader retains the last verified expiry page for binary searches
+// within one read-only portion of a transaction. Detaching a dense block
+// can look up thousands of outputs on the same page. Never share this view
+// with scans (which sort in place), other transactions or other callers.
+func batchReader(v reader) reader {
+	read := v.read
+	var last page
+	var rows []Row
+	v.read = func(t table, p page) ([]Row, error) {
+		if t != byExpiry {
+			return read(t, p)
+		}
+		if rows != nil && p == last {
+			return rows, nil
+		}
+		next, err := read(t, p)
+		if err != nil {
+			return nil, err
+		}
+		last, rows = p, next
+		return rows, nil
+	}
+	return v
+}
+
 // prepareRoutes checks uniqueness across heights against the previous view,
 // preserving transaction order. The returned changes stay private until
 // commit.
 func (s *Shadow) prepareRoutes(ctx context.Context, v reader,
 	edits []Edit) (map[wire.OutPoint]routedPoint, error) {
 
+	// The base and live views may disagree even at the same expiry key.
+	base := batchReader(s.base.reader())
+	v = batchReader(v)
 	changes := make(map[wire.OutPoint]routedPoint)
 	for _, e := range edits {
 		if err := ctx.Err(); err != nil {
@@ -117,7 +153,7 @@ func (s *Shadow) prepareRoutes(ctx context.Context, v reader,
 		p, seen := changes[op]
 		if !seen {
 			var err error
-			p, err = s.resolve(v, op)
+			p, err = s.resolve(base, v, op)
 			if err != nil {
 				return nil, err
 			}

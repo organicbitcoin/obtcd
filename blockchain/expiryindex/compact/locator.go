@@ -224,6 +224,11 @@ func (l *Locator) Verify(ctx context.Context) error {
 // Lookup checks every matching route and resolves collisions by reading the
 // complete raw txid and the numeric output index from each candidate page.
 func (l *Locator) Lookup(op wire.OutPoint) (Row, bool, error) {
+	return l.lookup(l.data.reader(), op)
+}
+
+// lookup resolves the candidate routes against the given base file view.
+func (l *Locator) lookup(base reader, op wire.OutPoint) (Row, bool, error) {
 	x := l.data
 	points := x.pages[byPoint]
 	key := pointKey(op)
@@ -249,7 +254,7 @@ func (l *Locator) Lookup(op wire.OutPoint) (Row, bool, error) {
 		if suffix != tag {
 			continue
 		}
-		row, ok, err := x.reader().find(byExpiry, heights[n].key, op)
+		row, ok, err := base.find(byExpiry, heights[n].key, op)
 		if err != nil {
 			return Row{}, false, err
 		}

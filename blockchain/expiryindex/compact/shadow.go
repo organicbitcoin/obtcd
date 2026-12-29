@@ -31,7 +31,7 @@ type Shadow struct {
 	pages   [2]directory
 	marker  []byte
 	root    [32]byte
-	inserts map[wire.OutPoint]Row // only for overlays on a locator
+	inserts map[wire.OutPoint]insertValue // only for overlays on a locator
 }
 
 // Revision identifies a published database state. Its seal covers every
@@ -367,7 +367,7 @@ func (s *Shadow) readDirectories(ctx context.Context, buckets [2]database.Bucket
 				return err
 			}
 			s.pages[t] = s.base.pages[t]
-			s.inserts = make(map[wire.OutPoint]Row)
+			s.inserts = make(map[wire.OutPoint]insertValue)
 			continue
 		}
 		var d directory
@@ -426,7 +426,7 @@ func (s *Shadow) Lookup(op wire.OutPoint) (Row, bool, error) {
 	var found bool
 	err := s.view(func(v reader) error {
 		if s.routed() {
-			p, err := s.resolve(v, op)
+			p, err := s.resolve(s.base.reader(), v, op)
 			row, found = p.live, p.live.ExpiryKey != 0
 			return err
 		}

@@ -26,7 +26,7 @@ func CreateOverlay(ctx context.Context, db database.DB, base *Index) (*Shadow, e
 	}
 	s := &Shadow{db: db, base: base, state: initialState(base.meta), pages: base.pages, root: base.info.Root}
 	if s.routed() {
-		s.inserts = make(map[wire.OutPoint]Row)
+		s.inserts = make(map[wire.OutPoint]insertValue)
 	}
 	marker, err := s.publication(s.state, s.pages)
 	if err != nil {

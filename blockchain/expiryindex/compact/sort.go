@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"os"
 	"slices"
@@ -23,6 +22,9 @@ import (
 const (
 	runRows = 1 << 20
 	maxRuns = 512
+	// A whole encoded chunk fits into one 64 KiB merge reader. Its size
+	// and digest stay in memory and never come from the scratch file.
+	chunkRows = 1 << 10
 )
 
 // compareExpiry orders heights first and breaks ties by raw outpoint order.
@@ -89,56 +91,88 @@ func (s *sorter) flush(ctx context.Context) error {
 		}
 	}
 	s.sort()
-	h := sha256.New()
-	w := bufio.NewWriterSize(io.MultiWriter(s.file, h), 1<<20)
-	for i, r := range s.buf {
-		if i%4096 == 0 && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		b := canonical(r)
-		if _, err := w.Write(b[:]); err != nil {
+	w := bufio.NewWriterSize(s.file, 1<<20)
+	start := s.bytes
+	r := &run{
+		points: s.points, remaining: len(s.buf),
+		chunks: make([]sortChunk, 0, (len(s.buf)+chunkRows-1)/chunkRows),
+	}
+	for rows := range slices.Chunk(s.buf, chunkRows) {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// Keep the expiry key even for runs sorted by height.
+		data := encodePage(byPoint, rows)
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		r.chunks = append(r.chunks, sortChunk{size: len(data), sum: sortChecksum(rows)})
+		s.bytes += int64(len(data))
 	}
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	size := int64(len(s.buf)) * rowSize
-	check := sha256.New()
-	reader := io.NewSectionReader(s.file, s.bytes, size)
-	s.runs = append(s.runs, &run{
-		points: s.points,
-		reader: bufio.NewReaderSize(io.TeeReader(reader, check), 64<<10),
-		check:  check, want: [32]byte(h.Sum(nil)), remaining: len(s.buf),
-	})
-	s.bytes += size
+	section := io.NewSectionReader(s.file, start, s.bytes-start)
+	r.reader = bufio.NewReaderSize(section, 64<<10)
+	s.runs = append(s.runs, r)
 	s.buf = s.buf[:0]
 	return nil
+}
+
+// sortChecksum binds all four fields in their original order, independent
+// of the temporary encoding. Verify each chunk before emitting its first row.
+func sortChecksum(rows []Row) [32]byte {
+	h := sha256.New()
+	for _, row := range rows {
+		data := canonical(row)
+		h.Write(data[:])
+	}
+	return [32]byte(h.Sum(nil))
+}
+
+type sortChunk struct {
+	size int
+	sum  [32]byte
 }
 
 type run struct {
 	points    bool
 	reader    *bufio.Reader
-	check     hash.Hash
-	want      [32]byte
+	chunks    []sortChunk
+	decoded   []Row
 	remaining int
 	head      Row
 }
 
-// advance reads the next fixed-width row and checks the run digest at the
-// end.
+// advance releases one row at a time from the current verified chunk.
 func (r *run) advance() error {
-	b, err := r.reader.Peek(rowSize)
-	if err != nil {
-		return fmt.Errorf("read compact sort run: %w", err)
+	if len(r.decoded) == 0 {
+		if len(r.chunks) == 0 || r.remaining == 0 {
+			return errors.New("missing compact sort chunk")
+		}
+		chunk := r.chunks[0]
+		data, err := r.reader.Peek(chunk.size)
+		if err != nil {
+			return fmt.Errorf("read compact sort run: %w", err)
+		}
+		rows, err := decodePacked(byPoint, 0, uint32(min(r.remaining, chunkRows)), data)
+		if err != nil {
+			return err
+		}
+		if sortChecksum(rows) != chunk.sum {
+			return errors.New("compact sort run checksum mismatch")
+		}
+		if _, err = r.reader.Discard(chunk.size); err != nil {
+			return err
+		}
+		r.decoded = rows
+		r.chunks = r.chunks[1:]
 	}
-	r.head = unpackRow(b)
-	if _, err := r.reader.Discard(rowSize); err != nil {
-		return err
-	}
+	r.head = r.decoded[0]
+	r.decoded = r.decoded[1:]
 	r.remaining--
-	if r.remaining == 0 && [32]byte(r.check.Sum(nil)) != r.want {
-		return errors.New("compact sort run checksum mismatch")
+	if r.remaining == 0 && (len(r.decoded) != 0 || len(r.chunks) != 0) {
+		return errors.New("trailing compact sort data")
 	}
 	return nil
 }
