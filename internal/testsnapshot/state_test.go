@@ -197,10 +197,15 @@ func TestSnapshotUndo(t *testing.T) {
 	full := expiryindex.NewMuHash()
 	updateFull(full, u, 144, false)
 	before := full.Digest()
-	forward, err := blockEdits(b, spent, 144, false, full)
+	counts := usage{rows: 1, scriptBytes: int64(len(u.PkScript))}
+	beforeCounts := counts
+	forward, err := blockEdits(b, spent, 144, false, full, &counts)
 	require.NoError(t, err)
 	require.NotEqual(t, before, full.Digest())
-	reverse, err := blockEdits(b, spent, 144, true, full)
+	require.EqualValues(t, 2, counts.rows)
+	require.EqualValues(t, 2, counts.scriptBytes)
+	reverse, err := blockEdits(b, spent, 144, true, full, &counts)
+	require.Equal(t, beforeCounts, counts)
 	require.NoError(t, err)
 	require.Equal(t, before, full.Digest())
 	for i, edit := range forward {
@@ -208,7 +213,7 @@ func TestSnapshotUndo(t *testing.T) {
 		require.Equal(t, edit.Row, inv.Row)
 		require.NotEqual(t, edit.Remove, inv.Remove)
 	}
-	_, err = blockEdits(b, spent[:1], 144, false, full)
+	_, err = blockEdits(b, spent[:1], 144, false, full, &counts)
 	require.Error(t, err)
 }
 
@@ -236,4 +241,54 @@ func FuzzSnapshotHeader(f *testing.F) {
 			t.Error("out of bounds")
 		}
 	})
+}
+
+func TestSnapshotLiveLimits(t *testing.T) {
+	limit := usage{tip: compact.Tip{Height: maxHeight, Hash: chainhash.Hash{0x21}}, rows: maxRows, scriptBytes: maxScripts}
+	require.NoError(t, limit.check())
+	for _, grow := range []func(*usage){
+		func(u *usage) { u.tip.Height++ },
+		func(u *usage) { u.rows++ },
+		func(u *usage) { u.scriptBytes++ },
+	} {
+		next := limit
+		grow(&next)
+		require.ErrorIs(t, next.check(), errCapacity)
+	}
+	require.Error(t, (usage{tip: limit.tip, rows: -1}).check())
+	require.Error(t, (usage{tip: limit.tip, scriptBytes: -1}).check())
+
+	db, err := database.Create("ffldb", filepath.Join(t.TempDir(), "limits"), chaincfg.ObtcRegTestParams.Net)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	m := mirrorManager{initial: limit}
+	other := limit.tip
+	other.Hash[0]++
+	check := func(prev compact.Tip) error {
+		return db.View(func(tx database.Tx) error {
+			got, err := m.readUsage(tx, prev)
+			if err == nil {
+				require.Equal(t, limit, got)
+			}
+			return err
+		})
+	}
+	// A legacy store has no counters. Only its audited tip can supply them.
+	require.NoError(t, check(limit.tip))
+	require.Error(t, check(other))
+	save := func(raw []byte) error {
+		return db.Update(func(tx database.Tx) error { return tx.Metadata().Put(usageKey, raw) })
+	}
+	data := limit.encode()
+	require.NoError(t, save(data))
+	require.NoError(t, check(limit.tip))
+	require.Error(t, check(other))
+	for _, i := range []int{0, 7, len(data) - 1} {
+		bad := bytes.Clone(data)
+		bad[i] ^= 1
+		require.NoError(t, save(bad))
+		require.Error(t, check(limit.tip))
+	}
+	require.NoError(t, save(data[:8]))
+	require.Error(t, check(limit.tip))
 }

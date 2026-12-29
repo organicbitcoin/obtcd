@@ -6,6 +6,7 @@
 package testsnapshot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,9 +24,10 @@ import (
 
 type mirrorManager struct {
 	blockchain.IndexManager
-	db  database.DB
-	p   *chaincfg.Params
-	idx *expiryindex.ExpiryIndex
+	db      database.DB
+	p       *chaincfg.Params
+	idx     *expiryindex.ExpiryIndex
+	initial usage // immutable after Init
 }
 
 // WithMirror keeps v6 authoritative and stages a second packed mapping
@@ -62,15 +64,22 @@ func seedMirror(ctx context.Context, db database.DB, p *chaincfg.Params, outputs
 	base := v.Base
 	full := expiryindex.NewMuHash()
 	rows := make([]compact.Row, len(outputs))
+	initial := usage{tip: base.Tip}
 	window := chaincfg.GetExpiryParams(p).WindowBlocks
 	for i, u := range outputs {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		updateFull(full, u, window, false)
+		initial.apply(full, u, window, false)
 		rows[i] = compact.Row{OutPoint: u.OutPoint, Amount: u.Amount, ExpiryKey: uint64(u.BlockHeight) + window}
 	}
 	return db.Update(func(tx database.Tx) error {
+		if err := initial.check(); err != nil {
+			return err
+		}
+		if err := tx.Metadata().Put(usageKey, initial.encode()); err != nil {
+			return err
+		}
 		digest := v.digest()
 		if err := tx.Metadata().Put([]byte(markerName), digest[:]); err != nil {
 			return err
@@ -96,6 +105,9 @@ func auditMirror(ctx context.Context, db database.DB, p *chaincfg.Params, c *coi
 		full, err := loadFull(tx)
 		if err != nil {
 			return err
+		}
+		if raw := tx.Metadata().Get(usageKey); raw != nil && !bytes.Equal(raw, measured(c, st.Tip).encode()) {
+			return errors.New("live UTXO counts mismatch")
 		}
 		if computed.Digest() != full.Digest() {
 			return errors.New("live UTXO content checksum mismatch")
@@ -136,13 +148,17 @@ func (m *mirrorManager) Init(chain *blockchain.BlockChain, interrupt <-chan stru
 	if err != nil {
 		return err
 	}
-	_, err = auditMirror(ctx, m.db, m.p, c, st)
-	return err
+	if _, err = auditMirror(ctx, m.db, m.p, c, st); err != nil {
+		return err
+	}
+	m.initial = measured(c, st.Tip)
+	return m.initial.check()
 }
 
 // blockEdits preserves transaction order, including outputs created and
 // spent inside a block. Detach is the exact reverse of attach.
-func blockEdits(b *btcutil.Block, spent []blockchain.SpentTxOut, window uint64, detach bool, full *expiryindex.MuHash) ([]compact.Edit, error) {
+func blockEdits(b *btcutil.Block, spent []blockchain.SpentTxOut, window uint64,
+	detach bool, full *expiryindex.MuHash, counts *usage) ([]compact.Edit, error) {
 	var edits []compact.Edit
 	n := 0
 	for i, tx := range b.Transactions() {
@@ -156,7 +172,10 @@ func blockEdits(b *btcutil.Block, spent []blockchain.SpentTxOut, window uint64, 
 				if prev.Height <= 0 || prev.Height > b.Height() {
 					return nil, errors.New("invalid compact spend height")
 				}
-				updateFull(full, coin{OutPoint: in.PreviousOutPoint, BlockHeight: prev.Height, Amount: prev.Amount, IsCoinBase: prev.IsCoinBase, PkScript: prev.PkScript}, window, !detach)
+				counts.apply(full, coin{
+					OutPoint: in.PreviousOutPoint, BlockHeight: prev.Height,
+					Amount: prev.Amount, IsCoinBase: prev.IsCoinBase, PkScript: prev.PkScript,
+				}, window, !detach)
 				edits = append(edits, compact.Edit{Remove: !detach, Row: compact.Row{OutPoint: in.PreviousOutPoint,
 					Amount: prev.Amount, ExpiryKey: uint64(prev.Height) + window}})
 			}
@@ -166,7 +185,10 @@ func blockEdits(b *btcutil.Block, spent []blockchain.SpentTxOut, window uint64, 
 				continue
 			}
 			op := wire.OutPoint{Hash: *tx.Hash(), Index: uint32(j)}
-			updateFull(full, coin{OutPoint: op, BlockHeight: b.Height(), Amount: out.Value, IsCoinBase: i == 0, PkScript: out.PkScript}, window, detach)
+			counts.apply(full, coin{
+				OutPoint: op, BlockHeight: b.Height(), Amount: out.Value,
+				IsCoinBase: i == 0, PkScript: out.PkScript,
+			}, window, detach)
 			edits = append(edits, compact.Edit{Remove: detach, Row: compact.Row{OutPoint: op,
 				Amount: out.Value, ExpiryKey: uint64(b.Height()) + window}})
 		}
@@ -195,8 +217,20 @@ func (m *mirrorManager) stage(tx database.Tx, b *btcutil.Block, spent []blockcha
 	if err != nil {
 		return err
 	}
-	edits, err := blockEdits(b, spent, chaincfg.GetExpiryParams(m.p).WindowBlocks, detach, full)
+	counts, err := m.readUsage(tx, prev)
 	if err != nil {
+		return err
+	}
+	window := chaincfg.GetExpiryParams(m.p).WindowBlocks
+	edits, err := blockEdits(b, spent, window, detach, full, &counts)
+	if err != nil {
+		return err
+	}
+	counts.tip = next
+	if err := counts.check(); err != nil {
+		return err
+	}
+	if err := tx.Metadata().Put(usageKey, counts.encode()); err != nil {
 		return err
 	}
 	if err := compact.UpdateTestMirror(tx, m.p, prev, next, edits, want); err != nil {
@@ -207,6 +241,9 @@ func (m *mirrorManager) stage(tx database.Tx, b *btcutil.Block, spent []blockcha
 
 func (m *mirrorManager) update(tx database.Tx, b *btcutil.Block, spent []blockchain.SpentTxOut, detach bool) error {
 	if err := m.stage(tx, b, spent, detach); err != nil {
+		if errors.Is(err, errCapacity) {
+			return err
+		}
 		// A local storage disagreement never marks a peer's block invalid.
 		return database.Error{ErrorCode: database.ErrCorruption, Description: "test snapshot mirror update failed", Err: err}
 	}

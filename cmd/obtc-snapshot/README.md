@@ -58,8 +58,13 @@ make check-test-snapshot
 
 The check uses local regtest nodes and loopback HTTP. It exercises download,
 mining, replay, an interrupted checkpoint, detach and reconsider, damaged
-archives, publication races and rollback after the last index write. It
-requires no public miners or test coins.
+archives, publication races and rollback after the last index write.
+A fork test detaches all 288 successors, spends a retained output just
+before expiry and checks REAP of the same output on another branch.
+A capacity test fills the live script budget and checks that an ordinary
+node accepts the same block that exceeds the experimental limit. Allow
+at least 1 GiB of free temporary space for these tests. They require no
+public miners or test coins.
 
 ## Produce and independently check an archive
 
@@ -109,6 +114,13 @@ is 2 GiB and the locator limit is 192 MiB. A packed page holds at most
 131,072 rows. Budget memory for the entire test output set, the header
 chain, packed page directories and database caches.
 
+A managed node accounts for live rows and script bytes in the block
+transaction. It refuses to advance beyond the height, row or script limits
+of the next startup audit. This is a local storage limit. A different
+block can still fit. If a valid chain outgrows the experiment, preserve
+the directory and use a separate ordinary node for a full synchronization.
+Keep a recent recovery copy even when the node is running normally.
+
 ## Start the receiving node
 
 Build the same revision. Set `SNAPSHOT_SOURCE` to an HTTPS URL or an
@@ -151,8 +163,10 @@ This command starts no Stratum service.
 ## Recovery limits
 
 * Historical block bodies before the base are unavailable apart from
-  locally initialized genesis. A retained UTXO can still be spent or reaped
-  using its stored amount, script, creation height and coinbase flag.
+  locally initialized genesis. A retained UTXO has its amount, script,
+  creation height and coinbase flag. The usual maturity and expiry rules
+  apply. Once it expires, an ordinary spend is rejected and REAP can
+  process it even when its creation block is absent.
 * A branch switch needs every detached block, undo record and the fork
   point's body. A deeper reorganization needs another trusted checkpoint
   or a new full synchronization. Never overwrite the old directory.
