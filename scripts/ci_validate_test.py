@@ -112,6 +112,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
         self.assertIn("make check-expiry-benchmarks", calls.splitlines())
         self.assertIn("make check-test-snapshot", calls.splitlines())
+        self.assertIn("make check-shared-utxo", calls.splitlines())
         self.assertIn("make unit-rpctest", calls.splitlines())
         self.assertIn("make unit-rpctest-race", calls.splitlines())
         self.assertIn("make check-operator-tests", calls)
@@ -388,6 +389,7 @@ class RunnerTests(unittest.TestCase):
             ("make check-chain-recovery", "Chain recovery"),
             ("make check-expiry-benchmarks", "Chain recovery"),
             ("make check-test-snapshot", "Chain recovery"),
+            ("make check-shared-utxo", "Chain recovery"),
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
             ("python3 -u scripts/ci_go_test.py --check-modules race", "Unit race"),
             ("python3 -u scripts/ci_go_test.py --require TestFullBlocks", "Chain recovery"),
@@ -411,7 +413,8 @@ class RunnerTests(unittest.TestCase):
     def test_independent_recovery_and_tool_checks(self):
         for command, expected in (
             ("make check-go-workspace", ("make check-local-rpctest",)),
-            ("make check-chain-recovery", ("make check-expiry-benchmarks", "make check-test-snapshot")),
+            ("make check-chain-recovery", ("make check-expiry-benchmarks", "make check-test-snapshot",
+                                           "make check-shared-utxo")),
             ("go test -mod=readonly -json -count=1 ./chaincfg ./wire",
              ("make check-doc-links", "make check-obtc-parameters", "make check-python-tests",
               "make check-operator-tests")),
@@ -427,7 +430,8 @@ class RunnerTests(unittest.TestCase):
                     self.assertIn(check, calls)
 
         workflow = (self.root / ".github/workflows/main.yml").read_text()
-        for target in ("make check-expiry-benchmarks", "make check-test-snapshot", "make check-python-tests",
+        for target in ("make check-expiry-benchmarks", "make check-test-snapshot", "make check-shared-utxo",
+                       "make check-python-tests",
                        "make check-operator-tests", "bash scripts/check_script_entrypoints.sh"):
             self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
                           "        run: " + target, workflow)

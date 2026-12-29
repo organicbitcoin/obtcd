@@ -203,6 +203,10 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-test-snapshot
 
+      - name: Check shared UTXO storage, recovery and rollback on regtest
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: make check-shared-utxo
+
   test-obtc:
     name: OBTC Integration Tests
     runs-on: ubuntu-latest

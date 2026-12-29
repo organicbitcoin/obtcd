@@ -19,6 +19,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -685,7 +686,7 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 				// actual blocks are not deleted until the db.Update returns.
 				var needsFlush bool
 				needsFlush, firstRetained = b.pruneEffects(deletedHashes)
-				if needsFlush {
+				if needsFlush && !sharedutxo.Active(dbTx) {
 					// Since the deleted hashes are past our last
 					// flush block, flush the utxo cache now.
 					if err := b.utxoCache.writeCache(dbTx, state); err != nil {
@@ -730,6 +731,13 @@ func (b *BlockChain) connectBlock(node *blockNode, block *btcutil.Block,
 			if err != nil {
 				return err
 			}
+		}
+
+		if sharedutxo.Active(dbTx) {
+			if err := putSharedCheckpoint(dbTx, node.parent, node); err != nil {
+				return err
+			}
+			flushed = true
 		}
 
 		return nil
@@ -837,29 +845,31 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block, prevBlock *btcutil.
 			return err
 		}
 
-		// Flush the cache on every disconnect.  Since the code for
-		// reorganization modifies the database directly, the cache
-		// will be left in an inconsistent state if we don't flush it
-		// prior to the dbPutUtxoView that happens below.
-		err = b.utxoCache.writeCache(dbTx, state)
-		if err != nil {
-			return err
-		}
-
-		// Update the utxo set using the state of the utxo view.  This
-		// entails restoring all of the utxos spent and removing the new
-		// ones created by the block.
-		err = dbPutUtxoView(dbTx, view)
-		if err != nil {
-			return err
-		}
-
-		// Genesis has no spendable outputs. Check the actual table after
-		// staging the deletions so a leftover row cannot make the new
-		// checkpoint unreadable at the next startup.
-		if prevNode.height == 0 {
-			if err := checkUtxoTip(dbTx, prevNode, nil); err != nil {
+		if !sharedutxo.Active(dbTx) {
+			// Flush the cache on every disconnect.  Since the code for
+			// reorganization modifies the database directly, the cache
+			// will be left in an inconsistent state if we don't flush it
+			// prior to the dbPutUtxoView that happens below.
+			err = b.utxoCache.writeCache(dbTx, state)
+			if err != nil {
 				return err
+			}
+
+			// Update the utxo set using the state of the utxo view.  This
+			// entails restoring all of the utxos spent and removing the new
+			// ones created by the block.
+			err = dbPutUtxoView(dbTx, view)
+			if err != nil {
+				return err
+			}
+
+			// Genesis has no spendable outputs. Check the actual table after
+			// staging the deletions so a leftover row cannot make the new
+			// checkpoint unreadable at the next startup.
+			if prevNode.height == 0 {
+				if err := checkUtxoTip(dbTx, prevNode, nil); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -880,6 +890,11 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block, prevBlock *btcutil.
 			}
 		}
 
+		if sharedutxo.Active(dbTx) {
+			if err := putSharedCheckpoint(dbTx, node, prevNode); err != nil {
+				return err
+			}
+		}
 		return updates.store(dbTx)
 	})
 	if err != nil {

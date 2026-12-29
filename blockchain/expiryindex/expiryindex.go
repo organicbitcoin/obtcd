@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/internal/errutil"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -222,6 +223,9 @@ func (idx *ExpiryIndex) IndexTip() (*chainhash.Hash, int32, error) {
 // Create is invoked when the indexer manager determines the index needs
 // to be created for the first time.
 func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
+	if sharedutxo.Active(dbTx) {
+		return fmt.Errorf("shared expiry requires its own manager")
+	}
 	// Do nothing if the index is disabled
 	if idx.disabled {
 		return nil
@@ -275,6 +279,9 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 // Init initializes the expiry index. This is part of the blockchain.Indexer
 // interface.
 func (idx *ExpiryIndex) Init() error {
+	if sharedutxo.Managed(idx.db) {
+		return fmt.Errorf("shared expiry requires its own manager")
+	}
 	idx.initialized = false
 	// Do nothing if the index is disabled
 	if idx.disabled {
@@ -388,6 +395,9 @@ func (idx *ExpiryIndex) Init() error {
 // processing any transactions.
 func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
+	if sharedutxo.Active(dbTx) {
+		return idx.applyShared(dbTx, block, stxos, false, false)
+	}
 
 	// Do nothing if the index is disabled
 	if idx.disabled {
@@ -508,6 +518,9 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 // the UTXOs created by the block and rolls back the MuHash accumulator.
 func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
+	if sharedutxo.Active(dbTx) {
+		return idx.applyShared(dbTx, block, stxos, true, false)
+	}
 
 	// Do nothing if the index is disabled
 	if idx.disabled {
@@ -1093,6 +1106,9 @@ func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]block
 	if limit <= 0 || blockHeight < 0 {
 		return nil, nil
 	}
+	if sharedutxo.Active(tx) {
+		return sharedPrefix(tx, blockHeight, limit)
+	}
 	m, err := readIndexMappings(tx)
 	if err != nil {
 		return nil, err
@@ -1131,7 +1147,7 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 
 	var results []*ExpiringUTXO
 	hasMore, err := idx.scanExpiringUTXOs(fromKey, toKey, maxResults, startAfter,
-		nil, func(_ database.Tx, row ExpiringUTXO) error {
+		nil, func(_ database.Tx, row ExpiringUTXO, _ *int64) error {
 			results = append(results, &row)
 			return nil
 		})
@@ -1145,7 +1161,7 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 // lets callers resolve related data in the same read transaction.
 func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 	maxResults int, startAfter *wire.OutPoint, checkTip func(database.Tx) error,
-	visit func(database.Tx, ExpiringUTXO) error) (bool, error) {
+	visit func(database.Tx, ExpiringUTXO, *int64) error) (bool, error) {
 
 	if idx.disabled {
 		return false, fmt.Errorf("expiry index is disabled")
@@ -1162,6 +1178,11 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 			if err := checkTip(dbTx); err != nil {
 				return err
 			}
+		}
+		if sharedutxo.Active(dbTx) {
+			var err error
+			hasMore, err = scanShared(dbTx, fromKey, toKey, maxResults, startAfter, false, visit)
+			return err
 		}
 		expiryBucket := dbTx.Metadata().Bucket(bktExpiry2Outpoints)
 		if expiryBucket == nil {
@@ -1204,7 +1225,7 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 			}
 
 			row := ExpiringUTXO{OutPoint: *outpoint, ExpiryKey: expiryKey}
-			if err := visit(dbTx, row); err != nil {
+			if err := visit(dbTx, row, nil); err != nil {
 				return err
 			}
 			scanned++
@@ -1333,6 +1354,11 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 
 	var audited ExpiryIndexStats
 	err := idx.db.View(func(dbTx database.Tx) error {
+		if sharedutxo.Active(dbTx) {
+			var err error
+			audited, err = idx.auditShared(dbTx)
+			return err
+		}
 		tipHeight, err := checkedTipHeight(dbTx)
 		if err != nil {
 			return err

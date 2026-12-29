@@ -12,6 +12,7 @@ import (
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -72,6 +73,9 @@ func (idx *ExpiryIndex) scanExpiringAmounts(fromKey, toKey uint64, maxResults in
 		if err := checkTip(tx); err != nil {
 			return err
 		}
+		if sharedutxo.Active(tx) {
+			return nil
+		}
 		// Check the complete set of buckets even when the first seek
 		// has no result. Reads and the cursor share one transaction.
 		var err error
@@ -79,7 +83,7 @@ func (idx *ExpiryIndex) scanExpiringAmounts(fromKey, toKey uint64, maxResults in
 		return err
 	}
 	more, err := idx.scanExpiringUTXOs(fromKey, toKey, maxResults, startAfter,
-		prepare, func(_ database.Tx, row ExpiringUTXO) error {
+		prepare, func(_ database.Tx, row ExpiringUTXO, sharedAmount *int64) error {
 			if interrupted != nil && interrupted() {
 				return context.Canceled
 			}
@@ -87,6 +91,10 @@ func (idx *ExpiryIndex) scanExpiringAmounts(fromKey, toKey uint64, maxResults in
 				// Allocate lazily for empty ranges, and bound the initial
 				// allocation even when a caller requests an enormous page.
 				rows = make([]ExpiringAmount, 0, min(maxResults, 1024))
+			}
+			if sharedAmount != nil {
+				rows = append(rows, ExpiringAmount{ExpiringUTXO: row, Amount: *sharedAmount})
+				return nil
 			}
 			encoded := encodeOutPoint(&row.OutPoint)
 			if !bytes.Equal(mappings.outputs.Get(encoded), encodeExpiryKey(row.ExpiryKey)) {

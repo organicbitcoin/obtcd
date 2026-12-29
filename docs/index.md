@@ -21,6 +21,7 @@ test or local build does not authorize public mainnet operation or custody.
 | Try an end-to-end transfer and renewal | [Public testnet exercise](limited-public-testnet-user-test.md) | Arrange test coins with the inviting operator first. Verify one confirmation and find the replacement output. |
 | Deploy and maintain a test node | [Node operations](../NODE_OPERATOR_RUNBOOK.md) and [testnet peers](testnet-join.md) | Sync without test coins. Check service isolation, recovery and rollback. |
 | Evaluate a pinned test snapshot | [Experimental bootstrap](../cmd/obtc-snapshot/README.md) | Verify a trusted checkpoint and recover a disposable test node. |
+| Evaluate shared UTXO storage | [Shared test database](../internal/sharedutxo/README.md) | Compare a fresh test node with the native store, including mining, rollback and disk use. |
 | Maintain a test wallet | [Wallet operations](../WALLET_OPERATOR_RUNBOOK.md) | Inspect expiry, preview a batch, restore a backup and reconcile transactions. |
 | Review mining software | [Miner operations](../MINER_OPERATOR_REAP_NOTES.md) and [template review](mining-review-checklist.md) | Verify the parent, coinbase, commitments, prefix and fees. |
 | Triage an incident | [Symptom guide](../TROUBLESHOOTING.md) and [reporting policy](../SECURITY.md) | Pause dependent work, preserve evidence and redact secrets. |

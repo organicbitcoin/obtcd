@@ -14,6 +14,8 @@ import (
 // formats or transport are linked into the standard node.
 type SnapshotOptions struct{}
 
+func (*config) snapshotSelected() bool { return false }
+
 func (c *config) checkSnapshot(_ *params) error { return nil }
 
 func (c *config) openNodeDB(_ <-chan struct{}) (database.DB, error) { return loadBlockDB() }

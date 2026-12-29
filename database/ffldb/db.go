@@ -1095,6 +1095,7 @@ type transaction struct {
 	managed        bool             // Is the transaction managed?
 	closed         bool             // Is the transaction closed?
 	writable       bool             // Is the transaction writable?
+	flushOnCommit  bool             // Request the same durable boundary as a prune.
 	db             *db              // DB instance the tx was created from.
 	snapshot       *dbCacheSnapshot // Underlying snapshot for txns.
 	metaBucket     *bucket          // The root metadata bucket.

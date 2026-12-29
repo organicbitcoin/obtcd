@@ -630,7 +630,7 @@ func (c *dbCache) commitTx(tx *transaction) error {
 	// database if a flush is needed.
 	// A prune must commit the removed locations to LevelDB before any
 	// flat file can disappear, even on a newly opened, nearly empty cache.
-	if tx.pruneEnd != 0 || c.needsFlush(tx) {
+	if tx.flushOnCommit || tx.pruneEnd != 0 || c.needsFlush(tx) {
 		if err := c.flush(); err != nil {
 			return err
 		}

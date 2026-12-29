@@ -3045,6 +3045,7 @@ func newServer(listenAddrs, agentBlacklist, agentWhitelist []string,
 	var indexManager blockchain.IndexManager
 	if len(indexes) > 0 {
 		indexManager = cfg.snapshotManager(&s, indexers.NewManager(db, indexes))
+		indexManager = cfg.sharedManager(&s, indexManager)
 	}
 
 	// Merge given checkpoints with the default ones unless they are disabled.

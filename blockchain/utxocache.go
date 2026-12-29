@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -498,6 +499,9 @@ func (s *utxoCache) writeCacheInterruptible(dbTx database.Tx, bestState *BestSta
 			return fmt.Errorf("UTXO recovery point changed since last flush at %s", s.lastFlushHash)
 		}
 	}
+	if sharedutxo.Active(dbTx) && s.lastFlushHash != bestState.Hash {
+		return AssertError("shared cache cannot advance the checkpoint")
+	}
 	utxoBucket, err := dbUtxoBucket(dbTx)
 	if err != nil {
 		return err
@@ -511,6 +515,8 @@ func (s *utxoCache) writeCacheInterruptible(dbTx database.Tx, bestState *BestSta
 			// A cached miss has no corresponding row to delete.
 			case entry == nil || !entry.isModified():
 				continue
+			case sharedutxo.Active(dbTx):
+				return AssertError("dirty native cache in shared mode")
 			case entry.IsSpent():
 				err := dbDeleteUtxoEntry(utxoBucket, outpoint)
 				if err != nil {
@@ -626,6 +632,9 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 		return err
 	}
 	if tip.height == 0 {
+		if sharedutxo.Active(tx) {
+			return checkSharedGenesis(tx)
+		}
 		// The genesis coinbase is never entered in the UTXO set.
 		if bucket.Cursor().First() {
 			return corruptBlockIndex("nonempty UTXO table at genesis checkpoint %s", tip.hash)
@@ -742,7 +751,15 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return err
 		}
 		if statusHash != nil && *statusHash == tip.hash {
+			if sharedutxo.Active(dbTx) {
+				if err := checkSharedRecovery(dbTx, tip, interrupt); err != nil {
+					return err
+				}
+			}
 			return checkUtxoTip(dbTx, tip, interrupt)
+		}
+		if sharedutxo.Active(dbTx) {
+			return fmt.Errorf("shared UTXO checkpoint is missing or stale")
 		}
 		return nil
 	}); err != nil {

@@ -205,6 +205,7 @@ job_recovery() {
             --require TestNodeRefundHistoryRestart/rounds-70 --compact || result=1
     run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || result=1
     run_cmd "Checking test snapshot bootstrap and recovery" make check-test-snapshot || result=1
+    run_cmd "Checking shared UTXO and expiry storage" make check-shared-utxo || result=1
     return "${result}"
 }
 

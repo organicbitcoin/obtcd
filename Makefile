@@ -137,6 +137,14 @@ check-test-snapshot:
 		*) echo "Test snapshots require Linux or macOS" ;; \
 	esac
 
+#? check-shared-utxo: Compare shared test storage to the native chain and verify rollback
+check-shared-utxo:
+	@case "$$(go env GOOS)" in \
+		darwin|linux) go test -mod=readonly -tags obtcshared -count=1 -timeout 10m \
+			-run '^(TestShared|FuzzShared)' . ./internal/sharedutxo ./blockchain/expiryindex ./database/ffldb ;; \
+		*) echo "Shared test storage requires Linux or macOS" ;; \
+	esac
+
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
 	@status=0; \
@@ -256,6 +264,7 @@ tidy-module:
 	check-chain-recovery \
 	check-expiry-benchmarks \
 	check-test-snapshot \
+	check-shared-utxo \
 	check-operator-tests \
 	check-doc-links \
 	check-obtc-parameters \

@@ -14,6 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -613,6 +614,9 @@ func upgradeUtxoSetToV2(db database.DB, interrupt <-chan struct{}) error {
 
 // dbUtxoVersion is also used before startup repairs any block metadata.
 func dbUtxoVersion(tx database.Tx) (uint32, error) {
+	if err := sharedutxo.CheckAccess(tx); err != nil {
+		return 0, err
+	}
 	version, err := dbFetchVersion(tx, utxoSetVersionKeyName)
 	if err != nil {
 		return 0, err

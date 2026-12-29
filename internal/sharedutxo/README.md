@@ -1,0 +1,137 @@
+# Shared UTXO and expiry storage on OBTC test networks
+
+This is an experimental **live database** for a fresh, disposable node.
+Linux and macOS builds with the `obtcshared` tag can use the stock
+`obtctestnet` or `obtcregtest` network. Mainnet activation, conversion of
+existing stores, snapshot import, automatic generation, historical indexes
+and index maintenance are disabled for this mode. Keep the original node,
+wallets, keys and backups separate.
+
+## Run isolated checks
+
+From the repository root, use the toolchain in the
+[build guide](../../docs/engineering.md).
+
+```sh
+set -eu
+umask 077
+lab=$(mktemp -d)
+go build -mod=readonly -tags obtcshared -o "$lab/btcd" .
+make check-shared-utxo
+```
+
+The check mines on private regtest and compares complete output records,
+expiry roots, statistics, amount pagination and the REAP ordering with
+the native store. Other tests cover shard splits and merges, routing
+collisions, same-block spends, failed writes, abrupt exit, journal faults,
+interrupted scans, rollback and restart. The default build omits the flag
+and refuses this database.
+
+For a new public testnet observer, select the [documented testnet
+peers](../../docs/testnet-join.md) and a separate data directory. This
+example starts from genesis, disables inbound connections and RPC, and
+has no mining address.
+
+```sh
+touch "$lab/observer.conf"
+"$lab/btcd" --configfile="$lab/observer.conf" --obtctestnet \
+  --datadir="$lab/data" --logdir="$lab/logs" --sharedutxo \
+  --prune=1536 --nocfilters --expiryindex --nolisten --norpc
+```
+
+Stop with Ctrl-C before copying the directory. Reopen with the same
+network, build and options. To return to the ordinary format use the
+untouched ordinary node or sync a fresh one separately. On any failure
+preserve the failed store for diagnosis. Never remove the format marker,
+copy one bucket into a live database or try to rebuild from pruned bodies.
+The [pinned snapshot experiment](../../cmd/obtc-snapshot/README.md)
+uses a different format and must have its own directory.
+
+## Storage and lookup
+
+* A creation height owns all its live outputs. The active network window
+  determines the expiry height. Reaching expiry alone never deletes a row.
+* One remaining output of a transaction goes in a group with the same
+  vout, script length and coinbase flag. Each row has its complete 32-byte
+  transaction hash, 8-byte amount and the exact script. Transactions with
+  several remaining outputs store a single full hash and coinbase flag,
+  followed by their complete output records. Counts and output numbers
+  are uint32, script lengths are uint16 and flags are one byte.
+* A small height fits in one page. At 128 distinct live transactions it
+  splits into hash ranges. The number of ranges doubles at each subsequent
+  doubling up to 256. The height directory authenticates individual shards.
+  Spending an output rewrites the directory and only changed shards.
+  Crossing a partition boundary can rewrite the whole height.
+* The first 20 hash bits select a routing page. Its ordered pairs of a
+  16-bit tag and a 32-bit height locate candidate shards. Every hit
+  requires the full txid and numeric vout. Multiple outputs can share a
+  route. It survives until the last corresponding row has gone.
+* The REAP reader uses expiry height, amount, raw txid and numeric vout.
+  RPC pagination uses expiry height, display-order txid and numeric vout.
+  They read the same records as input validation and mining. The native
+  UTXO bucket is empty and the four native expiry mappings are absent.
+
+This layout uses fixed-width fields and raw scripts. It adds no archive,
+script template, prefix compression or variable-size integer codec.
+Existing wire, journal and database engine encodings remain in use.
+
+## Safety and limits
+
+Changes to the active chain, undo journal, shared pages, expiry accumulator,
+statistics and UTXO checkpoint share one database transaction. Successful
+block transitions request ffldb's block-file sync and direct metadata
+commit before publishing the new tip. This adds I/O during initial sync.
+A speculative reorganization uses a separate, rolled-back writer.
+
+The consensus expiry commitment is unchanged. An additional local
+accumulator covers the complete pages and routes. A rollback must match a
+retained guard for its parent, including amounts, flags and scripts.
+Pruning removes the corresponding guards and journals. A deeper reorg
+needs a trusted recovery copy or a new sync.
+
+On startup the node checks the selected network and checkpoint. It reads
+the contiguous active blocks back to the pruning boundary, checks guard
+presence and decodes each spend journal. It then scans all coins and
+routes, resolves tag collisions and rebuilds both digests for comparison.
+Before the first detach, the reorg simulation must restore the exact
+parent digest for every requested block. These checks detect inconsistent local records. They cannot
+authenticate an arbitrary replacement of the entire database and all its
+checksums, guarantee hardware durability or recover missing data.
+
+This experiment limits an encoded height to 16 MiB and 131,072 outputs,
+a routing page to 1,048,576 pairs and the live set to 200 million outputs.
+A limit violation is a local error. The startup audit uses roughly eight
+bytes per route plus the prefix map, page buffers and Go runtime. The
+limits are independent of consensus. Expert review and full-history
+testing are still required before considering other networks.
+
+## Reproduce an offline sizing run
+
+`TestSharedMeasure` defaults to a tiny fixture. A larger run requires an
+absolute path to an uncompressed input, its separately verified SHA-256
+and a fresh, nonexistent directory. The input must be sorted by raw txid
+then numeric vout. Each record contains the full txid, little-endian uint32
+vout and height, one coinbase byte, little-endian uint64 amount, little-endian
+uint16 script length, then the script bytes. The external sort is bounded
+to heights below 1,048,576 and partitions up to 512 MiB. Allow at least
+40 GiB of extra working space for a 13 GB input and a sufficiently high
+open file limit for the sort partitions. It is an offline measurement
+tool and has no import path into the node.
+
+```sh
+OBTC_SHARED_INPUT="$input" OBTC_SHARED_SHA256="$verified_sha256" \
+  OBTC_SHARED_FRESH="$lab/size-run" GOMEMLIMIT=2000MiB \
+  go test -mod=readonly -tags obtcshared -run '^TestSharedMeasure$' \
+  -count=1 -timeout 150m -v ./internal/sharedutxo
+```
+
+The test closes and reopens the table, reconstructs the original byte
+stream, checks all routes and samples point lookups. Historical rows
+excluded by local script policy remain in the measurement and are counted
+separately. Live writes and audits enforce the node's script policy.
+
+A 1,536 MiB prune target covers block files only. Add headers, chain
+mappings, spend journals, metadata, logs, transient tables during updates
+and any backup or rebuild space when sizing a machine. Compare peak
+usage as well as closed stores. A small public testnet alone cannot
+establish a mainnet disk budget.

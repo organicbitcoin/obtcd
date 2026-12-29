@@ -12,6 +12,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 )
 
 // Database bucket names for expiry index
@@ -133,6 +134,9 @@ func dbGetTipHeightIndexed(dbTx database.Tx) (int32, error) {
 // checkedTipHeight distinguishes the empty-index marker (-1) from
 // impossible negative heights in persisted metadata.
 func checkedTipHeight(tx database.Tx) (int32, error) {
+	if sharedutxo.Active(tx) {
+		return sharedTipHeight(tx)
+	}
 	height, err := dbGetTipHeightIndexed(tx)
 	if err == nil && height < -1 {
 		return 0, database.Error{

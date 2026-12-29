@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -30,6 +31,9 @@ func checkPublishedState(tx database.Tx) error {
 // bucket checks their emptiness at startup and between rebuild batches.
 // AuditStats performs the full consistency scan.
 func checkMappingPresence(tx database.Tx, stats persistedIndexStats, found bool) error {
+	if sharedutxo.Active(tx) {
+		return checkSharedPresence(tx, stats, found)
+	}
 	nonempty := stats.totalUTXOs != 0
 	for _, name := range expiryDataBuckets {
 		bucket := tx.Metadata().Bucket(name)
@@ -99,6 +103,9 @@ func (m *indexMappings) checkCandidate(key []byte, height uint64, op *wire.OutPo
 // that is simply not in the index. Only conflicting local records establish
 // index damage. Unknown inputs still undergo the normal prefix checks.
 func checkDisputedMapping(tx database.Tx, op *wire.OutPoint) error {
+	if sharedutxo.Active(tx) {
+		return checkSharedDispute(tx, op)
+	}
 	m, err := readIndexMappings(tx)
 	if err != nil {
 		return err
