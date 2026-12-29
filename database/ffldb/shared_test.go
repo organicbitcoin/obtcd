@@ -6,12 +6,35 @@
 package ffldb
 
 import (
+	"path/filepath"
 	"syscall"
 	"testing"
 
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 )
+
+func TestSharedLayout(t *testing.T) {
+	ordinary := opt.Options{Compression: opt.NoCompression, Strict: opt.DefaultStrict, ErrorIfMissing: true}
+	shared := ordinary
+	sharedLayout(&shared)
+	require.EqualValues(t, 10000<<20, ordinary.GetCompactionTotalSize(3))
+	for level, size := range []int64{8 << 20, 64 << 20, 640 << 20, 16 << 30} {
+		require.Equal(t, size, shared.GetCompactionTotalSize(level))
+	}
+	shared.CompactionTotalSize = 0
+	shared.CompactionTotalSizeMultiplierPerLevel = nil
+	require.Equal(t, ordinary, shared)
+
+	path := filepath.Join(t.TempDir(), "no-mainnet")
+	for _, net := range []wire.BitcoinNet{wire.ObtcMainNet, wire.MainNet} {
+		_, err := OpenShared(path, net, true)
+		require.Error(t, err)
+		require.NoDirExists(t, path)
+	}
+}
 
 // Fail the actual table creation requested by a shared commit. A failed
 // flush cannot make any of this writer's keys visible. A fresh writer

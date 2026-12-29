@@ -18,7 +18,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/database"
-	_ "github.com/btcsuite/btcd/database/ffldb"
+	"github.com/btcsuite/btcd/database/ffldb"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
@@ -395,7 +395,7 @@ func verifyFixture(t *testing.T, db database.DB, dir, want string, n int64) {
 func measure(t *testing.T, root string, input io.Reader, want string) {
 	require.NoError(t, os.Mkdir(root, 0700))
 	dir := filepath.Join(root, "table")
-	db, err := database.Create("ffldb", dir, wire.ObtcRegNet)
+	db, err := ffldb.OpenShared(dir, wire.ObtcRegNet, true)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if db != nil {
@@ -407,7 +407,7 @@ func measure(t *testing.T, root string, input io.Reader, want string) {
 	require.NoError(t, db.Close())
 	db = nil
 	t.Logf("cold bytes=%d", fileBytes(t, dir))
-	db, err = database.Open("ffldb", dir, wire.ObtcRegNet)
+	db, err = ffldb.OpenShared(dir, wire.ObtcRegNet, false)
 	require.NoError(t, err)
 	verifyFixture(t, db, root, want, n)
 	require.NoError(t, db.Close())

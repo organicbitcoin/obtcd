@@ -7,9 +7,12 @@ package blockchain
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"math"
 
+	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
@@ -59,6 +62,33 @@ func walkShared(tx database.Tx, fn func(wire.OutPoint, *UtxoEntry) error) error 
 	})
 }
 
+// SharedUndoDigest binds the complete block including witness data and
+// every field needed to restore its inputs, in transaction input order.
+// This local checksum is independent of the consensus expiry commitment
+// and of the journal's on-disk encoding.
+func SharedUndoDigest(block *btcutil.Block, spent []SpentTxOut) ([32]byte, error) {
+	h := sha256.New()
+	h.Write([]byte("obtc-shared-undo-v1"))
+	h.Write(binary.BigEndian.AppendUint64(nil, uint64(block.MsgBlock().SerializeSize())))
+	if err := block.MsgBlock().Serialize(h); err != nil {
+		return [32]byte{}, err
+	}
+	h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(spent))))
+	var fields [21]byte
+	for _, c := range spent {
+		binary.BigEndian.PutUint64(fields[:8], uint64(c.Amount))
+		binary.BigEndian.PutUint32(fields[8:12], uint32(c.Height))
+		fields[12] = 0
+		if c.IsCoinBase {
+			fields[12] = 1
+		}
+		binary.BigEndian.PutUint64(fields[13:], uint64(len(c.PkScript)))
+		h.Write(fields[:])
+		h.Write(c.PkScript)
+	}
+	return [32]byte(h.Sum(nil)), nil
+}
+
 // Check retained rollback data before publishing a reopened node. The
 // active suffix ends at the first pruned body. A real detach additionally
 // checks each reconstructed parent against its guard in a private view.
@@ -77,11 +107,15 @@ func checkSharedRecovery(tx database.Tx, tip *blockNode, interrupt <-chan struct
 				return err
 			}
 			if !present {
+				guarded, err := sharedutxo.HasGuard(tx, node.hash)
+				if err != nil {
+					return err
+				}
+				if guarded {
+					return errors.New("missing retained shared block at pruning boundary")
+				}
 				return nil
 			}
-		}
-		if err := sharedutxo.CheckGuard(tx, node.hash, nil); err != nil {
-			return err
 		}
 		if err := checkBestMappings(tx, node.hash, node.height); err != nil {
 			return err
@@ -90,7 +124,15 @@ func checkSharedRecovery(tx database.Tx, tip *blockNode, interrupt <-chan struct
 		if err != nil {
 			return err
 		}
-		if _, err := activeSpendJournal(tx, block); err != nil {
+		spent, err := activeSpendJournal(tx, block)
+		if err != nil {
+			return err
+		}
+		undo, err := SharedUndoDigest(block, spent)
+		if err != nil {
+			return err
+		}
+		if err := sharedutxo.CheckGuard(tx, node.hash, undo, nil); err != nil {
 			return err
 		}
 	}

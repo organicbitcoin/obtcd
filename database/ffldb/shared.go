@@ -9,7 +9,27 @@ import (
 	"errors"
 
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/wire"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 )
+
+// OpenShared uses the regular ffldb format and durability settings with
+// table size targets specific to the shared test store. The caller owns
+// the network and format markers.
+func OpenShared(path string, network wire.BitcoinNet, create bool) (database.DB, error) {
+	if network != wire.ObtcTestNet && network != wire.ObtcRegNet {
+		return nil, errors.New("shared ffldb requires OBTC testnet or regtest")
+	}
+	return openDBWithOptions(path, network, create, sharedLayout)
+}
+
+// Keep the small levels short-lived and give live rows and routes room
+// to settle together in level 3. These are thresholds for rewriting
+// sorted tables, neither preallocation nor a bound on disk usage.
+func sharedLayout(o *opt.Options) {
+	o.CompactionTotalSize = 8 << 20
+	o.CompactionTotalSizeMultiplierPerLevel = []float64{1: 8, 2: 80, 3: 2048}
+}
 
 // FlushOnCommit requests the existing block-file sync and direct LevelDB
 // commit for this writer only. A successful shared checkpoint must survive

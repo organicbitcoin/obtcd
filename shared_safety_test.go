@@ -182,7 +182,7 @@ func TestSharedAbort(t *testing.T) {
 
 func TestSharedCorruption(t *testing.T) {
 	// Each subtest owns its own store. Delete or damage only that fixture.
-	for _, what := range []string{"page", "route", "guard", "old guard", "old journal", "accumulator", "counter", "checkpoint", "mixed", "secondary", "old script", "missing best"} {
+	for _, what := range []string{"page", "route", "guard", "old guard", "old guard bit", "old journal", "accumulator", "counter", "checkpoint", "mixed", "secondary", "old script", "missing best"} {
 		t.Run(what, func(t *testing.T) {
 			var dst string
 			var first *btcutil.Block
@@ -212,6 +212,12 @@ func TestSharedCorruption(t *testing.T) {
 					return meta.Bucket([]byte("shared-undo-guards-v1")).Delete(idx.Get([]byte("accumulator-tip-hash")))
 				case "old guard":
 					return meta.Bucket([]byte("shared-undo-guards-v1")).Delete(first.Hash()[:])
+				case "old guard bit":
+					b := meta.Bucket([]byte("shared-undo-guards-v1"))
+					v := bytes.Clone(b.Get(first.Hash()[:]))
+					require.Len(t, v, 64)
+					v[0] ^= 1
+					return b.Put(first.Hash()[:], v)
 				case "old journal":
 					return meta.Bucket([]byte("spendjournal")).Put(first.Hash()[:], []byte{1})
 				case "accumulator":
@@ -257,6 +263,9 @@ func TestSharedCorruption(t *testing.T) {
 			if what == "old guard" {
 				require.ErrorContains(t, err, "missing shared rollback guard")
 			}
+			if what == "old guard bit" {
+				require.ErrorContains(t, err, "block or spend journal checksum mismatch")
+			}
 			if what == "old journal" {
 				require.ErrorContains(t, err, "corrupt spend information")
 			}
@@ -289,7 +298,7 @@ func TestSharedRollbackPreflight(t *testing.T) {
 			}))
 		}
 		setGuard(func(p []byte) []byte {
-			require.Len(t, p, 32)
+			require.Len(t, p, 64)
 			original = bytes.Clone(p)
 			p[0] ^= 1
 			return p
@@ -307,4 +316,63 @@ func TestSharedRollbackPreflight(t *testing.T) {
 		require.Equal(t, expected, sharedRead(t, s))
 	})
 	withRestartNode(t, args, func(s *server) { require.Equal(t, expected, sharedRead(t, s)) })
+}
+
+// Preserve a journal's valid serialization and alter just the coinbase
+// flag of the first expired output. An ordinary decode must still work.
+// The shared guard must reject that record before publishing a reopened
+// node, even when the changed journal precedes the tip.
+func TestSharedRetainedUndo(t *testing.T) {
+	args := sharedArgs(t, true)
+	var block *btcutil.Block
+	var dst string
+	var expected sharedResult
+	withRestartNode(t, args, func(s *server) {
+		block = mineSharedTestBlocks(t, s, 145)
+		generateRestartBlocks(t, s, 2)
+		expected = sharedRead(t, s)
+		dst = blockDbPath(cfg.DbType)
+	})
+	open := func() database.DB {
+		t.Helper()
+		db, err := sharedutxo.Open(dst, &chaincfg.ObtcRegTestParams)
+		require.NoError(t, err)
+		return db
+	}
+	db := open()
+	var saved []byte
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		bucket := tx.Metadata().Bucket([]byte("spendjournal"))
+		key := block.Hash()[:]
+		saved = bytes.Clone(bucket.Get(key))
+		before, err := blockchain.FetchSpendJournalInTx(tx, block)
+		require.NoError(t, err)
+		require.Len(t, before, 1)
+		require.True(t, before[0].IsCoinBase)
+		require.EqualValues(t, 1, before[0].Height)
+		bad := bytes.Clone(saved)
+		require.Equal(t, byte(3), bad[0])
+		bad[0] = 2
+		require.NoError(t, bucket.Put(key, bad))
+		after, err := blockchain.FetchSpendJournalInTx(tx, block)
+		require.NoError(t, err)
+		before[0].IsCoinBase = false
+		require.Equal(t, before, after)
+		return nil
+	}))
+	require.NoError(t, db.Close())
+	db = open()
+	_, err := newSharedChain(db, new(sharedFailure))
+	require.ErrorContains(t, err, "block or spend journal checksum mismatch")
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		return tx.Metadata().Bucket([]byte("spendjournal")).Put(block.Hash()[:], saved)
+	}))
+	require.NoError(t, db.Close())
+	withRestartNode(t, args, func(s *server) {
+		require.Equal(t, expected, sharedRead(t, s))
+		require.NoError(t, s.chain.InvalidateBlock(block.Hash()))
+		require.EqualValues(t, 144, s.chain.BestSnapshot().Height)
+		require.NoError(t, s.chain.ReconsiderBlock(block.Hash()))
+		require.Equal(t, expected, sharedRead(t, s))
+	})
 }

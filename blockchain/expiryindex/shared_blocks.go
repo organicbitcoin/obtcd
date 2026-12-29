@@ -40,15 +40,14 @@ func (idx *ExpiryIndex) applyShared(dbTx database.Tx, block *btcutil.Block, spen
 	if s.hash != from || s.height != start {
 		return fmt.Errorf("shared transition does not extend %d/%s", s.height, s.hash)
 	}
+	var parent [32]byte
 	if !undo {
 		if idx.isCommitmentActive(h) {
 			if err := idx.validateExpiryCommitment(block, s.root.Digest()); err != nil {
 				return err
 			}
 		}
-		if err := sharedutxo.SaveGuard(dbTx, hash, s.checksum(dbTx, true)); err != nil {
-			return err
-		}
+		parent = s.checksum(dbTx, true)
 	}
 
 	n := 0
@@ -71,6 +70,13 @@ func (idx *ExpiryIndex) applyShared(dbTx database.Tx, block *btcutil.Block, spen
 		c, err := batch.Spend(op, want)
 		if err != nil {
 			return err
+		}
+		// Record exactly what the provisional attach consumed. The view
+		// may detach this block again before the transaction is discarded.
+		if noJournal {
+			spent = append(spent, blockchain.SpentTxOut{
+				Amount: c.Amount, Height: c.Height, PkScript: c.Script, IsCoinBase: c.Coinbase,
+			})
 		}
 		s.root.Remove(computeEntryData(&op, idx.expiryParams.CalculateExpiryKey(c.Height)))
 		return nil
@@ -143,6 +149,15 @@ func (idx *ExpiryIndex) applyShared(dbTx database.Tx, block *btcutil.Block, spen
 			}
 		}
 	}
+	digest, err := blockchain.SharedUndoDigest(block, spent)
+	if err != nil {
+		return err
+	}
+	if !undo {
+		if err := sharedutxo.SaveGuard(dbTx, hash, parent, digest); err != nil {
+			return err
+		}
+	}
 	d, err := batch.Apply(s.pages)
 	if err != nil {
 		return err
@@ -160,8 +175,8 @@ func (idx *ExpiryIndex) applyShared(dbTx database.Tx, block *btcutil.Block, spen
 		}
 	}
 	if undo {
-		parent := s.checksum(dbTx, true)
-		if err := sharedutxo.CheckGuard(dbTx, hash, &parent); err != nil {
+		parent = s.checksum(dbTx, true)
+		if err := sharedutxo.CheckGuard(dbTx, hash, digest, &parent); err != nil {
 			return err
 		}
 		if idx.isCommitmentActive(h) && idx.validateExpiryCommitment(block, s.root.Digest()) != nil {

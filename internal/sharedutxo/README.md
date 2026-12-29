@@ -21,22 +21,30 @@ make check-shared-utxo
 ```
 
 The check mines on private regtest and compares complete output records,
-expiry roots, statistics, amount pagination and the REAP ordering with
-the native store. Other tests cover shard splits and merges, routing
-collisions, same-block spends, failed writes, abrupt exit, journal faults,
-interrupted scans, rollback and restart. The default build omits the flag
-and refuses this database.
+expiry roots, statistics, amount pagination and REAP ordering with the
+native store. It sends ordinary payments through the local mempool, spends
+a same-block output, splits and merges a height, and tests both branches of
+a reorganization with independently mined blocks. Other tests cover
+shard splits and merges, routing collisions, same-block spends, failed
+writes, abrupt exit, journal faults, interrupted scans, rollback and
+restart. The default build omits the flag and refuses this database.
 
-For a new public testnet observer, select the [documented testnet
-peers](../../docs/testnet-join.md) and a separate data directory. This
-example starts from genesis, disables inbound connections and RPC, and
-has no mining address.
+For a new public testnet observer, use the [documented testnet
+peers](../../docs/testnet-join.md) and a separate data directory. Outbound
+connections require the peer to offer full block service. A pruned peer
+does not advertise it. In a private pair, let the pruned observer dial an
+ordinary full node that still has the complete history. This example starts
+from genesis, disables inbound connections and RPC, and has no mining
+address.
 
 ```sh
 touch "$lab/observer.conf"
 "$lab/btcd" --configfile="$lab/observer.conf" --obtctestnet \
   --datadir="$lab/data" --logdir="$lab/logs" --sharedutxo \
-  --prune=1536 --nocfilters --expiryindex --nolisten --norpc
+  --prune=1536 --nocfilters --expiryindex --nolisten --norpc \
+  --connect=seed1.testnet.organicbitcoin.org:19527 \
+  --connect=seed2.testnet.organicbitcoin.org:19527 \
+  --connect=seed3.testnet.organicbitcoin.org:19527
 ```
 
 Stop with Ctrl-C before copying the directory. Reopen with the same
@@ -75,6 +83,12 @@ This layout uses fixed-width fields and raw scripts. It adds no archive,
 script template, prefix compression or variable-size integer codec.
 Existing wire, journal and database engine encodings remain in use.
 
+Only the shared test store sets LevelDB's targets for levels 1, 2 and
+3 to 64 MiB, 640 MiB and 16 GiB. This makes older versions of changed
+pages less likely to accumulate at the measured size. The tradeoff can
+be more frequent rewrites. The thresholds do not reserve space or cap
+usage. LevelDB block compression stays off.
+
 ## Safety and limits
 
 Changes to the active chain, undo journal, shared pages, expiry accumulator,
@@ -84,19 +98,22 @@ commit before publishing the new tip. This adds I/O during initial sync.
 A speculative reorganization uses a separate, rolled-back writer.
 
 The consensus expiry commitment is unchanged. An additional local
-accumulator covers the complete pages and routes. A rollback must match a
-retained guard for its parent, including amounts, flags and scripts.
-Pruning removes the corresponding guards and journals. A deeper reorg
+accumulator covers the complete pages and routes. Each retained block has
+a 64-byte guard that binds the parent state to the full block and every
+spend journal field. A rollback must reconstruct the same parent state,
+including amounts, flags and scripts. Pruning removes the corresponding
+guards and journals. A deeper reorg
 needs a trusted recovery copy or a new sync.
 
 On startup the node checks the selected network and checkpoint. It reads
-the contiguous active blocks back to the pruning boundary, checks guard
-presence and decodes each spend journal. It then scans all coins and
+the contiguous active blocks back to the pruning boundary, decodes each
+spend journal and verifies its guard. It then scans all coins and
 routes, resolves tag collisions and rebuilds both digests for comparison.
 Before the first detach, the reorg simulation must restore the exact
-parent digest for every requested block. These checks detect inconsistent local records. They cannot
-authenticate an arbitrary replacement of the entire database and all its
-checksums, guarantee hardware durability or recover missing data.
+parent digest for every requested block. These checks detect inconsistent
+local records. They cannot authenticate an arbitrary replacement of the
+entire database and all its checksums, guarantee hardware durability or
+recover missing data.
 
 This experiment limits an encoded height to 16 MiB and 131,072 outputs,
 a routing page to 1,048,576 pairs and the live set to 200 million outputs.

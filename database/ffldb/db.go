@@ -2376,6 +2376,14 @@ func initDB(ldb *leveldb.DB) error {
 // openDB opens the database at the provided path.  database.ErrDbDoesNotExist
 // is returned if the database doesn't exist and the create flag is not set.
 func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, error) {
+	return openDBWithOptions(dbPath, network, create, nil)
+}
+
+// openDBWithOptions lets the opt-in shared store change the placement of
+// sorted tables without changing the registered driver's default layout.
+func openDBWithOptions(dbPath string, network wire.BitcoinNet, create bool,
+	configure func(*opt.Options)) (database.DB, error) {
+
 	metadataDbPath := filepath.Join(dbPath, metadataDbName)
 	dbExists := fileExists(metadataDbPath)
 	if !dbExists || create {
@@ -2410,6 +2418,9 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 		Strict:         opt.DefaultStrict,
 		Compression:    opt.NoCompression,
 		Filter:         filter.NewBloomFilter(10),
+	}
+	if configure != nil {
+		configure(&opts)
 	}
 	ldb, err := leveldb.OpenFile(metadataDbPath, &opts)
 	if err != nil {

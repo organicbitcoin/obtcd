@@ -7,6 +7,7 @@ package sharedutxo
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -75,31 +76,61 @@ func (tx *transaction) PruneBlocks(size uint64) ([]chainhash.Hash, error) {
 	return deleted, nil
 }
 
-// SaveGuard binds a retained block to its complete parent state. On
-// rollback recompute the digest from the restored pages and compare it
-// before committing, including for blocks without expiry commitments.
-func SaveGuard(tx database.Tx, hash chainhash.Hash, parent [32]byte) error {
+// A guard stores the parent checksum followed by a seal binding it to
+// this child, the block body and all the logical spend journal fields.
+// The child hash guards against accidentally swapping two valid records.
+const guardSize = 2 * sha256.Size
+
+func guardSeal(hash chainhash.Hash, parent, undo [32]byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("obtc-shared-guard-v1"))
+	h.Write(hash[:])
+	h.Write(parent[:])
+	h.Write(undo[:])
+	return [32]byte(h.Sum(nil))
+}
+
+func SaveGuard(tx database.Tx, hash chainhash.Hash, parent, undo [32]byte) error {
 	guards := tx.Metadata().Bucket(guardName)
 	if guards == nil || guards.Get(hash[:]) != nil {
 		return errors.New("invalid shared rollback guard table or duplicate block")
 	}
-	return guards.Put(hash[:], parent[:])
+	seal := guardSeal(hash, parent, undo)
+	return guards.Put(hash[:], append(parent[:], seal[:]...))
 }
 
-func CheckGuard(tx database.Tx, hash chainhash.Hash, parent *[32]byte) error {
+func HasGuard(tx database.Tx, hash chainhash.Hash) (bool, error) {
 	guards := tx.Metadata().Bucket(guardName)
 	if guards == nil {
-		return errors.New("missing shared rollback guard table")
+		return false, errors.New("missing shared rollback guards")
 	}
-	got := guards.Get(hash[:])
-	if len(got) != 32 {
+	raw := guards.Get(hash[:])
+	if raw != nil && len(raw) != guardSize {
+		return false, errors.New("invalid shared rollback guard length")
+	}
+	return raw != nil, nil
+}
+
+// CheckGuard verifies retained rollback data on open. A detach must also
+// reconstruct the complete parent state before it can consume the guard.
+func CheckGuard(tx database.Tx, hash chainhash.Hash, undo [32]byte, parent *[32]byte) error {
+	guards := tx.Metadata().Bucket(guardName)
+	if guards == nil {
+		return errors.New("missing shared rollback guards")
+	}
+	raw := guards.Get(hash[:])
+	if len(raw) != guardSize {
 		return errors.New("missing shared rollback guard")
+	}
+	got := [32]byte(raw)
+	if parent != nil && got != *parent {
+		return errors.New("shared rollback does not restore the parent state")
+	}
+	if guardSeal(hash, got, undo) != [32]byte(raw[32:]) {
+		return errors.New("shared block or spend journal checksum mismatch")
 	}
 	if parent == nil {
 		return nil
-	}
-	if !bytes.Equal(got, parent[:]) {
-		return errors.New("shared rollback does not restore the parent state")
 	}
 	return guards.Delete(hash[:])
 }
@@ -115,6 +146,8 @@ func Open(path string, p *chaincfg.Params) (database.DB, error) {
 	}
 	m := append([]byte(markerName), key(uint32(p.Net))...)
 	m = append(m, p.GenesisHash[:]...)
+	// Refuse early development databases that did not seal journal data.
+	m = append(m, 2)
 	marker := filepath.Join(path, markerName)
 	st, err := os.Lstat(path)
 	fresh := errors.Is(err, os.ErrNotExist)
@@ -148,12 +181,7 @@ func Open(path string, p *chaincfg.Params) (database.DB, error) {
 			return nil, errors.New("shared database marker or network mismatch")
 		}
 	}
-	var db database.DB
-	if fresh {
-		db, err = database.Create("ffldb", path, p.Net)
-	} else {
-		db, err = database.Open("ffldb", path, p.Net)
-	}
+	db, err := ffldb.OpenShared(path, p.Net, fresh)
 	if err != nil {
 		return nil, err
 	}

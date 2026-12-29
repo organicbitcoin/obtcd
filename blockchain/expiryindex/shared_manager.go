@@ -221,8 +221,12 @@ func (idx *ExpiryIndex) auditShared(tx database.Tx) (ExpiryIndexStats, error) {
 		return zero, err
 	}
 	if s.height > 0 {
-		if err := sharedutxo.CheckGuard(tx, s.hash, nil); err != nil {
+		ok, err := sharedutxo.HasGuard(tx, s.hash)
+		if err != nil {
 			return zero, err
+		}
+		if !ok {
+			return zero, errors.New("missing shared rollback guard")
 		}
 	}
 	root, pages := NewMuHash(), NewMuHash()
