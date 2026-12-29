@@ -17,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestCheckpoint verifies that a fresh base alone can serve a new overlay and
+// reverse a transition.
 func TestCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -86,6 +88,8 @@ func TestCheckpoint(t *testing.T) {
 	}
 }
 
+// TestSourcePanicCleanup checks that a failing input provider leaves no files
+// behind.
 func TestSourcePanicCleanup(t *testing.T) {
 	dir := t.TempDir()
 	rows := fixture()

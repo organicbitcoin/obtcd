@@ -41,10 +41,13 @@ const (
 	byExpiry
 )
 
+// pointKey selects a routing page without discarding any outpoint identity
+// bits.
 func pointKey(op wire.OutPoint) uint64 {
 	return uint64(binary.BigEndian.Uint32(op.Hash[:4]) >> (32 - prefixBits))
 }
 
+// key returns the appropriate directory key for the table.
 func (t table) key(r Row) uint64 {
 	if t == byPoint {
 		return pointKey(r.OutPoint)
@@ -52,6 +55,7 @@ func (t table) key(r Row) uint64 {
 	return r.ExpiryKey
 }
 
+// comparePoint orders raw txid bytes first, then the numeric output index.
 func comparePoint(a, b Row) int {
 	if c := bytes.Compare(a.OutPoint.Hash[:], b.OutPoint.Hash[:]); c != 0 {
 		return c
@@ -59,8 +63,8 @@ func comparePoint(a, b Row) int {
 	return cmp.Compare(a.OutPoint.Index, b.OutPoint.Index)
 }
 
-// The first 44 bytes use the existing expiry commitment encoding. Include
-// the amount separately in scratch files and in the full row audit.
+// canonical uses the existing commitment encoding for the first 44 bytes. The
+// last eight bytes bind the amount in scratch files and row digests.
 func canonical(r Row) [rowSize]byte {
 	var b [rowSize]byte
 	copy(b[:], r.OutPoint.Hash[:])
@@ -70,6 +74,7 @@ func canonical(r Row) [rowSize]byte {
 	return b
 }
 
+// unpackRow reads one complete fixed-width record from a size-checked buffer.
 func unpackRow(b []byte) Row {
 	var r Row
 	copy(r.OutPoint.Hash[:], b[:32])
@@ -79,7 +84,8 @@ func unpackRow(b []byte) Row {
 	return r
 }
 
-// Reject a codec change that alters even one field, including the amount.
+// checkedPage rejects any codec change that alters even one field, including
+// the amount.
 func checkedPage(t table, k uint64, rows []Row, window uint64, height int32) (page, []byte, error) {
 	if len(rows) == 0 || len(rows) > maxPageRows {
 		return page{}, nil, errors.New("invalid compact page count")
@@ -96,15 +102,16 @@ func checkedPage(t table, k uint64, rows []Row, window uint64, height int32) (pa
 	return page{key: k, count: count, size: uint32(len(raw)), sum: sha256.Sum256(raw)}, raw, nil
 }
 
+// validRow checks the amount and expiry range relative to the selected
+// network and height.
 func validRow(r Row, window, highest uint64) bool {
 	return r.Amount >= 0 && r.Amount <= btcutil.MaxSatoshi &&
 		r.ExpiryKey > window && r.ExpiryKey <= highest
 }
 
-// Store the exact shared byte count with the preceding txid in the low six
-// bits of the vout tag. The first hash of each page is independent. Packed
-// rows are in raw outpoint order even on expiry pages. The two query orders
-// are derived from a single height at a time.
+// encodePage stores the exact shared byte count with the preceding txid in
+// the low six bits of the vout tag. The first hash of each page is
+// independent. Both page types use raw outpoint order.
 func encodePage(t table, rows []Row) []byte {
 	buf := make([]byte, 0, len(rows)*40)
 	for i, r := range rows {
@@ -125,6 +132,7 @@ func encodePage(t table, rows []Row) []byte {
 	return buf
 }
 
+// popVarint consumes one minimally encoded, unsigned integer.
 func popVarint(p *[]byte) (uint64, error) {
 	n, k := binary.Uvarint(*p)
 	if k <= 0 || (k > 1 && (*p)[k-1] == 0) {
@@ -134,6 +142,8 @@ func popVarint(p *[]byte) (uint64, error) {
 	return n, nil
 }
 
+// decodePage checks bounds, canonical encoding, page membership and strict
+// ordering before returning rows.
 func decodePage(t table, key uint64, count uint32, buf []byte, window, highest uint64) ([]Row, error) {
 	if count == 0 || count > maxPageRows || len(buf) < int(count)*2+32 || len(buf) > int(count)*maxEncodedRow {
 		return nil, errors.New("invalid compact page size")

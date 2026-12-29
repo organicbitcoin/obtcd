@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestBuildRejectsBadInput exercises invalid sources and interrupted or
+// damaged scratch data.
 func TestBuildRejectsBadInput(t *testing.T) {
 	for _, test := range []string{
 		"nil network", "other network", "no hash", "negative tip", "missing source",
@@ -116,6 +118,8 @@ func TestBuildRejectsBadInput(t *testing.T) {
 	}
 }
 
+// TestAmountIntegrityIndependentOfCommitment changes a single amount while
+// keeping the legacy root unchanged.
 func TestAmountIntegrityIndependentOfCommitment(t *testing.T) {
 	ctx := context.Background()
 	rows := fixture()
@@ -139,6 +143,8 @@ func TestAmountIntegrityIndependentOfCommitment(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestPublishDoesNotReplace simulates an existing path and a concurrent
+// creator.
 func TestPublishDoesNotReplace(t *testing.T) {
 	ctx := context.Background()
 	rows := fixture()
@@ -165,6 +171,8 @@ func TestPublishDoesNotReplace(t *testing.T) {
 	}
 }
 
+// TestDamageAndTruncation verifies rejection of damaged pages and
+// directories.
 func TestDamageAndTruncation(t *testing.T) {
 	ctx := context.Background()
 	rows := fixture()
@@ -224,8 +232,10 @@ func TestDamageAndTruncation(t *testing.T) {
 
 type failedWrite struct{}
 
+// Write injects a short write without touching storage.
 func (failedWrite) Write([]byte) (int, error) { return 0, io.ErrShortWrite }
 
+// TestShortWrite exercises both immediate and buffered failures.
 func TestShortWrite(t *testing.T) {
 	cfg := configFor(len(fixture()))
 	for _, size := range []int{1, 1 << 20} {
@@ -237,6 +247,8 @@ func TestShortWrite(t *testing.T) {
 	}
 }
 
+// TestReaderBoundaries checks missing keys, tip pins, cancellation and
+// concurrent walks.
 func TestReaderBoundaries(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "index")

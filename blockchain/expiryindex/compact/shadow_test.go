@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testDestination creates a new, empty ffldb owned by the test.
 func testDestination(t *testing.T) (database.DB, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "db")
@@ -26,6 +27,8 @@ func testDestination(t *testing.T) (database.DB, string) {
 	return db, path
 }
 
+// compareShadow checks the live row count, root, queries and membership
+// against a fresh v6 view.
 func compareShadow(t *testing.T, s *Shadow, utxos []expiryindex.ShadowUTXO) {
 	t.Helper()
 	ctx := context.Background()
@@ -56,11 +59,15 @@ func compareShadow(t *testing.T, s *Shadow, utxos []expiryindex.ShadowUTXO) {
 	require.Equal(t, expected, prefix)
 }
 
+// TestShadowAlternateBranch exercises two different children of the same
+// parent.
 func TestShadowAlternateBranch(t *testing.T) {
 	t.Run("complete", func(t *testing.T) { exerciseBranch(t, false) })
 	t.Run("overlay", func(t *testing.T) { exerciseBranch(t, true) })
 }
 
+// exerciseBranch checks stale handles, same-block spends and undo across a
+// database reopen.
 func exerciseBranch(t *testing.T, overlay bool) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -149,6 +156,7 @@ type rollbackDB struct {
 	err       error
 }
 
+// Update injects an abort after a successful transaction callback.
 func (d *rollbackDB) Update(fn func(database.Tx) error) error {
 	return d.DB.Update(func(tx database.Tx) error {
 		if err := fn(tx); err != nil {
@@ -162,6 +170,8 @@ func (d *rollbackDB) Update(fn func(database.Tx) error) error {
 	})
 }
 
+// TestShadowRollback rejects incomplete imports, incorrect spends and aborted
+// updates.
 func TestShadowRollback(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -206,6 +216,8 @@ func TestShadowRollback(t *testing.T) {
 	compareShadow(t, reopened, fixture())
 }
 
+// TestShadowRefusesNodeAndDamage covers existing node state and damaged
+// standalone pages.
 func TestShadowRefusesNodeAndDamage(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -256,6 +268,8 @@ func TestShadowRefusesNodeAndDamage(t *testing.T) {
 	}
 }
 
+// TestRecoverShadow rejects an incorrect amount during replay and allows a
+// safe retry.
 func TestRecoverShadow(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)

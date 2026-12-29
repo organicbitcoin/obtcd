@@ -14,8 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Reusing an outpoint is possible only after removing that exact prior
-// output. Determining whether the block may do so belongs to validation.
+// TestOutpointReplacement requires an exact removal before reusing an
+// outpoint. Block validity belongs to the caller.
 func TestOutpointReplacement(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -57,7 +57,8 @@ func TestOutpointReplacement(t *testing.T) {
 	}
 }
 
-// A query racing a commit can observe either complete state, never a mix.
+// TestConcurrentQueries checks that a query racing a commit can observe
+// either complete state, never a mix.
 func TestConcurrentQueries(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)

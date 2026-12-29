@@ -17,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestLocatorCollision verifies complete identity checks when many distinct
+// outputs share all routing bits.
 func TestLocatorCollision(t *testing.T) {
 	ctx := context.Background()
 	// All these outputs have the same 36 routing bits. They include
@@ -93,6 +95,8 @@ func TestLocatorCollision(t *testing.T) {
 	require.Equal(t, wantPage, page)
 }
 
+// TestLocatorDamage checks route reconstruction independently of file framing
+// and checksums.
 func TestLocatorDamage(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -131,6 +135,8 @@ func TestLocatorDamage(t *testing.T) {
 	require.Error(t, l.Verify(ctx))
 }
 
+// TestLocatorSourceMustRepeat rejects changes of any source field between the
+// two passes.
 func TestLocatorSourceMustRepeat(t *testing.T) {
 	ctx := context.Background()
 	for _, change := range []func([]expiryindex.ShadowUTXO){

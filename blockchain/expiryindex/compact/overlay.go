@@ -58,10 +58,9 @@ func OpenOverlay(ctx context.Context, db database.DB, base *Index, seal [32]byte
 	return openShadow(ctx, db, base, seal)
 }
 
-// A delta is local to one exact, immutable, sealed base page. It contains
-// a BE32 deletion count, strictly increasing BE32 positions in that base
-// and full replacement or inserted rows. A restored page has no delta.
-// No offset refers to a previous edit or to mutable database storage.
+// encodeDelta records sorted BE32 deletion positions in one immutable base
+// page, followed by complete inserted rows. A restored page has no delta. No
+// offset refers to earlier edits or mutable database storage.
 func encodeDelta(base, current []Row) []byte {
 	var removed []uint32
 	var added []byte
@@ -90,6 +89,8 @@ func encodeDelta(base, current []Row) []byte {
 	return append(out, added...)
 }
 
+// decodeDelta restores a page from checked positions and requires a unique
+// encoding of the result.
 func decodeDelta(base []Row, encoded []byte) ([]Row, error) {
 	if encoded == nil {
 		return base, nil
@@ -129,6 +130,7 @@ func decodeDelta(base []Row, encoded []byte) ([]Row, error) {
 	return result, nil
 }
 
+// baseRows reads the exact base page, returning no rows for an absent key.
 func (x *Index) baseRows(t table, key uint64) ([]Row, error) {
 	d := x.pages[t]
 	i := d.seek(key)
@@ -138,8 +140,8 @@ func (x *Index) baseRows(t table, key uint64) ([]Row, error) {
 	return x.read(t, d[i])
 }
 
-// Check the reconstructed rows, including amounts, before every use.
-// An absent delta and the deletion of all rows in a page are distinct.
+// reconstruct checks every restored row and amount. A missing delta and a
+// complete page deletion have distinct encodings.
 func (s *Shadow) reconstruct(t table, k uint64, delta []byte) ([]Row, page, error) {
 	base, err := s.base.baseRows(t, k)
 	if err != nil {
@@ -159,6 +161,8 @@ func (s *Shadow) reconstruct(t table, k uint64, delta []byte) ([]Row, page, erro
 	return rows, p, nil
 }
 
+// store writes a checked delta or a full page, dropping a delta only when the
+// base has been restored.
 func (s *Shadow) store(b database.Bucket, t table, k uint64, rows []Row, raw []byte) error {
 	if s.base != nil {
 		original, err := s.base.baseRows(t, k)
@@ -184,8 +188,8 @@ func (s *Shadow) store(b database.Bucket, t table, k uint64, rows []Row, raw []b
 	return b.Put(dbKey(k), dbValue(uint32(len(rows)), raw))
 }
 
-// Merge sparse overlay keys with the entire base in directory order.
-// Reading only the overlay keys would omit untouched base pages.
+// overlayDirectory merges sparse keys with all untouched base pages and
+// verifies each changed page.
 func (s *Shadow) overlayDirectory(ctx context.Context, b database.Bucket, t table,
 	total uint32) (directory, error) {
 

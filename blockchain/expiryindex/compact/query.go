@@ -28,6 +28,8 @@ const (
 	Candidates
 )
 
+// compareDisplay orders txids by their displayed bytes and breaks ties by
+// numeric output index.
 func compareDisplay(a, b Row) int {
 	for i := chainhash.HashSize - 1; i >= 0; i-- {
 		if c := cmp.Compare(a.OutPoint.Hash[i], b.OutPoint.Hash[i]); c != 0 {
@@ -45,8 +47,11 @@ type reader struct {
 	read  func(table, page) ([]Row, error)
 }
 
+// reader binds an immutable directory to its checked page reader.
 func (x *Index) reader() reader { return reader{tip: x.meta.Tip, pages: x.pages, read: x.read} }
 
+// find binary searches the appropriate full-record page for an exact
+// outpoint.
 func (x reader) find(t table, key uint64, op wire.OutPoint) (Row, bool, error) {
 	d := x.pages[t]
 	n := d.seek(key)
@@ -69,6 +74,7 @@ func (x *Index) Lookup(op wire.OutPoint) (Row, bool, error) {
 	return x.reader().lookup(op)
 }
 
+// lookup verifies that a reverse mapping has an identical forward record.
 func (x reader) lookup(op wire.OutPoint) (Row, bool, error) {
 	r, ok, err := x.find(byPoint, pointKey(op), op)
 	if err != nil || !ok {
@@ -95,6 +101,8 @@ func (x *Index) Walk(ctx context.Context, order Order, visit func(Row) error) er
 	})
 }
 
+// walk visits a bounded range one page at a time in the requested audit
+// order.
 func (x reader) walk(ctx context.Context, order Order, low, high uint64, visit func(Row) (bool, error)) error {
 	t := byExpiry
 	switch order {
@@ -139,6 +147,8 @@ func (x *Index) ReapPrefixCandidates(height int32, limit int) ([]Row, error) {
 	return x.reader().reap(height, limit)
 }
 
+// reap returns at most the requested prefix of the global expired candidate
+// order.
 func (x reader) reap(height int32, limit int) ([]Row, error) {
 	if height < 0 || limit <= 0 {
 		return nil, nil
@@ -161,6 +171,8 @@ func (x *Index) Scan(ctx context.Context, from, to uint64, limit int,
 	return x.reader().scan(ctx, from, to, limit, startAfter, tip)
 }
 
+// scan enforces the tip pin and resolves an exclusive cursor at the first
+// requested height.
 func (x reader) scan(ctx context.Context, from, to uint64, limit int,
 	startAfter *wire.OutPoint, tip Tip) ([]expiryindex.ExpiringAmount, bool, error) {
 	if tip != x.tip {

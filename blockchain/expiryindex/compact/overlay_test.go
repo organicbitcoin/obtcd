@@ -17,6 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestDeltaEdits covers insertions, removals, replacements and invalid
+// positions.
 func TestDeltaEdits(t *testing.T) {
 	base := []Row{{OutPoint: wire.OutPoint{Index: 1}, Amount: 1, ExpiryKey: 145},
 		{OutPoint: wire.OutPoint{Index: 3}, Amount: 3, ExpiryKey: 146},
@@ -43,6 +45,8 @@ func TestDeltaEdits(t *testing.T) {
 	}
 }
 
+// TestOverlayPinsAndRecovery verifies base binding, replay and full-page
+// deletion markers.
 func TestOverlayPinsAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -104,6 +108,8 @@ func TestOverlayPinsAndRecovery(t *testing.T) {
 	require.NoError(t, x.Verify(ctx))
 }
 
+// TestOverlayDamage checks that damaged insertions fail lookup and reopen in
+// both mappings.
 func TestOverlayDamage(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -142,6 +148,8 @@ func TestOverlayDamage(t *testing.T) {
 	}
 }
 
+// FuzzCompactDelta exercises decoding and canonical re-encoding against a
+// fixed base.
 func FuzzCompactDelta(f *testing.F) {
 	base := []Row{{OutPoint: wire.OutPoint{Index: 1}, ExpiryKey: 123, Amount: 456}}
 	f.Add([]byte{0, 0, 0, 1, 0, 0, 0, 0})

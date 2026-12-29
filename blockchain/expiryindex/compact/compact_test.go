@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// sourceOf visits the supplied fixture in its original order.
 func sourceOf(rows []expiryindex.ShadowUTXO) Source {
 	return func(visit func(expiryindex.ShadowUTXO) error) error {
 		for _, u := range rows {
@@ -35,11 +36,13 @@ func sourceOf(rows []expiryindex.ShadowUTXO) Source {
 	}
 }
 
+// configFor pins the synthetic testnet branch used across the fixtures.
 func configFor(n int) Config {
 	return Config{Params: &chaincfg.ObtcTestNetParams,
 		Tip: Tip{Height: 500, Hash: chainhash.Hash{0x41}}, InputRows: uint64(n)}
 }
 
+// openTest opens a trusted snapshot and schedules a checked close.
 func openTest(t *testing.T, path string, seal [32]byte) *Index {
 	t.Helper()
 	idx, err := Open(path, seal)
@@ -48,6 +51,7 @@ func openTest(t *testing.T, path string, seal [32]byte) *Index {
 	return idx
 }
 
+// testFile builds the shared fixture in a new directory.
 func testFile(t *testing.T) *Index {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "snapshot")
@@ -56,6 +60,8 @@ func testFile(t *testing.T) *Index {
 	return openTest(t, path, info.Seal)
 }
 
+// fixture covers shared prefixes, ties, different hash byte orders and
+// numeric output boundaries.
 func fixture() []expiryindex.ShadowUTXO {
 	// Same prefix, ties, txid display order opposite to wire order, and
 	// vouts whose byte ordering differs from their numeric ordering.
@@ -82,6 +88,7 @@ func fixture() []expiryindex.ShadowUTXO {
 	return rows
 }
 
+// reference builds a fresh v6 index as an independent query oracle.
 func reference(t *testing.T, cfg Config, rows []expiryindex.ShadowUTXO) *expiryindex.ExpiryIndex {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "v6")
@@ -100,6 +107,8 @@ func reference(t *testing.T, cfg Config, rows []expiryindex.ShadowUTXO) *expiryi
 	return ref
 }
 
+// compareViews checks all layouts against v6 and compares independent build
+// paths byte for byte.
 func compareViews(t *testing.T, cfg Config, rows []expiryindex.ShadowUTXO) {
 	t.Helper()
 	ctx := context.Background()
@@ -210,6 +219,8 @@ func compareViews(t *testing.T, cfg Config, rows []expiryindex.ShadowUTXO) {
 	require.Equal(t, firstBytes, secondBytes)
 }
 
+// TestCompatibility covers empty and mixed sources as well as a repeatable
+// randomized view.
 func TestCompatibility(t *testing.T) {
 	for _, n := range []int{0, 1, len(fixture())} {
 		rows := fixture()[:n]

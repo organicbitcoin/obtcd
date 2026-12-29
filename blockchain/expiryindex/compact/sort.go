@@ -25,6 +25,7 @@ const (
 	maxRuns = 512
 )
 
+// compareExpiry orders heights first and breaks ties by raw outpoint order.
 func compareExpiry(a, b Row) int {
 	if c := cmp.Compare(a.ExpiryKey, b.ExpiryKey); c != 0 {
 		return c
@@ -41,6 +42,7 @@ type sorter struct {
 	runs   runHeap
 }
 
+// sort orders one bounded run for a build or a locator checkpoint.
 func (s *sorter) sort() {
 	if s.points {
 		slices.SortFunc(s.buf, comparePoint)
@@ -49,6 +51,7 @@ func (s *sorter) sort() {
 	}
 }
 
+// close closes and removes the private spill file.
 func (s *sorter) close() error {
 	if s.file == nil {
 		return nil
@@ -58,6 +61,7 @@ func (s *sorter) close() error {
 	return err
 }
 
+// add starts a new sorted run when the current buffer fills.
 func (s *sorter) add(ctx context.Context, r Row) error {
 	if len(s.buf) == cap(s.buf) {
 		if err := s.flush(ctx); err != nil {
@@ -68,6 +72,8 @@ func (s *sorter) add(ctx context.Context, r Row) error {
 	return nil
 }
 
+// flush writes a checksummed run and records the exact range for its merge
+// reader.
 func (s *sorter) flush(ctx context.Context) error {
 	if len(s.runs) >= maxRuns {
 		return errors.New("too many compact sort runs")
@@ -119,6 +125,8 @@ type run struct {
 	head      Row
 }
 
+// advance reads the next fixed-width row and checks the run digest at the
+// end.
 func (r *run) advance() error {
 	b, err := r.reader.Peek(rowSize)
 	if err != nil {
@@ -137,15 +145,24 @@ func (r *run) advance() error {
 
 type runHeap []*run
 
+// Len counts nonempty runs in the merge heap.
 func (h runHeap) Len() int { return len(h) }
+
+// Less compares two heads in the common sort order.
 func (h runHeap) Less(i, j int) bool {
 	if h[i].points {
 		return comparePoint(h[i].head, h[j].head) < 0
 	}
 	return compareExpiry(h[i].head, h[j].head) < 0
 }
+
+// Swap exchanges two heap entries.
 func (h runHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
-func (h *runHeap) Push(v any)   { *h = append(*h, v.(*run)) }
+
+// Push adds a run to the merge heap.
+func (h *runHeap) Push(v any) { *h = append(*h, v.(*run)) }
+
+// Pop removes the final entry after the heap has moved the minimum there.
 func (h *runHeap) Pop() any {
 	i := len(*h) - 1
 	r := (*h)[i]
@@ -154,6 +171,8 @@ func (h *runHeap) Pop() any {
 	return r
 }
 
+// merge emits all rows in order and propagates visitor, cancellation and
+// scratch read errors.
 func (s *sorter) merge(ctx context.Context, emit func(Row) error) error {
 	if s.file == nil {
 		s.sort()

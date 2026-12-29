@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestRecordedUpdate verifies recovery when the DB aborts after recording the
+// intent.
 func TestRecordedUpdate(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)
@@ -76,6 +78,7 @@ func TestRecordedUpdate(t *testing.T) {
 	}
 }
 
+// TestIntentFormat exercises ordering, corruption and malformed operations.
 func TestIntentFormat(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "step")
 	x := testFile(t)
@@ -127,6 +130,7 @@ func TestIntentFormat(t *testing.T) {
 	require.Equal(t, step, got)
 }
 
+// TestEmptyIntent verifies a tip change with no edits.
 func TestEmptyIntent(t *testing.T) {
 	ctx := context.Background()
 	x := testFile(t)

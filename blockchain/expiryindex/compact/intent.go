@@ -41,6 +41,8 @@ func (s *Shadow) ApplyRecorded(ctx context.Context, previous Revision, next Tip,
 	return s.apply(ctx, previous, next, edits, wantRoot, applyOptions{intent: path})
 }
 
+// writeIntent publishes one exact, independently readable transition before
+// the database commit.
 func writeIntent(ctx context.Context, path string, previous Revision, step Step) error {
 	header := intentHeader{
 		Magic: [8]byte([]byte(intentMagic)), Previous: previous,

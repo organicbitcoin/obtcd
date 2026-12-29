@@ -68,6 +68,7 @@ type page struct {
 	sum    [32]byte
 }
 
+// encode serializes a descriptor without its derived file offset.
 func (p page) encode() [descriptorSize]byte {
 	var b [descriptorSize]byte
 	binary.BigEndian.PutUint64(b[:], p.key)
@@ -79,6 +80,8 @@ func (p page) encode() [descriptorSize]byte {
 
 type directory []page
 
+// seek finds the first directory entry whose key is at least the requested
+// key.
 func (d directory) seek(key uint64) int {
 	return sort.Search(len(d), func(i int) bool { return d[i].key >= key })
 }
@@ -105,6 +108,8 @@ func Open(path string, seal [32]byte) (*Index, error) {
 	return openFile(path, seal, magic)
 }
 
+// openFile opens an immutable file of the expected format under an
+// independent seal.
 func openFile(path string, seal [32]byte, format string) (*Index, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -117,6 +122,8 @@ func openFile(path string, seal [32]byte, format string) (*Index, error) {
 	return x, nil
 }
 
+// load authenticates the directory and validates all lengths before using any
+// payload offset.
 func (x *Index) load(seal [32]byte, format string) error {
 	st, err := x.file.Stat()
 	if err != nil {
@@ -199,6 +206,7 @@ func (x *Index) load(seal [32]byte, format string) error {
 	return nil
 }
 
+// payload reads a full page and checks the hash from the pinned directory.
 func (x *Index) payload(p page) ([]byte, error) {
 	b := make([]byte, p.size)
 	if _, err := x.file.ReadAt(b, p.offset); err != nil {
@@ -210,6 +218,8 @@ func (x *Index) payload(p page) ([]byte, error) {
 	return b, nil
 }
 
+// read decodes one authenticated full-record page using the snapshot height
+// bounds.
 func (x *Index) read(t table, p page) ([]Row, error) {
 	b, err := x.payload(p)
 	if err != nil {

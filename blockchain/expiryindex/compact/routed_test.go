@@ -16,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testLocator converts a shared test snapshot to an independent sealed
+// locator.
 func testLocator(t *testing.T, x *Index) *Locator {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "locator")
@@ -27,12 +29,16 @@ func testLocator(t *testing.T, x *Index) *Locator {
 	return l
 }
 
+// createTestLocatorOverlay adapts a locator overlay to the common transition
+// tests.
 func createTestLocatorOverlay(t *testing.T) func(context.Context, database.DB, *Index) (*Shadow, error) {
 	return func(ctx context.Context, db database.DB, x *Index) (*Shadow, error) {
 		return CreateLocatorOverlay(ctx, db, testLocator(t, x))
 	}
 }
 
+// TestRoutedReplay verifies insertion-map recovery and checkpointing across
+// independent databases.
 func TestRoutedReplay(t *testing.T) {
 	ctx := context.Background()
 	l := testLocator(t, testFile(t))
@@ -133,6 +139,7 @@ func TestRoutedReplay(t *testing.T) {
 	compareShadow(t, reopened, fixture())
 }
 
+// TestUnavailableBase rejects missing inputs before any writes.
 func TestUnavailableBase(t *testing.T) {
 	ctx := context.Background()
 	db, _ := testDestination(t)

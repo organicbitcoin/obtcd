@@ -39,6 +39,8 @@ type applyOptions struct {
 	intent   string
 }
 
+// apply verifies and publishes one transition, optionally recording an intent
+// or enforcing a pinned recovery result.
 func (s *Shadow) apply(ctx context.Context, previous Revision, next Tip, edits []Edit,
 	wantRoot [32]byte, opts applyOptions) (Revision, error) {
 
@@ -151,8 +153,8 @@ func (s *Shadow) apply(ctx context.Context, previous Revision, next Tip, edits [
 	return revision(s.state, s.root, s.marker), nil
 }
 
-// Group by page, retaining edit order within each group. This allows an
-// output to be created and spent in the same block without extra DB writes.
+// editTable groups edits by page while retaining transaction order within
+// each group. This handles creation and spending in a single block.
 func (s *Shadow) editTable(ctx context.Context, b database.Bucket, t table,
 	next shadowState, edits []Edit) (directory, error) {
 

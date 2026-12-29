@@ -44,10 +44,12 @@ func (l *Locator) Info() Info { return l.data.Info() }
 // Close releases the file descriptor.
 func (l *Locator) Close() error { return l.data.Close() }
 
+// routeTag reads the next 16 bits after the 20-bit page prefix.
 func routeTag(op wire.OutPoint) uint16 {
 	return uint16(binary.BigEndian.Uint32(op.Hash[1:5]) >> 4)
 }
 
+// routeBytes encodes an already bounded page number and its routing tag.
 func routeBytes(route uint64) [routeSize]byte {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], route)
@@ -104,6 +106,8 @@ type routeWriter struct {
 	raw     []byte
 }
 
+// newRouteWriter assigns ordinals to ordered expiry pages and resets the
+// point directory for a fresh build.
 func newRouteWriter(b *builder) *routeWriter {
 	b.dirs[byPoint] = make(directory, 0, b.meta.Points)
 	numbers := make(map[uint64]uint32, len(b.dirs[byExpiry]))
@@ -113,6 +117,8 @@ func newRouteWriter(b *builder) *routeWriter {
 	return &routeWriter{b: b, numbers: numbers}
 }
 
+// write deduplicates candidate routes within one strictly ordered outpoint
+// page.
 func (w *routeWriter) write(rows []Row) error {
 	if len(rows) == 0 || len(rows) > maxPageRows {
 		return errors.New("invalid compact locator page capacity")

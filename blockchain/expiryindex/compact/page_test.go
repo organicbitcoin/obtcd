@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestStrictEncoding covers boundary values, truncation and noncanonical
+// records.
 func TestStrictEncoding(t *testing.T) {
 	rows := []Row{{OutPoint: wire.OutPoint{Index: 0}, Amount: 0, ExpiryKey: 145},
 		{OutPoint: wire.OutPoint{Index: math.MaxUint32}, Amount: btcutil.MaxSatoshi, ExpiryKey: 145}}
@@ -50,6 +52,7 @@ func TestStrictEncoding(t *testing.T) {
 	require.Error(t, err)
 }
 
+// FuzzCompactPages requires every accepted page to round-trip byte for byte.
 func FuzzCompactPages(f *testing.F) {
 	for _, kind := range []table{byPoint, byExpiry} {
 		row := Row{ExpiryKey: 145, Amount: 100}

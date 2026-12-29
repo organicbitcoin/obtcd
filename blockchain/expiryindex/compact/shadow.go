@@ -62,9 +62,8 @@ var (
 	tableNames   = [2][]byte{[]byte("points"), []byte("heights")}
 )
 
-// The database stores each payload once. The durable marker commits to
-// both ordered directories, including page keys, counts, lengths and hashes.
-// Recompute the seal before commit, never from untrusted rows on demand.
+// publication commits to both ordered directories, their counts, lengths and
+// hashes, the accumulator and the optional exact base seal.
 func (s *Shadow) publication(m shadowState, dirs [2]directory) ([]byte, error) {
 	var header bytes.Buffer
 	if err := binary.Write(&header, binary.BigEndian, m); err != nil {
@@ -86,6 +85,8 @@ func (s *Shadow) publication(m shadowState, dirs [2]directory) ([]byte, error) {
 	return h.Sum(header.Bytes()), nil
 }
 
+// revision describes the current in-memory state using its verified
+// publication marker.
 func revision(m shadowState, root [32]byte, marker []byte) Revision {
 	return Revision{
 		Tip: m.Tip, Rows: m.Rows, PointPages: m.Points, ExpiryPages: m.Heights,
@@ -100,6 +101,8 @@ func (s *Shadow) Revision() Revision {
 	return revision(s.state, s.root, s.marker)
 }
 
+// shadowOwner refuses recognizable node or v6 data before accessing any
+// experimental bucket.
 func shadowOwner(tx database.Tx) error {
 	if blockchain.HasChainState(tx) || tx.Metadata().Bucket([]byte("expiry-meta")) != nil {
 		return errors.New("refusing to use a node or v6 database for a compact shadow")
@@ -107,6 +110,8 @@ func shadowOwner(tx database.Tx) error {
 	return nil
 }
 
+// shadowBuckets checks the pinned publication and retrieves both required
+// tables.
 func shadowBuckets(tx database.Tx, marker []byte) (database.Bucket, [2]database.Bucket, error) {
 	var buckets [2]database.Bucket
 	if err := shadowOwner(tx); err != nil {
@@ -125,7 +130,10 @@ func shadowBuckets(tx database.Tx, marker []byte) (database.Bucket, [2]database.
 	return root, buckets, nil
 }
 
+// dbKey preserves unsigned page order under bytewise database comparisons.
 func dbKey(k uint64) []byte { return binary.BigEndian.AppendUint64(nil, k) }
+
+// dbValue prefixes a standalone payload with its row count.
 func dbValue(count uint32, payload []byte) []byte {
 	b := make([]byte, 4+len(payload))
 	binary.BigEndian.PutUint32(b, count)
@@ -133,6 +141,8 @@ func dbValue(count uint32, payload []byte) []byte {
 	return b
 }
 
+// loadPage verifies stored or reconstructed bytes against a pinned logical
+// page.
 func (s *Shadow) loadPage(b database.Bucket, t table, p page) ([]Row, error) {
 	m := s.state
 	v := b.Get(dbKey(p.key))
@@ -162,6 +172,8 @@ func (s *Shadow) loadPage(b database.Bucket, t table, p page) ([]Row, error) {
 	return decodePage(t, p.key, p.count, v[4:], m.Window, m.Window+uint64(m.Tip.Height))
 }
 
+// initialState copies the immutable snapshot fields needed for future
+// transitions.
 func initialState(m footer) shadowState {
 	return shadowState{
 		Network: m.Network, Tip: m.Tip, Window: m.Window, Rows: m.Rows,
@@ -169,6 +181,7 @@ func initialState(m footer) shadowState {
 	}
 }
 
+// createBuckets reserves a new namespace in an independent database.
 func createBuckets(tx database.Tx) (database.Bucket, error) {
 	if err := shadowOwner(tx); err != nil {
 		return nil, err
@@ -263,6 +276,8 @@ func OpenShadow(ctx context.Context, db database.DB, seal [32]byte) (*Shadow, er
 	return openShadow(ctx, db, nil, seal)
 }
 
+// openShadow checks the marker, expected format and complete page set before
+// serving any queries.
 func openShadow(ctx context.Context, db database.DB, base *Index, seal [32]byte) (*Shadow, error) {
 	if db == nil {
 		return nil, errors.New("missing compact shadow database")
@@ -316,6 +331,8 @@ func openShadow(ctx context.Context, db database.DB, base *Index, seal [32]byte)
 	return s, nil
 }
 
+// shadowDirectory hashes every persisted full page and checks its descriptor
+// bounds.
 func shadowDirectory(ctx context.Context, b database.Bucket, total uint32) (directory, error) {
 	d := make(directory, 0, total)
 	err := b.ForEach(func(k, v []byte) error {
@@ -336,6 +353,8 @@ func shadowDirectory(ctx context.Context, b database.Bucket, total uint32) (dire
 	return d, err
 }
 
+// readDirectories rederives both logical directories and requires an exact
+// match to the pinned marker.
 func (s *Shadow) readDirectories(ctx context.Context, buckets [2]database.Bucket) error {
 	for t, total := range [2]uint32{s.state.Points, s.state.Heights} {
 		if s.routed() && table(t) == byPoint {
@@ -380,12 +399,15 @@ func (s *Shadow) readDirectories(ctx context.Context, buckets [2]database.Bucket
 	return ctx.Err()
 }
 
+// reader binds checked page reads to the caller's open database transaction.
 func (s *Shadow) reader(buckets [2]database.Bucket) reader {
 	return reader{tip: s.state.Tip, pages: s.pages, read: func(t table, p page) ([]Row, error) {
 		return s.loadPage(buckets[t], t, p)
 	}}
 }
 
+// view pins both the in-memory state and the database publication throughout
+// one query.
 func (s *Shadow) view(fn func(reader) error) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

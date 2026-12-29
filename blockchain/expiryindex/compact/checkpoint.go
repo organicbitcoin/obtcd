@@ -55,6 +55,8 @@ func (s *Shadow) Checkpoint(ctx context.Context, path string, want Revision) (In
 	})
 }
 
+// writeCheckpoint copies verified page contents within one pinned database
+// transaction.
 func (s *Shadow) writeCheckpoint(ctx context.Context, f *os.File,
 	buckets [2]database.Bucket) ([32]byte, error) {
 
@@ -105,9 +107,9 @@ func (s *Shadow) writeCheckpoint(ctx context.Context, f *os.File,
 	return b.finish(ctx)
 }
 
-// Rebuild the original amount-inclusive outpoint transcript and check
-// uniqueness across all heights. Release the entire scratch file before
-// copying the expiry payloads to limit peak disk usage.
+// rebuildRoutes sorts live rows by outpoint to audit uniqueness and
+// regenerate the point digest. Release scratch space before copying the
+// expiry payloads.
 func (s *Shadow) rebuildRoutes(ctx context.Context, heights database.Bucket, b *builder,
 	dir string, capacity int) (err error) {
 

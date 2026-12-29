@@ -50,10 +50,13 @@ func BuildLocatorFromUTXO(ctx context.Context, path string, cfg Config, source S
 	return buildFile(ctx, path, cfg, source, runRows, locatorMagic)
 }
 
+// build selects the dual format with a configurable run size for tests.
 func build(ctx context.Context, path string, cfg Config, source Source, capacity int) (Info, error) {
 	return buildFile(ctx, path, cfg, source, capacity, magic)
 }
 
+// buildFile validates the pinned input and owns all sort resources until the
+// snapshot is closed.
 func buildFile(ctx context.Context, path string, cfg Config, source Source,
 	capacity int, format string) (Info, error) {
 
@@ -134,6 +137,8 @@ func writeNew(ctx context.Context, path string, write func(*os.File) error,
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
+// publishSnapshot reopens and verifies the requested format before exposing
+// the new name.
 func publishSnapshot(ctx context.Context, path, format string,
 	write func(*os.File) ([32]byte, error)) (Info, error) {
 
@@ -167,6 +172,8 @@ type builder struct {
 	routes  *routeWriter
 }
 
+// readSource enforces source counts and eligibility even when a producer
+// ignores a callback error. An optional transcript includes skipped inputs.
 func readSource(ctx context.Context, cfg Config, p *expiryindex.ExpiryParams, source Source,
 	transcript hash.Hash, visit func(Row) error) error {
 
@@ -212,8 +219,8 @@ func readSource(ctx context.Context, cfg Config, p *expiryindex.ExpiryParams, so
 	return ctx.Err()
 }
 
-// Number all occupied heights in a prepass. Both passes cover the same
-// pinned input, including skipped rows and coinbase flags.
+// planRoutes numbers all occupied heights in a prepass. Both passes cover the
+// same input, including skipped rows and coinbase flags.
 func (b *builder) planRoutes(ctx context.Context, cfg Config, p *expiryindex.ExpiryParams,
 	source Source) ([32]byte, error) {
 
@@ -241,6 +248,8 @@ func (b *builder) planRoutes(ctx context.Context, cfg Config, p *expiryindex.Exp
 	return [32]byte(h.Sum(nil)), nil
 }
 
+// write builds the point mapping first and externally orders the same rows by
+// expiry for the second mapping.
 func (b *builder) write(ctx context.Context, cfg Config, p *expiryindex.ExpiryParams,
 	source Source) ([32]byte, error) {
 
@@ -298,6 +307,8 @@ func (b *builder) write(ctx context.Context, cfg Config, p *expiryindex.ExpiryPa
 	return b.finish(ctx)
 }
 
+// finish appends the two directories and footer, hashes them in wire order
+// and flushes the buffered payloads.
 func (b *builder) finish(ctx context.Context) ([32]byte, error) {
 	var zero [32]byte
 	h := sha256.New()
@@ -319,6 +330,7 @@ func (b *builder) finish(ctx context.Context) ([32]byte, error) {
 	return [32]byte(h.Sum(nil)), ctx.Err()
 }
 
+// push groups nondecreasing page keys and refuses to split an oversized page.
 func (b *builder) push(ctx context.Context, t table, r Row) error {
 	if n := len(b.rows); n > 0 {
 		switch k, prev := t.key(r), t.key(b.rows[n-1]); {
@@ -336,6 +348,8 @@ func (b *builder) push(ctx context.Context, t table, r Row) error {
 	return nil
 }
 
+// flush validates a complete page, updates its transcript and writes either
+// full rows or locator routes.
 func (b *builder) flush(ctx context.Context, t table) error {
 	if err := ctx.Err(); err != nil {
 		return err

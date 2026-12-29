@@ -40,6 +40,8 @@ func RecoverOverlay(ctx context.Context, db database.DB, base *Index,
 	return recoverShadow(ctx, db, base, checkpoint, steps)
 }
 
+// recoverShadow verifies the most recent matching anchor and replays the
+// remaining pinned steps in order.
 func recoverShadow(ctx context.Context, db database.DB, base *Index,
 	checkpoint Revision, steps []Step) (*Shadow, error) {
 

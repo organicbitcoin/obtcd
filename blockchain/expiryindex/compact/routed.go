@@ -47,6 +47,7 @@ func RecoverLocatorOverlay(ctx context.Context, db database.DB, base *Locator,
 	return RecoverOverlay(ctx, db, base.data, checkpoint, steps)
 }
 
+// routed identifies a shadow whose immutable base contains a routing table.
 func (s *Shadow) routed() bool {
 	return s.base != nil && string(s.base.meta.Magic[:]) == locatorMagic
 }
@@ -75,6 +76,8 @@ type routedPoint struct {
 	live Row
 }
 
+// resolve checks an original or inserted output against the current expiry
+// mapping.
 func (s *Shadow) resolve(v reader, op wire.OutPoint) (routedPoint, error) {
 	original, _, err := (&Locator{s.base}).Lookup(op)
 	if err != nil {
@@ -99,8 +102,9 @@ func (s *Shadow) resolve(v reader, op wire.OutPoint) (routedPoint, error) {
 	return routedPoint{base: original, live: live}, nil
 }
 
-// Check uniqueness across heights against the pre-update view, preserving
-// transaction order. The returned changes stay private until the DB commits.
+// prepareRoutes checks uniqueness across heights against the previous view,
+// preserving transaction order. The returned changes stay private until
+// commit.
 func (s *Shadow) prepareRoutes(ctx context.Context, v reader,
 	edits []Edit) (map[wire.OutPoint]routedPoint, error) {
 

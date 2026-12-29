@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestMaxPageRows exercises both sides of the page capacity limit.
 func TestMaxPageRows(t *testing.T) {
 	// Model an unusually dense creation height, including many vouts of
 	// the same transaction. The first excessive row must be rejected.
@@ -37,7 +38,8 @@ func TestMaxPageRows(t *testing.T) {
 	}
 }
 
-// A locator checkpoint sorts the other way round from the original build.
+// TestExternalOutpointSort verifies outpoint ordering across runs and cleanup
+// after an interrupted merge.
 func TestExternalOutpointSort(t *testing.T) {
 	ctx := context.Background()
 	for _, fail := range []bool{false, true} {
