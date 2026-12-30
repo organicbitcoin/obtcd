@@ -7,6 +7,20 @@ existing stores, snapshot import, automatic generation, historical indexes
 and index maintenance are disabled for this mode. Keep the original node,
 wallets, keys and backups separate.
 
+On first start the node prepares genesis and the expiry index in a private
+sibling directory, closes the database and verifies it on a second open.
+An exclusive rename publishes it before any listener starts. After a port
+conflict, free the port and retry with the same options. An abrupt exit
+can leave a `.obtc-new-shared-*` directory. The node ignores it on retry.
+Preserve incomplete or damaged stores for diagnosis. If an earlier build
+left a partial database at the final path, use a fresh directory or a
+verified backup. Startup never resets an existing database.
+
+In shared mode both `--generate` and RPC requests to start continuous CPU
+mining are disabled. `setgenerate false` and a zero worker limit still stop
+the miner. A finite `generate` request remains available for controlled
+tests. Pause any external scheduler separately when coordinating a trial.
+
 ## Run isolated checks
 
 From the repository root, use the toolchain in the
@@ -28,6 +42,29 @@ a reorganization with independently mined blocks. Other tests cover
 shard splits and merges, routing collisions, same-block spends, failed
 writes, abrupt exit, journal faults, interrupted scans, rollback and
 restart. The default build omits the flag and refuses this database.
+
+The Linux CI matrix also runs the following targets from the repository
+root. Linux and macOS contributors can run them separately. Use Go 1.24.0,
+Python 3 and a C compiler for the race detector. The node check builds
+the pinned pre-experiment commit from Git history and runs disposable
+loopback peers. The prune check writes real block files at a 1,536 MiB
+target and requires 8 GiB of free temporary space for stopped copies and
+recovery. Allow additional space for the Go cache.
+
+```sh
+make check-storage-shared
+make check-storage-snapshot
+make check-storage-combined
+make check-storage-prune
+make check-storage-fuzz
+make check-storage-nodes
+```
+
+The first three targets run all Go modules with the corresponding tags.
+The combined build includes the race detector. The pruning job verifies
+every coverage range against a separate build, then reports statement
+coverage for shared sources and the format marker. These checks use
+private fixtures and do not require a public node or external miner.
 
 For a new public testnet observer, use the [documented testnet
 peers](../../docs/testnet-join.md) and a separate data directory. Outbound

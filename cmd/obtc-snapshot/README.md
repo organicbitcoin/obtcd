@@ -6,6 +6,12 @@ checkpoint. Linux and macOS builds with the `obtcsnapshot` tag support
 separate recovery copy. Keep wallets, keys and production data outside this
 experiment.
 
+Continuous CPU mining is disabled on imported databases. Startup rejects
+`--generate` and the admin RPC rejects `setgenerate true` with an active
+worker limit. A stop request or zero limit still works. Finite `generate`
+calls remain available for controlled tests. External block schedulers
+must be managed separately.
+
 ## What the verifier trusts
 
 A miner needs a trusted pin and the archive. An operator with an independently

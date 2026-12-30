@@ -40,6 +40,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/internal/errutil"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/mining"
 	"github.com/btcsuite/btcd/mining/cpuminer"
@@ -3604,6 +3605,13 @@ func handleSetGenerate(s *rpcServer, cmd interface{}, closeChan <-chan struct{})
 	}
 	if genProcLimit == 0 {
 		generate = false
+	}
+
+	// Managed test stores allow explicit requests for a finite number
+	// of blocks. Always honor a stop, including a zero worker limit.
+	if generate && (sharedutxo.Managed(s.cfg.DB) || cfg.snapshotSelected()) {
+		return nil, btcjson.NewRPCError(btcjson.ErrRPCMisc,
+			"Continuous CPU mining is disabled for shared and snapshot test databases")
 	}
 
 	if !generate {

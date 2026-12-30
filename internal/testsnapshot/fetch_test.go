@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/internal/pathutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -154,7 +155,7 @@ func TestSnapshotInterruptAndExclusivePublish(t *testing.T) {
 	// Even an empty directory belonging to another process must survive.
 	start, err := os.Stat(dst)
 	require.NoError(t, err)
-	require.Error(t, publish(other, dst))
+	require.Error(t, pathutil.PublishNewDir(context.Background(), other, dst))
 	end, err := os.Stat(dst)
 	require.NoError(t, err)
 	require.True(t, os.SameFile(start, end))

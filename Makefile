@@ -145,6 +145,18 @@ check-shared-utxo:
 		*) echo "Shared test storage requires Linux or macOS" ;; \
 	esac
 
+#? check-storage-shared: Run the shared build across every Go module
+#? check-storage-snapshot: Test every module with the snapshot tag
+#? check-storage-combined: Run the combined build with race detection
+#? check-storage-prune: Exercise real pruning, fault recovery and coverage
+#? check-storage-fuzz: Mutate shared row encodings
+check-storage-shared check-storage-snapshot check-storage-combined check-storage-prune check-storage-fuzz:
+	bash scripts/check_storage.sh $(patsubst check-storage-%,%,$@)
+
+#? check-storage-nodes: Check mixed-version nodes on disposable loopback chains
+check-storage-nodes:
+	bash scripts/check_shared_nodes.sh
+
 #? check-operator-tests: Run offline operator fixtures with mock node commands
 check-operator-tests:
 	@status=0; \
@@ -265,6 +277,12 @@ tidy-module:
 	check-expiry-benchmarks \
 	check-test-snapshot \
 	check-shared-utxo \
+	check-storage-shared \
+	check-storage-snapshot \
+	check-storage-combined \
+	check-storage-prune \
+	check-storage-fuzz \
+	check-storage-nodes \
 	check-operator-tests \
 	check-doc-links \
 	check-obtc-parameters \

@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -20,40 +19,8 @@ import (
 	"github.com/btcsuite/btcd/blockchain/expiryindex/compact"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/pathutil"
 )
-
-func syncTree(ctx context.Context, root string) error {
-	var dirs []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if d.IsDir() {
-			dirs = append(dirs, path)
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return errors.New("unexpected file in staged snapshot")
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		return errors.Join(f.Sync(), f.Close())
-	})
-	if err != nil {
-		return err
-	}
-	for i := len(dirs) - 1; i >= 0; i-- {
-		if err := syncDir(dirs[i]); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
 
 // prepare never operates on an active database. When dest is empty the
 // complete restore is verified and discarded, without publishing anything.
@@ -90,15 +57,10 @@ func prepare(ctx context.Context, p *chaincfg.Params, source string, pin Pin, de
 	if err := os.WriteFile(filepath.Join(dbDir, markerName), marker.Bytes(), 0600); err != nil {
 		return v, err
 	}
-	if err := syncTree(ctx, dbDir); err != nil {
-		return v, err
-	}
-	if err := publish(dbDir, dest); err != nil {
+	if err := pathutil.PublishNewDir(ctx, dbDir, dest); err != nil {
 		return v, fmt.Errorf("exclusive snapshot publication: %w", err)
 	}
-	// A post-rename sync failure is reported. Never delete or replace a
-	// published database, even if the caller must retry the open.
-	return v, errors.Join(syncDir(parent), syncDir(work))
+	return v, nil
 }
 
 // Verify authenticates the compressed bytes and independently reconstructs

@@ -135,14 +135,27 @@ func CheckGuard(tx database.Tx, hash chainhash.Hash, undo [32]byte, parent *[32]
 	return guards.Delete(hash[:])
 }
 
+// Open is the low-level store API. Node startup must use OpenForNode so a
+// directory is only published after the chain and the index are complete.
 // Open never converts, truncates or repopulates an existing directory.
 // The marker and the database both bind the format to the selected chain.
 func Open(path string, p *chaincfg.Params) (database.DB, error) {
+	return openStore(path, p, true)
+}
+
+func verifyLocation(path string, p *chaincfg.Params) error {
 	if p != &chaincfg.ObtcTestNetParams && p != &chaincfg.ObtcRegTestParams {
-		return nil, errors.New("shared store requires stock OBTC testnet or regtest")
+		return errors.New("shared store requires stock OBTC testnet or regtest")
 	}
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return nil, errors.New("require a clean absolute shared store path")
+		return errors.New("require a clean absolute shared store path")
+	}
+	return nil
+}
+
+func openStore(path string, p *chaincfg.Params, allowCreate bool) (database.DB, error) {
+	if err := verifyLocation(path, p); err != nil {
+		return nil, err
 	}
 	m := append([]byte(markerName), key(uint32(p.Net))...)
 	m = append(m, p.GenesisHash[:]...)
@@ -154,6 +167,9 @@ func Open(path string, p *chaincfg.Params) (database.DB, error) {
 	fresh := errors.Is(err, os.ErrNotExist)
 	switch {
 	case fresh:
+		if !allowCreate {
+			return nil, err
+		}
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return nil, err
 		}

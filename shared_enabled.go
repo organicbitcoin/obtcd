@@ -10,6 +10,7 @@ import (
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/blockchain/expiryindex"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/internal/pathutil"
 	"github.com/btcsuite/btcd/internal/sharedutxo"
@@ -59,7 +60,10 @@ func (c *config) openConfiguredDB(interrupt <-chan struct{}) (database.DB, error
 	if err := testsnapshot.CheckPath(path); err != nil {
 		return nil, err
 	}
-	db, err := sharedutxo.Open(path, activeNetParams.Params)
+	p := activeNetParams.Params
+	db, err := sharedutxo.OpenForNode(path, p, func(store database.DB) error {
+		return c.checkSharedGenesis(store, p, interrupt)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +71,47 @@ func (c *config) openConfiguredDB(interrupt <-chan struct{}) (database.DB, error
 		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
+}
+
+// Build and then independently reopen the genesis chain and its index
+// before exposing the new directory to the server. No listeners, miners
+// or peer services are started while the database is being staged.
+func (c *config) checkSharedGenesis(store database.DB, p *chaincfg.Params, interrupt <-chan struct{}) error {
+	if interruptRequested(interrupt) {
+		return blockchain.ErrInterruptRequested
+	}
+	idx, err := expiryindex.NewExpiryIndex(store, p)
+	if err != nil {
+		return err
+	}
+	manager := &expiryindex.SharedManager{ExpiryIndex: idx}
+	chain, err := blockchain.New(&blockchain.Config{
+		DB:               store,
+		ChainParams:      p,
+		TimeSource:       blockchain.NewMedianTime(),
+		Interrupt:        interrupt,
+		IndexManager:     manager,
+		ReapPrefixSource: idx,
+		Prune:            c.Prune * 1024 * 1024,
+		Checkpoints:      mergeCheckpoints(p.Checkpoints, c.addCheckpoints),
+		// Both staging passes only read genesis. Do not allocate a full
+		// runtime cache for each before creating the actual node.
+		UtxoCacheMaxSize: 8 << 20,
+		IndexManagerSetup: func(chain *blockchain.BlockChain) error {
+			idx.SetChainAccessor(blockchain.NewExpiryChainAccessor(chain))
+			return nil
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if best := chain.BestSnapshot(); best.Height != 0 || best.Hash != *p.GenesisHash {
+		return errors.New("expected only genesis in staged shared store")
+	}
+	if interruptRequested(interrupt) {
+		return blockchain.ErrInterruptRequested
+	}
+	return nil
 }
 
 func (c *config) sharedManager(s *server, manager blockchain.IndexManager) blockchain.IndexManager {

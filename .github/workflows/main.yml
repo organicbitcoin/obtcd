@@ -207,6 +207,45 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: make check-shared-utxo
 
+  test-storage:
+    name: Experimental storage (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [shared, snapshot, combined, prune, fuzz, nodes]
+    steps:
+      - name: Check out source and the node compatibility baseline
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ matrix.suite == 'nodes' && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: '**/go.sum'
+
+      - name: Exercise test-only storage
+        shell: bash
+        env:
+          OBTC_COVERAGE_OUTPUT: ${{ runner.temp }}/shared-storage
+        run: |
+          uname -sm
+          go version
+          make check-storage-${{ matrix.suite }}
+
+      - name: Save verified shared storage coverage
+        if: matrix.suite == 'prune'
+        uses: actions/upload-artifact@v7
+        with:
+          name: shared-storage-${{ github.sha }}
+          path: ${{ runner.temp }}/shared-storage/
+          if-no-files-found: error
+          retention-days: 14
+
   test-obtc:
     name: OBTC Integration Tests
     runs-on: ubuntu-latest
