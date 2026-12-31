@@ -1,0 +1,35 @@
+name: Offer infrastructure support
+description: Run a node, maintain a DNS seed or sponsor infrastructure. No coding required.
+title: "[Infrastructure] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Your issue and GitHub handle will be public.** Add a short title, pick an option and write one sentence.
+        Leave out contact details, server addresses, private endpoints, credentials, wallet data and payment information.
+        Read [Get involved](https://www.organicbitcoin.org/get-involved.html) for the commitments. Use the [security policy](https://www.organicbitcoin.org/security.html) for sensitive reports.
+  - type: dropdown
+    id: interest
+    attributes:
+      label: What can you offer?
+      options:
+        - Run a node or observe a scheduled sync
+        - Maintain a DNS seed
+        - Provide a server, storage or bandwidth
+        - Sponsor hosting or ask about future donations
+        - Help me choose
+    validations:
+      required: true
+  - type: textarea
+    id: offer
+    attributes:
+      label: What could you provide and for how long?
+      description: One sentence is enough. Mention if you need a server or someone else to maintain it.
+      placeholder: I can cover three months of hosting if someone else runs the node.
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        A maintainer can follow up here. This is an expression of interest, with no commitment to spend money.
+        Please wait for coordination before ordering a server or changing DNS. Do not send funds or post a payment address.

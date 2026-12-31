@@ -121,6 +121,15 @@ scripts/phase6/collect_72h_observation.sh \
   --out /tmp/obtc-mainnet72h-reap-observation.md
 ```
 
+For nodes in different regions, pass `--parallel-nodes` to
+`monitor_mainnet72h_sync.sh` to collect all nodes at once. The default is
+sequential. Each node still receives one request at a time, and reports keep
+the order of the `--node` arguments. This narrows the gap between captures
+but a new block can still arrive during collection. For a strict observation
+window, use `--max-lag-blocks=0 --strict` and check every snapshot with
+`check_observation.py`. Preserve incomplete or inconsistent evidence and
+investigate before starting a new window.
+
 Run the 4-hour sync monitor command used by Codex Automation:
 
 ```bash

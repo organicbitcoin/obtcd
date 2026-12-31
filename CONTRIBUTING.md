@@ -1,9 +1,12 @@
 # Contributing to OBTC
 
-OBTC is an independent Bitcoin-derived UTXO lifecycle and proof-of-work
-experiment. It is not a Bitcoin consensus change proposal or production
-financial infrastructure. Documentation, tests, reproducible bug reports,
-tooling, and wallet UX contributions are welcome.
+For node operation, DNS or sponsorship, start with
+[Get involved](https://www.organicbitcoin.org/get-involved.html).
+No coding is required.
+
+Use this guide if you already have a technical change or a reproducible
+report to discuss. OBTC is an independent experiment under technical
+review. Use test data only.
 
 ## Build and test
 
@@ -36,19 +39,16 @@ Choose an existing guide for deeper work:
 - [Wallet repository](https://github.com/organicbitcoin/obtcwallet): wallet-only
   changes and its own setup, tests, and contribution rules.
 
-## Your first contribution
+## Submitting a change
 
-1. Search [existing issues](https://github.com/organicbitcoin/obtcd/issues),
-   especially [good first issue](https://github.com/organicbitcoin/obtcd/labels/good%20first%20issue)
-   and [help wanted](https://github.com/organicbitcoin/obtcd/labels/help%20wanted).
-   Discuss the task's scope on the issue before starting substantial work.
+1. Check [existing issues](https://github.com/organicbitcoin/obtcd/issues) for the topic.
+   Discuss the scope with a maintainer before starting substantial work.
 2. Fork the repository, clone your fork, and create a branch such as
    `git switch -c docs/clarify-build`. Keep the change focused.
 3. Run relevant checks. Record the commit, OS, `go version`, exact commands,
    and results, including failures or tests you did not run. Format Go with `gofmt`.
 4. Push to your fork and [open a pull request against `master`](https://github.com/organicbitcoin/obtcd/compare).
    Fill in the [PR template](.github/pull_request_template.md) and link the issue.
-   Small, useful documentation and test fixes are welcome.
 
 Consensus, cryptography, serialization, REAP, expiry, reorganizations, mining,
 and key-management paths require stricter review, positive/negative/boundary
