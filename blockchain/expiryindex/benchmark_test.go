@@ -326,3 +326,42 @@ func BenchmarkGetStatsScaling(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkExpiryPrefixAfterDetach measures the lookup for an earlier
+// height while a reorganization has removed later rows in the same view.
+func BenchmarkExpiryPrefixAfterDetach(b *testing.B) {
+	for _, heights := range []int{1, 144} {
+		b.Run(fmt.Sprintf("heights_%d", heights), func(b *testing.B) {
+			db, _, cleanup := newStatsTestIndex(b)
+			defer cleanup()
+			var keys [][]byte
+			require.NoError(b, db.Update(func(tx database.Tx) error {
+				rows := tx.Metadata().Bucket(bktExpiry2Outpoints)
+				for i := 0; i < heights*20; i++ {
+					op := wire.OutPoint{Index: uint32(i)}
+					key := encodeExpiryOutpointCompositeKey(1000+uint64(i/20), &op)
+					if err := rows.Put(key, emptyIndexValue); err != nil {
+						return err
+					}
+					keys = append(keys, key)
+				}
+				return nil
+			}))
+			tx, err := db.Begin(true)
+			require.NoError(b, err)
+			defer func() { require.NoError(b, tx.Rollback()) }()
+			rows := tx.Metadata().Bucket(bktExpiry2Outpoints)
+			for _, key := range keys {
+				require.NoError(b, rows.Delete(key))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if expiryPrefixExists(rows, 999) {
+					b.Fatal("unexpected expiry height")
+				}
+			}
+			b.StopTimer()
+		})
+	}
+}

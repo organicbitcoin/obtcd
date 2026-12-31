@@ -854,6 +854,37 @@ func (b *bucket) DeleteBucket(key []byte) error {
 	return nil
 }
 
+// hasPrefix looks for one visible entry in a physical key range. A pending
+// write cannot also be pending deletion. The temporary iterator never spans
+// a write, so it need not register for updates from the transaction.
+func (tx *transaction) hasPrefix(prefix []byte) bool {
+	r := util.BytesPrefix(prefix)
+	if tx.writable && tx.pendingKeys.Iterator(r.Start, r.Limit).First() {
+		return true
+	}
+	it := tx.snapshot.NewIterator(r)
+	defer it.Release()
+	for ok := it.First(); ok; ok = it.Next() {
+		if !tx.writable || !tx.pendingRemove.Has(it.Key()) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasKeyPrefix reports whether a value key or a nested bucket name starts
+// with prefix. It bounds both scans to that prefix, even when a long-running
+// transaction has removed the following rows.
+func (b *bucket) HasKeyPrefix(prefix []byte) bool {
+	if b.checkActive() != nil || b.tx.snapshot.err() != nil {
+		return false
+	}
+	if b.tx.hasPrefix(bucketizedKey(b.id, prefix)) {
+		return true
+	}
+	return b.tx.snapshot.err() == nil && b.tx.hasPrefix(bucketIndexKey(b.id, prefix))
+}
+
 // Cursor returns a new cursor, allowing for iteration over the bucket's
 // key/value pairs and nested buckets in forward or backward order.
 //

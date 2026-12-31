@@ -478,3 +478,84 @@ func TestExpiryReplacementKeyCount(t *testing.T) {
 		})
 	}
 }
+
+// A driver without bounded prefix lookups must give the same answer as
+// ffldb, including when the last output of a height is removed in this view.
+func TestExpiryPrefixMatchesCursor(t *testing.T) {
+	db, _, cleanup := newStatsTestIndex(t)
+	defer cleanup()
+	op := statsTestOutPoint("prefix", 1)
+	type baseBucket interface{ database.Bucket }
+	type cursorOnly struct{ baseBucket }
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		b := tx.Metadata().Bucket(bktExpiry2Outpoints)
+		check := func(height uint64, want bool) {
+			t.Helper()
+			require.Equal(t, want, expiryPrefixExists(b, height))
+			require.Equal(t, want, expiryPrefixExists(cursorOnly{b}, height))
+		}
+		// A seek for a missing height can still find a later row.
+		neighbor := statsTestOutPoint("next", 2)
+		next := encodeExpiryOutpointCompositeKey(257, &neighbor)
+		require.NoError(t, b.Put(next, emptyIndexValue))
+		for _, height := range []uint64{0, 1, 255, 256, math.MaxUint64} {
+			key := encodeExpiryOutpointCompositeKey(height, &op)
+			check(height, false)
+			require.NoError(t, b.Put(key, emptyIndexValue))
+			check(height, true)
+			require.NoError(t, b.Delete(key))
+			check(height, false)
+		}
+		check(257, true)
+		return b.Delete(next)
+	}))
+}
+
+// During a branch change the same transaction can empty one height, restore
+// an earlier one, and then add an output back to the original height.
+func TestExpiryCountsAcrossPendingHeightChanges(t *testing.T) {
+	db, idx, cleanup := newStatsTestIndex(t)
+	defer cleanup()
+	first := statsTestOutPoint("detach", 0)
+	second := statsTestOutPoint("detach", 1)
+	later := statsTestOutPoint("later", 0)
+	require.NoError(t, db.Update(func(tx database.Tx) error {
+		require.NoError(t, putTxOutMapping(tx, &first, 500, 10))
+		require.NoError(t, putTxOutMapping(tx, &second, 500, 20))
+		return putTxOutMapping(tx, &later, 501, 30)
+	}))
+	before := readExpiryRecords(t, db)
+	change := func(tx database.Tx) error {
+		check := func(outputs, heights uint64) {
+			t.Helper()
+			got, found, err := dbGetIndexStats(tx)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, persistedIndexStats{totalUTXOs: outputs, totalExpiryKeys: heights}, got)
+		}
+		check(3, 2)
+		require.NoError(t, idx.disconnectTxOut(tx, &first))
+		check(2, 2)
+		require.NoError(t, idx.disconnectTxOut(tx, &second))
+		check(1, 1)
+		require.NoError(t, putTxOutMapping(tx, &first, 499, 10))
+		check(2, 2)
+		require.NoError(t, putTxOutMapping(tx, &second, 500, 20))
+		check(3, 3)
+		return nil
+	}
+	tx, err := db.Begin(true)
+	require.NoError(t, err)
+	func() {
+		defer func() { require.NoError(t, tx.Rollback()) }()
+		require.NoError(t, change(tx))
+	}()
+	require.Equal(t, before, readExpiryRecords(t, db))
+	require.NoError(t, db.Update(change))
+	stats, err := idx.GetStats()
+	require.NoError(t, err)
+	audited, err := idx.AuditStats()
+	require.NoError(t, err)
+	require.Equal(t, stats, audited)
+	require.Equal(t, 3, stats.TotalExpiryKeys)
+}
