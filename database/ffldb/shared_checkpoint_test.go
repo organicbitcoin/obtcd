@@ -9,15 +9,169 @@ import (
 	"bytes"
 	"errors"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
 )
+
+// Hold the LevelDB writer until readers have acquired the pre-commit state.
+func holdSharedCheckpoint(t *testing.T, db *db, write func(database.Tx) error) func() error {
+	t.Helper()
+	c := db.cache
+	barrier, err := c.ldb.OpenTransaction()
+	require.NoError(t, err)
+	resume := sync.OnceFunc(barrier.Discard)
+	t.Cleanup(resume)
+	written := make(chan error, 1)
+	go func() { written <- db.Update(write) }()
+	require.Eventually(t, func() bool {
+		if !c.cacheLock.TryRLock() {
+			return false
+		}
+		defer c.cacheLock.RUnlock()
+		return c.checkpoint != nil
+	}, 10*time.Second, time.Millisecond)
+	return func() error {
+		resume()
+		select {
+		case err := <-written:
+			return err
+		case <-time.After(10 * time.Second):
+			return errors.New("checkpoint failed to finish with active readers")
+		}
+	}
+}
+
+func TestSharedCheckpointPrune(t *testing.T) {
+	f := newPruneRecoveryFixture(t)
+	f.db.view.Store(newReadView())
+	publish := holdSharedCheckpoint(t, f.db, func(tx database.Tx) error {
+		if err := FlushOnCommit(tx); err != nil {
+			return err
+		}
+		if _, err := tx.PruneBlocks(recoveryKeep * recoveryFileSize); err != nil {
+			return err
+		}
+		return tx.Metadata().Put([]byte("checkpoint"), []byte("after"))
+	})
+	old, err := f.db.Begin(false)
+	require.NoError(t, err)
+	defer old.Rollback()
+	require.Nil(t, SharedSnapshot(old))
+	require.NotNil(t, old.(*transaction).snapshot.checkpoint)
+	require.NoError(t, publish())
+	f.checkCurrent(t, true)
+	f.checkFiles(t, 0)
+	f.checkView(t, old, false)
+	require.NoError(t, old.Rollback())
+	f.checkFiles(t, recoveryPruned)
+	f.reopen(t)
+	f.checkCurrent(t, true)
+}
+
+// Readers must survive both a commit and a failed commit followed by a retry.
+func TestSharedCheckpointReaders(t *testing.T) {
+	for _, mode := range []string{"commit", "retry"} {
+		t.Run(mode, func(t *testing.T) {
+			db, space, _ := metadataFileDB(t, t.TempDir())
+			db.view.Store(newReadView())
+			c := db.cache
+			base, staged, deleted := []byte("base"), []byte("staged"), []byte("deleted")
+			before, after := []byte("before"), []byte("after")
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				require.NoError(t, FlushOnCommit(tx))
+				require.NoError(t, tx.Metadata().Put(base, before))
+				return tx.Metadata().Put(deleted, before)
+			}))
+			require.NoError(t, db.Update(func(tx database.Tx) error {
+				require.NoError(t, tx.Metadata().Put(staged, before))
+				return tx.Metadata().Delete(deleted)
+			}))
+			checkOld := func(tx database.Tx) error {
+				t.Helper()
+				m := tx.Metadata()
+				require.Equal(t, before, m.Get(base))
+				require.Equal(t, before, m.Get(staged))
+				require.Nil(t, m.Get(deleted))
+				cursor := m.Cursor()
+				require.True(t, cursor.Seek(staged))
+				require.Equal(t, staged, cursor.Key())
+				require.Equal(t, before, cursor.Value())
+				return nil
+			}
+			write := func(tx database.Tx) error {
+				if err := FlushOnCommit(tx); err != nil {
+					return err
+				}
+				m := tx.Metadata()
+				if err := m.Put(base, after); err != nil {
+					return err
+				}
+				if err := m.Delete(staged); err != nil {
+					return err
+				}
+				return m.Put(deleted, after)
+			}
+
+			publish := holdSharedCheckpoint(t, db, write)
+			open := func() *transaction {
+				t.Helper()
+				tx, err := db.Begin(false)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = tx.Rollback() })
+				require.Nil(t, SharedSnapshot(tx))
+				require.NoError(t, checkOld(tx))
+				return tx.(*transaction)
+			}
+			a, b, faulty := open(), open(), open()
+			pin := a.snapshot.checkpoint
+			require.NotNil(t, pin)
+			require.Same(t, pin, b.snapshot.checkpoint)
+			require.EqualValues(t, 4, pin.refs.Load())
+			// A deferred error belongs to one transaction, even though
+			// all the readers share one underlying LevelDB sequence.
+			faulty.snapshot.recordError(database.Error{ErrorCode: database.ErrCorruption, Description: "injected"})
+			require.ErrorContains(t, faulty.Rollback(), "injected")
+			require.NoError(t, a.snapshot.err())
+			require.NoError(t, b.Rollback())
+			require.EqualValues(t, 2, pin.refs.Load())
+			space.full.Store(mode == "retry")
+			err := publish()
+			space.full.Store(false)
+			if mode == "retry" {
+				require.ErrorIs(t, err, syscall.ENOSPC)
+				require.NoError(t, db.View(checkOld))
+				require.NoError(t, db.Update(write))
+			} else {
+				require.NoError(t, err)
+			}
+			require.Nil(t, c.checkpoint)
+			require.EqualValues(t, 1, pin.refs.Load())
+			require.NoError(t, db.View(func(tx database.Tx) error {
+				require.NotNil(t, SharedSnapshot(tx))
+				m := tx.Metadata()
+				require.Equal(t, after, m.Get(base))
+				require.Nil(t, m.Get(staged))
+				require.Equal(t, after, m.Get(deleted))
+				return nil
+			}))
+			require.NoError(t, checkOld(a))
+			require.NoError(t, a.Rollback())
+			require.Zero(t, pin.refs.Load())
+			var stats leveldb.DBStats
+			require.NoError(t, c.ldb.Stats(&stats))
+			require.Zero(t, stats.AliveSnapshots)
+		})
+	}
+}
 
 // Cover both directions of an overwrite across the overlay boundary,
 // block file rollback, long-lived snapshots and an actual reopen.

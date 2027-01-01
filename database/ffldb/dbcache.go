@@ -319,6 +319,7 @@ func (iter *dbCacheIterator) Error() error {
 // database at a particular point in time.
 type dbCacheSnapshot struct {
 	dbSnapshot    *leveldb.Snapshot
+	checkpoint    *checkpointSnapshot
 	pendingKeys   *treap.Immutable
 	pendingRemove *treap.Immutable
 	readErr       atomic.Pointer[database.Error]
@@ -381,7 +382,13 @@ func (snap *dbCacheSnapshot) Get(key []byte) []byte {
 
 // Release releases the snapshot.
 func (snap *dbCacheSnapshot) Release() {
-	snap.dbSnapshot.Release()
+	if sharedStorageBuild && snap.checkpoint != nil {
+		snap.checkpoint.release()
+		snap.checkpoint = nil
+		snap.dbSnapshot = nil
+	} else if snap.dbSnapshot != nil {
+		snap.dbSnapshot.Release()
+	}
 	snap.pendingKeys = nil
 	snap.pendingRemove = nil
 }
@@ -442,8 +449,23 @@ type dbCache struct {
 	// the cached data.  The cacheLock is used to protect concurrent access
 	// for cache updates and snapshots.
 	cacheLock    sync.RWMutex
+	checkpoint   *checkpointSnapshot
 	cachedKeys   *treap.Immutable
 	cachedRemove *treap.Immutable
+}
+
+// A checkpoint owns one reference to the pre-commit LevelDB snapshot.
+// Each concurrent read has its own error state and immutable treap roots.
+// The cache lock protects acquisition. A reader can outlive publication.
+type checkpointSnapshot struct {
+	base *leveldb.Snapshot
+	refs atomic.Int64
+}
+
+func (s *checkpointSnapshot) release() {
+	if s.refs.Add(-1) == 0 {
+		s.base.Release()
+	}
 }
 
 // Snapshot returns a snapshot of the database cache and underlying database at
@@ -455,6 +477,16 @@ func (c *dbCache) Snapshot() (*dbCacheSnapshot, error) {
 	// snapshot and capturing the corresponding cached keys.
 	c.cacheLock.RLock()
 	defer c.cacheLock.RUnlock()
+	if sharedStorageBuild && c.checkpoint != nil {
+		old := c.checkpoint
+		old.refs.Add(1)
+		return &dbCacheSnapshot{
+			dbSnapshot:    old.base,
+			checkpoint:    old,
+			pendingKeys:   c.cachedKeys,
+			pendingRemove: c.cachedRemove,
+		}, nil
+	}
 	dbSnapshot, err := c.ldb.GetSnapshot()
 	if err != nil {
 		str := "failed to open transaction"
@@ -545,9 +577,10 @@ func writeTreaps(ldbTx *leveldb.Transaction, pendingKeys, pendingRemove TreapFor
 // commitCheckpoint syncs the flat files first, then writes the previous
 // cache overlay and this writer's changes (in that order) in ONE LevelDB
 // transaction. Otherwise a shared block normally creates two tables, one
-// for the received block's location and one for the checkpoint. Hold the
-// same lock as Snapshot until the old overlay is removed: mixing a new DB
-// snapshot with older overrides could resurrect spent outputs.
+// for the received block's location and one for the checkpoint. While
+// the commit is in flight, readers use the previous database snapshot
+// with its matching overlay. Mixing a new database with older overrides
+// could resurrect spent outputs.
 //
 // The caller holds the writer lock. On any failure keep both the previous
 // overlay and the old flush time for a retry. The caller rolls back any
@@ -556,9 +589,30 @@ func (c *dbCache) commitCheckpoint(tx *transaction) error {
 	if err := c.store.syncBlocks(); err != nil {
 		return err
 	}
+	base, err := c.ldb.GetSnapshot()
+	if err != nil {
+		return convertErr("failed to pin pre-checkpoint state", err)
+	}
+	old := &checkpointSnapshot{base: base}
+	old.refs.Store(1)
 	c.cacheLock.Lock()
-	defer c.cacheLock.Unlock()
-	err := updateLevelDB(c.ldb, func(w *leveldb.Transaction) error {
+	c.checkpoint = old
+	c.cacheLock.Unlock()
+
+	// Switch the snapshot source and the overlay under the same lock.
+	// Do not hold the snapshot lock over table writes or manifest sync.
+	var committed bool
+	defer func() {
+		c.cacheLock.Lock()
+		c.checkpoint = nil
+		if committed {
+			c.cachedKeys = treap.NewImmutable()
+			c.cachedRemove = treap.NewImmutable()
+		}
+		c.cacheLock.Unlock()
+		old.release()
+	}()
+	err = updateLevelDB(c.ldb, func(w *leveldb.Transaction) error {
 		if err := writeTreaps(w, c.cachedKeys, c.cachedRemove); err != nil {
 			return err
 		}
@@ -567,8 +621,7 @@ func (c *dbCache) commitCheckpoint(tx *transaction) error {
 	if err != nil {
 		return err
 	}
-	c.cachedKeys = treap.NewImmutable()
-	c.cachedRemove = treap.NewImmutable()
+	committed = true
 	c.lastFlush = time.Now()
 	tx.pendingKeys, tx.pendingRemove = nil, nil
 	return nil

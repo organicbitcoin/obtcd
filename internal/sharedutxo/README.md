@@ -172,9 +172,11 @@ block transitions request ffldb's block-file sync and direct metadata
 commit before publishing the new tip. After syncing the block files,
 ffldb writes the pending cache overlay and the current checkpoint, in
 that order, in one LevelDB transaction. It retains the old overlay on
-failure. Readers see a consistent snapshot across this boundary. This
-still adds I/O during initial sync. A speculative reorganization uses a
-separate, rolled-back writer.
+failure. Readers that arrive during the commit share a pinned pre-commit
+snapshot with its matching overlay. They can finish after publication.
+The last reader releases the pin, so a long scan can retain old tables.
+These commits still add I/O during initial sync. A speculative
+reorganization uses a separate, rolled-back writer.
 
 The consensus expiry commitment is unchanged. An additional local
 accumulator covers the complete pages and routes. Each retained block has
