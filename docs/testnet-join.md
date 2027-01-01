@@ -16,7 +16,10 @@ exercise or the managed service for a long-running observer.
 - Public seed peers:
   - `seed1.testnet.organicbitcoin.org:19527`
   - `seed2.testnet.organicbitcoin.org:19527`
-  - `seed3.testnet.organicbitcoin.org:19527`
+
+If you used all three seeds, remove the old `seed3` entry from your
+configuration. Its hostname now points to `seed2` for compatibility.
+Keep both peers above so your node can reach two independent hosts.
 
 ## Testnet lifecycle parameters
 
@@ -58,7 +61,6 @@ txindex=1
 expiryindex=1
 addpeer=seed1.testnet.organicbitcoin.org:19527
 addpeer=seed2.testnet.organicbitcoin.org:19527
-addpeer=seed3.testnet.organicbitcoin.org:19527
 ```
 
 The flag in both startup paths explicitly selects testnet. This configuration

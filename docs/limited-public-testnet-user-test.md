@@ -50,7 +50,6 @@ Verify that the testnet configuration lists these outbound peers.
 ```ini
 addpeer=seed1.testnet.organicbitcoin.org:19527
 addpeer=seed2.testnet.organicbitcoin.org:19527
-addpeer=seed3.testnet.organicbitcoin.org:19527
 ```
 
 Leave the process running. Compare its best block with an independent testnet
