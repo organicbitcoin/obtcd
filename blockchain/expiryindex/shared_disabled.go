@@ -17,6 +17,12 @@ import (
 // Unreachable when sharedutxo.Active is a constant false.
 var errNoShared = errors.New("shared storage unavailable")
 
+type sharedQueryCache struct{}
+
+func (*sharedQueryCache) read(database.DB, int32, int) ([]blockchain.ReapPrefixCandidate, error) {
+	return nil, errNoShared
+}
+
 func (*ExpiryIndex) applyShared(database.Tx, *btcutil.Block, []blockchain.SpentTxOut, bool, bool) error {
 	return errNoShared
 }
@@ -29,8 +35,11 @@ func checkSharedDispute(database.Tx, *wire.OutPoint) error             { return 
 func sharedPrefix(database.Tx, int32, int) ([]blockchain.ReapPrefixCandidate, error) {
 	return nil, errNoShared
 }
-func scanShared(database.Tx, uint64, uint64, int, *wire.OutPoint, bool, func(database.Tx, ExpiringUTXO, *int64) error) (bool, error) {
-	return false, errNoShared
+func (*sharedQueryCache) scanRPC(database.Tx, uint64, uint64, int, *wire.OutPoint, func(database.Tx, ExpiringUTXO, *int64) error) (bool, func(), error) {
+	return false, nil, errNoShared
 }
 
 func sharedTipHeight(database.Tx) (int32, error) { return 0, errNoShared }
+func sharedSnapshot(database.Tx) (AccumulatorSnapshot, error) {
+	return AccumulatorSnapshot{}, errNoShared
+}

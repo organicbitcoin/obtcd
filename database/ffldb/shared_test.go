@@ -24,7 +24,7 @@ func TestSharedLayout(t *testing.T) {
 	shared := ordinary
 	sharedLayout(&shared)
 	require.EqualValues(t, 10000<<20, ordinary.GetCompactionTotalSize(3))
-	for level, size := range []int64{8 << 20, 64 << 20, 640 << 20, 16 << 30} {
+	for level, size := range []int64{8 << 20, 4 << 20, 640 << 20, 16 << 30} {
 		require.Equal(t, size, shared.GetCompactionTotalSize(level))
 	}
 	require.True(t, shared.GetDisableSeeksCompaction())

@@ -176,6 +176,16 @@ func loadSharedState(tx database.Tx) (*sharedState, error) {
 	return s, nil
 }
 
+// The verified shared record already includes both tip fields. Fetching
+// them separately would deserialize and verify the same record twice.
+func sharedSnapshot(tx database.Tx) (AccumulatorSnapshot, error) {
+	s, err := loadSharedState(tx)
+	if err != nil {
+		return AccumulatorSnapshot{}, err
+	}
+	return AccumulatorSnapshot{TipHeight: s.height, TipHash: s.hash, Root: s.root.Digest()}, nil
+}
+
 func sharedTipHeight(tx database.Tx) (int32, error) {
 	state, err := loadSharedState(tx)
 	if err != nil {

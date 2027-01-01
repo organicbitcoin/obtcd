@@ -114,6 +114,10 @@ type ExpiryIndex struct {
 
 	// interrupt is closed when node shutdown is requested.
 	interrupt <-chan struct{}
+
+	// Only the opt-in shared store memoizes miner and RPC requests.
+	// Reorg views and independent block validation bypass this cache.
+	sharedQueries *sharedQueryCache
 }
 
 // RequestReindex schedules one explicit reset during node initialization.
@@ -184,6 +188,9 @@ func NewExpiryIndex(db database.DB, params *chaincfg.Params) (*ExpiryIndex, erro
 		expiryParams: expiryParams,
 		curTipHeight: -1, // Will be set during Init()
 		disabled:     disabled,
+	}
+	if sharedutxo.Managed(db) {
+		index.sharedQueries = new(sharedQueryCache)
 	}
 
 	return index, nil
@@ -1022,6 +1029,11 @@ func (idx *ExpiryIndex) GetAccumulatorSnapshot() (AccumulatorSnapshot, error) {
 		return snapshot, fmt.Errorf("expiry index is disabled")
 	}
 	err := idx.db.View(func(dbTx database.Tx) error {
+		if sharedutxo.Active(dbTx) {
+			var err error
+			snapshot, err = sharedSnapshot(dbTx)
+			return err
+		}
 		mh, err := dbGetAccumulatorState(dbTx)
 		if err != nil {
 			return err
@@ -1084,6 +1096,9 @@ func (idx *ExpiryIndex) ReapPrefixCandidates(blockHeight int32,
 	}
 	if limit <= 0 || blockHeight < 0 {
 		return nil, nil
+	}
+	if idx.sharedQueries != nil {
+		return idx.sharedQueries.read(idx.db, blockHeight, limit)
 	}
 
 	var results []blockchain.ReapPrefixCandidate
@@ -1172,6 +1187,7 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 
 	var scanned int
 	var hasMore bool
+	var publish func()
 
 	err := idx.db.View(func(dbTx database.Tx) error {
 		if checkTip != nil {
@@ -1181,7 +1197,7 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 		}
 		if sharedutxo.Active(dbTx) {
 			var err error
-			hasMore, err = scanShared(dbTx, fromKey, toKey, maxResults, startAfter, false, visit)
+			hasMore, publish, err = idx.sharedQueries.scanRPC(dbTx, fromKey, toKey, maxResults, startAfter, visit)
 			return err
 		}
 		expiryBucket := dbTx.Metadata().Bucket(bktExpiry2Outpoints)
@@ -1237,6 +1253,9 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 	})
 
 	if err == nil {
+		if publish != nil {
+			publish()
+		}
 		idx.devLogf("ExpiryIndex scan from=%d to=%d max=%d startAfter=%v results=%d hasMore=%t",
 			fromKey, toKey, maxResults, startAfter, scanned, hasMore)
 	}

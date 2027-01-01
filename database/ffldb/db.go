@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -661,6 +662,16 @@ func (b *bucket) Bucket(key []byte) database.Bucket {
 		return nil
 	}
 
+	// Only immutable snapshots opened on the shared store can reuse
+	// validated root IDs. Bucket handles themselves are transaction-local.
+	var slot *atomic.Pointer[rootID]
+	if sharedStorageBuild && b.tx.view != nil && b.id == metadataBucketID && len(key) <= 64 {
+		slot = &b.tx.view.roots[len(key)%len(b.tx.view.roots)]
+		if hit := slot.Load(); hit != nil && hit.name == string(key) {
+			return &bucket{tx: b.tx, id: hit.id}
+		}
+	}
+
 	// Attempt to fetch the ID for the child bucket.  The bucket does not
 	// exist if the bucket index entry does not exist.
 	childID := b.tx.fetchBucketID(bucketIndexKey(b.id, key))
@@ -670,6 +681,9 @@ func (b *bucket) Bucket(key []byte) database.Bucket {
 
 	childBucket := &bucket{tx: b.tx}
 	copy(childBucket.id[:], childID)
+	if slot != nil {
+		slot.Store(&rootID{name: string(key), id: childBucket.id})
+	}
 	return childBucket
 }
 
@@ -1096,6 +1110,7 @@ type transaction struct {
 	closed         bool             // Is the transaction closed?
 	writable       bool             // Is the transaction writable?
 	flushOnCommit  bool             // Request the same durable boundary as a prune.
+	view           *readView        // Stable read-only shared snapshot, if any.
 	db             *db              // DB instance the tx was created from.
 	snapshot       *dbCacheSnapshot // Underlying snapshot for txns.
 	metaBucket     *bucket          // The root metadata bucket.
@@ -2078,6 +2093,14 @@ func (tx *transaction) Commit() error {
 			"cannot commit without the internal block index", nil)
 	}
 
+	// A single writer holds writeLock through publication. Invalidate
+	// before touching either the block files or metadata, and install a
+	// new identity even on failure, before close releases the writer.
+	if sharedStorageBuild && tx.db.view.Load() != nil {
+		tx.db.view.Store(nil)
+		defer func() { tx.db.view.Store(newReadView()) }()
+	}
+
 	// Write pending data.  The function will rollback if any errors occur.
 	return tx.writePendingAndCommit()
 }
@@ -2107,11 +2130,12 @@ func (tx *transaction) Rollback() error {
 // the database.DB interface.  All database access is performed through
 // transactions which are obtained through the specific Namespace.
 type db struct {
-	writeLock sync.Mutex   // Limit to one write transaction at a time.
-	closeLock sync.RWMutex // Make database close block while txns active.
-	closed    bool         // Is the database closed?
-	store     *blockStore  // Handles read/writing blocks to flat files.
-	cache     *dbCache     // Cache layer which wraps underlying leveldb DB.
+	writeLock sync.Mutex               // Limit to one write transaction at a time.
+	closeLock sync.RWMutex             // Make database close block while txns active.
+	closed    bool                     // Is the database closed?
+	store     *blockStore              // Handles read/writing blocks to flat files.
+	cache     *dbCache                 // Cache layer which wraps underlying leveldb DB.
+	view      atomic.Pointer[readView] // Enabled only by OpenShared.
 
 	prune pruneState
 }
@@ -2162,6 +2186,10 @@ func (db *db) begin(writable bool) (*transaction, error) {
 	if !writable {
 		readers = db.prune.acquire()
 	}
+	var view *readView
+	if sharedStorageBuild && !writable {
+		view = db.view.Load()
+	}
 	snapshot, err := db.cache.Snapshot()
 	if err != nil {
 		if readers != nil {
@@ -2187,6 +2215,11 @@ func (db *db) begin(writable bool) (*transaction, error) {
 	}
 	tx.metaBucket = &bucket{tx: tx, id: metadataBucketID}
 	tx.blockIdxBucket = &bucket{tx: tx, id: blockIdxBucketID}
+	// An overlap with any commit makes this snapshot ineligible. A later
+	// publication cannot change a reader's existing MVCC snapshot.
+	if sharedStorageBuild && view != nil && db.view.Load() == view {
+		tx.view = view
+	}
 	return tx, nil
 }
 

@@ -27,7 +27,7 @@ type auditRoute struct {
 
 type auditRoutes map[uint32][]auditRoute
 
-func (a auditRoutes) check(tx database.Tx, c Coin) error {
+func (a auditRoutes) check(t tables, c Coin) error {
 	p, tag := hint(c.Point.Hash)
 	routes := a[p]
 	i, found := slices.BinarySearchFunc(routes, route{tag, c.Height}, func(row auditRoute, want route) int {
@@ -42,7 +42,10 @@ func (a auditRoutes) check(tx database.Tx, c Coin) error {
 	// member alone cannot hide a duplicate because every later member is
 	// checked. Several hashes in one height may legitimately use one route.
 	if i > 0 && routes[i-1].tag == tag {
-		got, err := Lookup(tx, c.Point, true)
+		// Even the additional point read during collision resolution
+		// must check the underlying database during an audit.
+		t.version, t.points = nil, nil
+		got, err := t.lookup(c.Point, true)
 		if err != nil {
 			return err
 		}
@@ -121,7 +124,7 @@ func auditPages(tx database.Tx, tip int32, set PageSet, visit func(Coin) error, 
 				return d, errors.New("shared audit interrupted")
 			}
 			if i == 0 || rows[i-1].Point.Hash != c.Point.Hash {
-				if err := routes.check(tx, c); err != nil {
+				if err := routes.check(t, c); err != nil {
 					return d, err
 				}
 			}
@@ -131,7 +134,8 @@ func auditPages(tx database.Tx, tip int32, set PageSet, visit func(Coin) error, 
 			d.Outputs++
 		}
 	}
-	for _, group := range routes {
+	var warm []singleRoute
+	for prefix, group := range routes {
 		if interrupted() {
 			return d, errors.New("shared audit interrupted")
 		}
@@ -140,6 +144,20 @@ func auditPages(tx database.Tx, tip int32, set PageSet, visit func(Coin) error, 
 				return d, errors.New("unused shared lookup route")
 			}
 		}
+		if t.version != nil && len(group) == 1 {
+			if warm == nil {
+				warm = make([]singleRoute, routeSlots)
+			}
+			row := route{group[0].tag, group[0].height}
+			warm[prefix%routeSlots] = singleRoute{t.version, prefix, row}
+		}
+	}
+	// No partial audit primes the point cache. Each slot contains a
+	// complete verified singleton page, with no reference to the cursor.
+	if warm != nil {
+		t.points.mu.Lock()
+		t.points.routes = warm
+		t.points.mu.Unlock()
 	}
 	return d, nil
 }

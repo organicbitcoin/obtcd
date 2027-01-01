@@ -122,10 +122,40 @@ script template, prefix compression or variable-size integer codec.
 Existing wire, journal and database engine encodings remain in use.
 
 Only the shared test store sets LevelDB's targets for levels 1, 2 and
-3 to 64 MiB, 640 MiB and 16 GiB. This makes older versions of changed
-pages less likely to accumulate at the measured size. The tradeoff can
-be more frequent rewrites. The thresholds do not reserve space or cap
-usage. LevelDB block compression stays off.
+3 to 4 MiB, 640 MiB and 16 GiB. Each block creates a small table. A
+smaller first level reduces the amount of settled data caught up in
+frequent checkpoint rewrites. It can also increase compaction frequency.
+The thresholds do not reserve space or cap usage. LevelDB block
+compression stays off.
+
+## Read paths
+
+* Each committed state has a process-local identity. A reader can reuse
+  results only if it acquired its snapshot under one stable identity.
+  Publication invalidates the identity even if the commit fails. No
+  writer or speculative reorganization receives a read identity.
+* Point reads keep a 16 MiB budget for decoded parts and their exact
+  source bytes. Across versions or in a writer, reuse requires rereading
+  and matching both the directory and the selected shard byte for byte.
+  A single-entry route cache uses up to 65,536 slots (1.5 MiB on 64-bit
+  hosts) and only serves the same read version. Full outpoints are still
+  checked and the caller receives its own script. Audits and full-height
+  rewrites always decode the records they inspect.
+* The mining query keeps at most one ordered prefix of up to 2,048
+  candidates, keyed by version and requested height. Block validation
+  independently checks the parent and reads its own prefix. For a small
+  prefix of a large height, a bounded heap selects the needed positions
+  before sorting. Position breaks amount ties because decoded rows are
+  already ordered by raw txid and numeric output number.
+* RPC pagination can retain one sorted height of up to 32,768 outpoint
+  and amount pairs (1.5 MiB on 64-bit hosts). It checks the read version,
+  request bounds and returned routes. At a height boundary the database
+  cursor determines whether another page exists.
+
+These are memory caches. They add no persistent mappings or changes to
+the on-disk format. The existing UTXO cache keeps its configured budget
+and starts with a smaller map in shared mode. Total process memory also
+includes database buffers, audits and temporary work during requests.
 
 A long audit can pin obsolete table files during a rewrite. A shared
 scan releases its physical iterator every 256 records, seeks the exact
@@ -139,8 +169,12 @@ A long-lived reader can still delay pruning and cleanup.
 Changes to the active chain, undo journal, shared pages, expiry accumulator,
 statistics and UTXO checkpoint share one database transaction. Successful
 block transitions request ffldb's block-file sync and direct metadata
-commit before publishing the new tip. This adds I/O during initial sync.
-A speculative reorganization uses a separate, rolled-back writer.
+commit before publishing the new tip. After syncing the block files,
+ffldb writes the pending cache overlay and the current checkpoint, in
+that order, in one LevelDB transaction. It retains the old overlay on
+failure. Readers see a consistent snapshot across this boundary. This
+still adds I/O during initial sync. A speculative reorganization uses a
+separate, rolled-back writer.
 
 The consensus expiry commitment is unchanged. An additional local
 accumulator covers the complete pages and routes. Each retained block has

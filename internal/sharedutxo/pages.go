@@ -148,7 +148,11 @@ func decodeRoutes(k, raw []byte) ([]route, error) {
 	return routes, nil
 }
 
-type tables struct{ coins, routes database.Bucket }
+type tables struct {
+	coins, routes database.Bucket
+	points        *pointCache
+	version       *ReadVersion
+}
 
 // CreateTables is only for a new, empty test database. Never reuse a
 // partially loaded table.
@@ -162,14 +166,32 @@ func CreateTables(tx database.Tx) error {
 }
 
 func openTables(tx database.Tx) (tables, error) {
-	t := tables{tx.Metadata().Bucket(coinsName), tx.Metadata().Bucket(routesName)}
+	managed, _ := tx.(*transaction)
+	if managed != nil {
+		if existing := managed.tables.Load(); existing != nil && Version(tx) == existing.version {
+			return *existing, nil
+		}
+	}
+	t := tables{coins: tx.Metadata().Bucket(coinsName), routes: tx.Metadata().Bucket(routesName)}
 	if t.coins == nil || t.routes == nil {
 		return tables{}, errors.New("missing shared output tables")
+	}
+	if managed != nil {
+		t.points = &managed.db.points
+		t.version = Version(managed)
+		// Bucket handles are scoped to just this read transaction.
+		// A writer can delete and recreate a bucket under the same name.
+		if t.version != nil {
+			managed.tables.Store(&t)
+		}
 	}
 	return t, nil
 }
 
 func (t tables) page(h int32, hash *chainhash.Hash) ([]Coin, error) {
+	if hash != nil && t.points != nil {
+		return t.points.read(t.coins, h, hash, t.version)
+	}
 	k := key(uint32(h))
 	p := t.coins.Get(k)
 	if p == nil {
@@ -186,6 +208,22 @@ func (t tables) paths(prefix uint32) ([]route, error) {
 	return decodeRoutes(k, p)
 }
 
+// Reuse a complete route only for point reads. CheckRoute and rewrites
+// always consult the transaction's route table directly.
+func (t tables) pointPaths(prefix uint32) ([]route, error) {
+	if t.version == nil {
+		return t.paths(prefix)
+	}
+	if row, ok := t.points.findRoute(t.version, prefix); ok {
+		return []route{row}, nil
+	}
+	rows, err := t.paths(prefix)
+	if err == nil && len(rows) == 1 {
+		t.points.rememberRoute(t.version, prefix, rows[0])
+	}
+	return rows, err
+}
+
 // Lookup returns a coin with an owned script. With anyIndex it returns
 // one output of the given txid, for old spend journal metadata.
 func Lookup(tx database.Tx, op wire.OutPoint, anyIndex bool) (*Coin, error) {
@@ -193,8 +231,12 @@ func Lookup(tx database.Tx, op wire.OutPoint, anyIndex bool) (*Coin, error) {
 	if err != nil {
 		return nil, err
 	}
+	return t.lookup(op, anyIndex)
+}
+
+func (t tables) lookup(op wire.OutPoint, anyIndex bool) (*Coin, error) {
 	prefix, tag := hint(op.Hash)
-	paths, err := t.paths(prefix)
+	paths, err := t.pointPaths(prefix)
 	if err != nil {
 		return nil, err
 	}

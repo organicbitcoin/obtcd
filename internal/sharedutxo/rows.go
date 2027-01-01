@@ -137,8 +137,15 @@ func decodeRows(height int32, data []byte) ([]Coin, error) {
 			data = data[end:]
 		}
 	}
+	// Each multi-output run and each solo layout is already checked for
+	// strictly increasing txids (and vouts within a transaction). A merge
+	// is needed only if a second such run exists.
 	var prev layout
+	needsSort := false
 	for first := true; len(data) > 0; first = false {
+		if len(rows) != 0 {
+			needsSort = true
+		}
 		if len(data) < 11 {
 			return nil, errRows
 		}
@@ -166,7 +173,9 @@ func decodeRows(height int32, data []byte) ([]Coin, error) {
 	if len(rows) == 0 {
 		return nil, errRows
 	}
-	slices.SortFunc(rows, compareCoins)
+	if needsSort {
+		slices.SortFunc(rows, compareCoins)
+	}
 	if countTransactions(rows) != groups {
 		return nil, errRows
 	}

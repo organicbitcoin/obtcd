@@ -13,6 +13,8 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/opt"
 )
 
+const sharedStorageBuild = true
+
 // OpenShared uses the regular ffldb format and durability settings with
 // table size targets specific to the shared test store. The caller owns
 // the network and format markers.
@@ -20,15 +22,34 @@ func OpenShared(path string, network wire.BitcoinNet, create bool) (database.DB,
 	if network != wire.ObtcTestNet && network != wire.ObtcRegNet {
 		return nil, errors.New("shared ffldb requires OBTC testnet or regtest")
 	}
-	return openDBWithOptions(path, network, create, sharedLayout)
+	handle, err := openDBWithOptions(path, network, create, sharedLayout)
+	if err != nil {
+		return nil, err
+	}
+	handle.(*db).view.Store(newReadView())
+	return handle, nil
 }
 
-// Keep the small levels short-lived and give live rows and routes room
-// to settle together in level 3. These are thresholds for rewriting
-// sorted tables, neither preallocation nor a bound on disk usage.
+// SharedReadVersion is an opaque identity for a run of unchanged shared
+// snapshots. Its lifetime does not pin the database or any transaction.
+type SharedReadVersion = readVersion
+
+// SharedSnapshot returns nil for writers, ordinary databases and snapshots
+// acquired during publication. Pointer equality implies identical contents.
+func SharedSnapshot(tx database.Tx) *SharedReadVersion {
+	t, ok := tx.(*transaction)
+	if !ok || t.closed || t.view == nil {
+		return nil
+	}
+	return t.view.version
+}
+
+// Each durable block produces a small table. Keep L1 short so frequent
+// checkpoints do not repeatedly rewrite tens of MiB of live rows before
+// they settle in deeper levels. These targets do not reserve or cap space.
 func sharedLayout(o *opt.Options) {
 	o.CompactionTotalSize = 8 << 20
-	o.CompactionTotalSizeMultiplierPerLevel = []float64{1: 8, 2: 80, 3: 2048}
+	o.CompactionTotalSizeMultiplierPerLevel = []float64{1: 0.5, 2: 80, 3: 2048}
 	// A full verification pass should not itself trigger table rewrites.
 	// Size-driven compaction still runs, including after an unclean exit.
 	o.DisableSeeksCompaction = true

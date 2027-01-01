@@ -141,7 +141,7 @@ check-test-snapshot:
 check-shared-utxo:
 	@case "$$(go env GOOS)" in \
 		darwin|linux) go test -mod=readonly -tags obtcshared -count=1 -timeout 10m \
-			-run '^(TestShared|FuzzShared)' . ./internal/sharedutxo ./blockchain/expiryindex ./database/ffldb ;; \
+			-run '^(TestShared|FuzzShared)' . ./internal/sharedutxo ./blockchain ./blockchain/expiryindex ./database/ffldb ;; \
 		*) echo "Shared test storage requires Linux or macOS" ;; \
 	esac
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
@@ -24,10 +25,24 @@ type store struct {
 	database.DB
 	network *chaincfg.Params
 	fresh   bool
+	points  pointCache
 }
 type transaction struct {
 	database.Tx
-	db *store
+	db     *store
+	tables atomic.Pointer[tables]
+}
+
+// ReadVersion identifies snapshots of the same committed shared contents.
+type ReadVersion = ffldb.SharedReadVersion
+
+// Version is nil for writers (including prospective reorgs) and snapshots
+// that may overlap a commit.
+func Version(tx database.Tx) *ReadVersion {
+	if t, ok := tx.(*transaction); ok {
+		return ffldb.SharedSnapshot(t.Tx)
+	}
+	return nil
 }
 
 func Active(tx database.Tx) bool             { _, ok := tx.(*transaction); return ok }
@@ -50,13 +65,13 @@ func (s *store) Begin(writable bool) (database.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &transaction{tx, s}, nil
+	return &transaction{Tx: tx, db: s}, nil
 }
 func (s *store) View(fn func(database.Tx) error) error {
-	return s.DB.View(func(tx database.Tx) error { return fn(&transaction{tx, s}) })
+	return s.DB.View(func(tx database.Tx) error { return fn(&transaction{Tx: tx, db: s}) })
 }
 func (s *store) Update(fn func(database.Tx) error) error {
-	return s.DB.Update(func(tx database.Tx) error { return fn(&transaction{tx, s}) })
+	return s.DB.Update(func(tx database.Tx) error { return fn(&transaction{Tx: tx, db: s}) })
 }
 
 func (tx *transaction) PruneBlocks(size uint64) ([]chainhash.Hash, error) {
@@ -224,5 +239,5 @@ func openStore(path string, p *chaincfg.Params, allowCreate bool) (database.DB, 
 	if err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	return &store{db, p, fresh}, nil
+	return &store{DB: db, network: p, fresh: fresh}, nil
 }

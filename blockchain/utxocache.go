@@ -36,6 +36,11 @@ type mapSlice struct {
 	// identifies the last, growable map used until the next flush.
 	maxEntries []int
 
+	// Shared checkpoints discard the read-through map after every block.
+	// Keep the full logical budget, but avoid clearing a preallocated
+	// maximum-size map on every tip change.
+	shared bool
+
 	// maxTotalMemoryUsage is the maximum memory usage in bytes that the state
 	// should contain in normal circumstances.
 	maxTotalMemoryUsage uint64
@@ -188,14 +193,22 @@ func (ms *mapSlice) makeNewMap(totalEntryMemory uint64) map[wire.OutPoint]*UtxoE
 	return ms.maps[len(ms.maps)-1]
 }
 
-// deleteMaps clears all entries and retains only the original allocation.
+// Most shared blocks need only a few thousand cached reads. Recycle that
+// space, but release large spikes after scans or unusually busy blocks.
+const sharedMapHint = 2048
+
+// deleteMaps clears all entries and retains at most one allocation.
 //
 // This function is safe for concurrent access.
 func (ms *mapSlice) deleteMaps() {
 	ms.mtx.Lock()
 	defer ms.mtx.Unlock()
 
-	clear(ms.maps[0])
+	if ms.shared && len(ms.maps[0]) > 4*sharedMapHint {
+		ms.maps[0] = make(map[wire.OutPoint]*UtxoEntry, sharedMapHint)
+	} else {
+		clear(ms.maps[0])
+	}
 	clear(ms.maps[1:])
 	ms.maxEntries = ms.maxEntries[:1]
 	ms.maps = ms.maps[:1]
@@ -259,12 +272,18 @@ func newUtxoCache(db database.DB, maxTotalMemoryUsage uint64) *utxoCache {
 
 	log.Infof("UTXO cache budget: %d MiB", cacheMiB(maxTotalMemoryUsage))
 
-	m := make(map[wire.OutPoint]*UtxoEntry, numMaxElements)
+	shared := sharedutxo.Managed(db)
+	hint := numMaxElements
+	if shared {
+		hint = min(hint, sharedMapHint)
+	}
+	m := make(map[wire.OutPoint]*UtxoEntry, hint)
 
 	return &utxoCache{
 		db:                  db,
 		maxTotalMemoryUsage: maxTotalMemoryUsage,
 		cachedEntries: mapSlice{
+			shared:              shared,
 			maps:                []map[wire.OutPoint]*UtxoEntry{m},
 			maxEntries:          []int{numMaxElements},
 			maxTotalMemoryUsage: maxTotalMemoryUsage,

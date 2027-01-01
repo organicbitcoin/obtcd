@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math/bits"
+	"slices"
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
@@ -123,12 +124,16 @@ func decodeCoins(k, raw []byte, get func([]byte) []byte, target *chainhash.Hash)
 	if len(data) != 4+n*sha256.Size {
 		return nil, errRows
 	}
-	sum := len(data)
-	var rows []Coin
-	for i := range n {
-		if target != nil && partIndex(*target, n) != i {
-			continue
-		}
+	sum, count := len(data), 0
+	var ranges [][]Coin
+	lo, hi := 0, n
+	if target == nil {
+		ranges = make([][]Coin, 0, n)
+	} else {
+		lo = partIndex(*target, n)
+		hi = lo + 1
+	}
+	for i := lo; i < hi; i++ {
 		want := [32]byte(data[4+i*sha256.Size:])
 		if want == ([32]byte{}) {
 			continue
@@ -140,18 +145,24 @@ func decodeCoins(k, raw []byte, get func([]byte) []byte, target *chainhash.Hash)
 		}
 		sum += len(v)
 		part, err := decodeRows(h, v)
-		if err != nil || len(part) > maxRows-len(rows) || partIndex(part[0].Point.Hash, n) != i || partIndex(part[len(part)-1].Point.Hash, n) != i {
+		if err != nil || len(part) > maxRows-count || partIndex(part[0].Point.Hash, n) != i || partIndex(part[len(part)-1].Point.Hash, n) != i {
 			return nil, errRows
 		}
 		if target != nil {
 			return part, nil
 		}
-		rows = append(rows, part...)
+		ranges = append(ranges, part)
+		count += len(part)
 	}
-	if target == nil && partCount(len(rows)) != n {
+	if target == nil && partCount(count) != n {
 		return nil, errRows
 	}
-	return rows, nil
+	// Avoid repeatedly allocating and copying an entire dense height as
+	// more shards arrive. The row bound was checked before concatenation.
+	if len(ranges) == 1 {
+		return ranges[0], nil
+	}
+	return slices.Concat(ranges...), nil
 }
 
 // Consume children alongside the root so full scans also reject surplus

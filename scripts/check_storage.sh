@@ -22,6 +22,12 @@ shared=(
     --require TestSharedFirstStartRetry/shared --require TestSharedFirstStartRetry/ordinary
     --require TestSharedContinuousMining/shared --require TestSharedContinuousMining/ordinary
     --require TestSharedMixedRoutes --require TestSharedRouteErrors
+    --require TestSharedTopK --require TestSharedMinerPrefix --require TestSharedMinerPrefix/rpc
+    --require TestSharedReadViews --require TestSharedCheckpointRetry
+    --require TestSharedCheckpointSync --require TestSharedPointCache
+    --require TestSharedPointCacheBound --require TestSharedPointCacheConcurrent
+    --require TestSharedPointCacheCorruption/root --require TestSharedPointCacheCorruption/child
+    --require TestSharedPointCacheCorruption/missing --require TestSharedPointCacheCorruption/route
     --require TestSharedLateCheckpoint --require TestSharedTransitionErrors
     --require TestSharedRejectCorruptStore --require TestSharedREAPDispute
     --require FuzzSharedRows
@@ -34,7 +40,7 @@ flags=(-mod=readonly -count=1 -p 2)
 case "${1:-}" in
     shared)
         tags=obtcshared
-        required+=("${shared[@]}")
+        required+=("${shared[@]}" --require TestSharedCacheBudget)
         bash scripts/for_each_go_module.sh --keep-going go mod tidy -diff
         ;;
     snapshot)
@@ -43,7 +49,7 @@ case "${1:-}" in
         ;;
     combined)
         tags=obtcshared,obtcsnapshot
-        required+=("${shared[@]}" "${snapshot[@]}")
+        required+=("${shared[@]}" "${snapshot[@]}" --require TestSharedCacheBudget)
         export CGO_ENABLED=1 GORACE="halt_on_error=1 atexit_sleep_ms=0"
         mode=race
         flags+=(-race)
