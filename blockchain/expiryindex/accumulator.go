@@ -10,6 +10,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -29,6 +30,9 @@ func computeEntryData(op *wire.OutPoint, expiryKey uint64) []byte {
 // dbGetAccumulatorState loads the MuHash accumulator from the metadata bucket.
 // Returns identity MuHash if no state has been stored yet.
 func dbGetAccumulatorState(dbTx database.Tx) (*MuHash, error) {
+	if sharedutxo.Active(dbTx) {
+		return sharedAccumulator(dbTx)
+	}
 	data, err := dbGetIndexMeta(dbTx, keyAccumulatorState)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read accumulator state: %w", err)

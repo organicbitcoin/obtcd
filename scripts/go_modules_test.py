@@ -14,6 +14,7 @@ import unittest
 
 from ci_coverage import report, statements
 from ci_go_test import module_directories
+from shared_coverage import report as shared_report
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,28 @@ class CoverageProfiles(unittest.TestCase):
             (root / "cmd/coverage.txt").unlink()
             with self.assertRaises(FileNotFoundError):
                 report(root)
+
+    def test_shared_ranges_exclude_ordinary_paths(self):
+        shared = "github.com/btcsuite/btcd/internal/sharedutxo/"
+        stage, common, marker = (shared + f for f in ("initial.go", "regular.go", "marker.go"))
+        source = {stage: 3, common: 7, marker: 1}
+        layout = {file + ":1.2,3.4": count for file, count in source.items()}
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("shared_coverage.statement_layout", return_value=layout), \
+                patch("shared_coverage.sources") as listing:
+            path = Path(temp, "coverage")
+            listing.side_effect = lambda tag, _: set(source) if tag else {common, marker}
+            rows = [f"{file}:1.2,3.4 {count} 0" for file, count in source.items()]
+            rows.append(f"{stage}:1.2,3.4 3 1")
+            path.write_text("mode: atomic\n" + "\n".join(rows))
+            text = shared_report(path, "obtcshared", ["."])
+            self.assertIn("| **Total** | 3 | 4 | **75.00%** |", text)
+            self.assertNotIn("regular.go", text)
+            with self.assertRaisesRegex(ValueError, "not instrumented"):
+                shared_report(path, "", ["."])
+            path.write_text("mode: atomic\n" + "\n".join(rows[1:2]))
+            with self.assertRaisesRegex(ValueError, "missing coverage"):
+                shared_report(path, "obtcshared", ["."])
 
     def test_source_file_inventory(self):
         with tempfile.TemporaryDirectory(prefix="module with spaces ") as temp:

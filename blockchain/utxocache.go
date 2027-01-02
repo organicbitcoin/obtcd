@@ -15,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -34,6 +35,11 @@ type mapSlice struct {
 	// maxEntries holds the capacity budget of each map. A zero limit
 	// identifies the last, growable map used until the next flush.
 	maxEntries []int
+
+	// Shared checkpoints discard the read-through map after every block.
+	// Keep the full logical budget, but avoid clearing a preallocated
+	// maximum-size map on every tip change.
+	shared bool
 
 	// maxTotalMemoryUsage is the maximum memory usage in bytes that the state
 	// should contain in normal circumstances.
@@ -187,14 +193,22 @@ func (ms *mapSlice) makeNewMap(totalEntryMemory uint64) map[wire.OutPoint]*UtxoE
 	return ms.maps[len(ms.maps)-1]
 }
 
-// deleteMaps clears all entries and retains only the original allocation.
+// Most shared blocks need only a few thousand cached reads. Recycle that
+// space, but release large spikes after scans or unusually busy blocks.
+const sharedMapHint = 2048
+
+// deleteMaps clears all entries and retains at most one allocation.
 //
 // This function is safe for concurrent access.
 func (ms *mapSlice) deleteMaps() {
 	ms.mtx.Lock()
 	defer ms.mtx.Unlock()
 
-	clear(ms.maps[0])
+	if ms.shared && len(ms.maps[0]) > 4*sharedMapHint {
+		ms.maps[0] = make(map[wire.OutPoint]*UtxoEntry, sharedMapHint)
+	} else {
+		clear(ms.maps[0])
+	}
 	clear(ms.maps[1:])
 	ms.maxEntries = ms.maxEntries[:1]
 	ms.maps = ms.maps[:1]
@@ -258,12 +272,18 @@ func newUtxoCache(db database.DB, maxTotalMemoryUsage uint64) *utxoCache {
 
 	log.Infof("UTXO cache budget: %d MiB", cacheMiB(maxTotalMemoryUsage))
 
-	m := make(map[wire.OutPoint]*UtxoEntry, numMaxElements)
+	shared := sharedutxo.Managed(db)
+	hint := numMaxElements
+	if shared {
+		hint = min(hint, sharedMapHint)
+	}
+	m := make(map[wire.OutPoint]*UtxoEntry, hint)
 
 	return &utxoCache{
 		db:                  db,
 		maxTotalMemoryUsage: maxTotalMemoryUsage,
 		cachedEntries: mapSlice{
+			shared:              shared,
 			maps:                []map[wire.OutPoint]*UtxoEntry{m},
 			maxEntries:          []int{numMaxElements},
 			maxTotalMemoryUsage: maxTotalMemoryUsage,
@@ -498,6 +518,9 @@ func (s *utxoCache) writeCacheInterruptible(dbTx database.Tx, bestState *BestSta
 			return fmt.Errorf("UTXO recovery point changed since last flush at %s", s.lastFlushHash)
 		}
 	}
+	if sharedutxo.Active(dbTx) && s.lastFlushHash != bestState.Hash {
+		return AssertError("shared cache cannot advance the checkpoint")
+	}
 	utxoBucket, err := dbUtxoBucket(dbTx)
 	if err != nil {
 		return err
@@ -511,6 +534,8 @@ func (s *utxoCache) writeCacheInterruptible(dbTx database.Tx, bestState *BestSta
 			// A cached miss has no corresponding row to delete.
 			case entry == nil || !entry.isModified():
 				continue
+			case sharedutxo.Active(dbTx):
+				return AssertError("dirty native cache in shared mode")
 			case entry.IsSpent():
 				err := dbDeleteUtxoEntry(utxoBucket, outpoint)
 				if err != nil {
@@ -626,6 +651,9 @@ func checkUtxoTip(tx database.Tx, tip *blockNode, interrupt <-chan struct{}) err
 		return err
 	}
 	if tip.height == 0 {
+		if sharedutxo.Active(tx) {
+			return checkSharedGenesis(tx)
+		}
 		// The genesis coinbase is never entered in the UTXO set.
 		if bucket.Cursor().First() {
 			return corruptBlockIndex("nonempty UTXO table at genesis checkpoint %s", tip.hash)
@@ -742,7 +770,15 @@ func (b *BlockChain) InitConsistentState(tip *blockNode, interrupt <-chan struct
 			return err
 		}
 		if statusHash != nil && *statusHash == tip.hash {
+			if sharedutxo.Active(dbTx) {
+				if err := checkSharedRecovery(dbTx, tip, interrupt); err != nil {
+					return err
+				}
+			}
 			return checkUtxoTip(dbTx, tip, interrupt)
+		}
+		if sharedutxo.Active(dbTx) {
+			return fmt.Errorf("shared UTXO checkpoint is missing or stale")
 		}
 		return nil
 	}); err != nil {

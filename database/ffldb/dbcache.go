@@ -319,6 +319,7 @@ func (iter *dbCacheIterator) Error() error {
 // database at a particular point in time.
 type dbCacheSnapshot struct {
 	dbSnapshot    *leveldb.Snapshot
+	checkpoint    *checkpointSnapshot
 	pendingKeys   *treap.Immutable
 	pendingRemove *treap.Immutable
 	readErr       atomic.Pointer[database.Error]
@@ -381,7 +382,13 @@ func (snap *dbCacheSnapshot) Get(key []byte) []byte {
 
 // Release releases the snapshot.
 func (snap *dbCacheSnapshot) Release() {
-	snap.dbSnapshot.Release()
+	if sharedStorageBuild && snap.checkpoint != nil {
+		snap.checkpoint.release()
+		snap.checkpoint = nil
+		snap.dbSnapshot = nil
+	} else if snap.dbSnapshot != nil {
+		snap.dbSnapshot.Release()
+	}
 	snap.pendingKeys = nil
 	snap.pendingRemove = nil
 }
@@ -410,7 +417,8 @@ func (snap *dbCacheSnapshot) NewIterator(slice *util.Range) *dbCacheIterator {
 // to frequent disk syncs.
 type dbCache struct {
 	// ldb is the underlying leveldb DB for metadata.
-	ldb *leveldb.DB
+	ldb   *leveldb.DB
+	guard metadataGuard
 
 	// store is used to sync blocks to flat files.
 	store *blockStore
@@ -442,8 +450,37 @@ type dbCache struct {
 	// the cached data.  The cacheLock is used to protect concurrent access
 	// for cache updates and snapshots.
 	cacheLock    sync.RWMutex
+	checkpoint   *checkpointSnapshot
 	cachedKeys   *treap.Immutable
 	cachedRemove *treap.Immutable
+}
+
+// Only the opt-in shared store owns a metadata guard. On an uncertain
+// commit it prevents removal of files that recovery may need.
+type metadataGuard interface {
+	failure() error
+	closeDB(*leveldb.DB) error
+}
+
+func (c *dbCache) metadataFailure() error {
+	if sharedStorageBuild && c.guard != nil {
+		return c.guard.failure()
+	}
+	return nil
+}
+
+// A checkpoint owns one reference to the pre-commit LevelDB snapshot.
+// Each concurrent read has its own error state and immutable treap roots.
+// The cache lock protects acquisition. A reader can outlive publication.
+type checkpointSnapshot struct {
+	base *leveldb.Snapshot
+	refs atomic.Int64
+}
+
+func (s *checkpointSnapshot) release() {
+	if s.refs.Add(-1) == 0 {
+		s.base.Release()
+	}
 }
 
 // Snapshot returns a snapshot of the database cache and underlying database at
@@ -451,10 +488,23 @@ type dbCache struct {
 //
 // The snapshot must be released after use by calling Release.
 func (c *dbCache) Snapshot() (*dbCacheSnapshot, error) {
+	if err := c.metadataFailure(); err != nil {
+		return nil, err
+	}
 	// A flush must not drop the overlay between taking the LevelDB
 	// snapshot and capturing the corresponding cached keys.
 	c.cacheLock.RLock()
 	defer c.cacheLock.RUnlock()
+	if sharedStorageBuild && c.checkpoint != nil {
+		old := c.checkpoint
+		old.refs.Add(1)
+		return &dbCacheSnapshot{
+			dbSnapshot:    old.base,
+			checkpoint:    old,
+			pendingKeys:   c.cachedKeys,
+			pendingRemove: c.cachedRemove,
+		}, nil
+	}
 	dbSnapshot, err := c.ldb.GetSnapshot()
 	if err != nil {
 		str := "failed to open transaction"
@@ -510,32 +560,89 @@ type TreapForEacher interface {
 func (c *dbCache) commitTreaps(pendingKeys, pendingRemove TreapForEacher) error {
 	// Perform all leveldb updates using an atomic transaction.
 	return updateLevelDB(c.ldb, func(ldbTx *leveldb.Transaction) error {
-		var innerErr error
-		pendingKeys.ForEach(func(k, v []byte) bool {
-			if dbErr := ldbTx.Put(k, v, nil); dbErr != nil {
-				str := fmt.Sprintf("failed to put key %q to "+
-					"ldb transaction", k)
-				innerErr = convertErr(str, dbErr)
-				return false
-			}
-			return true
-		})
-		if innerErr != nil {
-			return innerErr
-		}
-
-		pendingRemove.ForEach(func(k, v []byte) bool {
-			if dbErr := ldbTx.Delete(k, nil); dbErr != nil {
-				str := fmt.Sprintf("failed to delete "+
-					"key %q from ldb transaction",
-					k)
-				innerErr = convertErr(str, dbErr)
-				return false
-			}
-			return true
-		})
-		return innerErr
+		return writeTreaps(ldbTx, pendingKeys, pendingRemove)
 	})
+}
+
+func writeTreaps(ldbTx *leveldb.Transaction, pendingKeys, pendingRemove TreapForEacher) error {
+	var innerErr error
+	pendingKeys.ForEach(func(k, v []byte) bool {
+		if dbErr := ldbTx.Put(k, v, nil); dbErr != nil {
+			str := fmt.Sprintf("failed to put key %q to "+
+				"ldb transaction", k)
+			innerErr = convertErr(str, dbErr)
+			return false
+		}
+		return true
+	})
+	if innerErr != nil {
+		return innerErr
+	}
+
+	pendingRemove.ForEach(func(k, v []byte) bool {
+		if dbErr := ldbTx.Delete(k, nil); dbErr != nil {
+			str := fmt.Sprintf("failed to delete "+
+				"key %q from ldb transaction",
+				k)
+			innerErr = convertErr(str, dbErr)
+			return false
+		}
+		return true
+	})
+	return innerErr
+}
+
+// commitCheckpoint syncs the flat files first, then writes the previous
+// cache overlay and this writer's changes (in that order) in ONE LevelDB
+// transaction. Otherwise a shared block normally creates two tables, one
+// for the received block's location and one for the checkpoint. While
+// the commit is in flight, readers use the previous database snapshot
+// with its matching overlay. Mixing a new database with older overrides
+// could resurrect spent outputs.
+//
+// The caller holds the writer lock. On any failure keep both the previous
+// overlay and the old flush time for a retry. The caller rolls back any
+// block bytes appended by this transaction.
+func (c *dbCache) commitCheckpoint(tx *transaction) error {
+	if err := c.store.syncBlocks(); err != nil {
+		return err
+	}
+	base, err := c.ldb.GetSnapshot()
+	if err != nil {
+		return convertErr("failed to pin pre-checkpoint state", err)
+	}
+	old := &checkpointSnapshot{base: base}
+	old.refs.Store(1)
+	c.cacheLock.Lock()
+	c.checkpoint = old
+	c.cacheLock.Unlock()
+
+	// Switch the snapshot source and the overlay under the same lock.
+	// Do not hold the snapshot lock over table writes or manifest sync.
+	var committed bool
+	defer func() {
+		c.cacheLock.Lock()
+		c.checkpoint = nil
+		if committed {
+			c.cachedKeys = treap.NewImmutable()
+			c.cachedRemove = treap.NewImmutable()
+		}
+		c.cacheLock.Unlock()
+		old.release()
+	}()
+	err = updateLevelDB(c.ldb, func(w *leveldb.Transaction) error {
+		if err := writeTreaps(w, c.cachedKeys, c.cachedRemove); err != nil {
+			return err
+		}
+		return writeTreaps(w, tx.pendingKeys, tx.pendingRemove)
+	})
+	if err != nil {
+		return err
+	}
+	committed = true
+	c.lastFlush = time.Now()
+	tx.pendingKeys, tx.pendingRemove = nil, nil
+	return nil
 }
 
 // flush writes the database cache to persistent storage. This involves syncing
@@ -626,6 +733,9 @@ func (c *dbCache) needsFlush(tx *transaction) bool {
 // This function MUST be called during a database write transaction which in
 // turn implies the database write lock will be held.
 func (c *dbCache) commitTx(tx *transaction) error {
+	if sharedStorageBuild && tx.flushOnCommit {
+		return c.commitCheckpoint(tx)
+	}
 	// Flush the cache and write the current transaction directly to the
 	// database if a flush is needed.
 	// A prune must commit the removed locations to LevelDB before any
@@ -688,12 +798,27 @@ func (c *dbCache) commitTx(tx *transaction) error {
 //
 // This function MUST be called with the database write lock held.
 func (c *dbCache) Close() error {
-	flushErr := c.flush()
-	if err := c.ldb.Close(); err != nil {
+	flushErr := c.metadataFailure()
+	if flushErr == nil {
+		flushErr = c.flush()
+	}
+	err := closeMetadata(c.ldb, c.guard)
+	if fatal := c.metadataFailure(); fatal != nil {
+		// A failure can also occur during the final cache flush.
+		flushErr = fatal
+	}
+	if err != nil {
 		closeErr := convertErr("failed to close underlying leveldb database", err)
 		return combineCloseErrors(flushErr, closeErr)
 	}
 	return flushErr
+}
+
+func closeMetadata(ldb *leveldb.DB, guard metadataGuard) error {
+	if sharedStorageBuild && guard != nil {
+		return guard.closeDB(ldb)
+	}
+	return ldb.Close()
 }
 
 // newDbCache returns a new database cache instance backed by the provided

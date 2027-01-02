@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -827,6 +828,9 @@ func dbUtxoBucket(dbTx database.Tx) (database.Bucket, error) {
 //
 // When there are no entries for the provided hash, both results are nil.
 func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry, error) {
+	if sharedutxo.Active(dbTx) {
+		return readShared(dbTx, wire.OutPoint{Hash: *hash}, true)
+	}
 	// Attempt to find an entry by seeking for the hash along with a zero
 	// index.  Due to the fact the keys are serialized as <hash><index>,
 	// where the index uses an MSB encoding, if there are any entries for
@@ -863,6 +867,9 @@ func dbFetchUtxoEntryByHash(dbTx database.Tx, hash *chainhash.Hash) (*UtxoEntry,
 func dbFetchUtxoEntry(dbTx database.Tx, utxoBucket database.Bucket,
 	outpoint wire.OutPoint) (*UtxoEntry, error) {
 
+	if sharedutxo.Active(dbTx) {
+		return readShared(dbTx, outpoint, false)
+	}
 	// Fetch the unspent transaction output information for the passed
 	// transaction output.  Return now when there is no entry.
 	key := outpointKey(outpoint)
@@ -880,6 +887,9 @@ func dbFetchUtxoEntry(dbTx database.Tx, utxoBucket database.Bucket,
 // particular, only the entries that have been marked as modified are written
 // to the database.
 func dbPutUtxoView(dbTx database.Tx, view *UtxoViewpoint) error {
+	if sharedutxo.Active(dbTx) {
+		return AssertError("cannot flush a shared view to the legacy bucket")
+	}
 	// Return early if the view is nil.
 	if view == nil {
 		return nil
@@ -1397,6 +1407,11 @@ func (b *BlockChain) initChainState(interrupt <-chan struct{}) error {
 			return err
 		}
 		initialized = dbTx.Metadata().Get(chainStateKeyName) != nil
+		if sharedutxo.Active(dbTx) {
+			if err := b.checkSharedInit(dbTx, initialized); err != nil {
+				return err
+			}
+		}
 		hasBlockIndex = dbTx.Metadata().Bucket(blockIndexBucketName) != nil
 		if !initialized && HasChainState(dbTx) {
 			return corruptBlockIndex("missing best chain record for existing chain data")

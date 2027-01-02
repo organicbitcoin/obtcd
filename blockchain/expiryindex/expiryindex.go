@@ -18,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/internal/errutil"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 )
@@ -113,6 +114,10 @@ type ExpiryIndex struct {
 
 	// interrupt is closed when node shutdown is requested.
 	interrupt <-chan struct{}
+
+	// Only the opt-in shared store memoizes miner and RPC requests.
+	// Reorg views and independent block validation bypass this cache.
+	sharedQueries *sharedQueryCache
 }
 
 // RequestReindex schedules one explicit reset during node initialization.
@@ -184,6 +189,9 @@ func NewExpiryIndex(db database.DB, params *chaincfg.Params) (*ExpiryIndex, erro
 		curTipHeight: -1, // Will be set during Init()
 		disabled:     disabled,
 	}
+	if sharedutxo.Managed(db) {
+		index.sharedQueries = new(sharedQueryCache)
+	}
 
 	return index, nil
 }
@@ -222,6 +230,9 @@ func (idx *ExpiryIndex) IndexTip() (*chainhash.Hash, int32, error) {
 // Create is invoked when the indexer manager determines the index needs
 // to be created for the first time.
 func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
+	if sharedutxo.Active(dbTx) {
+		return fmt.Errorf("shared expiry requires its own manager")
+	}
 	// Do nothing if the index is disabled
 	if idx.disabled {
 		return nil
@@ -275,6 +286,9 @@ func (idx *ExpiryIndex) Create(dbTx database.Tx) error {
 // Init initializes the expiry index. This is part of the blockchain.Indexer
 // interface.
 func (idx *ExpiryIndex) Init() error {
+	if sharedutxo.Managed(idx.db) {
+		return fmt.Errorf("shared expiry requires its own manager")
+	}
 	idx.initialized = false
 	// Do nothing if the index is disabled
 	if idx.disabled {
@@ -388,6 +402,9 @@ func (idx *ExpiryIndex) Init() error {
 // processing any transactions.
 func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
+	if sharedutxo.Active(dbTx) {
+		return idx.applyShared(dbTx, block, stxos, false, false)
+	}
 
 	// Do nothing if the index is disabled
 	if idx.disabled {
@@ -508,6 +525,9 @@ func (idx *ExpiryIndex) ConnectBlock(dbTx database.Tx, block *btcutil.Block,
 // the UTXOs created by the block and rolls back the MuHash accumulator.
 func (idx *ExpiryIndex) DisconnectBlock(dbTx database.Tx, block *btcutil.Block,
 	stxos []blockchain.SpentTxOut) error {
+	if sharedutxo.Active(dbTx) {
+		return idx.applyShared(dbTx, block, stxos, true, false)
+	}
 
 	// Do nothing if the index is disabled
 	if idx.disabled {
@@ -1014,6 +1034,11 @@ func (idx *ExpiryIndex) GetAccumulatorSnapshot() (AccumulatorSnapshot, error) {
 		return snapshot, fmt.Errorf("expiry index is disabled")
 	}
 	err := idx.db.View(func(dbTx database.Tx) error {
+		if sharedutxo.Active(dbTx) {
+			var err error
+			snapshot, err = sharedSnapshot(dbTx)
+			return err
+		}
 		mh, err := dbGetAccumulatorState(dbTx)
 		if err != nil {
 			return err
@@ -1077,6 +1102,9 @@ func (idx *ExpiryIndex) ReapPrefixCandidates(blockHeight int32,
 	if limit <= 0 || blockHeight < 0 {
 		return nil, nil
 	}
+	if idx.sharedQueries != nil {
+		return idx.sharedQueries.read(idx.db, blockHeight, limit)
+	}
 
 	var results []blockchain.ReapPrefixCandidate
 	err := idx.db.View(func(dbTx database.Tx) error {
@@ -1097,6 +1125,9 @@ func (idx *ExpiryIndex) ReapPrefixCandidates(blockHeight int32,
 func reapPrefixCandidates(tx database.Tx, blockHeight int32, limit int) ([]blockchain.ReapPrefixCandidate, error) {
 	if limit <= 0 || blockHeight < 0 {
 		return nil, nil
+	}
+	if sharedutxo.Active(tx) {
+		return sharedPrefix(tx, blockHeight, limit)
 	}
 	m, err := readIndexMappings(tx)
 	if err != nil {
@@ -1136,7 +1167,7 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 
 	var results []*ExpiringUTXO
 	hasMore, err := idx.scanExpiringUTXOs(fromKey, toKey, maxResults, startAfter,
-		nil, func(_ database.Tx, row ExpiringUTXO) error {
+		nil, func(_ database.Tx, row ExpiringUTXO, _ *int64) error {
 			results = append(results, &row)
 			return nil
 		})
@@ -1150,7 +1181,7 @@ func (idx *ExpiryIndex) ScanExpiringUTXOs(fromKey, toKey uint64,
 // lets callers resolve related data in the same read transaction.
 func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 	maxResults int, startAfter *wire.OutPoint, checkTip func(database.Tx) error,
-	visit func(database.Tx, ExpiringUTXO) error) (bool, error) {
+	visit func(database.Tx, ExpiringUTXO, *int64) error) (bool, error) {
 
 	if idx.disabled {
 		return false, fmt.Errorf("expiry index is disabled")
@@ -1161,12 +1192,18 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 
 	var scanned int
 	var hasMore bool
+	var publish func()
 
 	err := idx.db.View(func(dbTx database.Tx) error {
 		if checkTip != nil {
 			if err := checkTip(dbTx); err != nil {
 				return err
 			}
+		}
+		if sharedutxo.Active(dbTx) {
+			var err error
+			hasMore, publish, err = idx.sharedQueries.scanRPC(dbTx, fromKey, toKey, maxResults, startAfter, visit)
+			return err
 		}
 		expiryBucket := dbTx.Metadata().Bucket(bktExpiry2Outpoints)
 		if expiryBucket == nil {
@@ -1209,7 +1246,7 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 			}
 
 			row := ExpiringUTXO{OutPoint: *outpoint, ExpiryKey: expiryKey}
-			if err := visit(dbTx, row); err != nil {
+			if err := visit(dbTx, row, nil); err != nil {
 				return err
 			}
 			scanned++
@@ -1221,6 +1258,9 @@ func (idx *ExpiryIndex) scanExpiringUTXOs(fromKey, toKey uint64,
 	})
 
 	if err == nil {
+		if publish != nil {
+			publish()
+		}
 		idx.devLogf("ExpiryIndex scan from=%d to=%d max=%d startAfter=%v results=%d hasMore=%t",
 			fromKey, toKey, maxResults, startAfter, scanned, hasMore)
 	}
@@ -1338,6 +1378,11 @@ func (idx *ExpiryIndex) AuditStats() (*ExpiryIndexStats, error) {
 
 	var audited ExpiryIndexStats
 	err := idx.db.View(func(dbTx database.Tx) error {
+		if sharedutxo.Active(dbTx) {
+			var err error
+			audited, err = idx.auditShared(dbTx)
+			return err
+		}
 		tipHeight, err := checkedTipHeight(dbTx)
 		if err != nil {
 			return err

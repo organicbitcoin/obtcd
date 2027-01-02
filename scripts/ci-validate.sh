@@ -43,7 +43,7 @@ Usage:
   scripts/ci-validate.sh [--quick|--full] [--release] [--docker-only] [--help]
 
 Options:
-  --quick        Run the default profile (build, coverage, race, workspace, upgrade, recovery, OBTC smoke, rpctest, quality and build matrix).
+  --quick        Run the default profile (build, coverage, race, workspace, upgrade, recovery, storage, OBTC smoke, rpctest, quality and build matrix).
   --full         Run the full main workflow simulation (default).
   --release      Include the release/tag workflow local simulation.
   --docker-only  Run only the release/tag workflow local simulation.
@@ -204,7 +204,21 @@ job_recovery() {
             --require TestSingleExpiryKeyTheoreticalMaxPressure/outputs-100000/candidate_order \
             --require TestNodeRefundHistoryRestart/rounds-70 --compact || result=1
     run_cmd "Checking expiry benchmark fixtures" make check-expiry-benchmarks || result=1
+    run_cmd "Checking test snapshot bootstrap and recovery" make check-test-snapshot || result=1
+    run_cmd "Checking shared UTXO and expiry storage" make check-shared-utxo || result=1
     return "${result}"
+}
+
+job_storage() {
+    local suite result=0
+    case "$(uname -s)" in
+        Linux|Darwin) ;;
+        *) print_warn "Experimental storage requires Linux or macOS"; return 0 ;;
+    esac
+    for suite in shared snapshot combined prune fuzz nodes; do
+        run_cmd "Checking experimental storage ($suite)" make "check-storage-$suite" || result=1
+    done
+    return "$result"
 }
 
 job_obtc_tests() {
@@ -334,6 +348,7 @@ main() {
         run_job "Local Go modules" job_workspace
         run_job "Packaged node upgrade and rollback" job_release_upgrade
         run_job "Chain recovery" job_recovery
+        run_job "Experimental storage" job_storage
         run_job "OBTC smoke" job_obtc_tests
         run_job "RPC integration (rpctest)" job_rpctest
         run_job "Code quality" job_quality

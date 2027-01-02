@@ -20,6 +20,8 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
+	"github.com/btcsuite/btcd/internal/testsnapshot"
 	"github.com/btcsuite/btcd/limits"
 	"github.com/btcsuite/btcd/ossec"
 	"github.com/btcsuite/btcd/wire"
@@ -130,7 +132,7 @@ func btcdMain(serverChan chan<- *server) (result error) {
 	}
 
 	// Load the block database.
-	db, err := loadBlockDB()
+	db, err := cfg.openConfiguredDB(interrupt)
 	if err != nil {
 		btcdLog.Errorf("%v", err)
 		return err
@@ -420,6 +422,18 @@ func loadBlockDB() (database.DB, error) {
 
 	// The database name is based on the database type.
 	dbPath := blockDbPath(cfg.DbType)
+	// Check before any regression database cleanup, including when a
+	// tagged database directory has been copied to another network.
+	if cfg.DbType == "ffldb" {
+		if err := sharedutxo.CheckPath(dbPath); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.ObtcTestNet || cfg.ObtcRegTest {
+		if err := testsnapshot.CheckPath(dbPath); err != nil {
+			return nil, err
+		}
+	}
 
 	// The regression test is special in that it needs a clean database for
 	// each run, so remove it now if it already exists.
@@ -455,6 +469,18 @@ func loadBlockDB() (database.DB, error) {
 		}
 	}
 
+	// The tagged snapshot path opens its own authenticated store. An
+	// ordinary test node must not leave the second index behind.
+	if cfg.DbType == "ffldb" {
+		if err := db.View(sharedutxo.CheckAccess); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+	}
+	if cfg.ObtcTestNet || cfg.ObtcRegTest {
+		if err := db.View(testsnapshot.CheckUnmanaged); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+	}
 	btcdLog.Info("Block database loaded")
 	return db, nil
 }

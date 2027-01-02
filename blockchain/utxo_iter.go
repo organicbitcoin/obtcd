@@ -9,6 +9,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -262,6 +263,9 @@ func walkUTXOSetInTx(tx database.Tx, fn func(wire.OutPoint, *UtxoEntry) error) e
 	b, err := snapshotUtxoBucket(tx)
 	if err != nil {
 		return err
+	}
+	if sharedutxo.Active(tx) {
+		return walkShared(tx, fn)
 	}
 	c := b.Cursor()
 	for ok := c.First(); ok; ok = c.Next() {

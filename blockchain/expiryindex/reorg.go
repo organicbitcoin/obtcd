@@ -10,6 +10,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/database"
+	"github.com/btcsuite/btcd/internal/sharedutxo"
 	"github.com/btcsuite/btcd/wire"
 )
 
@@ -137,6 +138,9 @@ func (v *reorgView) Attach(block *btcutil.Block) error {
 	}
 	// Forward indexing consumes inputs directly from the block. Only undo
 	// requires a spend journal.
+	if sharedutxo.Active(v.tx) {
+		return v.index.applyShared(v.tx, block, nil, false, true)
+	}
 	return v.index.ConnectBlock(v.tx, block, nil)
 }
 

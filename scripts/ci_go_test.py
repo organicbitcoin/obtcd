@@ -133,7 +133,11 @@ def main():
                        help="require tests in every package that gains tests under TAG")
     scope.add_argument("--run-tag", metavar="TAG",
                        help="emit go test -json for all packages that gain tests under TAG")
+    parser.add_argument("--module-tags", metavar="TAGS",
+                        help="include these build tags in the --check-modules inventory")
     args = parser.parse_args()
+    if args.module_tags and not args.check_modules:
+        parser.error("--module-tags requires --check-modules")
     if args.run_tag:
         if args.require or args.compact:
             parser.error("--require and --compact belong on the report checker")
@@ -274,6 +278,8 @@ def check_report(args, log):
                   "but ran", sorted(modules), file=sys.stderr)
             failed += 1
         flags = [] if args.check_modules == "default" else ["-" + args.check_modules]
+        if args.module_tags:
+            flags.append("-tags=" + args.module_tags)
         for directory in sorted(directories):
             include_tests(directory, ["./..."], *flags)
     if args.check_packages:

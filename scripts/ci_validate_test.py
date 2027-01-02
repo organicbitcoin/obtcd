@@ -111,6 +111,8 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("--require TestFullBlocks --require TestSingleExpiryKeyTheoreticalMaxPressure", calls)
         self.assertIn("--require TestNodeRefundHistoryRestart", calls)
         self.assertIn("make check-expiry-benchmarks", calls.splitlines())
+        self.assertIn("make check-test-snapshot", calls.splitlines())
+        self.assertIn("make check-shared-utxo", calls.splitlines())
         self.assertIn("make unit-rpctest", calls.splitlines())
         self.assertIn("make unit-rpctest-race", calls.splitlines())
         self.assertIn("make check-operator-tests", calls)
@@ -147,6 +149,14 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("run: make unit-rpctest", commands)
         self.assertIn("run: make unit-rpctest-race", commands)
         self.assertIn("run: make check-expiry-benchmarks", commands)
+        suites = ["shared", "snapshot", "combined", "prune", "fuzz", "nodes"]
+        storage = workflow_text.split("  test-storage:\n", 1)[1].split("\n  test-obtc:", 1)[0]
+        self.assertIn("suite: [" + ", ".join(suites) + "]", storage)
+        self.assertIn("fail-fast: false", storage)
+        self.assertIn("make check-storage-${{ matrix.suite }}", storage)
+        self.assertIn("if-no-files-found: error", storage)
+        for suite in suites:
+            self.assertIn("make check-storage-" + suite, calls.splitlines())
         for mode in ("cover", "race"):
             self.assertIn(f"unit-{mode} GOTEST='go test -json' | python3 -u scripts/ci_go_test.py --check-modules {mode}", workflow_text)
         for binary in ("btcd", "btcctl"):
@@ -386,6 +396,9 @@ class RunnerTests(unittest.TestCase):
             ("make check-release-upgrade", "Packaged node upgrade and rollback"),
             ("make check-chain-recovery", "Chain recovery"),
             ("make check-expiry-benchmarks", "Chain recovery"),
+            ("make check-storage-prune", "Experimental storage"),
+            ("make check-test-snapshot", "Chain recovery"),
+            ("make check-shared-utxo", "Chain recovery"),
             ("python3 -u scripts/ci_go_test.py --check-modules cover", "Unit coverage"),
             ("python3 -u scripts/ci_go_test.py --check-modules race", "Unit race"),
             ("python3 -u scripts/ci_go_test.py --require TestFullBlocks", "Chain recovery"),
@@ -409,7 +422,8 @@ class RunnerTests(unittest.TestCase):
     def test_independent_recovery_and_tool_checks(self):
         for command, expected in (
             ("make check-go-workspace", ("make check-local-rpctest",)),
-            ("make check-chain-recovery", ("make check-expiry-benchmarks",)),
+            ("make check-chain-recovery", ("make check-expiry-benchmarks", "make check-test-snapshot",
+                                           "make check-shared-utxo")),
             ("go test -mod=readonly -json -count=1 ./chaincfg ./wire",
              ("make check-doc-links", "make check-obtc-parameters", "make check-python-tests",
               "make check-operator-tests")),
@@ -425,7 +439,8 @@ class RunnerTests(unittest.TestCase):
                     self.assertIn(check, calls)
 
         workflow = (self.root / ".github/workflows/main.yml").read_text()
-        for target in ("make check-expiry-benchmarks", "make check-python-tests",
+        for target in ("make check-expiry-benchmarks", "make check-test-snapshot", "make check-shared-utxo",
+                       "make check-python-tests",
                        "make check-operator-tests", "bash scripts/check_script_entrypoints.sh"):
             self.assertIn("if: ${{ !cancelled() && steps.setup.outcome == 'success' }}\n"
                           "        run: " + target, workflow)
@@ -1036,6 +1051,28 @@ func TestB(t *testing.T) {}
             self.assertNotIn("Unexpected or repeated", report.stdout)
             self.assertIn("Passed 1 top-level", summary)
             self.assertIn("Go test run failed", summary)
+
+    def test_tagged_module_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "go.mod").write_text("module sample\n\ngo 1.24.0\n")
+            for name, tag in (("Always", ""), ("Shared", "//go:build obtcshared\n\n")):
+                (root / (name.lower() + "_test.go")).write_text(
+                    tag + 'package sample\nimport "testing"\n'
+                    f'func Test{name}(t *testing.T) {{}}\n'
+                )
+            flags = ("--check-modules", "default", "--module-tags", "obtcshared")
+            covered = self.completed("pass", "TestAlways", "sample")
+            missing = self.completed("pass", "TestShared", "sample")
+            for tests, code in (((covered,), 1), ((covered, missing), 0)):
+                events = ["Go module .", self.package_run(*tests, package="sample")]
+                run, _ = self.invoke(events, *flags, cwd=temp)
+                self.assertEqual(run.returncode, code, run.stdout)
+                if code:
+                    self.assertIn("Missing test result for sample.TestShared", run.stdout)
+            bad, _ = self.invoke([], "--module-tags", "obtcshared", cwd=temp)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("requires --check-modules", bad.stdout)
 
     def test_tagged_nested_module(self):
         with tempfile.TemporaryDirectory() as temp:

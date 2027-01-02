@@ -58,7 +58,7 @@ def layout_env(module):
     return None
 
 
-def statement_layout(module):
+def statement_layout(module, *, packages=("./...",), tags=""):
     """Ask Go for every instrumented source range without running tests."""
     with tempfile.TemporaryDirectory() as temp:
         probe = Path(temp).resolve() / "layout.txt"
@@ -72,7 +72,10 @@ def statement_layout(module):
         # and repeats these same ranges for each importing test binary.
         command = ["go", "test", "-mod=readonly", "-run=^$", "-count=1",
                    "-overlay=" + str(overlay), "-covermode=atomic",
-                   "-coverprofile=" + str(probe), "./..."]
+                   "-coverprofile=" + str(probe)]
+        if tags:
+            command.append("-tags=" + tags)
+        command.extend(packages)
         result = subprocess.run(command, cwd=module, text=True, env=layout_env(module),
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
