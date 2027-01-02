@@ -1848,6 +1848,9 @@ func (tx *transaction) close() {
 //
 // This function MUST only be called when there is pending data to be written.
 func (tx *transaction) writePendingAndCommit() error {
+	if err := tx.db.cache.metadataFailure(); err != nil {
+		return err
+	}
 	if tx.pruneEnd != 0 {
 		if err := tx.metaBucket.Put(prunedKeyName, []byte{1}); err != nil {
 			return err
@@ -1907,7 +1910,13 @@ func (tx *transaction) writePendingAndCommit() error {
 
 	// Atomically update the database cache.  The cache automatically
 	// handles flushing to the underlying persistent storage database.
-	if err := tx.db.cache.commitTx(tx); err != nil {
+	err := tx.db.cache.commitTx(tx)
+	if fatal := tx.db.cache.metadataFailure(); fatal != nil {
+		// On restart the manifest may reference the new block files.
+		// Do not truncate them, publish a tip or start a new prune.
+		return fatal
+	}
+	if err != nil {
 		return rollback(err)
 	}
 	if tx.pruneEnd != 0 {
@@ -2412,10 +2421,10 @@ func openDB(dbPath string, network wire.BitcoinNet, create bool) (database.DB, e
 	return openDBWithOptions(dbPath, network, create, nil)
 }
 
-// openDBWithOptions lets the opt-in shared store change the placement of
-// sorted tables without changing the registered driver's default layout.
+// The registered driver keeps its ordinary LevelDB opener. Only shared
+// stores opt in to guarded manifest writes and custom table placement.
 func openDBWithOptions(dbPath string, network wire.BitcoinNet, create bool,
-	configure func(*opt.Options)) (database.DB, error) {
+	open func(string, *opt.Options) (*leveldb.DB, metadataGuard, error)) (database.DB, error) {
 
 	metadataDbPath := filepath.Join(dbPath, metadataDbName)
 	dbExists := fileExists(metadataDbPath)
@@ -2452,10 +2461,14 @@ func openDBWithOptions(dbPath string, network wire.BitcoinNet, create bool,
 		Compression:    opt.NoCompression,
 		Filter:         filter.NewBloomFilter(10),
 	}
-	if configure != nil {
-		configure(&opts)
+	var ldb *leveldb.DB
+	var guard metadataGuard
+	var err error
+	if sharedStorageBuild && open != nil {
+		ldb, guard, err = open(metadataDbPath, &opts)
+	} else {
+		ldb, err = leveldb.OpenFile(metadataDbPath, &opts)
 	}
-	ldb, err := leveldb.OpenFile(metadataDbPath, &opts)
 	if err != nil {
 		if create && os.IsExist(err) {
 			return nil, makeDbErr(database.ErrDbExists, "block database already exists", err)
@@ -2473,10 +2486,11 @@ func openDBWithOptions(dbPath string, network wire.BitcoinNet, create bool,
 	// write caching.
 	store, first, err := newBlockStore(dbPath, network)
 	if err != nil {
-		_ = ldb.Close()
+		_ = closeMetadata(ldb, guard)
 		return nil, convertErr(err.Error(), err)
 	}
 	cache := newDbCache(ldb, store, defaultCacheSize, defaultFlushSecs)
+	cache.guard = guard
 	pdb := &db{store: store, cache: cache}
 	pdb.prune.nextFile = first
 

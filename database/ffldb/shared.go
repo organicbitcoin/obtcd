@@ -14,7 +14,9 @@ import (
 
 	"github.com/btcsuite/btcd/database"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/storage"
 )
 
 const sharedStorageBuild = true
@@ -26,8 +28,13 @@ func OpenShared(path string, network wire.BitcoinNet, create bool) (database.DB,
 	if network != wire.ObtcTestNet && network != wire.ObtcRegNet {
 		return nil, errors.New("shared ffldb requires OBTC testnet or regtest")
 	}
-	handle, err := openDBWithOptions(path, network, create, func(o *opt.Options) {
+	handle, err := openDBWithOptions(path, network, create, func(dir string, o *opt.Options) (*leveldb.DB, metadataGuard, error) {
 		sharedLayoutForStore(o, path, create)
+		disk, err := storage.OpenFile(dir, o.GetReadOnly())
+		if err != nil {
+			return nil, nil, err
+		}
+		return openGuardedMetadata(disk, o)
 	})
 	if err != nil {
 		return nil, err

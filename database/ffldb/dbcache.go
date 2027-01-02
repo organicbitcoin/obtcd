@@ -417,7 +417,8 @@ func (snap *dbCacheSnapshot) NewIterator(slice *util.Range) *dbCacheIterator {
 // to frequent disk syncs.
 type dbCache struct {
 	// ldb is the underlying leveldb DB for metadata.
-	ldb *leveldb.DB
+	ldb   *leveldb.DB
+	guard metadataGuard
 
 	// store is used to sync blocks to flat files.
 	store *blockStore
@@ -454,6 +455,20 @@ type dbCache struct {
 	cachedRemove *treap.Immutable
 }
 
+// Only the opt-in shared store owns a metadata guard. On an uncertain
+// commit it prevents removal of files that recovery may need.
+type metadataGuard interface {
+	failure() error
+	closeDB(*leveldb.DB) error
+}
+
+func (c *dbCache) metadataFailure() error {
+	if sharedStorageBuild && c.guard != nil {
+		return c.guard.failure()
+	}
+	return nil
+}
+
 // A checkpoint owns one reference to the pre-commit LevelDB snapshot.
 // Each concurrent read has its own error state and immutable treap roots.
 // The cache lock protects acquisition. A reader can outlive publication.
@@ -473,6 +488,9 @@ func (s *checkpointSnapshot) release() {
 //
 // The snapshot must be released after use by calling Release.
 func (c *dbCache) Snapshot() (*dbCacheSnapshot, error) {
+	if err := c.metadataFailure(); err != nil {
+		return nil, err
+	}
 	// A flush must not drop the overlay between taking the LevelDB
 	// snapshot and capturing the corresponding cached keys.
 	c.cacheLock.RLock()
@@ -780,12 +798,27 @@ func (c *dbCache) commitTx(tx *transaction) error {
 //
 // This function MUST be called with the database write lock held.
 func (c *dbCache) Close() error {
-	flushErr := c.flush()
-	if err := c.ldb.Close(); err != nil {
+	flushErr := c.metadataFailure()
+	if flushErr == nil {
+		flushErr = c.flush()
+	}
+	err := closeMetadata(c.ldb, c.guard)
+	if fatal := c.metadataFailure(); fatal != nil {
+		// A failure can also occur during the final cache flush.
+		flushErr = fatal
+	}
+	if err != nil {
 		closeErr := convertErr("failed to close underlying leveldb database", err)
 		return combineCloseErrors(flushErr, closeErr)
 	}
 	return flushErr
+}
+
+func closeMetadata(ldb *leveldb.DB, guard metadataGuard) error {
+	if sharedStorageBuild && guard != nil {
+		return guard.closeDB(ldb)
+	}
+	return ldb.Close()
 }
 
 // newDbCache returns a new database cache instance backed by the provided

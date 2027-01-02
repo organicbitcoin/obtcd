@@ -28,6 +28,10 @@ shared=(
     --require TestSharedReadViews --require TestSharedCheckpointRetry
     --require TestSharedCheckpointReaders/commit --require TestSharedCheckpointReaders/retry
     --require TestSharedCheckpointPrune --require TestSharedCheckpointOverlay
+    --require TestSharedManifestFailure/sync --require TestSharedManifestFailure/write
+    --require TestSharedManifestFailure/short --require TestSharedManifestSetMeta
+    --require TestSharedManifestCompaction --require TestSharedManifestGuard
+    --require TestSharedManifestPrune --require TestSharedManifestClose
     --require TestSharedCheckpointSync --require TestSharedPointCache
     --require TestSharedPointCacheBound --require TestSharedPointCacheConcurrent
     --require TestSharedPointCacheCorruption/root --require TestSharedPointCacheCorruption/child

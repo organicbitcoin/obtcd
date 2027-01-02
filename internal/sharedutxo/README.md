@@ -182,6 +182,18 @@ The last reader releases the pin, so a long scan can retain old tables.
 These commits still add I/O during initial sync. A speculative
 reorganization uses a separate, rolled-back writer.
 
+If a manifest write, sync or CURRENT update fails, the new record may
+already be present. The shared store stops accepting new transactions,
+keeps the affected tables and block files, and reports a terminal storage
+error. It never uses the failed handle to retry the block, flush the old
+cache or start a new prune. Finish shutdown before reopening. A stalled
+LevelDB worker can retain the lock until process exit. Preserve a stopped
+copy first, correct the I/O problem and let startup reconcile and audit
+the store. Check the actual tip before replay. A failed operation can
+leave either the previous or the next complete checkpoint. In-memory
+updates not covered by a durable checkpoint can require redelivery.
+Do not reset or manually remove files if recovery fails.
+
 The consensus expiry commitment is unchanged. An additional local
 accumulator covers the complete pages and routes. Each retained block has
 a 64-byte guard that binds the parent state to the full block and every
