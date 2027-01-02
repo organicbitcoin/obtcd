@@ -7,6 +7,8 @@ package ffldb
 
 import (
 	"encoding/binary"
+	"fmt"
+	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -18,6 +20,56 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
+
+func TestSharedLayoutSize(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, metadataDbName)
+	opts := opt.Options{Compression: opt.NoCompression, Strict: opt.DefaultStrict}
+	check := func(create, large bool) {
+		t.Helper()
+		expected, actual := opts, opts
+		sharedLayout(&expected)
+		if large {
+			expected.CompactionTotalSizeMultiplierPerLevel[1] = 8
+		}
+		sharedLayoutForStore(&actual, dir, create)
+		require.Equal(t, expected, actual)
+		require.False(t, actual.GetNoSync())
+	}
+
+	// No estimate is required for a new store. A failed estimate on a
+	// reopen chooses the original settings, without creating any files.
+	check(true, false)
+	check(false, true)
+	require.NoDirExists(t, path)
+	require.NoError(t, os.Mkdir(path, 0700))
+	check(false, false)
+
+	// Sparse files require no full-size fixture. Exercise multiple
+	// directory batches, both table suffixes, and the exact boundary.
+	sparse := func(name string, size int64) {
+		t.Helper()
+		f, err := os.OpenFile(filepath.Join(path, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		require.NoError(t, err)
+		err = f.Truncate(size)
+		require.NoError(t, f.Close())
+		require.NoError(t, err)
+	}
+	const target = 640 << 20
+	sparse("000100.log", target)
+	require.NoError(t, os.Mkdir(filepath.Join(path, "000101.ldb"), 0700))
+	require.NoError(t, os.Symlink("000100.log", filepath.Join(path, "000102.sst")))
+	for i := 0; i < 130; i++ {
+		sparse(fmt.Sprintf("%06d.ldb", 200+i), 1)
+	}
+	sparse("000001.sst", target-131)
+	check(false, false)
+	sparse("000002.ldb", 1)
+	check(false, true)
+	check(true, false)
+	require.NoError(t, os.Truncate(filepath.Join(path, "000001.sst"), 0))
+	check(false, false)
+}
 
 func TestSharedLayout(t *testing.T) {
 	ordinary := opt.Options{Compression: opt.NoCompression, Strict: opt.DefaultStrict, ErrorIfMissing: true}

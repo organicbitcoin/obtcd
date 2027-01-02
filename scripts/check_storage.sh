@@ -22,6 +22,7 @@ shared=(
     --require TestSharedFirstStartRetry/shared --require TestSharedFirstStartRetry/ordinary
     --require TestSharedContinuousMining/shared --require TestSharedContinuousMining/ordinary
     --require TestSharedMixedRoutes --require TestSharedRouteErrors
+    --require TestSharedLayout --require TestSharedLayoutSize
     --require TestSharedTopK --require TestSharedMinerPrefix --require TestSharedMinerPrefix/rpc
     --require TestSharedReadViews --require TestSharedCheckpointRetry
     --require TestSharedCheckpointReaders/commit --require TestSharedCheckpointReaders/retry

@@ -121,12 +121,16 @@ This layout uses fixed-width fields and raw scripts. It adds no archive,
 script template, prefix compression or variable-size integer codec.
 Existing wire, journal and database engine encodings remain in use.
 
-Only the shared test store sets LevelDB's targets for levels 1, 2 and
-3 to 4 MiB, 640 MiB and 16 GiB. Each block creates a small table. A
-smaller first level reduces the amount of settled data caught up in
-frequent checkpoint rewrites. It can also increase compaction frequency.
-The thresholds do not reserve space or cap usage. LevelDB block
-compression stays off.
+Only the shared test store sets LevelDB's targets for levels 2 and 3
+to 640 MiB and 16 GiB. Each block creates a small table. A 4 MiB first
+level reduces rewrites on small stores. A large store with scattered
+spends can pay for many overlapping compactions with such a small first
+level. At open, existing stores with at least 640 MiB of table files
+use the previous 64 MiB first level. An unavailable estimate also uses
+64 MiB. The estimate uses logical file lengths and may include obsolete
+tables. It is only a tuning hint, checked again on the next open. Growth
+does not require a restart. No setting reserves space or caps usage.
+LevelDB block compression stays off.
 
 ## Read paths
 
