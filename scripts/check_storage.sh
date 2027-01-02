@@ -22,7 +22,7 @@ shared=(
     --require TestSharedFirstStartRetry/shared --require TestSharedFirstStartRetry/ordinary
     --require TestSharedContinuousMining/shared --require TestSharedContinuousMining/ordinary
     --require TestSharedMixedRoutes --require TestSharedRouteErrors
-    --require TestSharedLayout --require TestSharedLayoutSize
+    --require TestSharedLayout --require TestSharedLayoutSize --require TestSharedCacheBudget
     --require TestSharedTopK --require TestSharedMinerPrefix --require TestSharedMinerPrefix/rpc
     --require TestSharedReadViews --require TestSharedCheckpointRetry
     --require TestSharedCheckpointReaders/commit --require TestSharedCheckpointReaders/retry
@@ -43,7 +43,7 @@ flags=(-mod=readonly -count=1 -p 2)
 case "${1:-}" in
     shared)
         tags=obtcshared
-        required+=("${shared[@]}" --require TestSharedCacheBudget)
+        required+=("${shared[@]}")
         bash scripts/for_each_go_module.sh --keep-going go mod tidy -diff
         ;;
     snapshot)
@@ -52,7 +52,7 @@ case "${1:-}" in
         ;;
     combined)
         tags=obtcshared,obtcsnapshot
-        required+=("${shared[@]}" "${snapshot[@]}" --require TestSharedCacheBudget)
+        required+=("${shared[@]}" "${snapshot[@]}")
         export CGO_ENABLED=1 GORACE="halt_on_error=1 atexit_sleep_ms=0"
         mode=race
         flags+=(-race)
@@ -78,14 +78,15 @@ PYSPACE
         for phase in staged pending-delete removed undo-staged undo-committed; do
             required+=(--require "TestSharedPruneInterruption/$phase")
         done
-        packages=(. ./blockchain/expiryindex ./database/ffldb ./internal/pathutil ./internal/sharedutxo)
-        instrument=("${packages[@]}" ./blockchain)
+        # Every package that gains tagged tests must run, not just appear
+        # in -coverpkg. Keep execution and coverage on the same list.
+        packages=(. ./blockchain/expiryindex ./database/ffldb ./internal/pathutil ./internal/sharedutxo ./blockchain)
         profile="$scratch/shared-coverage.txt"
         go test -mod=readonly -p 2 -count=1 -tags="$tags" -timeout=45m -json \
-            -covermode=atomic -coverprofile="$profile" -coverpkg="$(IFS=,; echo "${instrument[*]}")" \
+            -covermode=atomic -coverprofile="$profile" -coverpkg="$(IFS=,; echo "${packages[*]}")" \
             "${packages[@]}" |
             python3 -u scripts/ci_go_test.py --check-tag "$tags" "${required[@]}" --compact
-        python3 scripts/shared_coverage.py "$profile" "$tags" "${instrument[@]}" |
+        python3 scripts/shared_coverage.py "$profile" "$tags" "${packages[@]}" |
             tee "$scratch/shared-coverage.md"
         if [[ -n "${OBTC_COVERAGE_OUTPUT:-}" ]]; then
             mkdir -m 700 -- "$OBTC_COVERAGE_OUTPUT"
