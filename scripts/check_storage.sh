@@ -24,9 +24,10 @@ shared=(
     --require TestSharedMixedRoutes --require TestSharedRouteErrors
     --require TestSharedLayout --require TestSharedLayoutSize --require TestSharedCacheBudget
     --require TestSharedTopK --require TestSharedMinerPrefix --require TestSharedMinerPrefix/rpc
+    --require TestSharedMinerPrefix/bad-route --require TestSharedInvalidParts
     --require TestSharedReadViews --require TestSharedCheckpointRetry
     --require TestSharedCheckpointReaders/commit --require TestSharedCheckpointReaders/retry
-    --require TestSharedCheckpointPrune
+    --require TestSharedCheckpointPrune --require TestSharedCheckpointOverlay
     --require TestSharedCheckpointSync --require TestSharedPointCache
     --require TestSharedPointCacheBound --require TestSharedPointCacheConcurrent
     --require TestSharedPointCacheCorruption/root --require TestSharedPointCacheCorruption/child

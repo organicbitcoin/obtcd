@@ -267,6 +267,81 @@ func TestSharedCheckpointRetry(t *testing.T) {
 	require.NoError(t, db.View(current))
 }
 
+// Fail while writing the old cache overlay, before the new transaction
+// can be staged. Use enough prior keys to overflow LevelDB's write buffer.
+func TestSharedCheckpointOverlay(t *testing.T) {
+	path := t.TempDir()
+	handle, space, stop := metadataFileDB(t, path)
+	handle.view.Store(newReadView())
+	item := bytes.Repeat([]byte{0xab}, 1<<20)
+	latest := []byte("latest")
+	require.NoError(t, handle.Update(func(tx database.Tx) error {
+		for i := byte(0); i < 6; i++ {
+			if err := tx.Metadata().Put([]byte{'p', i}, item); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	c := handle.cache
+	keys, last := c.cachedKeys, c.lastFlush
+	require.GreaterOrEqual(t, keys.Len(), 6)
+	write := func(tx database.Tx) error {
+		if err := FlushOnCommit(tx); err != nil {
+			return err
+		}
+		return tx.Metadata().Put(latest, []byte{1})
+	}
+	check := func(tx database.Tx) error {
+		for i := byte(0); i < 6; i++ {
+			require.True(t, bytes.Equal(item, tx.Metadata().Get([]byte{'p', i})))
+		}
+		return nil
+	}
+	checkFailedWrite := func() {
+		t.Helper()
+		require.Nil(t, c.checkpoint)
+		require.Same(t, keys, c.cachedKeys)
+		require.Equal(t, last, c.lastFlush)
+		require.NoError(t, handle.View(func(tx database.Tx) error {
+			require.Nil(t, tx.Metadata().Get(latest))
+			return check(tx)
+		}))
+	}
+	// Fail the attempt to pin the old snapshot. Only the single writer
+	// uses this fixture; keep the real metadata database open throughout.
+	unavailable, err := leveldb.OpenFile(t.TempDir(), nil)
+	require.NoError(t, err)
+	require.NoError(t, unavailable.Close())
+	func() {
+		tx, err := handle.Begin(true)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		require.NoError(t, write(tx))
+		original := c.ldb
+		defer func() { c.ldb = original }()
+		c.ldb = unavailable
+		require.ErrorIs(t, tx.Commit(), leveldb.ErrClosed)
+	}()
+	checkFailedWrite()
+
+	space.full.Store(true)
+	err = handle.Update(write)
+	space.full.Store(false)
+	require.ErrorIs(t, err, syscall.ENOSPC)
+	checkFailedWrite()
+	require.NoError(t, handle.Update(write))
+	require.Zero(t, c.cachedKeys.Len())
+	require.NoError(t, stop())
+	db, err := OpenShared(path, wire.ObtcRegNet, false)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.View(func(tx database.Tx) error {
+		require.Equal(t, []byte{1}, tx.Metadata().Get(latest))
+		return check(tx)
+	}))
+}
+
 // A read opened while sync is in progress must not acquire either the
 // previous or the next cache identity. Force a sync failure on this attempt.
 type sharedSyncProbe struct {

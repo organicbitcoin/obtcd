@@ -301,6 +301,58 @@ func TestSharedMinerPrefix(t *testing.T) {
 	}
 	require.Equal(t, prospective, get(height, 7))
 
+	t.Run("bad-route", func(t *testing.T) {
+		// All outputs here have the same 20-bit prefix. Damage just the
+		// route page while both mining and pagination caches are warm.
+		tip, err := idx.GetAccumulatorSnapshot()
+		require.NoError(t, err)
+		page, more, err := idx.ScanExpiringUTXOs(height, height, 7, nil)
+		require.NoError(t, err)
+		require.True(t, more)
+		last, cached := cache.last.Load(), cache.page.Load()
+		require.NotNil(t, last)
+		require.NotNil(t, cached)
+		require.Same(t, last.version, cached.version)
+		name := []byte("shared-heights-by-tx-prefix-v1")
+		key := make([]byte, 4)
+		var good []byte
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			routes := tx.Metadata().Bucket(name)
+			good = bytes.Clone(routes.Get(key))
+			require.NotEmpty(t, good)
+			bad := bytes.Clone(good)
+			bad[len(bad)-1] ^= 1
+			return routes.Put(key, bad)
+		}))
+		// No partial result is safe to return or publish.
+		prefix, err := idx.ReapPrefixCandidates(height, 7)
+		require.Error(t, err)
+		require.Nil(t, prefix)
+		inputs := []*wire.TxIn{{PreviousOutPoint: prospective[0].OutPoint}}
+		checked, err := idx.ReapPrefixForBlock(tip.TipHash, height, inputs)
+		require.Error(t, err)
+		require.Nil(t, checked)
+		broken, more, err := idx.ScanExpiringUTXOs(height, height, 7, nil)
+		require.Error(t, err)
+		require.Nil(t, broken)
+		require.False(t, more)
+		require.Same(t, last, cache.last.Load())
+		require.Same(t, cached, cache.page.Load())
+		require.NoError(t, db.Update(func(tx database.Tx) error {
+			return tx.Metadata().Bucket(name).Put(key, good)
+		}))
+		require.Equal(t, prospective, get(height, 7))
+		checked, err = idx.ReapPrefixForBlock(tip.TipHash, height, inputs)
+		require.NoError(t, err)
+		require.Equal(t, prospective[:1], checked)
+		again, more, err := idx.ScanExpiringUTXOs(height, height, 7, nil)
+		require.NoError(t, err)
+		require.True(t, more)
+		require.Equal(t, page, again)
+		require.NotSame(t, last.version, cache.last.Load().version)
+		require.NotSame(t, cached.version, cache.page.Load().version)
+	})
+
 	// A metadata-only write with an unchanged parent must invalidate too.
 	require.NoError(t, db.Update(func(tx database.Tx) error {
 		return tx.Metadata().Bucket(bktExpiryMeta).Delete(keySharedSeal)
@@ -309,4 +361,7 @@ func TestSharedMinerPrefix(t *testing.T) {
 	require.Error(t, err)
 	_, _, err = idx.ScanExpiringUTXOs(height, height, 7, nil)
 	require.Error(t, err)
+	snapshot, err := idx.GetAccumulatorSnapshot()
+	require.Error(t, err)
+	require.Equal(t, AccumulatorSnapshot{}, snapshot)
 }

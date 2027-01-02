@@ -91,6 +91,10 @@ func TestSharedLayout(t *testing.T) {
 		require.Error(t, err)
 		require.NoDirExists(t, path)
 	}
+	missing, err := OpenShared(path, wire.ObtcRegNet, false)
+	require.Error(t, err)
+	require.Nil(t, missing)
+	require.NoDirExists(t, path)
 }
 
 // Fail the actual table creation requested by a shared commit. A failed

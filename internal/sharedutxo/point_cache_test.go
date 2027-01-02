@@ -7,6 +7,7 @@ package sharedutxo
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -18,6 +19,10 @@ import (
 
 func TestSharedPointCache(t *testing.T) {
 	db := testStore(t)
+	require.NoError(t, db.(*store).DB.View(func(tx database.Tx) error {
+		require.Nil(t, Version(tx), "unmanaged transactions must not share cached identities")
+		return nil
+	}))
 	live := testSeals{}
 	// A full shard with colliding route tags, two outputs of the same
 	// transaction, and a distinct prefix mapped to the same cache slot.
@@ -153,6 +158,79 @@ func TestSharedPointCacheCorruption(t *testing.T) {
 			}))
 		})
 	}
+}
+
+// A read-only fixture can return oversized records without asking the
+// database to allocate copies or committing malformed values to disk.
+type pointBucketBase = database.Bucket
+
+type pointReadBucket struct {
+	pointBucketBase
+	values map[string][]byte
+}
+
+func (b pointReadBucket) Get(k []byte) []byte { return b.values[string(k)] }
+
+func TestSharedInvalidParts(t *testing.T) {
+	const h = 77
+	rows := make([]Coin, splitOutputs)
+	for i := range rows {
+		rows[i] = testCoin(uint32(i+1), h)
+	}
+	good, err := encodeCoins(h, rows)
+	require.NoError(t, err)
+	require.Len(t, good.parts, 2)
+	k := key(h)
+	child := childKey(k, 0)
+	values := map[string][]byte{string(k): good.root, string(child): good.parts[0]}
+	bucket := pointReadBucket{values: values}
+	var cache pointCache
+	read := func() ([]Coin, error) {
+		// A writer has no version identity and must recheck the bytes.
+		return cache.read(bucket, h, &rows[0].Point.Hash, nil)
+	}
+	check := func() {
+		t.Helper()
+		got, err := read()
+		require.NoError(t, err)
+		require.Equal(t, rows, got)
+	}
+	check()
+	oversized := make([]byte, maxPage+sha256.Size+1)
+	for _, path := range [][]byte{k, child} {
+		before := values[string(path)]
+		values[string(path)] = oversized
+		got, err := read()
+		require.Error(t, err)
+		require.Nil(t, got)
+		values[string(path)] = before
+		check()
+	}
+
+	// Recompute both checksums. Structural errors must still be caught
+	// even when neither checksum nor the queried first row is wrong.
+	replace := func(part []Coin) {
+		data := encodeRows(part)
+		sum := checksum(childDomain, child, data)
+		dir := bytes.Clone(good.root[:len(good.root)-sha256.Size])
+		copy(dir[4:4+sha256.Size], sum[:])
+		values[string(k)] = seal(pageDomain, k, dir)
+		values[string(child)] = data
+	}
+	misplaced := append([]Coin(nil), rows...)
+	misplaced[len(misplaced)-1].Point.Hash[0] = 0x80
+	replace(misplaced)
+	got, err := read()
+	require.ErrorIs(t, err, errRows)
+	require.Nil(t, got)
+	// A full read must also reject the wrong number of shards for a
+	// height that should have shrunk to one inline page.
+	replace(rows[:splitOutputs-1])
+	got, err = decodeCoins(k, bucket.Get(k), bucket.Get, nil)
+	require.ErrorIs(t, err, errRows)
+	require.Nil(t, got)
+	values[string(k)], values[string(child)] = good.root, good.parts[0]
+	check()
 }
 
 func TestSharedPointCacheBound(t *testing.T) {
